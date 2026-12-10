@@ -61,13 +61,17 @@ static void note_progress(const GenSession *g) {
  * token, which gives the same result). (2026-11-10: generate_ex prefilled
  * one token per forward pass, so a 512-token prompt took 18 s on a 1.7B
  * model where the batch core needed 3 s; ROADMAP 3.2.) */
+int generate_prefill_rows(void) {
+    return tn_q8_0_amx_ok() ? PREFILL_CHUNK_AMX : PREFILL_CHUNK;
+}
+
 static int prefill_chunked(GenSession *g, const Config *cfg, const TransformerWeights *w,
                            RunState *s, const MoEConfig *mc, ThreadPool *tp) {
     if (g->n_prompt - g->step < 2 || !transformer_forward_multi_supported(w, mc)) return -1;
     SpecBatchScratch sb;
     memset(&sb, 0, sizeof(sb));
     int all = gen_session_needs_logits(g);   /* every prompt row's logits */
-    const int rows = tn_q8_0_amx_ok() ? PREFILL_CHUNK_AMX : PREFILL_CHUNK;
+    const int rows = generate_prefill_rows();
     int chunk = all ? PREFILL_CHUNK_ALL_ROWS : rows;
     int *tok = (int *)malloc((size_t)rows * sizeof(int));
     int *pos = (int *)malloc((size_t)rows * sizeof(int));

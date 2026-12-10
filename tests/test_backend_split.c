@@ -947,7 +947,7 @@ int main(void) {
             test_kv_io(vk, k, 0.0, "Vulkan F32 KV");
             unsetenv("DAVROS_VK_KV");
             /* --kv-type i8 reaches the module through DvHost.kv_type. */
-            KVStrategyOptions ko = { 0, 0.0f, KV_TYPE_I8, NULL };
+            KVStrategyOptions ko = { 0, 0.0f, KV_TYPE_I8, NULL, 0 };
             kv_strategy_set_options(&ko);
             test_kv_bytes(vk, k, M.config.n_layers, "8-bit KV (--kv-type i8)");
             test_kv_io(vk, k, 0.0, "Vulkan 8-bit KV");
@@ -962,7 +962,7 @@ int main(void) {
             printf("  (%s) CUDA kv_io skipped\n", err);
         } else {
             test_kv_io(cu, k, 0.0, "CUDA F16 KV");
-            KVStrategyOptions ko = { 0, 0.0f, KV_TYPE_I8, NULL };
+            KVStrategyOptions ko = { 0, 0.0f, KV_TYPE_I8, NULL, 0 };
             kv_strategy_set_options(&ko);
             test_kv_io(cu, k, 0.0, "CUDA 8-bit KV");
             kv_strategy_set_options(NULL);

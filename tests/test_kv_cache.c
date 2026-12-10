@@ -17,6 +17,7 @@
 #include "kv_cache/kv_strategy.h"
 #include "kv_cache/sliding_window.h"
 #include "memory/aligned_alloc.h"
+#include "speculative/spec_scratch.h"
 #include "test_harness.h"
 
 #if defined(__FreeBSD__)
@@ -316,22 +317,22 @@ static void test_strategy_options(void) {
   Config cfg = {.dim = 4096, .hidden_dim = 11008, .n_layers = 32, .n_heads = 32,
                 .n_kv_heads = 8, .vocab_size = 32000, .seq_len = 4096};
   tn_i64 ram = (tn_i64)3 * 1024 * 1024 * 1024; /* 3 GB: sliding tier, 1024 window */
-  KVStrategyOptions none = {0, 0.0f, 0, NULL};
+  KVStrategyOptions none = {0, 0.0f, 0, NULL, 0};
   KVStrategyResult a = select_kv_strategy_ex(&cfg, ram, NULL, &none);
   KVStrategyResult b = select_kv_strategy(&cfg, ram, NULL);
   TEST_ASSERT_EQ(a.max_seq_len, b.max_seq_len, "zero options == automatic");
   TEST_ASSERT_EQ(a.max_seq_len, 1024, "tier default window");
 
-  KVStrategyOptions big = {3000, 0.0f, 0, NULL};
+  KVStrategyOptions big = {3000, 0.0f, 0, NULL, 0};
   KVStrategyResult c = select_kv_strategy_ex(&cfg, ram, NULL, &big);
   TEST_ASSERT_EQ(c.max_seq_len, 3000, "--ctx-size replaces the tier window");
 
-  KVStrategyOptions huge = {100000, 0.0f, 0, NULL};
+  KVStrategyOptions huge = {100000, 0.0f, 0, NULL, 0};
   KVStrategyResult d = select_kv_strategy_ex(&cfg, ram, NULL, &huge);
   TEST_ASSERT_EQ(d.max_seq_len, 4096, "--ctx-size capped at model seq_len");
 
   /* per-token F32 KV = 32*8*128*2*4 = 256 KiB; 10% of 3 GB = ~1228 tokens */
-  KVStrategyOptions tight = {4096, 0.10f, 0, NULL};
+  KVStrategyOptions tight = {4096, 0.10f, 0, NULL, 0};
   KVStrategyResult e = select_kv_strategy_ex(&cfg, ram, NULL, &tight);
   TEST_ASSERT(e.max_seq_len < 4096 && e.max_seq_len >= 512, "RAM fraction caps the context");
 
@@ -342,7 +343,7 @@ static void test_strategy_options(void) {
 
   /* Qwen3's QK-norm cache stays F32 under --kv-type i8, so its budget is
    * the F32 one: pricing it at i8 rows let --parallel slots overcommit. */
-  KVStrategyOptions i8 = {0, 0.0f, 1, NULL};
+  KVStrategyOptions i8 = {0, 0.0f, 1, NULL, 0};
   MoEConfig qk;
   memset(&qk, 0, sizeof(qk));
   qk.has_qk_norm = 1;
@@ -616,14 +617,20 @@ static void test_strategy_mapped_weights(void) {
   const tn_i64 mb = (tn_i64)1 << 20;
   const tn_i64 F_rows = 25400 * mb, M_rows = 17100 * mb;
   const tn_i64 F_x8 = 11850 * mb, M_x8 = 3900 * mb;
+  /* The reserve pinned at the c7i's 213 MiB: the host's own, from its live
+   * watermarks, would move the x8 bound under the cap on a boosted host. */
+  setenv("DAVROS_TEST_RECLAIM", "223346688", 1);
   KVStrategyResult rows = select_kv_strategy_w(&cfg, F_rows, M_rows, NULL);
   KVStrategyResult rows_old = select_kv_strategy_ex(&cfg, F_rows, NULL, NULL);
   KVStrategyResult x8 = select_kv_strategy_w(&cfg, F_x8, M_x8, NULL);
   KVStrategyResult x8_old = select_kv_strategy_ex(&cfg, F_x8, NULL, NULL);
   const tn_i64 per = kv_strategy_bytes_per_token(&cfg, NULL);
-  (void)per;   /* read by the Linux-only checks */
+  /* Besides the weights the true room leaves out the largest pass's
+   * scratch and what reclaim keeps free (5-177). */
+  const tn_i64 others = (tn_i64)spec_batch_scratch_bytes(&cfg, NULL, 128) + kv_reclaim_reserve();
+  (void)per; (void)others;   /* read by the Linux-only checks */
 #if defined(__linux__)
-  TEST_ASSERT(rows.max_seq_len == (int)((F_rows - M_rows) / per) &&
+  TEST_ASSERT(rows.max_seq_len == (int)((F_rows - M_rows - others) / per) &&
                   rows.max_seq_len < rows_old.max_seq_len,
               "GGUF rows: the context is cut to the room the mapped weights leave");
 #endif
@@ -635,12 +642,87 @@ static void test_strategy_mapped_weights(void) {
 #if defined(__linux__)
   TEST_ASSERT(kv_strategy_mapped() == 0, "no weights published in this test");
   kv_strategy_add_mapped(M_rows);
-  TEST_ASSERT(kv_strategy_budget_tokens(&cfg, NULL, F_rows) == (F_rows - M_rows) / per,
+  TEST_ASSERT(kv_strategy_budget_tokens(&cfg, NULL, F_rows) == (F_rows - M_rows - others) / per,
               "the parallel KV budget is bounded by the room too");
   TEST_ASSERT(select_kv_strategy(&cfg, F_rows, NULL).max_seq_len == rows.max_seq_len,
               "select_kv_strategy bounds by the published mapped bytes");
   kv_strategy_add_mapped(-M_rows);
 #endif
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
+/* 5-177: the true room also leaves out the largest pass's scratch and what
+ * reclaim keeps free, and counts the mapped read set as the OS holds it
+ * (the loader's 2 MiB granules). Fixed inputs, the reserve pinned at the
+ * c7i's 213 MiB (DAVROS_TEST_RECLAIM). Gemma 4 31B x8 on the 30.8 GiB c7i
+ * read 11.2 to 11.6 GiB free and holds 4400 MiB of the file: at 11.5 GiB
+ * the bound cuts master's 60% cap (whose 4,150 tokens paged one run in
+ * seven), which the weights alone (5-161) did not. Where the
+ * weights fit easily the cap is master's to the token: the same model with
+ * 50 GB free (a c7i.8xlarge's room), and arnold's 62 GB host (48 GB free)
+ * with Qwen3-30B-A3B's few mapped bytes. */
+static void test_strategy_true_room_terms(void) {
+  Config g4 = {.dim = 5376, .hidden_dim = 21504, .n_layers = 60, .n_heads = 32,
+               .n_kv_heads = 16, .vocab_size = 262144, .seq_len = 131072};
+  Config q30 = {.dim = 2048, .hidden_dim = 6144, .n_layers = 48, .n_heads = 32,
+                .n_kv_heads = 4, .vocab_size = 151936, .seq_len = 40960};
+  const tn_i64 mb = (tn_i64)1 << 20;
+  setenv("DAVROS_TEST_RECLAIM", "223346688", 1);   /* 213 MiB */
+  const tn_i64 F_c7i = 11500 * mb, M_c7i = 4400 * mb;
+  KVStrategyResult cut = select_kv_strategy_w(&g4, F_c7i, M_c7i, NULL);
+  KVStrategyResult cut_old = select_kv_strategy_ex(&g4, F_c7i, NULL, NULL);
+  KVStrategyResult big = select_kv_strategy_w(&g4, 50000 * mb, M_c7i, NULL);
+  KVStrategyResult big_old = select_kv_strategy_ex(&g4, 50000 * mb, NULL, NULL);
+  KVStrategyResult arn = select_kv_strategy_w(&q30, 48000 * mb, 1500 * mb, NULL);
+  KVStrategyResult arn_old = select_kv_strategy_ex(&q30, 48000 * mb, NULL, NULL);
+#if defined(__linux__)
+  const tn_i64 room = F_c7i - M_c7i - (tn_i64)spec_batch_scratch_bytes(&g4, NULL, 128) -
+                      223346688;
+  TEST_ASSERT(cut.max_seq_len == (int)(room / kv_strategy_bytes_per_token(&g4, NULL)) &&
+                  cut.max_seq_len < cut_old.max_seq_len,
+              "30 GB c7i, Gemma 4 x8: cut to the room the weights, scratch and reserve leave");
+  setenv("DAVROS_TEST_RECLAIM", "0", 1);
+  TEST_ASSERT(select_kv_strategy_w(&g4, F_c7i, 3900 * mb, NULL).max_seq_len ==
+                  cut_old.max_seq_len,
+              "5-161 count (the tensor bytes, no reserve): master's cap stood there");
+#else
+  (void)cut; (void)cut_old;
+#endif
+  TEST_ASSERT(big.max_seq_len == big_old.max_seq_len && big.strategy == big_old.strategy,
+              "a c7i.8xlarge's room: master's cap");
+  TEST_ASSERT(arn.max_seq_len == arn_old.max_seq_len && arn.strategy == arn_old.strategy,
+              "arnold's room with Qwen3-30B-A3B: master's cap");
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
+/* The reclaim reserve from a /proc/zoneinfo text: a zone's "high" line holds
+ * the boost in force (arnold, 2026-12-11: Normal boost 43520 of high 92344
+ * pages), which comes off before the boost factor scales the watermark.
+ * Counting it twice made the reserve 908 MiB, not 483, and cut the x8 cap
+ * in test_strategy_mapped_weights. */
+static void test_reclaim_reserve_parse(void) {
+  static const char zi[] =
+      "Node 0, zone      DMA\n  pages free     3840\n        boost    0\n"
+      "        min      3\n        low      6\n        high     9\n"
+      "Node 0, zone    DMA32\n  pages free     229817\n        boost    0\n"
+      "        min      203\n        low      398\n        high     593\n"
+      "Node 0, zone   Normal\n  pages free     391617\n        boost    43520\n"
+      "        min      60208\n        low      76276\n        high     92344\n"
+      "Node 0, zone  Movable\n  pages free     0\n        boost    0\n"
+      "        min      32\n        low      32\n        high     32\n";
+  FILE *f = tmpfile();
+  TEST_ASSERT(f != NULL, "reclaim: a temporary file");
+  if (!f) return;
+  fputs(zi, f);
+  rewind(f);
+  const tn_i64 got = kv_reclaim_reserve_read(f, 4096, 15000);
+  fclose(f);
+  const tn_i64 unboosted = (9 + 593 + (92344 - 43520) + 32) * (tn_i64)4096;
+  TEST_ASSERT_EQ((long long)got, (long long)(unboosted * 25000 / 10000),
+                 "reclaim: the boost in force comes off the high watermark");
+  TEST_ASSERT(kv_reclaim_reserve_read(NULL, 4096, 15000) == -1 &&
+                  kv_reclaim_reserve_read(stdin, 0, 15000) == -1,
+              "reclaim: no stream or no page size, no figure");
 }
 
 /* ================================================================ */
@@ -671,6 +753,8 @@ int main(void) {
   RUN_TEST(test_strategy_short_seq_len);
   RUN_TEST(test_strategy_moe_head_dim_safety_cap);
   RUN_TEST(test_strategy_mapped_weights);
+  RUN_TEST(test_strategy_true_room_terms);
+  RUN_TEST(test_reclaim_reserve_parse);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);
   RUN_TEST(test_cgroup_mem_room);

@@ -5,6 +5,8 @@
 #include "core/moe_config.h"
 #include "core/platform.h"
 
+#include <stdio.h>
+
 /**
  * KV cache strategy tiers, ordered by memory usage (low → high quality).
  */
@@ -65,6 +67,15 @@ tn_i64 kv_strategy_mapped(void);
 /* Whether this platform's free count holds a mapping's resident pages, so
  * the sizer subtracts the mapped weights (Linux). */
 int kv_strategy_counts_mapped(void);
+/* What the OS's reclaim keeps free beside a working set, which the true room
+ * leaves out (row 5-177): Linux's zone high watermarks with their largest
+ * boost (/proc/zoneinfo, vm.watermark_boost_factor); 0 elsewhere.
+ * DAVROS_TEST_RECLAIM (bytes) stands in for it in tests. */
+tn_i64 kv_reclaim_reserve(void);
+/* kv_reclaim_reserve()'s figure from a /proc/zoneinfo stream: the zones'
+ * high watermarks less the boost in force, times 1 + boost_factor / 10000,
+ * in bytes. -1 for a NULL stream or a page size <= 0. */
+tn_i64 kv_reclaim_reserve_read(FILE *zoneinfo, long page_size, long long boost_factor);
 
 /* select_kv_strategy() with `mapped` bytes of weights mapped: the tier and
  * the --kv-ram-fraction cap as before, from free_ram, and on Linux the cap
@@ -88,6 +99,8 @@ typedef struct {
   const char *offload_dir; /* Phase 31 --kv-offload: non-NULL puts the generic KV
                               cache in a disk-backed mapping there; the safety
                               cap then budgets free disk space, not free RAM */
+  int   pass_rows;    /* rows of the largest forward pass (--parallel-batch), whose
+                         scratch the true room leaves out (row 5-177); 0 = 128 */
 } KVStrategyOptions;
 
 /* KV storage type chosen by --kv-type (KVCacheType); read by

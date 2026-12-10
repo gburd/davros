@@ -749,8 +749,13 @@ int main(int argc, char **argv) {
     if (davros_log_start(NULL) != 0)
         fprintf(stderr, "Warning: the logger did not start; diagnostics are lost\n");
     {
+        /* The largest forward pass, the server's --parallel-batch or the
+         * CLI's prompt pass: its scratch is left out of the room the KV
+         * cache may take. */
+        int pass_rows = args_batch_tokens(&args);
+        if (generate_prefill_rows() > pass_rows) pass_rows = generate_prefill_rows();
         KVStrategyOptions kv_opt = { args.ctx_size, args.kv_ram_fraction, args.kv_type,
-                                     args.kv_offload_dir };
+                                     args.kv_offload_dir, pass_rows };
         kv_strategy_set_options(&kv_opt);
     }
     dv_backend_set_device_cache_mb(args.device_cache_mb);   /* before any module loads */

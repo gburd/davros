@@ -1560,7 +1560,7 @@ static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
     int seq[P];
     RunState s8;
     memset(&s8, 0, sizeof(s8));
-    KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL };
+    KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL, 0 };
     kv_strategy_set_options(&o);
     TernaryError se = cpu8 ? run_state_alloc(&s8, &M->config, 64) : TN_OK;
     kv_strategy_set_options(NULL);

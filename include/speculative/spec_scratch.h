@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include "core/config.h"
 #include "core/error.h"
+#include "core/moe_config.h"
 
 /**
  * Phase 18 (speculative decoding): N-token-wide scratch buffers for
@@ -73,6 +74,16 @@ typedef struct {
  * before returning).
  */
 TernaryError spec_batch_scratch_alloc(SpecBatchScratch *sb, const Config *cfg, int n_tokens);
+
+/**
+ * The bytes a forward pass of n_tokens rows holds beside the KV cache:
+ * spec_batch_scratch_alloc's buffers, the wide-head attention's per-pass Q,
+ * K, V and output rows (qwen3moe_attention_forward_batch, at the widest
+ * layer), and Gemma 4's per-layer embedding rows (forward.c). The KV sizer
+ * subtracts it from the room the cache may take (row 5-177: Gemma 4 31B's
+ * 128-row prompt passes held about 0.2 GiB). mc may be NULL (dense).
+ */
+size_t spec_batch_scratch_bytes(const Config *cfg, const MoEConfig *mc, int n_tokens);
 
 /**
  * Free all buffers. Safe to call on a zero-initialized or already-freed

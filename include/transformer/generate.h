@@ -35,4 +35,8 @@ void generate_ex(const Config *cfg, const TransformerWeights *w,
                  const GenerationParams *gp,
                  TokenCallback callback, void *userdata);
 
+/* Rows of generate_ex()'s prompt pass on this host (the KV sizer leaves its
+ * scratch out of the room the cache may take). */
+int generate_prefill_rows(void);
+
 #endif /* TN_GENERATE_H */

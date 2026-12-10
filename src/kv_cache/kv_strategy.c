@@ -3,6 +3,7 @@
 #include "kv_cache/kv_quant_ops.h"
 #include "core/platform.h"
 #include "core/config.h"
+#include "speculative/spec_scratch.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -328,6 +329,86 @@ tn_i64 kv_strategy_bytes_per_token(const Config *cfg, const MoEConfig *mc) {
   return cfg ? kv_bytes_per_token(cfg, mc, g_kv_opts.kv_type) : 0;
 }
 
+#if defined(__linux__)
+/* The memory Linux's reclaim keeps free beside a working set: each zone's
+ * high watermark, raised by up to watermark_boost_factor / 10000 of it
+ * while kswapd rebuilds large pages (mm/page_alloc.c boost_watermark), from
+ * /proc/zoneinfo and /proc/sys/vm/watermark_boost_factor. MemAvailable
+ * counts it free, but a KV cache that takes it evicts the weights (row
+ * 5-177: 213 MiB on a 30.8 GiB c7i). -1 when it cannot be read. */
+static tn_i64 reclaim_reserve(void) {
+  const char *fake = getenv("DAVROS_TEST_RECLAIM");   /* bytes, in tests */
+  if (fake && *fake) return (tn_i64)atoll(fake);
+  static atomic_llong cached = -2;
+  long long v = atomic_load(&cached);
+  if (v != -2) return (tn_i64)v;
+  long long boost = 15000;   /* the kernel's default factor */
+  FILE *f = fopen("/proc/sys/vm/watermark_boost_factor", "r");
+  if (f) {
+    if (fscanf(f, "%lld", &boost) != 1) boost = 15000;
+    fclose(f);
+  }
+  f = fopen("/proc/zoneinfo", "r");
+  if (!f) {
+    atomic_store(&cached, -1);
+    return -1;
+  }
+  v = (long long)kv_reclaim_reserve_read(f, sysconf(_SC_PAGESIZE), boost);
+  fclose(f);
+  atomic_store(&cached, v);
+  return (tn_i64)v;
+}
+#endif
+
+/* The zones' "high" lines include the boost in force when the file is read
+ * (high_wmark_pages() is _watermark[WMARK_HIGH] + watermark_boost), so each
+ * zone's "boost" line comes off before the factor scales it: otherwise a
+ * host boosted at load counts the boost twice (arnold: 908 MiB, not 483). */
+tn_i64 kv_reclaim_reserve_read(FILE *zoneinfo, long page_size, long long boost_factor) {
+  if (!zoneinfo || page_size <= 0) return -1;
+  long long pages = 0;
+  char line[256];
+  while (fgets(line, sizeof(line), zoneinfo)) {
+    long long x;
+    if (sscanf(line, " high %lld", &x) == 1) pages += x;
+    else if (sscanf(line, " boost %lld", &x) == 1) pages -= x;
+  }
+  if (pages < 0) pages = 0;
+  return (tn_i64)(pages * (long long)page_size * (10000 + boost_factor) / 10000);
+}
+
+tn_i64 kv_reclaim_reserve(void) {
+#if defined(__linux__)
+  const tn_i64 r = reclaim_reserve();
+  return r > 0 ? r : 0;
+#else
+  /* FreeBSD, illumos, macOS, Windows: not measured, and the true room is
+   * not applied there (KV_FREE_COUNTS_MAPPED). */
+  return 0;
+#endif
+}
+
+/* The true room the KV cache may take: free_ram less the mapped weights a
+ * token reads (counted free, though the cache could take them only by
+ * evicting them; 5-161), the largest forward pass's scratch
+ * (spec_batch_scratch_bytes at --parallel-batch rows), and what reclaim
+ * keeps free (reclaim_reserve). Linux only (KV_FREE_COUNTS_MAPPED): on
+ * FreeBSD, illumos, macOS and Windows the free counts have not been
+ * measured with a model mapped, so each term there is 0 and the bound is
+ * not applied (-1). */
+static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram, tn_i64 mapped) {
+#if KV_FREE_COUNTS_MAPPED
+  if (free_ram < 0) return -1;
+  const int rows = g_kv_opts.pass_rows > 0 ? g_kv_opts.pass_rows : 128;
+  tn_i64 room = free_ram - mapped - (tn_i64)spec_batch_scratch_bytes(cfg, mc, rows) -
+                kv_reclaim_reserve();
+  return room > 0 ? room : 0;
+#else
+  (void)cfg; (void)mc; (void)free_ram; (void)mapped;
+  return -1;
+#endif
+}
+
 tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram) {
   tn_i64 per_token = kv_strategy_bytes_per_token(cfg, mc);
   if (per_token <= 0 || free_ram <= 0) return 0;
@@ -340,13 +421,9 @@ tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 
     if (disk > 0) { base = disk; on_disk = 1; }
   }
   tn_i64 budget = (tn_i64)((double)base * (double)frac);
-#if KV_FREE_COUNTS_MAPPED
   /* The true room bounds the RAM share (select_kv_strategy_w). */
-  const tn_i64 room = free_ram - atomic_load(&g_w_mapped);
-  if (!on_disk && budget > room) budget = room > 0 ? room : 0;
-#else
-  (void)on_disk;
-#endif
+  const tn_i64 room = true_room(cfg, mc, free_ram, atomic_load(&g_w_mapped));
+  if (!on_disk && room >= 0 && budget > room) budget = room;
   return budget / per_token;
 }
 
@@ -364,13 +441,7 @@ KVStrategyResult select_kv_strategy(const Config *cfg, tn_i64 free_ram, const Mo
  * the cap is within the true room nothing changes. */
 KVStrategyResult select_kv_strategy_w(const Config *cfg, tn_i64 free_ram, tn_i64 mapped,
                                       const MoEConfig *mc) {
-#if KV_FREE_COUNTS_MAPPED
-  if (free_ram >= 0)
-    return kv_select(cfg, free_ram, free_ram > mapped ? free_ram - mapped : 0, mc, &g_kv_opts);
-#else
-  (void)mapped;
-#endif
-  return kv_select(cfg, free_ram, -1, mc, &g_kv_opts);
+  return kv_select(cfg, free_ram, true_room(cfg, mc, free_ram, mapped), mc, &g_kv_opts);
 }
 
 void kv_strategy_print(const KVStrategyResult *r, int max_seq_len) {

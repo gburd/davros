@@ -585,7 +585,7 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     int agree_cpu[S] = { 0 }, agree_gpu[2][S] = { { 0 } }, has[2], ok = 1, t0[8];
     RunState s8;
     memset(&s8, 0, sizeof(s8));
-    KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL };
+    KVStrategyOptions o = { 0, 0.0f, KV_TYPE_I8, NULL, 0 };
     kv_strategy_set_options(&o);
     TernaryError se = run_state_alloc_model(&s8, &M->config, mc, 64);
     kv_strategy_set_options(NULL);

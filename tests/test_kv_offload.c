@@ -65,7 +65,7 @@ static int inside(const RunState *s, const void *p) {
 static void test_run_state_offload(void) {
     if (g_skip) return;
     Config c = tiny_cfg();
-    KVStrategyOptions o = {0, 0.0f, 0, tmp_dir()};
+    KVStrategyOptions o = {0, 0.0f, 0, tmp_dir(), 0};
     kv_strategy_set_options(&o);
     RunState s;
     TEST_ASSERT_EQ(run_state_alloc(&s, &c, 128), TN_OK, "F32 KV on disk");
@@ -81,7 +81,7 @@ static void test_run_state_offload(void) {
     run_state_free(&s);
     TEST_ASSERT(s.kv_offload_base == NULL && s.key_cache == NULL, "freed");
 
-    KVStrategyOptions o8 = {0, 0.0f, KV_TYPE_I8, tmp_dir()};
+    KVStrategyOptions o8 = {0, 0.0f, KV_TYPE_I8, tmp_dir(), 0};
     kv_strategy_set_options(&o8);
     TEST_ASSERT_EQ(run_state_alloc(&s, &c, 128), TN_OK, "int8 KV on disk");
     TEST_ASSERT(inside(&s, s.key_cache_q) && inside(&s, s.value_cache_q) &&
@@ -139,7 +139,7 @@ static void test_disk_budget(void) {
     Config c = tiny_cfg();
     c.n_layers = 32; c.n_kv_heads = 8; c.dim = 4096; c.n_heads = 32; c.seq_len = 1 << 20;
     tn_i64 ram = (tn_i64)1 << 30; /* 1 GiB "free RAM" -> F32 tier caps hard */
-    KVStrategyOptions ctx = {1 << 20, 0.0f, 0, NULL};
+    KVStrategyOptions ctx = {1 << 20, 0.0f, 0, NULL, 0};
     KVStrategyResult r_ram = select_kv_strategy_ex(&c, ram, NULL, &ctx);
     ctx.offload_dir = tmp_dir();
     KVStrategyResult r_disk = select_kv_strategy_ex(&c, ram, NULL, &ctx);
