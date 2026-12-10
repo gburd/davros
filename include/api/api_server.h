@@ -289,6 +289,11 @@ typedef struct {
     xtc_sup_child_t  svc;
 } ApiContext;
 
+/* The batch core sizes its per-part arrays by its own copy of the limit
+ * (batch_core.h). C99 has no static_assert: a negative array size fails
+ * the build. */
+typedef char api_max_parts_is_core[API_MAX_PARTS == API_MAX_PARTS_CORE ? 1 : -1];
+
 /* Initialise an ApiContext with all inference state.
  * Does NOT start the server. */
 void api_context_init(ApiContext *ctx,

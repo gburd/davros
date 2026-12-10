@@ -33,8 +33,6 @@
 #include <string.h>
 #include <xtc.h>
 
-#define API_MAX_PARTS_CORE 16  /* parts per model (api_server.h API_MAX_PARTS) */
-
 /* --kv-disk-dir with device parts (ROADMAP 3.15, row 3-56): one move of a
  * slot's KV between a part and a disk checkpoint, queued per part and run
  * on that part's device thread with no step in flight on it (kvio_drain).

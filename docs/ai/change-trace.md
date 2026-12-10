@@ -4,6 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: API_MAX_PARTS tied to the batch core's copy (wip/w9-xtc28, row 3-101)
+
+- What: `API_MAX_PARTS_CORE` moves from batch_core.c to batch_core.h, and api_server.h fails the
+  build (a negative-size typedef, as row 3-97's) when it differs from `API_MAX_PARTS`.
+- Why: batch_core.c sized its per-part arrays (holders, KV I/O queues) by a literal 16 copied
+  from api_server.h with nothing tying the two; raising one alone would index past the other.
+- Tests: a plant (`API_MAX_PARTS 17`) fails the build at the typedef.
+
 ### 2026-12-10: a checksum over the disk KV checkpoint's header (wip/w9-xtc28, row 3-100)
 
 - What: `--kv-disk-dir` checkpoints are file format 5 (KV_DISK_ABI 5), whatever their KV type.

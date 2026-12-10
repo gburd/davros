@@ -170,6 +170,7 @@ enum { BATCH_CORE_ADMIT_ESTIMATE = 0, BATCH_CORE_ADMIT_RESERVE = 1 };
 /* The most groups a core runs (BatchCoreOptions.groups, routes): one per
  * part of a model (api_server.h API_MAX_PARTS). */
 #define BATCH_CORE_MAX_GROUPS 16
+#define API_MAX_PARTS_CORE 16  /* parts per model (api_server.h API_MAX_PARTS) */
 
 /* 2026-11-17: 16 positions per block, as vLLM's CPU default; measured
  * against 32 on decode tok/s (docs/ai/change-trace.md, same entry). */
