@@ -54,7 +54,8 @@ int http_parse(const char *buf, HttpRequest *req) {
     /* Method */
     const char *p = buf;
     size_t i = 0;
-    while (*p && *p != ' ' && i < sizeof(req->method) - 1) req->method[i++] = *p++;
+    while (*p && *p != ' ' && *p != '\r' && *p != '\n' && i < sizeof(req->method) - 1)
+        req->method[i++] = *p++;
     req->method[i] = '\0';
     if (*p != ' ') return 400;
     p++;
