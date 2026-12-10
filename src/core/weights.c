@@ -344,6 +344,18 @@ TernaryError weights_map(TransformerWeights *w, const Config *cfg,
     return TN_OK;
 }
 
+/* x * inv_scale rounded half away from zero and clamped to [-max_level,
+ * max_level]. The clamp is done before the conversion to int: a NaN or
+ * infinite weight (a corrupt file) would make that conversion undefined,
+ * and NaN becomes 0. Finite results are those of rounding then clamping. */
+static int quant_level(float x, float inv_scale, int max_level) {
+    float r = x * inv_scale + (x >= 0 ? 0.5f : -0.5f);
+    if (r != r) return 0;
+    if (r > (float)max_level) return max_level;
+    if (r < -(float)max_level) return -max_level;
+    return (int)r;
+}
+
 /* Quantize block[0..count) to signed [-max_level, max_level] using scale
  * `inv_scale` (= max_level / scale), and return the sum of squared
  * reconstruction error. Used by find_best_block_scale's candidate search
@@ -352,9 +364,7 @@ static float block_quant_sqerr(const float *block, int count, float inv_scale,
                                 float scale, int max_level) {
     float err = 0.0f;
     for (int k = 0; k < count; k++) {
-        int q = (int)(block[k] * inv_scale + (block[k] >= 0 ? 0.5f : -0.5f));
-        if (q > max_level) q = max_level;
-        if (q < -max_level) q = -max_level;
+        int q = quant_level(block[k], inv_scale, max_level);
         float recon = (float)q * scale;
         float d = block[k] - recon;
         err += d * d;
@@ -449,9 +459,7 @@ void weights_build_classifier_quant(TransformerWeights *w, const Config *cfg) {
 
                     for (int k = 0; k < blk_len; k++) {
                         float fval = block_f32[k];
-                        int q = (int)(fval * inv_scale + (fval >= 0 ? 0.5f : -0.5f));
-                        if (q > 127) q = 127;
-                        if (q < -127) q = -127;
+                        int q = quant_level(fval, inv_scale, 127);
                         dst[blk_start + (size_t)k] = (tn_u8)(q + 128);
                     }
                 }
@@ -495,9 +503,7 @@ void weights_build_classifier_quant(TransformerWeights *w, const Config *cfg) {
 
                     for (int k = 0; k < blk_len; k++) {
                         float fval = block_f32[k];
-                        int q = (int)(fval * inv_scale + (fval >= 0 ? 0.5f : -0.5f));
-                        if (q > 7) q = 7;
-                        if (q < -7) q = -7;
+                        int q = quant_level(fval, inv_scale, 7);
                         block_q[k] = q + 8;
                     }
                     /* Pack 2 values/byte at the row's absolute element index
