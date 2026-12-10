@@ -1,6 +1,6 @@
 # Capability evaluation
 
-davros has three checks of what a model computes, beyond the golden "Paris" answer and
+davros has four checks of what a model computes, beyond the golden "Paris" answer and
 `--perplexity`:
 
 - **Top-logprob vectors** (`--eval-vectors`, `make check-eval`): the next-token distribution at
@@ -12,6 +12,9 @@ davros has three checks of what a model computes, beyond the golden "Paris" answ
 - **Context-frontier sweep** (`tools/frontier.py`): prefill of each added interval of one long
   document, decode speed at each context length and a fixed recall probe, as CSV, for davros
   and llama-server.
+- **KL divergence** (`tools/kl_divergence`): one backend's logits against another's (the CPU, a
+  GPU module, another build, or llama.cpp) on the same tokens, in `llama-perplexity
+  --kl-divergence`'s file format and statistics.
 
 ## Top-logprob vectors
 
@@ -335,3 +338,26 @@ there (davros `--kv-disk-dir DIR/davros`, llama-server's slot through `--slot-sa
 DIR/llama`), and the next part starts from it, so its first frontier is an interval too
 (`cached_tokens` says so). A part without a state dir prefills its first frontier from 0.
 
+## KL divergence
+
+```sh
+make build/tools/kl_divergence CUDA=1     # CUDA=1 also builds build/davros-cuda.so
+build/tools/kl_divergence models/llama-3.2-1b-f16.gguf --device cpu --ctx 512 --chunks 40 \
+    --text wiki.test.raw --save base-cpu.bin
+DAVROS_BACKEND_PATH=$PWD/build build/tools/kl_divergence models/llama-3.2-1b-f16.gguf \
+    --device cuda --ctx 512 --chunks 40 --rows 512 --base base-cpu.bin --kl-out cuda.kl
+```
+
+The first run writes a base: the text's tokens, cut into chunks of `--ctx` tokens, run on one
+backend, and the second half of each chunk's log-probabilities kept, in the format of
+`llama-perplexity --kl-divergence-base`. The second scores another backend against it and
+prints what `llama-perplexity --kl-divergence` prints: both perplexities, the mean KL divergence
+with its error, its median, 99th percentile and maximum, and how often the top tokens agree.
+`--rows` is the step size, so a base taken in one-row steps against a run in 512-row steps
+compares the decode and prompt paths. The two programs read each other's files: llama.cpp's
+`--kl-divergence --kl-divergence-base base-cpu.bin` scores llama.cpp against davros's CPU, and
+davros's `--base` takes a base llama.cpp wrote (its tokens come with it).
+
+`--kl-out` writes each scored row's KL. `tools/kl_bootstrap.py A.kl B.kl` compares two runs
+scored against one base: a paired bootstrap over whole chunks gives the mean of B - A and its
+95% interval, which says whether B is worse than A beyond the noise.

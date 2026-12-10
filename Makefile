@@ -1109,6 +1109,15 @@ build/tools/bench_pp: $(LIB_OBJS) $(XTC_LIB) tools/bench_pp.c
 	$(CC) $(CFLAGS_RELEASE) -o build/tools/bench_pp.o -c tools/bench_pp.c
 	$(CXX) -o $@ build/tools/bench_pp.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
 
+# llama-perplexity's --kl-divergence on any backend (tools/kl_divergence.c):
+#   build/tools/kl_divergence <model> --text <file> --save <base>
+#   build/tools/kl_divergence <model> --device cuda --base <base>
+# (DAVROS_BACKEND_PATH=$PWD/build finds a module built with CUDA=1.)
+build/tools/kl_divergence: $(LIB_OBJS) $(XTC_LIB) tools/kl_divergence.c
+	@mkdir -p build/tools
+	$(CC) $(CFLAGS_RELEASE) -o build/tools/kl_divergence.o -c tools/kl_divergence.c
+	$(CXX) -o $@ build/tools/kl_divergence.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
+
 # The fit mode's proxy per tensor and type (docs/reports/fit-*.md):
 #   make fit-proxy-dump FIT_MODEL=<model> [FIT_IMATRIX=<imatrix.gguf>]
 build/tools/fit_proxy_dump: $(LIB_OBJS) $(XTC_LIB) tools/fit_proxy_dump.c
