@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: GPT-OSS on CUDA (wip/w9-gpufam, row 5-13)
+
+- What: cu_model runs GPT-OSS as vk_model does. cu_moe_route takes the router's logit bias and a
+  gating (0 softmax, 1 sigmoid, 2 the top k raw logits then a softmax of those k, moe_router.c's
+  SOFTMAX_WEIGHT); cu_moe_bias adds each pick's expert bias after gate and up (sorted rows) and
+  after down (scattered rows); act_mul_kernel's act 3 is moe_experts.c's swiglu_oai. MXFP4 experts
+  (CU_WT_MXFP4) are relaid at upload, not converted: plain_host splits GGUF's 17-byte blocks into
+  every block's 16 code bytes, then every block's E8M0 byte, so load16 reads a 16-element chunk as
+  one 16-byte load and decodes the low or high nibbles; cu_moe_gemv and cu_moe_gemm (tensor cores)
+  both take it through load16. The file-kept Q8_0 embedding decodes a row at a time through the
+  host's dequant (embed_row), as the CPU's embed_token_raw. cu_model_supported lifts the gating,
+  bias, MXFP4 and act 3 refusals; a selection-only bias (DeepSeek-V3) and act 3 in a model with
+  dense FFN layers stay refused.
+- Why: P0 item 3 for v1 (the agent model families on Vulkan and CUDA); GPT-OSS was refused on
+  CUDA after it ran on Vulkan.
+- Tests: test_cu_ops part 9 (test_vk_ops' test_gpt_oss_moe ported: picks exact, weights, biases
+  and swiglu_oai within 6e-8; MXFP4 experts through the GEMV and the tensor-core GEMM against
+  tn_dequant_mxfp4 in double, 6.5e-8 and 1e-7); test_cu_model supported_refusals (GPT-OSS taken;
+  a selection bias, dense act 3 and a file-kept table with no uploadable head refused).
+  GPT-OSS-20B MXFP4 greedy, CPU against `--device cuda --placement single` on a T4 (all 24
+  layers and the experts on the device, 13.29 GB), 3 prompts x 32 tokens: identical. After the
+  rebase onto 5-181 (the biases in moe_rows on both expert kernels, the gating and bias in
+  record_moe's route): floki RTX 3070 Ti test_cu_ops 652/652, test_cu_model SmolLM2 681/681 and
+  Qwen3-0.9B-A0.6B 180/180 (parts 9b and 18), e2e_batch_invariance CUDA MoE leg at
+  E2E_BI_MBT=64, GPT-OSS-20B greedy with `--n-cpu-moe 16` identical to the CPU.
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  tests/test_cu_ops.c, tests/test_cu_model.c.
+
 ### 2026-12-10: the KV true room counts the read set's granules, the pass scratch and the reclaim reserve (wip/w9-cpufix, row 5-177)
 
 - What: one function, true_room() in kv_strategy.c, behind select_kv_strategy_w() and

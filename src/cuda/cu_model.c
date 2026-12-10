@@ -466,12 +466,15 @@ typedef struct {
 
 /* A layer's routed experts on the device (row 5-18): the F32 router
  * [ne][dim], and gate (e1), up (e3) and down (e2) of every expert in the
- * GEMV's device layout at strides s13 and s2. */
+ * GEMV's device layout at strides s13 and s2. GPT-OSS's biases: the
+ * router's logit bias rb [ne], and b1, b3 [ne][ehid] and b2 [ne][dim];
+ * NULL: none. */
 typedef struct {
     float *router;
     void  *e1, *e3, *e2;
     int    t13, t2;
     size_t s13, s2;
+    float *rb, *b1, *b3, *b2;
 } CuExperts;
 
 typedef struct {
@@ -519,7 +522,7 @@ struct CuModel {
     int n_gr;                 /* this step: rows 0 .. n_gr - 1 by their count (mm), the rest GEMM */
     /* Routed experts (some layer's ex.router set): ne experts, top_k picks a
      * row, ehid wide; scratch for E = max_rows x top_k entries. */
-    int ne, top_k, ehid, moe_sigmoid, moe_norm;
+    int ne, top_k, ehid, moe_gating, moe_norm;   /* moe_gating: cu_moe_route's gating */
     float moe_scale;
     float *rlog, *wgt, *eh, *eh2, *ey;   /* [R][ne], [E], [E][ehid] x 2, [E][dim] */
     int *pick, *eid, *eer, *eofs;        /* [E] x 3, [ne + 1] */
@@ -680,6 +683,7 @@ static int expert_type(int gguf) {
     case GGUF_TYPE_Q8_0: return CU_WT_Q8_0;
     case GGUF_TYPE_Q4_K: return CU_WT_Q4K;
     case GGUF_TYPE_Q6_K: return CU_WT_Q6K;
+    case GGUF_TYPE_MXFP4: return CU_WT_MXFP4;
     default: return -1;
     }
 }
@@ -709,8 +713,9 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
         mc->num_experts > CU_MOE_MAXE)
         return "more experts per token than the " CU_API " router takes";
     if (mc->expert_gating_func != 0 && mc->expert_gating_func != MOE_GATING_SOFTMAX &&
-        mc->expert_gating_func != MOE_GATING_SIGMOID)
-        return "only softmax and sigmoid expert gating run on " CU_API;
+        mc->expert_gating_func != MOE_GATING_SIGMOID &&
+        mc->expert_gating_func != MOE_GATING_SOFTMAX_WEIGHT)
+        return "only softmax, sigmoid and softmax-of-the-picks expert gating run on " CU_API;
     if (mc->n_expert_groups > 1 || mc->weight_before_ffn)
         return "group-limited routing and routing weights before the FFN are not on the " CU_API
                " path yet";
@@ -720,20 +725,22 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
     if (mc->expert_hidden_dim % 32) return "expert width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
         if (!device_moe(mc, host, l)) continue;
-        if ((w->moe_probs_b && w->moe_probs_b[l]) || (w->moe_gate_b && w->moe_gate_b[l]) ||
-            (w->moe_b1 && w->moe_b1[l]) || (w->moe_b2 && w->moe_b2[l]) ||
-            (w->moe_b3 && w->moe_b3[l]))
-            return "router and expert biases are not on the " CU_API " path yet";
+        /* A router logit bias and the experts' biases (GPT-OSS) run; a
+         * selection-only bias (DeepSeek-V3's moe_probs_b) does not. */
+        if (w->moe_probs_b && w->moe_probs_b[l])
+            return "an expert selection bias (DeepSeek-V3) is not on the " CU_API " path yet";
         int a = expert_type(w->expert_w13_quant_per_layer[l]);
         int b = expert_type(w->expert_w2_quant_per_layer[l]);
         if (a < 0 || b < 0)
-            return "only F16, Q8_0, Q4_K and Q6_K expert weights run on " CU_API " so far";
+            return "only F16, Q8_0, Q4_K, Q6_K and MXFP4 expert weights run on " CU_API " so far";
         if (((a == CU_WT_Q4K || a == CU_WT_Q6K) && cfg->dim % 256) ||
             ((b == CU_WT_Q4K || b == CU_WT_Q6K) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";
     }
     return NULL;
 }
+
+static int cls_type(const TransformerWeights *w);
 
 const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc) {
     return cu_model_supported_split(cfg, w, mc, NULL);
@@ -771,7 +778,12 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
         cfg->attn_scale != 0.0f)
         return "Gemma's scales and soft caps are not on the " CU_API " path yet";
-    if (cfg->act_type != 0 && cfg->act_type != 1) return "only SiLU and ReLU^2 gates run on " CU_API;
+    /* act_type 3 (GPT-OSS's clamped SwiGLU) is the routed experts' alone:
+     * a model with it has no dense FFN for the dense kernels to gate. */
+    if (cfg->act_type != 0 && cfg->act_type != 1 &&
+        !(cfg->act_type == 3 && mc && mc->is_moe && mc->first_k_dense_replace == 0 &&
+          mc->moe_layer_step <= 1))
+        return "only SiLU and ReLU^2 gates (and GPT-OSS's experts' clamped SwiGLU) run on " CU_API;
     if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "NoPE layers and chunked attention (Llama 4, SmolLM3) are not on the " CU_API
                " path yet";
@@ -810,7 +822,15 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         const char *why = layer_unsupported(w, l, (host && host[l]) || device_moe(mc, host, l));
         if (why) return why;
     }
-    if (!w->embd_f32 && !w->token_embedding_table) return "no embedding table";
+    /* A table kept in the file (GPT-OSS's Q8_0 token_embd) decodes a row at
+     * a time through the host's dequant (embed_row); upload_cls then needs
+     * a head of its own or a BF16 one. */
+    if (w->embd_raw && gguf_row_bytes((GGUFType)w->embd_raw_type, 32) == 0)
+        return "a quantized embedding table of a type the host cannot decode";
+    if (!w->embd_f32 && !w->token_embedding_table && !w->embd_raw) return "no embedding table";
+    if (!w->embd_f32 && !w->token_embedding_table && !w->wcls &&
+        cls_type(w) == WEIGHT_TYPE_F16)
+        return "no classifier the " CU_API " module can upload";
     return NULL;
 }
 
@@ -948,6 +968,7 @@ static size_t plain_bytes(int wt, int n, int d) {
     case CU_WT_Q4_0: return e / 2 + (size_t)d * ((size_t)n / 32) * 2;
     case CU_WT_Q5_0: return e / 2 + (size_t)d * ((size_t)n / 32) * 6;
     case CU_WT_Q4K: return e / 256 * 144;
+    case CU_WT_MXFP4: return e / 2 + e / 32;
     default: return e / 256 * 212;   /* CU_WT_Q6K */
     }
 }
@@ -1161,6 +1182,17 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
             h = (unsigned char *)malloc(bytes);
             if (!h) return NULL;
             dv_q4k_unpack_x8(h, (const unsigned char *)src, n, d);
+        }
+    } else if (wt == CU_WT_MXFP4) {
+        /* GGUF's 17-byte blocks [E8M0 e, 16 code bytes] split into codes,
+         * then exponents (16-byte aligned code loads). */
+        const size_t nb = e / 32;
+        h = (unsigned char *)malloc(bytes);
+        if (!h) return NULL;
+        for (size_t i = 0; i < nb; i++) {
+            const unsigned char *blk = (const unsigned char *)src + i * 17;
+            memcpy(h + i * 16, blk + 1, 16);
+            h[nb * 16 + i] = blk[0];
         }
     } else if (wt == CU_WT_Q6K) {
         size_t nb = e / 256;
@@ -1479,7 +1511,17 @@ static int upload_moe(CuModel *m, CuExperts *x, int l) {
     x->e1 = upload_experts(m, w->moe_w1[l], g13, m->ne, m->dim, m->ehid, &x->s13);
     x->e3 = upload_experts(m, w->moe_w3[l], g13, m->ne, m->dim, m->ehid, &x->s13);
     x->e2 = upload_experts(m, w->moe_w2[l], g2, m->ne, m->ehid, m->dim, &x->s2);
-    return x->router && x->e1 && x->e3 && x->e2 ? 0 : -1;
+    if (!x->router || !x->e1 || !x->e3 || !x->e2) return -1;
+    const size_t ne = (size_t)m->ne, eh = (size_t)m->ehid;
+    float *const *src[4] = { w->moe_gate_b, w->moe_b1, w->moe_b3, w->moe_b2 };
+    float **dst[4] = { &x->rb, &x->b1, &x->b3, &x->b2 };
+    const size_t bytes[4] = { ne * 4, ne * eh * 4, ne * eh * 4, ne * (size_t)m->dim * 4 };
+    for (int i = 0; i < 4; i++) {
+        if (!src[i] || !src[i][l]) continue;
+        *dst[i] = (float *)dev_upload(m, src[i][l], bytes[i]);
+        if (!*dst[i]) return -1;
+    }
+    return 0;
 }
 
 /* Uploads layer l of the model into y. Returns 0 or -1. */
@@ -1727,7 +1769,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         if (!(host && host->layers[l]) && device_moe(mc, NULL, l)) {
             m->ne = mc->num_experts; m->top_k = mc->num_experts_per_tok;
             m->ehid = mc->expert_hidden_dim;
-            m->moe_sigmoid = mc->expert_gating_func == MOE_GATING_SIGMOID;
+            m->moe_gating = mc->expert_gating_func == MOE_GATING_SIGMOID ? 1
+                            : mc->expert_gating_func == MOE_GATING_SOFTMAX_WEIGHT ? 2 : 0;
             m->moe_norm = mc->expert_weights_norm != 0;
             m->moe_scale = mc->expert_weights_scale;
             break;
@@ -1924,6 +1967,10 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(ne * plain_bytes(a, (int)dim, (int)eh));
             PIECE(ne * plain_bytes(a, (int)dim, (int)eh));
             PIECE(ne * plain_bytes(c, (int)eh, (int)dim));
+            if (w->moe_gate_b && w->moe_gate_b[l]) PIECE(ne * 4);
+            if (w->moe_b1 && w->moe_b1[l]) PIECE(ne * eh * 4);
+            if (w->moe_b3 && w->moe_b3[l]) PIECE(ne * eh * 4);
+            if (w->moe_b2 && w->moe_b2[l]) PIECE(ne * dim * 4);
         }
         PIECE(dim * 4);
         PIECE(dim * 4);
@@ -2516,6 +2563,16 @@ static void record_attn(CuModel *m, int l, int n) {
     if (y->bo) CHK(cu_add_bias(st, m->x, y->bo, n, dim));
 }
 
+/* GPT-OSS's gate and up biases (ex->b1, ex->b3) on E sorted entries of
+ * gate g and up u, before the act (moe_experts.c adds them to the
+ * projections); no-ops for an expert set without biases. */
+static void moe_gate_bias(CuModel *m, const CuExperts *ex, float *g, float *u, const int *eid,
+                          const int *er, int E) {
+    void *st = (void *)m->dev->stream;
+    if (ex->b1) CHK(cu_moe_bias(st, g, ex->b1, eid, er, E, m->ehid, 0));
+    if (ex->b3) CHK(cu_moe_bias(st, u, ex->b3, eid, er, E, m->ehid, 0));
+}
+
 /* Rows [r0, r0 + rows) of the step through the routed experts, their
  * picks and weights already in m->pick and m->wgt (cu_moe_route): the
  * rows' entries grouped by expert, gate and up for every entry from its
@@ -2531,7 +2588,7 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
     const size_t e0 = (size_t)r0 * k;
     const float *xb = m->xb + (size_t)r0 * dim;
     float *g = m->eh + e0 * eh, *u = m->eh2 + e0 * eh, *y = m->ey + e0 * dim;
-    const int *o = m->eofs, *er = m->eer + e0;
+    const int *o = m->eofs, *er = m->eer + e0, *eid = m->eid + e0;
     CHK(cu_moe_sort(st, m->pick + e0, m->eid + e0, m->eer + e0, m->eofs, E, ne));
     if (gemm) {
         /* Down reads the activated gate as F16, converted into u's buffer,
@@ -2540,15 +2597,18 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
         m->xh_of = NULL;   /* xh holds these rows only */
         CHK(cu_moe_gemm(st, ex->e1, ex->s13, ex->t13, m->xh, g, o, er, dim, eh, ne, k, rows, 1, 0));
         CHK(cu_moe_gemm(st, ex->e3, ex->s13, ex->t13, m->xh, u, o, er, dim, eh, ne, k, rows, 1, 0));
+        moe_gate_bias(m, ex, g, u, eid, er, E);
         CHK(cu_act_mul(st, g, u, (size_t)E * eh, m->cfg->act_type));
         CHK(cu_f32_to_f16(st, g, u, (size_t)E * eh));
         CHK(cu_moe_gemm(st, ex->e2, ex->s2, ex->t2, u, y, o, er, eh, dim, ne, k, rows, 0, 1));
     } else {
         CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, xb, g, o, er, dim, eh, ne, k, E, 1, 0));
         CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, xb, u, o, er, dim, eh, ne, k, E, 1, 0));
+        moe_gate_bias(m, ex, g, u, eid, er, E);
         CHK(cu_act_mul(st, g, u, (size_t)E * eh, m->cfg->act_type));
         CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, g, y, o, er, eh, dim, ne, k, E, 0, 1));
     }
+    if (ex->b2) CHK(cu_moe_bias(st, y, ex->b2, eid, er, E, dim, 1));
 }
 
 /* Layer y's routed experts for n rows of m->xb into the residual m->x, as
@@ -2565,7 +2625,7 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
 static void record_moe(CuModel *m, const CuExperts *ex, int n) {
     void *st = (void *)m->dev->stream;
     CHK(cu_gemv_wide(st, ex->router, CU_WT_F32, m->xb, m->rlog, m->dim, m->ne, n, 0));
-    CHK(cu_moe_route(st, m->rlog, m->pick, m->wgt, n, m->ne, m->top_k, m->moe_sigmoid,
+    CHK(cu_moe_route(st, m->rlog, ex->rb, m->pick, m->wgt, n, m->ne, m->top_k, m->moe_gating,
                      m->moe_norm, m->moe_scale));
     const int gemm = m->dev->kq_gemm && !m->kq_off, nd = m->n_gr < n ? m->n_gr : n;
     /* By count where every row is a decode row, or where no step of the
@@ -2858,6 +2918,21 @@ static int mask_row(CuModel *m, const DvStep *st, int r, int nw) {
     return 1;
 }
 
+/* Token t's embedding row into out (dim floats): from the table the file
+ * keeps (embd_raw, GPT-OSS's Q8_0 token_embd, decoded by the host's
+ * dequant as the CPU's embed_token_raw; a row that does not decode becomes
+ * zeros, as there), else embd_f32 or the BF16 table (DvHost.embed_token). */
+static void embed_row(const TransformerWeights *w, float *out, int t, int dim) {
+    if (!w->embd_raw) {
+        g_host->embed_token(out, t, w->embd_f32, w->token_embedding_table, dim);
+        return;
+    }
+    const size_t rb = gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)dim);
+    const unsigned char *row = (const unsigned char *)w->embd_raw + (size_t)t * rb;
+    if (g_host->dequant(out, row, w->embd_raw_type, (size_t)dim) != 0)
+        memset(out, 0, (size_t)dim * sizeof(float));
+}
+
 /* The host side of a step for m: the rows, positions, slots and wanted
  * rows into its meta buffer, and the attention plan. The device holds the
  * step's rows in three classes, each in step order: decode rows (wanting
@@ -2909,7 +2984,7 @@ static int stage_meta(CuModel *m, const DvStep *st) {
         } else {
             int t = st->tokens[r];
             if (t < 0 || t >= m->vocab) memset(row, 0, (size_t)dim * 4);
-            else g_host->embed_token(row, t, m->w->embd_f32, m->w->token_embedding_table, dim);
+            else embed_row(m->w, row, t, dim);
         }
         posb[i] = st->pos[r];
         slotb[i] = st->slot[r];

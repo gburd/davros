@@ -14,6 +14,9 @@
  *   CU_WT_Q4K:  GGUF Q4_K blocks unchanged, 144 bytes per 256 elements.
  *   CU_WT_Q6K:  [d][n / 256] x 192 bytes (ql 128, qh 64, as in GGUF), then
  *               [d][n / 256] x 20 bytes (16 int8 scales, f32 d).
+ *   CU_WT_MXFP4 (routed experts only, GPT-OSS): [d][n / 32] x 16 bytes of
+ *               E2M1 codes (GGUF's, element i of a block in byte i % 16's
+ *               low or high nibble), then [d][n / 32] E8M0 exponents.
  * The KV cache is F16, [slot][layer][kv head][pos][hd] for K and for V.
  *
  * Every launcher takes the stream as a void * (a cudaStream_t) so this
@@ -34,7 +37,7 @@ const char *cu_kernels_check(void);
 /* Weight types; F32 is only for MoE routers. Q4_0 and Q5_0 (AWQ, GPTQ) stay in 4 and 5 bits
  * (cu_gemv_q4_0 and load16) with the codes of their exact Q8_0 conversion. */
 enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 5, CU_WT_Q4_0 = 6,
-       CU_WT_Q5_0 = 7 };
+       CU_WT_Q5_0 = 7, CU_WT_MXFP4 = 8 };
 
 /* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */
 #define CU_GEMV_MAX_ROWS 16
@@ -136,7 +139,9 @@ int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int
             int hd, const CuRope *r);
 /* x[r][i] += b[i], rows of width. */
 int cu_add_bias(void *st, float *x, const float *b, int rows, int width);
-/* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2. */
+/* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2, 3 GPT-OSS's clamped
+ * SwiGLU (moe_experts.c's swiglu_oai: g clamped above and u both ways at 7,
+ * g sigmoid(1.702 g) (u + 1)). */
 int cu_act_mul(void *st, float *g, const float *u, size_t n, int act);
 /* act(g) * u over n elements into h as half, with cu_f32_to_f16's bits,
  * and into g's first n32 elements only (the rest of g is left as is). */
@@ -144,11 +149,13 @@ int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t n, size_t n
 /* Routed experts (row 5-18). The most picks a row and experts a layer. */
 #define CU_MOE_MAXK 16
 #define CU_MOE_MAXE 512
-/* logits [rows][ne] to pick and wgt [rows][k]: softmax (or sigmoid), the
- * top k (lowest index on a tie), renormalised to sum 1 if norm, times
- * scale (0: 1). -1: k or ne out of range. */
-int cu_moe_route(void *st, const float *logits, int *pick, float *wgt, int rows, int ne, int k,
-                 int sigmoid, int norm, float scale);
+/* logits [rows][ne] plus bias [ne] (NULL: none) to pick and wgt [rows][k]:
+ * gating 0 softmax, 1 sigmoid, then the top k (lowest index on a tie); 2
+ * the top k raw logits, then a softmax of those k (GPT-OSS, moe_router.c's
+ * SOFTMAX_WEIGHT). Renormalised to sum 1 if norm, times scale (0: 1). -1:
+ * k or ne out of range. */
+int cu_moe_route(void *st, const float *logits, const float *bias, int *pick, float *wgt, int rows,
+                 int ne, int k, int gating, int norm, float scale);
 /* The entries pick [entries] grouped by expert in expert, then entry,
  * order: sorted entry i is entry er[i] of expert eid[i]; ofs[e] ..
  * ofs[e + 1] are expert e's (ofs: ne + 1 ints). */
@@ -168,6 +175,11 @@ int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const float *in,
 int cu_moe_gemm(void *st, const void *w, size_t stride, int wt, const void *xh, float *out,
                 const int *ofs, const int *er, int n, int d, int ne, int k, int max_entries,
                 int gather, int scatter);
+/* Sorted entry i (cu_moe_sort) of expert eid[i]: out[scatter ? er[i] :
+ * i][j] += b[eid[i] d + j] for j < d (GPT-OSS's expert biases, rows as
+ * cu_moe_gemv writes them). */
+int cu_moe_bias(void *st, float *out, const float *b, const int *eid, const int *er, int entries,
+                int d, int scatter);
 /* x [rows][dim] += sum over c < k of wgt[r][c] y[r k + c], in pick order. */
 int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, int rows, int dim, int k);
 /* The scales of an 8-bit KV cache (--kv-type i8, 2026-12-02): one F16

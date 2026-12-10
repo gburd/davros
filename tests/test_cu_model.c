@@ -2097,6 +2097,41 @@ static void supported_refusals(void) {
         TEST_ASSERT(cu_model_supported(&c, &w, &mc) != NULL,
                     "cu_model_supported refuses an odd partial-rotary width");
     }
+    /* Row 5-13 (2026-12-10): GPT-OSS's routing (softmax of the picks, a router logit bias),
+     * expert biases, clamped SwiGLU, MXFP4 experts and its file-kept Q8_0 embedding. */
+    {
+        Config c = c0;
+        TransformerWeights w = w0;
+        MoEConfig m = mc;
+        static int mx_types[SR_L];
+        for (int l = 0; l < SR_L; l++) mx_types[l] = GGUF_TYPE_MXFP4;
+        m.is_moe = true; m.num_experts = 4; m.num_experts_per_tok = 2;
+        m.expert_hidden_dim = SR_DIM; m.expert_gating_func = MOE_GATING_SOFTMAX_WEIGHT;
+        w.has_expert_quant = 1; w.moe_gate_w = sr_ws; w.w3 = sr_none_w;
+        w.expert_w13_quant_per_layer = w.expert_w2_quant_per_layer = mx_types;
+        w.moe_gate_b = w.moe_b1 = w.moe_b2 = w.moe_b3 = sr_biases;
+        c.act_type = 3;
+        why = cu_model_supported(&c, &w, &m);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes GPT-OSS's routing, expert biases, "
+                 "clamped SwiGLU and MXFP4 experts (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+        w.moe_probs_b = sr_biases;
+        TEST_ASSERT(cu_model_supported(&c, &w, &m) != NULL,
+                    "cu_model_supported refuses an expert selection bias (DeepSeek-V3)");
+        TEST_ASSERT(cu_model_supported(&c, &w0, &mc) != NULL,
+                    "cu_model_supported refuses the clamped SwiGLU in a dense model");
+        /* A file-kept Q8_0 table with a Q8_0 head runs; with no head it can upload it does
+         * not. */
+        TransformerWeights we = w0;
+        we.embd_f32 = NULL; we.embd_raw = sr_embd; we.embd_raw_type = GGUF_TYPE_Q8_0;
+        TEST_ASSERT(cu_model_supported(&c0, &we, &mc) != NULL,
+                    "cu_model_supported refuses a file-kept table with no head it can upload");
+        we.wcls_raw = sr_embd; we.wcls_raw_type = GGUF_TYPE_Q8_0;
+        why = cu_model_supported(&c0, &we, &mc);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes a file-kept Q8_0 embedding with a "
+                 "Q8_0 head (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+    }
     static const char *const what[] = {
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",

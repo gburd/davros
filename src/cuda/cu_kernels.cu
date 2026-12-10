@@ -108,6 +108,24 @@ static __device__ __forceinline__ void q5_0_codes(uint4 q, uint32_t qh, int4 *lo
 #undef C5
 }
 
+/* Bytes 0..3 of q, each an E2M1 code in its low nibble, as floats
+ * (tn_kvalues_fp4: magnitudes 0, 1, 2, 3, 4, 6, 8, 12 from FP4_MAG's
+ * nibbles, bit 3 the sign), as moe_w.glsl's fp4(). */
+#define FP4_MAG 0xC8643210u
+static __device__ __forceinline__ float fp4(uint32_t code) {
+    const int m = (int)((FP4_MAG >> ((code & 7u) * 4u)) & 15u);
+    return (float)((code & 8u) ? -m : m);
+}
+
+static __device__ __forceinline__ float4 fp4x4(uint32_t q) {
+    return make_float4(fp4(q & 15u), fp4((q >> 8) & 15u), fp4((q >> 16) & 15u), fp4(q >> 24));
+}
+
+/* An E8M0 exponent as mxfp4_dot.c's tn_e8m0_half_to_f32: 2^(e - 128). */
+static __device__ __forceinline__ float e8m0_half(uint32_t e) {
+    return __uint_as_float(e < 2u ? 0x00200000u << e : (e - 1u) << 23);
+}
+
 /* Elements 16c .. 16c + 15 of weight row j, dequantized into o[4]. The
  * layouts are the header's. */
 static __device__ __forceinline__ void load16(const uint8_t *w, int wt, int n, int d, int j, int c,
@@ -140,6 +158,17 @@ static __device__ __forceinline__ void load16(const uint8_t *w, int wt, int n, i
         int4 h = (c & 1) ? hi : lo;
         o[0] = scale4(s, i8x4((uint32_t)h.x), 0.0f); o[1] = scale4(s, i8x4((uint32_t)h.y), 0.0f);
         o[2] = scale4(s, i8x4((uint32_t)h.z), 0.0f); o[3] = scale4(s, i8x4((uint32_t)h.w), 0.0f);
+    } else if (wt == CU_WT_MXFP4) {
+        /* Chunk c is the low (c even) or high nibbles of block c / 2's 16
+         * code bytes: elements 0 .. 15 or 16 .. 31 of the block. */
+        const size_t b = (size_t)j * (n / 32) + (c >> 1);
+        uint4 q = __ldg((const uint4 *)(w + b * 16));
+        const float s = e8m0_half(w[(size_t)d * n / 2 + b]);
+        const uint32_t sh = (c & 1) ? 4u : 0u, m = 0x0f0f0f0fu;
+        o[0] = scale4(s, fp4x4((q.x >> sh) & m), 0.0f);
+        o[1] = scale4(s, fp4x4((q.y >> sh) & m), 0.0f);
+        o[2] = scale4(s, fp4x4((q.z >> sh) & m), 0.0f);
+        o[3] = scale4(s, fp4x4((q.w >> sh) & m), 0.0f);
     } else if (wt == CU_WT_Q4K) {
         uint32_t e = (uint32_t)c * 16u, nb = (uint32_t)n / 256u, b = e / 256u, r = e % 256u;
         const uint8_t *a = w + ((size_t)j * nb + b) * 144u;
@@ -1281,14 +1310,21 @@ extern "C" int cu_add_bias(void *st, float *x, const float *b, int rows, int wid
     return LAUNCHED();
 }
 
-/* SiLU as the CPU's tn_silu: x / (1 + exp(-x)). The product goes to g's
- * first n32 elements and, h set, to all n of h as F16 (half_sat). */
+/* SiLU as the CPU's tn_silu: x / (1 + exp(-x)); act 3 is moe_experts.c's
+ * swiglu_oai. The product goes to g's first n32 elements and, h set, to
+ * all n of h as F16 (half_sat). */
 __global__ void act_mul_kernel(float *g, const float *u, __half *h, size_t n, size_t n32, int act) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float x = g[i];
-    float a = act == 1 ? (x > 0.0f ? x * x : 0.0f) : x / (1.0f + expf(-x));
-    const float v = a * u[i];
+    float v;
+    if (act == 3) {
+        const float xc = fminf(x, 7.0f), y = fminf(fmaxf(u[i], -7.0f), 7.0f);
+        v = xc / (1.0f + expf(-1.702f * xc)) * (y + 1.0f);
+    } else {
+        float a = act == 1 ? (x > 0.0f ? x * x : 0.0f) : x / (1.0f + expf(-x));
+        v = a * u[i];
+    }
     if (i < n32) g[i] = v;
     if (h) h[i] = half_sat(v);
 }
@@ -1311,18 +1347,20 @@ extern "C" int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t 
  * down run once for every entry that picked it, and the picks' outputs are
  * weighted into the residual in pick order. */
 
-/* Thread per row, as moe_router_select on the CPU: softmax (or sigmoid)
- * over the row's ne logits, the top k by probability (the lowest index
- * wins a tie), optionally renormalised to sum 1, then scaled. */
-__global__ void moe_route_kernel(const float *logits, int *pick, float *wgt, int rows, int ne,
-                                 int k, int sigmoid, int norm, float scale) {
+/* Thread per row, as moe_router_select on the CPU: the router bias added to
+ * the row's ne logits, softmax (or sigmoid) over them, the top k by
+ * probability (the lowest index wins a tie), optionally renormalised to
+ * sum 1, then scaled. Gating 2 (GPT-OSS) picks by raw logit and softmaxes
+ * the k picks, the largest first, as moe_route.comp. */
+__global__ void moe_route_kernel(const float *logits, const float *bias, int *pick, float *wgt,
+                                 int rows, int ne, int k, int gating, int norm, float scale) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const float *L = logits + (size_t)r * ne;
     float mx = -3.402823e38f, z = 0.0f;
-    if (!sigmoid) {
-        for (int e = 0; e < ne; e++) mx = fmaxf(mx, L[e]);
-        for (int e = 0; e < ne; e++) z += expf(L[e] - mx);
+    if (gating == 0) {
+        for (int e = 0; e < ne; e++) mx = fmaxf(mx, L[e] + (bias ? bias[e] : 0.0f));
+        for (int e = 0; e < ne; e++) z += expf(L[e] + (bias ? bias[e] : 0.0f) - mx);
     }
     int sel[CU_MOE_MAXK];
     float sw[CU_MOE_MAXK], sum = 0.0f;
@@ -1332,12 +1370,23 @@ __global__ void moe_route_kernel(const float *logits, int *pick, float *wgt, int
         for (int e = 0; e < ne; e++) {
             bool taken = false;
             for (int j = 0; j < i; j++) taken = taken || sel[j] == e;
-            float v = sigmoid ? 1.0f / (1.0f + expf(-L[e])) : expf(L[e] - mx) / z;
+            const float le = L[e] + (bias ? bias[e] : 0.0f);
+            float v = gating == 1   ? 1.0f / (1.0f + expf(-le))
+                      : gating == 2 ? le
+                                    : expf(le - mx) / z;
             if (!taken && v > bv) { bv = v; best = e; }
         }
         sel[i] = best;
         sw[i] = bv;
         sum += bv;
+    }
+    if (gating == 2) {
+        const float m2 = sw[0];
+        sum = 0.0f;
+        for (int i = 0; i < k; i++) { sw[i] = expf(sw[i] - m2); sum += sw[i]; }
+        for (int i = 0; i < k; i++) sw[i] /= sum;
+        sum = 0.0f;
+        for (int i = 0; i < k; i++) sum += sw[i];
     }
     sum = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
     float sc = scale != 0.0f ? scale : 1.0f;
@@ -1451,11 +1500,31 @@ __global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, i
     x[t] = s;
 }
 
-extern "C" int cu_moe_route(void *st, const float *logits, int *pick, float *wgt, int rows, int ne,
-                            int k, int sigmoid, int norm, float scale) {
+extern "C" int cu_moe_route(void *st, const float *logits, const float *bias, int *pick, float *wgt,
+                            int rows, int ne, int k, int gating, int norm, float scale) {
     if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE) return -1;
     unsigned g = (unsigned)((rows + 127) / 128);
-    moe_route_kernel<<<g, 128, 0, ST(st)>>>(logits, pick, wgt, rows, ne, k, sigmoid, norm, scale);
+    moe_route_kernel<<<g, 128, 0, ST(st)>>>(logits, bias, pick, wgt, rows, ne, k, gating, norm,
+                                            scale);
+    return LAUNCHED();
+}
+
+/* Thread per element of the entries' rows, as moe_bias.comp. */
+__global__ void moe_bias_kernel(float *out, const float *b, const int *eid, const int *er,
+                                int entries, int d, int scatter) {
+    size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)entries * d) return;
+    const int i = (int)(t / d), j = (int)(t % d);
+    const int o = scatter ? er[i] : i;
+    out[(size_t)o * d + j] += b[(size_t)eid[i] * d + j];
+}
+
+extern "C" int cu_moe_bias(void *st, float *out, const float *b, const int *eid, const int *er,
+                           int entries, int d, int scatter) {
+    const size_t n = (size_t)entries * d;
+    if (n == 0) return 0;
+    moe_bias_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(out, b, eid, er, entries, d,
+                                                                     scatter);
     return LAUNCHED();
 }
 

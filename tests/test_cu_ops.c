@@ -69,6 +69,7 @@
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
 #include "sampling/sampling.h"
+#include "transformer/mxfp4_dot.h"
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
 
@@ -1094,7 +1095,7 @@ static int moe_run(const void *w_d, size_t stride, const float *lg_d, const floa
                    int *pick_d, float *wgt_d, int *eid_d, int *er_d, int *ofs_d, float *out_d,
                    float *out, int *pick) {
     int E = rows * MK;
-    if (cu_moe_route(NULL, lg_d, pick_d, wgt_d, rows, ME, MK, 0, 1, 0.0f) != 0 ||
+    if (cu_moe_route(NULL, lg_d, NULL, pick_d, wgt_d, rows, ME, MK, 0, 1, 0.0f) != 0 ||
         cu_moe_sort(NULL, pick_d, eid_d, er_d, ofs_d, E, ME) != 0 ||
         cu_moe_gemv(NULL, w_d, stride, CU_WT_Q4K, x_d, out_d, ofs_d, er_d, MN, MD, ME, MK, E, 1,
                     1) != 0)
@@ -1325,6 +1326,166 @@ static void argmax_parts(void) {
         free(h);
     }
 }
+/* Part 9 (row 5-13, 2026-12-10): GPT-OSS's MoE pieces, as test_vk_ops' test_gpt_oss_moe and
+ * its MXFP4 expert case. cu_moe_route's gating 2 (top 4 of 32 by raw logit plus a per-expert
+ * logit bias, then a softmax of the 4 picks: moe_router.c's SOFTMAX_WEIGHT order), cu_moe_bias on
+ * sorted and scattered rows, and cu_act_mul's act 3 (moe_experts.c's swiglu_oai, inputs past its
+ * clamps at 7), each against a C reference: the picks exactly, the values within 1e-6
+ * relative. Then MXFP4 experts (random codes, exponents 120..129 as the 20B's) through
+ * cu_moe_gemv and, where the device runs it, cu_moe_gemm: plain_host's planes against the
+ * CPU's tn_dequant_mxfp4 in double. */
+enum { GR_R = 5, GR_NE = 32, GR_K = 4, GR_D = 24, GR_E = GR_R * GR_K, GR_N = 64 };
+
+static void gpt_oss_route(const float *lg, const float *bias, int *pick, float *wgt) {
+    for (int r = 0; r < GR_R; r++) {
+        float sc[GR_NE], sel[GR_K], sum = 0.0f;
+        int used[GR_NE] = { 0 };
+        for (int e = 0; e < GR_NE; e++) sc[e] = lg[r * GR_NE + e] + bias[e];
+        for (int i = 0; i < GR_K; i++) {
+            int best = -1;
+            for (int e = 0; e < GR_NE; e++)
+                if (!used[e] && (best < 0 || sc[e] > sc[best])) best = e;
+            used[best] = 1;
+            pick[r * GR_K + i] = best;
+            sel[i] = sc[best];
+        }
+        const float mx = sel[0];
+        for (int i = 0; i < GR_K; i++) { sel[i] = expf(sel[i] - mx); sum += sel[i]; }
+        for (int i = 0; i < GR_K; i++) wgt[r * GR_K + i] = sel[i] / sum;
+    }
+}
+
+static void gpt_oss_pieces(void) {
+    float lg[GR_R * GR_NE], bias[GR_NE], wgt[GR_E], wr[GR_E], eb[GR_NE * GR_D], y[GR_E * GR_D];
+    float yb[2][GR_E * GR_D], g[GR_N], u[GR_N], gg[GR_N];
+    int pick[GR_E], pr[GR_E], eid[GR_E], er[GR_E];
+    for (int i = 0; i < GR_R * GR_NE; i++) lg[i] = 3.0f * frand();
+    for (int e = 0; e < GR_NE; e++) bias[e] = frand();
+    for (int i = 0; i < GR_NE * GR_D; i++) eb[i] = frand();
+    for (int i = 0; i < GR_E * GR_D; i++) y[i] = frand();
+    for (int i = 0; i < GR_E; i++) { eid[i] = (i * 7) % GR_NE; er[i] = (i * 3 + 2) % GR_E; }
+    for (int i = 0; i < GR_N; i++) { g[i] = 12.0f * frand(); u[i] = 12.0f * frand(); }
+    float *lg_d = (float *)dev_copy(lg, sizeof(lg)), *b_d = (float *)dev_copy(bias, sizeof(bias));
+    float *w_d = (float *)dev_copy(NULL, sizeof(wgt)), *eb_d = (float *)dev_copy(eb, sizeof(eb));
+    int *p_d = (int *)dev_copy(NULL, sizeof(pick)), *eid_d = (int *)dev_copy(eid, sizeof(eid));
+    int *er_d = (int *)dev_copy(er, sizeof(er));
+    float *y_d[2] = { (float *)dev_copy(y, sizeof(y)), (float *)dev_copy(y, sizeof(y)) };
+    float *g_d = (float *)dev_copy(g, sizeof(g)), *u_d = (float *)dev_copy(u, sizeof(u));
+    int ok = lg_d && b_d && w_d && eb_d && p_d && eid_d && er_d && y_d[0] && y_d[1] && g_d && u_d;
+    ok = ok && cu_moe_route(NULL, lg_d, b_d, p_d, w_d, GR_R, GR_NE, GR_K, 2, 0, 0.0f) == 0 &&
+         cu_moe_bias(NULL, y_d[0], eb_d, eid_d, er_d, GR_E, GR_D, 0) == 0 &&
+         cu_moe_bias(NULL, y_d[1], eb_d, eid_d, er_d, GR_E, GR_D, 1) == 0 &&
+         cu_act_mul(NULL, g_d, u_d, GR_N, 3) == 0 &&
+         cudaMemcpy(pick, p_d, sizeof(pick), cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(wgt, w_d, sizeof(wgt), cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(yb[0], y_d[0], sizeof(y), cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(yb[1], y_d[1], sizeof(y), cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(gg, g_d, sizeof(gg), cudaMemcpyDeviceToHost) == cudaSuccess;
+    TEST_ASSERT(ok, "GPT-OSS pieces on the device");
+    double worst[3] = { 0, 0, 0 };
+    gpt_oss_route(lg, bias, pr, wr);
+    const int picks_same = ok && memcmp(pick, pr, sizeof(pick)) == 0;
+    for (int i = 0; ok && i < GR_E; i++) worst[0] = fmax(worst[0], fabs(wgt[i] - wr[i]));
+    for (int s = 0; ok && s < 2; s++)
+        for (int i = 0; i < GR_E; i++) {
+            const int o = s ? er[i] : i;
+            for (int j = 0; j < GR_D; j++) {
+                const float want = y[o * GR_D + j] + eb[eid[i] * GR_D + j];
+                worst[1] = fmax(worst[1],
+                                fabs(yb[s][o * GR_D + j] - want) / fmax(1.0, fabs(want)));
+            }
+        }
+    for (int i = 0; ok && i < GR_N; i++) {
+        const float x = g[i] < 7.0f ? g[i] : 7.0f;
+        const float v = u[i] < -7.0f ? -7.0f : u[i] > 7.0f ? 7.0f : u[i];
+        const float want = x / (1.0f + expf(-1.702f * x)) * (v + 1.0f);
+        worst[2] = fmax(worst[2], fabs(gg[i] - want) / fmax(1.0, fabs(want)));
+    }
+    printf("  GPT-OSS MoE pieces: picks %s, weights %.1e, expert bias %.1e, swiglu_oai %.1e\n",
+           picks_same ? "same" : "differ", worst[0], worst[1], worst[2]);
+    TEST_ASSERT(picks_same, "cu_moe_route's softmax-of-the-picks gating picks as moe_router.c");
+    TEST_ASSERT(ok && worst[0] < 1e-6,
+                "cu_moe_route's softmax-of-the-picks weights match the CPU's");
+    TEST_ASSERT(ok && worst[1] < 1e-6,
+                "cu_moe_bias adds each entry's expert bias (sorted, scattered)");
+    TEST_ASSERT(ok && worst[2] < 1e-6, "cu_act_mul's act 3 is moe_experts.c's swiglu_oai");
+    cudaFree(lg_d); cudaFree(b_d); cudaFree(w_d); cudaFree(eb_d); cudaFree(p_d); cudaFree(eid_d);
+    cudaFree(er_d); cudaFree(y_d[0]); cudaFree(y_d[1]); cudaFree(g_d); cudaFree(u_d);
+}
+
+/* MXFP4 experts: ME experts of MD x MN, MR rows of top MK, through cu_moe_gemv (and cu_moe_gemm on
+ * tensor cores, F16 activations) against tn_dequant_mxfp4's weights in double. */
+static void mxfp4_experts(void) {
+    const size_t e = (size_t)MD * MN, nb = e / 32, one = e / 2 + nb;
+    unsigned char *gg = (unsigned char *)malloc(nb * 17), *dv = (unsigned char *)malloc(one * ME);
+    float *wf = (float *)malloc((size_t)ME * e * 4), *x = (float *)malloc((size_t)MR * MN * 4);
+    float *lg = (float *)malloc((size_t)MR * ME * 4);
+    float *out = (float *)malloc((size_t)MR * MK * MD * 4);
+    uint16_t *xh = (uint16_t *)malloc((size_t)MR * MN * 2);
+    int pick[MR * MK], ok = gg && dv && wf && x && lg && out && xh;
+    for (int ex = 0; ok && ex < ME; ex++) {
+        for (size_t i = 0; i < nb * 17; i++)
+            gg[i] = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
+        for (size_t b = 0; b < nb; b++) gg[b * 17] = (unsigned char)(120 + gg[b * 17] % 10);
+        tn_dequant_mxfp4(wf + (size_t)ex * e, gg, e);
+        unsigned char *o = dv + (size_t)ex * one;
+        for (size_t b = 0; b < nb; b++) {   /* plain_host's planes: codes, then exponents */
+            memcpy(o + b * 16, gg + b * 17 + 1, 16);
+            o[nb * 16 + b] = gg[b * 17];
+        }
+    }
+    for (int i = 0; ok && i < MR * MN; i++) {
+        x[i] = frand();
+        xh[i] = dv_float_to_half(x[i]);
+        x[i] = half_bits_to_float(xh[i]);   /* the GEMM's F16 inputs: both kernels read the same */
+    }
+    for (int i = 0; ok && i < MR * ME; i++) lg[i] = 2.0f * frand();
+    void *w_d = ok ? dev_copy(dv, one * ME) : NULL;
+    void *xh_d = ok ? dev_copy(xh, (size_t)MR * MN * 2) : NULL;
+    float *x_d = ok ? (float *)dev_copy(x, (size_t)MR * MN * 4) : NULL;
+    float *lg_d = ok ? (float *)dev_copy(lg, (size_t)MR * ME * 4) : NULL;
+    float *out_d = (float *)dev_copy(NULL, (size_t)MR * MK * MD * 4);
+    float *wgt_d = (float *)dev_copy(NULL, MR * MK * 4);
+    int *pick_d = (int *)dev_copy(NULL, MR * MK * 4), *eid_d = (int *)dev_copy(NULL, MR * MK * 4);
+    int *er_d = (int *)dev_copy(NULL, MR * MK * 4), *ofs_d = (int *)dev_copy(NULL, (ME + 1) * 4);
+    ok = ok && w_d && xh_d && x_d && lg_d && out_d && wgt_d && pick_d && eid_d && er_d && ofs_d;
+    const int E = MR * MK, gemm = cu_kq_gemm_usable();
+    double worst[2] = { 0, 0 };
+    for (int pass = 0; ok && pass < 1 + gemm; pass++) {
+        ok = cu_moe_route(NULL, lg_d, NULL, pick_d, wgt_d, MR, ME, MK, 0, 1, 0.0f) == 0 &&
+             cu_moe_sort(NULL, pick_d, eid_d, er_d, ofs_d, E, ME) == 0 &&
+             (pass ? cu_moe_gemm(NULL, w_d, one, CU_WT_MXFP4, xh_d, out_d, ofs_d, er_d, MN, MD, ME,
+                                 MK, MR, 1, 1)
+                   : cu_moe_gemv(NULL, w_d, one, CU_WT_MXFP4, x_d, out_d, ofs_d, er_d, MN, MD, ME,
+                                 MK, E, 1, 1)) == 0 &&
+             cudaMemcpy(out, out_d, (size_t)E * MD * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(pick, pick_d, sizeof(pick), cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int i = 0; ok && i < E; i++) {
+            double ref[MD];
+            const float *we = wf + (size_t)pick[i] * e, *xr = x + (size_t)(i / MK) * MN;
+            for (int j = 0; j < MD; j++) {
+                double s = 0;
+                for (int c = 0; c < MN; c++) s += (double)we[(size_t)j * MN + c] * xr[c];
+                ref[j] = s;
+            }
+            worst[pass] = fmax(worst[pass], rel_l2(out + (size_t)i * MD, ref, MD));
+        }
+    }
+    printf("  MXFP4 experts vs the double reference: GEMV %.2e, tensor-core GEMM %s%.2e\n",
+           worst[0], gemm ? "" : "(not run) ", worst[1]);
+    TEST_ASSERT(ok, "MXFP4 expert steps");
+    TEST_ASSERT(ok && worst[0] < 1e-5, "cu_moe_gemv's MXFP4 experts match tn_dequant_mxfp4's");
+    /* The tensor cores sum F16 products in F32, the weights exact in F16 (E2M1 x 2^-9..2^0). */
+    TEST_ASSERT(ok && worst[1] < 1e-5, "cu_moe_gemm's MXFP4 experts match tn_dequant_mxfp4's");
+    cudaFree(w_d); cudaFree(xh_d); cudaFree(x_d); cudaFree(lg_d); cudaFree(out_d); cudaFree(wgt_d);
+    cudaFree(pick_d); cudaFree(eid_d); cudaFree(er_d); cudaFree(ofs_d);
+    free(gg); free(dv); free(wf); free(x); free(lg); free(out); free(xh);
+}
+
+static void gpt_oss_parts(void) {
+    gpt_oss_pieces();
+    mxfp4_experts();
+}
 #endif
 
 int main(void) {
@@ -1363,6 +1524,7 @@ int main(void) {
     kq_parts();
     moe_parts();
     f16_out_parts();
+    gpt_oss_parts();
     attn_parts(mask);
     rope_parts();
     allreduce_parts();
