@@ -458,6 +458,7 @@ static const char *const QX_PARAM_CLOSE = "</parameter>";
 static const char *const HM_START = "<|start|>assistant";
 static const char *const HM_CHANNEL = "<|channel|>";
 static const char *const HM_MESSAGE = "<|message|>";
+#define HM_HEAD_MAX 256   /* bytes of a message header before its <|message|> */
 static const char *const HM_END = "<|end|>";
 static const char *const HM_FUNCTIONS = "functions.";   /* a call's recipient prefix */
 
@@ -2289,13 +2290,17 @@ enum { HM_BODY_CONTENT = 1, HM_BODY_REASON, HM_BODY_RAW };
 static int harmony_head(ToolStream *ts, int final) {
     const char *b = ts->buf, *e = ts->buf + ts->len, *p = hm_start(b, e), *s = b;
     (void)eat(&s, e, HM_START);
-    const char *msg = find_in(p, e, HM_MESSAGE);
-    /* A header starts with its channel or recipient and is short; text
-     * that cannot be one is not harmony and need not wait. */
+    /* A header starts with its channel or recipient and is short: its
+     * <|message|> must start within HM_HEAD_MAX bytes. Text that cannot
+     * be one is not harmony and need not wait. The window is fixed, not
+     * what has arrived, so the verdict does not depend on how the reply
+     * was split into pieces. */
+    const size_t window = HM_HEAD_MAX + strlen(HM_MESSAGE);
     size_t rest = (size_t)(e - p);
+    const char *msg = find_in(p, rest < window ? e : p + window, HM_MESSAGE);
     int head_like = hm_prefix(b, ts->len, HM_START) || hm_prefix(p, rest, HM_CHANNEL) ||
                     hm_prefix(p, rest, " to=");
-    if (!msg && !final && head_like && rest < 256) return 0;
+    if (!msg && !final && head_like && rest < window) return 0;
     HmHeader h;
     if (!msg || !hm_header(p, msg, &h)) {
         /* Not harmony: the rest of the reply is content, as written. */
