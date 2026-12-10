@@ -1145,6 +1145,16 @@ and a placement planner decides which device runs which layers and which rows.
    shared experts, leading dense layers, biased routers, tensor parallel and HIP refuse device
    experts by name. Open: an int8 Q8_0 prompt GEMM with block scales (5-119), tensor-core prefill
    for the experts (a 512-row prefill spends 94% in the expert GEMV), FP8 on sm_89.)
+   (**2026-12-10**, row 5-197: the norm and the SiLU-multiply write the F16 inputs of the prompt
+   GEMMs themselves, so the separate conversion pass is gone, with the same bits. On an L4 a
+   2048-row prompt step is 8% faster and serving TTFT p50 falls 5-8% (2-6% on a T4). Against
+   vLLM on the L4 with Llama-3.2-1B and identical settings, TTFT p50 at 16 requests is 387 against
+   397 ms at 2048-token prompts and 1030 against 1079 at 8192; at one request 125 against 97 ms,
+   and the time per token at 16 requests 29.7 against 23.6 ms. Fused QKV and gate-up GEMMs and a
+   second cuBLASLt plan per shape were measured and not taken (5-207). `tools/kl_divergence`
+   computes llama-perplexity's KL divergence on any backend. Open: the prompt GEMM itself, about
+   22 of a 2048-row step's 30 ms (a davros F16 and int8 GEMM with a fixed K order, 5-119), the
+   post-step idle (5-199).)
    (**2026-12-09**, row 5-184: Q4_K and Q6_K decode GEMVs of 1 to 16 rows (5-187: 8 to 16 rows
    on 2026-12-09) run integer dots on
    8-bit activations in blocks of 256 (the CPU's codes) instead of converting weights to floats.
@@ -1210,8 +1220,14 @@ and a placement planner decides which device runs which layers and which rows.
    greedy text, and device-computed KV never reaches a CPU-only server. Greedy text can differ
    from a CPU-only server's: mostly the CPU's 8-bit activation rounding, with the NPU's f16
    flipping some near ties on 1.7B. Open: NPU decode, splitting a step's rows between NPU and CPU,
-   a device floor above 32 rows, the planner choosing the NPU, Qwen3 (QK-norm), attention biases and YaRN in the graph, a cache
-   size cap, the NPU on Linux.)
+   the planner choosing the NPU, Qwen3-0.6B and 4B (heads wider than dim / heads), the NPU on
+   Linux.)
+   (**2026-12-10**, rows 5-47, 5-49, 5-50, 5-206: the device's floor (the shortest prompt it takes)
+   comes from measured chunk costs per model and device, 18-46 rows on wini with no serving change
+   there; the graph runs Qwen2 attention biases, Qwen3 QK-norm and YaRN, so Qwen3-1.7B matches the
+   CPU plugin exactly at f32, with the NPU's f16 at cosine 0.998 after 28 layers;
+   `--device-cache-mb` caps the graph cache (default 32 GiB, least recently used first, never a
+   running part's graphs); `--device openvino` keeps its 256-row chunk.)
 8. **SSD expert streaming** (ds4 §4.1; **done 2026-12-01 on the CPU**,
    [report](reports/ssd-experts-2026-11-30.md)). `--expert-stream`: the routed experts stay in
    the GGUF and each layer's picks are read into a bounded RAM cache (CLOCK, pinned while in
