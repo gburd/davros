@@ -433,6 +433,22 @@ static void test_command_r(void) {
     tool_stream_free(&ts);
 }
 
+/* Granite 3.x: <|tool_call|> then a JSON list (granite-3.3-2B-Instruct's
+ * instructions; vLLM's test_granite_tool_parser.py outputs). */
+static void test_granite(void) {
+    check_all_steps(TOOL_FMT_GRANITE,
+                    "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", "
+                    "\"unit\": \"celsius\"}}]", "", W1, 1, "granite: one call");
+    check_all_steps(TOOL_FMT_GRANITE,
+                    "Let me check.\n<|tool_call|> [\n  {\"name\": \"get_weather\", \"arguments\": "
+                    "{\"location\": \"Paris\"}},\n  {\"name\": \"get_time\", \"arguments\": "
+                    "{\"tz\": \"CET\"}}\n]", "Let me check.\n", W2, 2, "granite: content, two calls");
+    static const char *OBJ = "<|tool_call|> {\"name\": \"get_weather\", \"arguments\": {}}";
+    check_all_steps(TOOL_FMT_GRANITE, OBJ, OBJ, NULL, 0, "granite: not a list is content");
+    check_all_steps(TOOL_FMT_GRANITE, "It is <|sunny|> in Paris.", "It is <|sunny|> in Paris.",
+                    NULL, 0, "granite: plain text");
+}
+
 static void test_ids_and_json(void) {
     ToolStream ts;
     tool_stream_init(&ts, TOOL_FMT_HERMES, 99);
@@ -617,6 +633,9 @@ static void test_grammars(void) {
           "\"get_weather\", \"parameters\": {\"location\": \"Paris\"}}\n]<|END_ACTION|>",
           "<|START_ACTION|>[{\"tool_name\": \"get_time\", \"parameters\": {\"tz\": \"CET\"}}]"
           "<|END_ACTION|>" },
+        { TOOL_FMT_GRANITE, "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
+          "{\"location\": \"Paris\"}}]", "<|tool_call|>[{\"name\": \"get_time\", \"arguments\": "
+          "{\"tz\": \"CET\"}}]" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -728,6 +747,8 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/CohereForAI-c4ai-command-r7b-12-2024-tool_use.jinja",
           TOOL_FMT_COMMAND_R7B },
         { "tests/assets/chat_templates/Cohere2MoE.jinja", TOOL_FMT_COMMAND_R7B },
+        { "tests/assets/chat_templates/ibm-granite-granite-3.3-2B-Instruct.jinja",
+          TOOL_FMT_GRANITE },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -751,6 +772,7 @@ int main(void) {
     RUN_TEST(test_kimi);
     RUN_TEST(test_glm);
     RUN_TEST(test_command_r);
+    RUN_TEST(test_granite);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

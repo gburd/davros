@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: Granite 3.x tool calls (row 3-91 item 6, wip/w9-tools4)
+
+- What: TOOL_FMT_GRANITE: `<|tool_call|>` then Mistral's JSON list of `name` and `arguments`, read
+  by mistral_try() with Granite's tag; `required` / named grammars in that form. Granite 3.3's
+  template writes an assistant's content only, never its tool_calls, so a call reaches the next
+  prompt only through the exact-replay store (test_content_only_replay).
+- Why: the owner requires tool calls from every family davros runs (granite, granitemoe archs).
+- Where: api/tool_calls.c; tests test_tool_calls, test_tool_replay.
+
 ### 2026-12-10: Command-R and Command-R7B tool calls (row 3-91 item 5, wip/w9-tools4)
 
 - What: TOOL_FMT_COMMAND_R (`Action:` then a ```` ```json ```` list of `tool_name` and

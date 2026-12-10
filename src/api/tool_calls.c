@@ -59,6 +59,7 @@ ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     /* Both name "parameters": , so they go before Llama 3; R7B's also says Action:. */
     if (tmpl && strstr(tmpl, C7_ACTION)) return TOOL_FMT_COMMAND_R7B;
     if (tmpl && strstr(tmpl, CR_ACTION) && strstr(tmpl, "tool_name")) return TOOL_FMT_COMMAND_R;
+    if (tmpl && strstr(tmpl, "<|tool_call|>")) return TOOL_FMT_GRANITE;
     /* GLM names <tool_call> too, so it goes before Hermes. */
     if (tmpl && strstr(tmpl, "<tool_call>") && strstr(tmpl, "<arg_key>")) return TOOL_FMT_GLM;
     if (tmpl && strstr(tmpl, "<|tool_call>")) return TOOL_FMT_GEMMA4;
@@ -98,6 +99,7 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_GLM:          return "glm";
     case TOOL_FMT_COMMAND_R:    return "command-r";
     case TOOL_FMT_COMMAND_R7B:  return "command-r7b";
+    case TOOL_FMT_GRANITE:      return "granite";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -679,6 +681,7 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             jb_raw(&body, " space \"}\"");
             break;
         case TOOL_FMT_MISTRAL:
+        case TOOL_FMT_GRANITE:
         case TOOL_FMT_HERMES:
         default:
             jb_raw(&body, "\"{\" space \"\\\"name\\\"\" space \":\" space "); jb_raw(&body, nlit);
@@ -716,6 +719,10 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_MISTRAL:
         root = parallel ? "\"[TOOL_CALLS]\" \"[\" space tool-call (\",\" space tool-call)* space \"]\""
                         : "\"[TOOL_CALLS]\" \"[\" space tool-call space \"]\"";
+        break;
+    case TOOL_FMT_GRANITE:
+        root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* space \"]\""
+                        : "\"<|tool_call|>\" \"[\" space tool-call space \"]\"";
         break;
     case TOOL_FMT_MISTRAL_ARGS:
         root = parallel ? "tool-call+" : "tool-call";
@@ -975,6 +982,7 @@ static const char *const HERMES_OPEN = "<tool_call>";
 static const char *const HERMES_CLOSE = "</tool_call>";
 static const char *const PY_TAG = "<|python_tag|>";
 static const char *const MS_TAG = "[TOOL_CALLS]";
+static const char *const GR_TAG = "<|tool_call|>";
 
 /* The length of the longest tail of buf that is a proper prefix of
  * marker (content held back in case the marker is being written). */
@@ -1016,13 +1024,15 @@ static int fed_closer(const ToolStream *ts) {
     return 0;
 }
 
-/* Mistral: buf starts at "[TOOL_CALLS]". */
+/* Mistral: buf starts at "[TOOL_CALLS]"; Granite 3: at "<|tool_call|>", then
+ * Mistral's JSON list of {"name", "arguments"} (vLLM's parser/granite.py). */
 static int mistral_try(ToolStream *ts, int final) {
     if (!final && !fed_closer(ts)) return 0;
-    const char *s = ts->buf + strlen(MS_TAG), *e = ts->buf + ts->len;
+    const char *tag = ts->fmt == TOOL_FMT_GRANITE ? GR_TAG : MS_TAG;
+    const char *s = ts->buf + strlen(tag), *e = ts->buf + ts->len;
     const char *p = s;
     skip_ws(&p, e);
-    if (ts->fmt == TOOL_FMT_MISTRAL || (p < e && *p == '[')) {
+    if (ts->fmt != TOOL_FMT_MISTRAL_ARGS || (p < e && *p == '[')) {
         const char *end = NULL;
         JsonValue *v = p < e ? json_value_parse(p, (size_t)(e - p), &end, NULL, 0) : NULL;
         if (!v && !final) return 0;
@@ -1869,7 +1879,8 @@ static void step(ToolStream *ts, int final) {
                                : ts->fmt == TOOL_FMT_GEMMA4 ? G4_OPEN
                                : ts->fmt == TOOL_FMT_DEEPSEEK ? DS_CALLS
                                : ts->fmt == TOOL_FMT_KIMI ? KIMI_SECTION
-                               : ts->fmt == TOOL_FMT_COMMAND_R ? CR_ACTION : MS_TAG);
+                               : ts->fmt == TOOL_FMT_COMMAND_R ? CR_ACTION
+                               : ts->fmt == TOOL_FMT_GRANITE ? GR_TAG : MS_TAG);
             if (ts->mode == TS_TEXT) {
                 if (final) { put_content(ts, ts->buf, ts->len); buf_drop(ts, ts->len); }
                 return;

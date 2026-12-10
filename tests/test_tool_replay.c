@@ -209,11 +209,50 @@ static void test_bounded(void) {
     tool_replay_clear();
 }
 
+/* Granite 3.3's template writes an assistant message's content only, never
+ * its tool_calls: the call reaches the next prompt only as the replayed
+ * text, which that template renders as written. */
+static void test_granite_replay(void) {
+    tool_replay_clear();
+    static const char *GR = "<|tool_call|>[{\"name\": \"get_weather\", \"arguments\": "
+                            "{\"city\": \"Paris\"}}]";
+    ToolStream ts;
+    tool_stream_init(&ts, TOOL_FMT_GRANITE, 3);
+    tool_stream_feed(&ts, GR, strlen(GR));
+    tool_stream_finish(&ts);
+    TEST_ASSERT(ts.n_calls == 1, "granite: the call parses");
+    tool_replay_put("", GR, "", ts.calls, ts.n_calls);
+    char msgs[1024];
+    snprintf(msgs, sizeof(msgs),
+             "[{\"role\":\"user\",\"content\":\"weather?\"},{\"role\":\"assistant\","
+             "\"content\":null,\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\","
+             "\"function\":{\"name\":\"get_weather\",\"arguments\":%s}}]},{\"role\":\"tool\","
+             "\"tool_call_id\":\"x\",\"content\":\"18C\"}]",
+             ts.n_calls ? ts.calls[0].id : "", ts.n_calls ? ts.calls[0].arguments : "{}");
+    int n = 0;
+    char *replayed = tool_replay_apply(msgs, "", &n);
+    char *tmpl = slurp("tests/assets/chat_templates/ibm-granite-granite-3.3-2B-Instruct.jinja");
+    ChatTemplateInput in;
+    memset(&in, 0, sizeof(in));
+    in.messages_json = replayed;
+    in.add_generation_prompt = 1;
+    char err[256];
+    char *out = replayed && tmpl ? chat_template_render(tmpl, &in, err, sizeof(err)) : NULL;
+    TEST_ASSERT(n == 1 && out && strstr(out, "<|start_of_role|>assistant<|end_of_role|>") &&
+                strstr(out, GR), "granite: the replayed call renders as sampled");
+    free(out);
+    free(tmpl);
+    free(replayed);
+    tool_stream_free(&ts);
+    tool_replay_clear();
+}
+
 int main(void) {
     printf("=== tool-call replay ===\n");
     RUN_TEST(test_replay);
     RUN_TEST(test_reasoning_not_kept);
     RUN_TEST(test_bounded);
     RUN_TEST(test_template_round_trip);
+    RUN_TEST(test_granite_replay);
     TEST_SUMMARY();
 }
