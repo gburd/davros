@@ -38,6 +38,9 @@ enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 
 
 /* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */
 #define CU_GEMV_MAX_ROWS 16
+/* Most rows a step of F16 weights runs on the GEMV (its 8-row pass on
+ * gemv_f16_kernel); cuBLAS takes larger steps (cu_model.c gemm_from). */
+#define CU_GEMV_F16_ROWS 8
 
 /* out[r][j] (+)= sum_i w[j][i] x[r][i] for rows r < rows, j < d, from f32
  * activations; acc: add into out (the residual add). */

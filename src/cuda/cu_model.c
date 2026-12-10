@@ -26,7 +26,8 @@
 /* cuBLAS takes projections of at least this many rows by default: from 8
  * rows its tensor-core GEMM over F16 weights beats the GEMV (L4 sweep,
  * 2026-11-21; on a T4 with the staged GEMV, 2026-12-03: SmolLM2-1.7B F16
- * 21 ms at 8 rows on cuBLAS against 25 on the GEMV). */
+ * 21 ms at 8 rows on cuBLAS against 25 on the GEMV). Types with a faster
+ * GEMV keep it longer (gemm_from). */
 #define CU_GEMM_ROWS 8
 /* Steps of at most this many rows replay a CUDA graph per shape (decode
  * steps recur; larger mixed and prefill steps vary and launch directly). */
@@ -2047,6 +2048,10 @@ static int gemm_from(const CuModel *m, const CuW *wt) {
     const int q8_dots = wt->wt == CU_WT_Q8_0 || wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0 ||
                         wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K;
     if (q8_dots && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1) return CU_GEMV_MAX_ROWS + 1;
+    /* F16 runs the GEMV through CU_GEMV_F16_ROWS (gemv_f16_kernel), which
+     * beats cuBLAS's fixed plan there and keeps a 1-row step's bits (T4,
+     * SmolLM2-1.7B F16, 8 rows 22.0 ms against 24.2). */
+    if (wt->wt == CU_WT_F16 && m->gemm_rows < CU_GEMV_F16_ROWS + 1) return CU_GEMV_F16_ROWS + 1;
     return m->gemm_rows;
 }
 

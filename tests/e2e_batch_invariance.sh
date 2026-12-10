@@ -27,7 +27,9 @@
 # CPU's: a row's bits hold while every kernel stays the one a smaller step runs
 # (same_kernel_rows, ROADMAP 3.18), so a device leg caps each step at N rows
 # (--max-batched-tokens N; E2E_BI_N, default 4, inside every module's range) and runs prompt
-# attention a row at a time. An N past the weight type's range (F16 on Vulkan: 16) fails.
+# attention a row at a time. An N past the weight type's range fails (F16 on Vulkan: 16).
+# CUDA runs F16 projections on the GEMV through 8 rows and on cuBLAS past that
+# (same_kernel_rows 8), so an F16 model's CUDA leg runs at most 8 requests and says so.
 
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
@@ -47,6 +49,41 @@ known() { echo "  [KNOWN] $1"; n_known=$((n_known + 1)); }
 # portable build (TN_CPU_DISABLE steps it down), else "native" and the build's features.
 KCOPY=$($BIN --version 2>/dev/null | sed -n 's/^Model kernels: //p')
 KBUILT=$($BIN --version 2>/dev/null | sed -n 's/^Built for: //p')
+
+# 1 when the GGUF has a 2-D blk.* weight in F16 or BF16 (a projection a device runs through
+# its F16 kernels), else nothing.
+f16_projections() {
+    python3 - "$1" <<'PY'
+import struct, sys
+f = open(sys.argv[1], "rb")
+f.read(8)
+n_t, n_kv = struct.unpack("<QQ", f.read(16))
+def s():
+    return f.read(struct.unpack("<Q", f.read(8))[0])
+size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+def skip(t):
+    if t == 8:
+        s()
+    elif t == 9:
+        et, n = struct.unpack("<IQ", f.read(12))
+        for _ in range(n):
+            skip(et)
+    else:
+        f.read(size[t])
+for _ in range(n_kv):
+    s()
+    skip(struct.unpack("<I", f.read(4))[0])
+types = {}
+for _ in range(n_t):
+    name = s().decode()
+    nd, = struct.unpack("<I", f.read(4))
+    f.read(8 * nd)
+    types[name] = (nd, struct.unpack("<I", f.read(4))[0])
+    f.read(8)
+if any(n.startswith("blk.") and nd == 2 and t in (1, 30) for n, (nd, t) in types.items()):
+    print(1)
+PY
+}
 
 # A known gap on this leg: "<row>: <cause>" for the row whose fix removes it, or nothing.
 # Only a failure is reported as known. Note that a leg with a known gap checks nothing else
@@ -147,9 +184,10 @@ families() {
     grep -q ' avx2' /proc/cpuinfo 2>/dev/null && f="$f avx2"
     echo "$f scalar"
 }
-N="${E2E_BI_N:-$([ -n "${E2E_BI_DEVICE:-}" ] && echo 4 || echo 8)}"
+N_ALL="${E2E_BI_N:-$([ -n "${E2E_BI_DEVICE:-}" ] && echo 4 || echo 8)}"
 # ask() has 16 prompts.
-[ "$N" -ge 1 ] && [ "$N" -le 16 ] || { echo "E2E_BI_N must be 1 to 16 (got $N)" >&2; exit 2; }
+[ "$N_ALL" -ge 1 ] && [ "$N_ALL" -le 16 ] ||
+    { echo "E2E_BI_N must be 1 to 16 (got $N_ALL)" >&2; exit 2; }
 # One leg per server: a --simd family on the CPU, or the whole model on E2E_BI_DEVICE.
 if [ -n "${E2E_BI_DEVICE:-}" ]; then
     LEGS="$E2E_BI_DEVICE"
@@ -166,6 +204,11 @@ for model in "$@"; do
     for cls in $CLASSIFIERS; do
     for budget in $BUDGETS; do
     for leg in $LEGS; do
+        N=$N_ALL
+        if [ "$leg" = cuda ] && [ "$N" -gt 8 ] && [ -n "$(f16_projections "$model")" ]; then
+            N=8
+            echo "  (F16 projections on CUDA: $N requests, not $N_ALL; same_kernel_rows is 8)"
+        fi
         if [ -n "${E2E_BI_DEVICE:-}" ]; then
             # No step past N rows, and prompt attention one row at a time: a run of 4+
             # prompt rows takes another attention kernel, which same_kernel_rows does not

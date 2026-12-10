@@ -27,9 +27,10 @@
  *      steps): no further from the F32 reference than the CPU's own 8-bit
  *      paths;
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
- *      rows on the 8-bit integer GEMVs, 7 where cuBLAS takes 8): a row's
- *      logits in S-row steps have the bits of its logits in 1-row steps,
- *      and the Q8_0 GEMV on int8 tensor cores has the bits of the dp4a one;
+ *      rows on the 8-bit integer GEMVs, 8 on F16, 7 where cuBLAS takes
+ *      8): a row's logits in S-row steps have the bits of its logits in
+ *      1-row steps, and the Q8_0 GEMV on int8 tensor cores has the bits
+ *      of the dp4a one;
  *  9b. a decode row's logits whatever else is in its steps (prompt chunks
  *      of 1 to 64 rows, other decode rows), and a prompt's in one step or
  *      in chunks among decode rows: the same bits (row 5-147);
@@ -914,6 +915,21 @@ static int all_q8(const TransformerWeights *w, int n_layers) {
     return 1;
 }
 
+/* Every projection and the classifier are F16 (cls_type: F16 unless the
+ * output tensor is stored Q8_0, Q6_K or Q4_K). */
+static int all_f16(const TransformerWeights *w, int n_layers) {
+    if (w->wcls_raw && (w->wcls_raw_type == GGUF_TYPE_Q8_0 || w->wcls_raw_type == GGUF_TYPE_Q6_K ||
+                        w->wcls_raw_type == GGUF_TYPE_Q4_K))
+        return 0;
+    for (int l = 0; l < n_layers; l++) {
+        const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
+                           w->w1_type[l], w->w2_type[l], w->w3_type[l] };
+        for (int i = 0; i < 7; i++)
+            if (t[i] != WEIGHT_TYPE_F16) return 0;
+    }
+    return 1;
+}
+
 /* Part 13b (review w8-place-2 F1): batch invariance of a tensor-parallel
  * group as far as cu_tp_same_kernel_rows promises it, what speculative
  * drafts rely on. S slots (S = cu_tp_same_kernel_rows(g, 1), at most 8)
@@ -979,7 +995,7 @@ static void tp4_nccl(LoadedModel *M, CuModel *gm, const int *seq) {
  * (cu_model_same_kernel_rows, what speculative drafts rely on): S slots,
  * each P tokens of its own, in S-row steps, then each slot alone in 1-row
  * steps: the same bits. S is the row count a 1-row step may grow to, at
- * most 16 (Q8_0: 16; weights that take cuBLAS from 8 rows: 7). */
+ * most 16 (Q8_0: 16; F16: 8; weights that take cuBLAS from 8 rows: 7). */
 static void batch_invariance(CuDev *d, const LoadedModel *M) {
     enum { S_MAX = 16, P = 12 };
     char err[256] = "";
@@ -993,6 +1009,8 @@ static void batch_invariance(CuDev *d, const LoadedModel *M) {
     printf("  same kernels from 1 row up to %d rows\n", S);
     TEST_ASSERT(S >= 1 && S <= S_MAX, "same_kernel_rows within the part's rows");
     if (all_q8(&M->weights, M->config.n_layers)) TEST_ASSERT(S == S_MAX, "Q8_0: the same kernels up to 16 rows");
+    if (all_f16(&M->weights, M->config.n_layers))
+        TEST_ASSERT(S == CU_GEMV_F16_ROWS, "F16: the same kernels up to CU_GEMV_F16_ROWS rows");
     int tk[S_MAX], ps[S_MAX], sl[S_MAX];
     unsigned char wt[S_MAX];
     for (int p = 0; p < P; p++) {

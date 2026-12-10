@@ -250,6 +250,90 @@ gemv_kernel(const uint8_t *__restrict__ w, int wt, const float *__restrict__ x, 
         }
 }
 
+/* gemv_kernel for F16 weights at R = 8 (steps of 5 to 8 rows),
+ * pipelined. Its registers leave it one block an SM (T4), so a load that
+ * waits behind a tile's barriers idles the SM: each tile issues the next
+ * tile's weights (raw halves) and activations before its own FMAs. An
+ * output's sum is gemv_kernel's, element for element and in its order
+ * (the lane's chunks in chunk order, dot16, then warp_sum), so it has the
+ * bits of a 1-row step's output. T4, SmolLM2-1.7B F16 decode, 5 to 8 rows
+ * 18.4 / 19.3 / 20.7 / 22.0 ms against gemv_kernel's 26.8 / 28.3 / 30.3 /
+ * 31.8; at R = 16 it lost to cuBLAS (40.6 ms against 27.9 at 16 rows),
+ * as did 4 warps a block and a 128-register cap (spills). */
+template <int R, int WR>
+__global__ void __launch_bounds__(GEMV_WARPS * 32)
+gemv_f16_kernel(const uint8_t *__restrict__ w, const float *__restrict__ x, float *__restrict__ out,
+                int n, int d, int rows, int acc) {
+    constexpr int NT = GEMV_WARPS * 32, NE = (R * GEMV_KT * 4 + NT - 1) / NT;
+    __shared__ float4 xs[R][4][GEMV_KT];
+    int lane = threadIdx.x & 31;
+    int j0 = (blockIdx.x * GEMV_WARPS + (threadIdx.x >> 5)) * WR;
+    int nc = n / 16;
+    float s[WR][R];
+#pragma unroll
+    for (int k = 0; k < WR; k++)
+#pragma unroll
+        for (int r = 0; r < R; r++) s[k][r] = 0.0f;
+    uint4 wn[WR][2];
+    float4 xn[NE];
+    /* Tile c0's loads into wn and xn, as gemv_kernel reads them. */
+    auto fetch = [&](int c0) {
+        int kn = min(GEMV_KT, nc - c0), c = c0 + (lane < kn ? lane : 0);
+#pragma unroll
+        for (int k = 0; k < WR; k++) {
+            int j = j0 + k < d ? j0 + k : d - 1;
+            const uint4 *p = (const uint4 *)(w + ((size_t)j * n + (size_t)c * 16) * 2);
+            wn[k][0] = __ldg(p);
+            wn[k][1] = __ldg(p + 1);
+        }
+#pragma unroll
+        for (int i = 0; i < NE; i++) {
+            int e = threadIdx.x + i * NT;
+            int r = e / (GEMV_KT * 4), cc = (e / 4) % GEMV_KT, q = e % 4;
+            xn[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (e < R * GEMV_KT * 4 && r < rows && cc < kn)
+                xn[i] = *(const float4 *)(x + (size_t)r * n + (size_t)(c0 + cc) * 16 + q * 4);
+        }
+    };
+    fetch(0);
+    for (int c0 = 0; c0 < nc; c0 += GEMV_KT) {
+        int kn = min(GEMV_KT, nc - c0);
+        __syncthreads();   /* the previous tile's reads are done */
+#pragma unroll
+        for (int i = 0; i < NE; i++) {
+            int e = threadIdx.x + i * NT;
+            if (e < R * GEMV_KT * 4) xs[e / (GEMV_KT * 4)][e % 4][(e / 4) % GEMV_KT] = xn[i];
+        }
+        __syncthreads();
+        float4 wv[WR][4];
+#pragma unroll
+        for (int k = 0; k < WR; k++) {
+            wv[k][0] = h2x2(wn[k][0].x, wn[k][0].y); wv[k][1] = h2x2(wn[k][0].z, wn[k][0].w);
+            wv[k][2] = h2x2(wn[k][1].x, wn[k][1].y); wv[k][3] = h2x2(wn[k][1].z, wn[k][1].w);
+        }
+        if (c0 + GEMV_KT < nc) fetch(c0 + GEMV_KT);
+        if (lane >= kn) continue;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (r >= rows) continue;
+            float4 a = xs[r][0][lane], b = xs[r][1][lane], e = xs[r][2][lane], f = xs[r][3][lane];
+#pragma unroll
+            for (int k = 0; k < WR; k++) s[k][r] += dot16(wv[k], a, b, e, f);
+        }
+    }
+    if (j0 >= d) return;
+#pragma unroll
+    for (int k = 0; k < WR; k++)
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            float v = warp_sum(s[k][r]);
+            if (((k * R + r) & 31) == lane && r < rows && j0 + k < d) {
+                float *o = out + (size_t)r * d + j0 + k;
+                *o = acc ? *o + v : v;
+            }
+        }
+}
+
 /* Weight rows per warp by input rows (R = 1, 2, 4, 8, 16), for the GEMV
  * above (g_gemv_wr) and the Q8_0 one below (g_q8_wr). */
 static void wr_read(const char *name, int tab[5]) {
@@ -270,6 +354,14 @@ static void gemv_launch(int wr, cudaStream_t st, const uint8_t *w, int wt, const
                         float *out, int n, int d, int rows, int acc) {
     dim3 b(GEMV_WARPS * 32);
     unsigned g = (unsigned)((d + GEMV_WARPS * wr - 1) / (GEMV_WARPS * wr));
+    if constexpr (R == 8) {
+        if (wt == CU_WT_F16) {
+            if (wr == 1) gemv_f16_kernel<R, 1><<<g, b, 0, st>>>(w, x, out, n, d, rows, acc);
+            else if (wr == 2) gemv_f16_kernel<R, 2><<<g, b, 0, st>>>(w, x, out, n, d, rows, acc);
+            else gemv_f16_kernel<R, 4><<<g, b, 0, st>>>(w, x, out, n, d, rows, acc);
+            return;
+        }
+    }
     if (wr == 1) gemv_kernel<R, 1><<<g, b, 0, st>>>(w, wt, x, out, n, d, rows, acc);
     else if (wr == 2) gemv_kernel<R, 2><<<g, b, 0, st>>>(w, wt, x, out, n, d, rows, acc);
     else gemv_kernel<R, 4><<<g, b, 0, st>>>(w, wt, x, out, n, d, rows, acc);

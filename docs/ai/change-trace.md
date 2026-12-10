@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: CUDA F16 decode on the GEMV through 8 rows (wip/w9-cudainv, row 5-183)
+
+- What: gemv_f16_kernel (cu_kernels.cu) runs F16 weights' 8-row GEMV pass (steps of 5 to 8
+  rows), issuing the next tile's weights and activations before its own FMAs; gemm_from keeps F16
+  on the GEMV through CU_GEMV_F16_ROWS (8), so cu_model_same_kernel_rows says 8 for an F16 model
+  (7 before). e2e_batch_invariance runs an F16 model's CUDA leg at 8 requests when E2E_BI_N asks
+  for more, and says so.
+- Why: row 5-183 said decode rows past the GEMV took cublasGemmEx. On master 40bd0928 they do
+  not: every cuBLAS row runs 5-147's fixed cuBLASLt plan, and Q8_0 and Q4_K_M pass the CUDA leg
+  at N=16 (5-187). F16 failed it (13 and 15 of 16) at the GEMV-to-plan switch at 8 rows, which
+  same_kernel_rows reported truthfully (owner's 3-29 rule: invariant within one kernel choice).
+  No single kernel holds 1 to 16 rows within 3%: the GEMV through 16 cost +31/+63/+75% at 8/12/16
+  rows, the plan from 1 row +40% at 1, cu_kq_gemm for F16 +18-26% at 8-32, and the pipelined
+  kernel at 16 rows +46% (4 warps a block and a 128-register cap were worse). At 8 rows it beats
+  the plan, and at 5-7 rows the old R = 8 pass by a third.
+- Verified: T4, SmolLM2-1.7B F16 decode gpu ms, 6 rounds interleaved with two master builds (A/A
+  within 0.1%): 5-8 rows -31.2/-31.7/-32.2/-10.1%, 1-4 and 9-32 rows within 0.1% (Llama-3.2-1B
+  F16 5/7/8 rows -34/-36/-13%; 1.7B Q4_K_M within 0.2%); slot 0 of an
+  S-row step has its 1-row step's bits through 8 rows (master through 7). test_cu_model part 9
+  checks same_kernel_rows 8 on an F16 model (fails with the gemm_from rule removed).
+
 ### 2026-12-10: GPT-OSS on Vulkan; a step cut into bounded submits, moe_mm into bounded dispatches (wip/w9-gpufam, rows 5-13, 5-205)
 
 - What: GPT-OSS runs on vk_model: moe_route.comp's gating 2 (softmax of the k picks' raw
