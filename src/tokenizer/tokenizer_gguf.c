@@ -295,6 +295,14 @@ TernaryError tokenizer_load_from_gguf(Tokenizer *t, const GGUFHeader *hdr) {
             }
         }
         replace_broken_template(t);
+        m = gguf_meta_find(hdr, "tokenizer.chat_template.tool_use");
+        if (m && m->val_type == GGUF_VAL_STRING && m->val.string.len > 0) {
+            t->chat_template_tool_use = (char *)malloc(m->val.string.len + 1);
+            if (t->chat_template_tool_use) {
+                memcpy(t->chat_template_tool_use, m->val.string.str, m->val.string.len);
+                t->chat_template_tool_use[m->val.string.len] = '\0';
+            }
+        }
     }
 
     /* BOS / EOS token IDs — prefer tokenizer.ggml.*_token_id; fall back to

@@ -1552,6 +1552,7 @@ typedef struct {
      * and the format the reply's calls are parsed in (0 = no tools). */
     char        *tools_json;
     char        *messages_json;
+    char        *tmpl_tools;        /* the tools in the template's legacy Cohere shape (owned), or NULL */
     int          tool_fmt;
     char         why[256];          /* a 400's message built for this request */
     const char  *why_param;         /* the field a 400 from chat_job_build names, or NULL */
@@ -1572,6 +1573,7 @@ static void chat_job_free(EngineJob *job) {
     grammar_ref_release(cj->grammar);
     free(cj->tools_json);
     free(cj->messages_json);
+    free(cj->tmpl_tools);
     if (cj->free_prompt) free(cj->prompt);
     free(cj->prompt_ids);
     chat_request_free(&cj->req);
@@ -1800,6 +1802,13 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
         return 400;
     }
     if (!offer && !req->has_tool_turns) return 0;
+    /* A request that offers tools renders through the GGUF's tool_use
+     * template when it has one and the request names no template of its
+     * own, as llama.cpp's common_chat_templates_apply picks it (aya-23,
+     * Command-R). Not with tool_choice none: the tools are not shown then,
+     * and that template asks for an Action every turn. */
+    if (offer && !job->gp.chat_template && cj->mv.tok->chat_template_tool_use)
+        job->gp.chat_template = cj->mv.tok->chat_template_tool_use;
     const char *tmpl = job->gp.chat_template ? job->gp.chat_template : cj->mv.tok->chat_template;
     ToolFormat fmt = offer ? tool_format_detect(tmpl, cj->mv.tok) : (ToolFormat)0;
     char e[200];
@@ -1815,6 +1824,13 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     job->gp.messages_json = cj->messages_json;
     if (!offer) return 0;
     job->gp.tools_json = cj->tools_json;
+    /* aya-23's GGUF tool_use template reads Cohere's legacy tool shape, not
+     * OpenAI's; the reply's calls are still typed by the OpenAI schema. */
+    if (tool_template_wants_cohere_tools(tmpl)) {
+        cj->tmpl_tools = tools_cohere_legacy(cj->tools_json);
+        if (!cj->tmpl_tools) { *why = "OOM"; return 500; }
+        job->gp.tools_json = cj->tmpl_tools;
+    }
     cj->tool_fmt = (int)fmt;
     /* A template that never reads `tools` (bartowski's Mistral-7B v0.3 GGUF
      * has the pre-tools one) renders the prompt without them, and the model

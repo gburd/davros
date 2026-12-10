@@ -280,7 +280,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "structured_outputs");
     jb_raw(&jb, "[\"json\",\"json_object\",\"regex\",\"choice\",\"grammar\"]");
     jb_raw(&jb, ","); jb_key(&jb, "tools");
-    jb_bool(&jb, ctx && ctx->tok && tool_template_reads_tools(ctx->tok->chat_template));
+    jb_bool(&jb, ctx && ctx->tok && (tool_template_reads_tools(ctx->tok->chat_template) ||
+                                     tool_template_reads_tools(ctx->tok->chat_template_tool_use)));
     jb_raw(&jb, ","); jb_key(&jb, "watermark"); jb_bool(&jb, 1);
     jb_raw(&jb, ","); jb_key(&jb, "vision"); jb_bool(&jb, vision_enabled(ctx));
     /* POST /v1/embeddings answers (an encoder, or a GGUF with a pooling type). */

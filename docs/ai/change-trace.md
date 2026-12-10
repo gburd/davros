@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the GGUF's tool_use template for requests with tools (row 3-91, aya-23, wip/w9-tools4)
+
+- What: Tokenizer.chat_template_tool_use from `tokenizer.chat_template.tool_use` (not `.rag`);
+  chat_job_tools() renders a request that offers tools through it unless the request names its
+  own template (tool_choice none keeps the default); `--chat-template-file` clears it. A template
+  that reads `parameter_definitions` and never `function` (aya-23's legacy Cohere one) gets
+  tools_cohere_legacy()'s conversion (Command-R+'s json_to_python_type types, required from the
+  schema) in ChatJob.tmpl_tools; the stream keeps the OpenAI tools for typing.
+- Why: aya-23 never saw the tools without `--chat-template-file` (llama.cpp picks tool_use itself).
+- Where: tokenizer/tokenizer_gguf.c, tokenizer_load.c, cli/main.c, api/http_server.c,
+  api/tool_calls.c, api/api_info.c; tests test_tokenizer_types, test_server_procs, test_tool_calls;
+  e2e_tools cohere on aya-23-8B without a template file.
+
 ### 2026-12-10: Phi-4-mini tool calls (row 3-91 item 10, wip/w9-tools4)
 
 - What: TOOL_FMT_PHI4 (`<|tool_call|>[{"name", "arguments"}...]<|/tool_call|>`, the format

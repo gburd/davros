@@ -132,6 +132,7 @@ static atomic_int g_n_seeds;
  * the session id ("" for none) and whether a grammar constrained them. */
 static char g_state_session[4][32];
 static int g_state_grammar[4];
+static const char *g_state_template[4];
 static atomic_int g_n_state;
 
 static void fake_exclusive(EngineJob *job, void *ud) {
@@ -142,6 +143,7 @@ static void fake_exclusive(EngineJob *job, void *ud) {
             snprintf(g_state_session[k], sizeof(g_state_session[k]), "%s",
                      job->gp.session_id ? job->gp.session_id : "");
             g_state_grammar[k] = job->gp.grammar != NULL;
+            g_state_template[k] = job->gp.chat_template;
         }
     }
     if (job->prompt && strstr(job->prompt, "seeds")) {
@@ -632,6 +634,51 @@ static void tools_400s_name_their_param(void) {
     g_tok = NULL;
 }
 
+/* A GGUF's tokenizer.chat_template.tool_use (aya-23, Command-R) renders a
+ * request that offers tools, as llama.cpp picks it; one without tools, or
+ * with tool_choice none, renders through the default template. */
+static void tool_use_template_for_tools(void) {
+    static Config cfg;
+    static Tokenizer tok;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&tok, 0, sizeof(tok));
+    cfg.vocab_size = 50;
+    cfg.seq_len = 64;
+    tok.vocab_size = 50;
+    tok.chat_template = (char *)"{{ messages }}";
+    tok.chat_template_tool_use = (char *)"{{ tools }}{{ messages }}";
+    g_cfg = &cfg;
+    g_tok = &tok;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    atomic_store(&g_n_state, 0);
+    static char buf[1 << 16];
+    static const char *bodies[] = {
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"short state\"}],\"max_tokens\":3,"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"short state\"}],\"max_tokens\":3}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"short state\"}],\"max_tokens\":3,"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"none\"}",
+        /* tool_choice none after a tool turn: the history renders, still
+         * through the default template. */
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\","
+        "\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\","
+        "\"content\":\"short state\"}],\"max_tokens\":3,\"tools\":[{\"type\":\"function\","
+        "\"function\":{\"name\":\"f\"}}],\"tool_choice\":\"none\"}",
+    };
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++)
+        TEST_ASSERT(post_read("/v1/chat/completions", bodies[i], buf, sizeof(buf)) &&
+                    strstr(buf, "HTTP/1.1 200"), bodies[i]);
+    TEST_ASSERT_EQ(atomic_load(&g_n_state), 4, "four requests reached the engine");
+    TEST_ASSERT(g_state_template[0] == tok.chat_template_tool_use, "tools: the tool_use template");
+    TEST_ASSERT(g_state_template[1] == NULL && g_state_template[2] == NULL &&
+                g_state_template[3] == NULL,
+                "no tools, or tool_choice none (with a tool turn too): the default template");
+    api_server_stop(&CTX);
+    g_cfg = NULL;
+    g_tok = NULL;
+}
+
 /* The "id" of a /v1/responses reply in buf into id (cap 64), or "". */
 static void response_id(const char *buf, char *id) {
     const char *p = strstr(buf, "{\"id\":\"");
@@ -924,6 +971,7 @@ int main(void) {
     RUN_TEST(grammar_limit_is_400);
     RUN_TEST(dialect_stream_errors);
     RUN_TEST(tools_400s_name_their_param);
+    RUN_TEST(tool_use_template_for_tools);
     RUN_TEST(responses_ids_unguessable);
     RUN_TEST(keep_alive_pipelined);
     RUN_TEST(keep_alive_idle_gives_way);

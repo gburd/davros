@@ -507,6 +507,25 @@ static void test_broken_bitnet_template(void) {
     TEST_ASSERT(load_with_template(&t, good) != NULL, "load vocab with a working template");
     TEST_ASSERT(t.chat_template && strcmp(t.chat_template, good) == 0,
                 "a working template is kept");
+    TEST_ASSERT(t.chat_template_tool_use == NULL, "no tool_use template");
+    tokenizer_free(&t);
+
+    /* aya-23 and Command-R GGUFs carry tool_use and rag variants; only
+     * tool_use is read (for requests with tools). */
+    const char *toks[] = { "<|begin_of_text|>", "<|end_of_text|>", "a" };
+    int32_t ty[] = { 3, 3, 1 };
+    Buf b = { 0 };
+    kv_str(&b, "tokenizer.ggml.model", "gpt2");
+    kv_str(&b, "tokenizer.ggml.pre", "gpt-2");
+    kv_strs(&b, "tokenizer.ggml.tokens", toks, 3);
+    kv_i32s(&b, "tokenizer.ggml.token_type", ty, 3);
+    kv_str(&b, "tokenizer.chat_template", good);
+    kv_str(&b, "tokenizer.chat_template.rag", "{{ documents }}");
+    kv_str(&b, "tokenizer.chat_template.tool_use", "{{ tools }}");
+    TEST_ASSERT(load(&t, &b), "load vocab with tool_use and rag templates");
+    TEST_ASSERT(t.chat_template && strcmp(t.chat_template, good) == 0 &&
+                t.chat_template_tool_use && strcmp(t.chat_template_tool_use, "{{ tools }}") == 0,
+                "the tool_use template is read beside the default");
     tokenizer_free(&t);
 }
 

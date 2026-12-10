@@ -290,6 +290,7 @@ void tokenizer_free(Tokenizer *t) {
     free(t->vocab_scores);
     free(t->sorted_vocab_indices);
     free(t->chat_template);
+    free(t->chat_template_tool_use);
     if (t->special_tokens) {
         for (int i = 0; i < t->n_special; i++) free(t->special_tokens[i]);
         free(t->special_tokens);

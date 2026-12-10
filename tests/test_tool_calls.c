@@ -655,6 +655,34 @@ static void test_normalize(void) {
     m = tool_messages_json("[{\"role\":\"user\",\"content\":\"hi\"}]", NULL, NULL, err, sizeof(err));
     TEST_ASSERT(m && !strstr(m, "system"), "no system message without tools for it");
     free(m);
+    /* aya-23's GGUF tool_use template reads Cohere's legacy shape; the types
+     * are the ones Command-R+'s template writes (json_to_python_type). */
+    static const char *CO_TOOLS =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"Does f.\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\","
+        "\"description\":\"The city\"},\"days\":{\"type\":\"integer\"},\"tags\":{\"type\":"
+        "\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"number\"}}},\"opts\":"
+        "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"boolean\"}},\"any\":{},"
+        "\"u\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"city\",\"opts\"]}}},"
+        "{\"type\":\"function\",\"function\":{\"name\":\"g\"}}]";
+    m = tools_cohere_legacy(CO_TOOLS);
+    TEST_ASSERT(m && strcmp(m, "[{\"name\":\"f\",\"description\":\"Does f.\",\"parameter_definitions\":{"
+                               "\"city\":{\"description\":\"The city\",\"type\":\"str\",\"required\":true},"
+                               "\"days\":{\"description\":\"\",\"type\":\"int\",\"required\":false},"
+                               "\"tags\":{\"description\":\"\",\"type\":\"List[List[float]]\","
+                               "\"required\":false},\"opts\":{\"description\":\"\",\"type\":"
+                               "\"Dict[str, bool]\",\"required\":true},\"any\":{\"description\":\"\","
+                               "\"type\":\"Any\",\"required\":false},\"u\":{\"description\":\"\","
+                               "\"type\":\"Union[str,Any]\",\"required\":false}}},{\"name\":\"g\","
+                               "\"description\":\"\",\"parameter_definitions\":{}}]") == 0,
+                "cohere legacy: names, types as Command-R+ writes them, required from the schema");
+    if (m && !strstr(m, "List[List[float]]")) printf("    got %s\n", m);
+    free(m);
+    TEST_ASSERT(tool_template_wants_cohere_tools("{% for k, v in tool.parameter_definitions.items() %}") &&
+                !tool_template_wants_cohere_tools("{% if tool.function is defined %}"
+                                                  "{{ tool.parameter_definitions }}") &&
+                !tool_template_wants_cohere_tools("{{ tools }}"),
+                "cohere legacy: only a template that reads parameter_definitions and never function");
 }
 
 /* The grammar for tool_choice must accept what each family writes, and

@@ -149,6 +149,18 @@ int tools_have(const char *tools_json, const char *name);
 char *tool_messages_json(const char *messages_json, const char *system_prompt,
                          const char *system_tools, char *err, size_t err_size);
 
+/* 1 when the template reads Cohere's legacy tool shape (aya-23's GGUF
+ * tool_use template): it names parameter_definitions and never `function`. */
+int tool_template_wants_cohere_tools(const char *chat_template);
+
+/* The normalised tools in Cohere's legacy shape, for such a template:
+ * [{"name", "description", "parameter_definitions": {K: {"description",
+ * "type", "required"}}}], each type the Python form Command-R+'s tool_use
+ * template writes (json_to_python_type: str, float, int, bool, List[T],
+ * Dict[str, T], Union[...], else Any) and required from the schema's
+ * required list. NULL out of memory or on malformed input. */
+char *tools_cohere_legacy(const char *tools_json);
+
 /* GBNF for tool_choice "required" (only = NULL: any tool) or a named tool
  * (only = its name): one call, or one or more with `parallel` where the
  * format has them. With `think` (the template writes <think>, or Gemma 4's

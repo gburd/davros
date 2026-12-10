@@ -32,6 +32,9 @@ typedef struct {
 
     /* Chat template (read from GGUF tokenizer.chat_template, or NULL) */
     char *chat_template;
+    /* tokenizer.chat_template.tool_use (Command-R, aya-23), for requests that
+     * offer tools, as llama.cpp's common_chat_templates_apply; NULL if none */
+    char *chat_template_tool_use;
 
     /* Special tokens (read from GGUF tokenizer.ggml.{bos,eos}_token_id) */
     int bos_token_id;          /* -1 if not set */

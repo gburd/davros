@@ -346,6 +346,106 @@ char *tool_messages_json(const char *messages_json, const char *system_prompt,
     return out;
 }
 
+/* 1 when the word occurs in s with no letter, digit or '_' on either side. */
+static int has_word(const char *s, const char *w) {
+    size_t n = strlen(w);
+    for (const char *p = s ? strstr(s, w) : NULL; p; p = strstr(p + 1, w)) {
+        int start = p == s || !(isalnum((unsigned char)p[-1]) || p[-1] == '_');
+        int end = !(isalnum((unsigned char)p[n]) || p[n] == '_');
+        if (start && end) return 1;
+    }
+    return 0;
+}
+
+int tool_template_wants_cohere_tools(const char *tmpl) {
+    return has_word(tmpl, "parameter_definitions") && !has_word(tmpl, "function");
+}
+
+/* The Python type Command-R+'s tool_use template writes for a JSON schema
+ * (its json_to_python_type macro), appended to jb. depth bounds the
+ * recursion on a hostile schema; past it the type is Any. */
+static void python_type(JsonBuf *jb, const JsonValue *spec, int depth) {
+    static const char *const basic[][2] = {
+        { "string", "str" }, { "number", "float" }, { "integer", "int" }, { "boolean", "bool" },
+    };
+    const JsonValue *t = json_value_get(spec, "type");
+    if (depth > 16) { jb_raw(jb, "Any"); return; }
+    for (size_t i = 0; t && t->type == JV_STR && i < sizeof(basic) / sizeof(basic[0]); i++)
+        if (json_value_is_str(t, basic[i][0])) { jb_raw(jb, basic[i][1]); return; }
+    if (json_value_is_str(t, "array")) {
+        jb_raw(jb, "List[");
+        python_type(jb, json_value_get(spec, "items"), depth + 1);
+        jb_raw(jb, "]");
+    } else if (json_value_is_str(t, "object")) {
+        jb_raw(jb, "Dict[str, ");
+        python_type(jb, json_value_get(spec, "additionalProperties"), depth + 1);
+        jb_raw(jb, "]");
+    } else if (t && t->type == JV_ARR) {
+        /* The macro joins the members with "," and no space. */
+        jb_raw(jb, "Union[");
+        for (int i = 0; i < t->n; i++) {
+            JsonValue one = { JV_OBJ, 0, NULL, 0, 0, NULL, NULL };
+            char *key = (char *)"type";
+            one.n = 1;
+            one.keys = &key;
+            one.v = &t->v[i];
+            if (i) jb_raw(jb, ",");
+            python_type(jb, &one, depth + 1);
+        }
+        jb_raw(jb, "]");
+    } else {
+        jb_raw(jb, "Any");
+    }
+}
+
+/* 1 when the schema's required list names key. */
+static int schema_requires(const JsonValue *params, const char *key) {
+    const JsonValue *req = json_value_get(params, "required");
+    for (int i = 0; req && req->type == JV_ARR && i < req->n; i++)
+        if (json_value_is_str(&req->v[i], key)) return 1;
+    return 0;
+}
+
+char *tools_cohere_legacy(const char *tools_json) {
+    JsonValue *t = tools_json ? json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0) : NULL;
+    if (!t || t->type != JV_ARR) { json_value_free(t); return NULL; }
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "[");
+    for (int i = 0; i < t->n; i++) {
+        /* Each tool: its name and description, then one definition per
+         * property of its parameters schema. */
+        const JsonValue *fn = json_value_get(&t->v[i], "function");
+        const JsonValue *name = json_value_get(fn, "name");
+        const JsonValue *desc = json_value_get(fn, "description");
+        const JsonValue *params = json_value_get(fn, "parameters");
+        const JsonValue *props = json_value_get(params, "properties");
+        if (!name || name->type != JV_STR) { jb.err = 1; break; }
+        if (i) jb_raw(&jb, ",");
+        jb_raw(&jb, "{\"name\":");
+        jb_str(&jb, name->s);
+        jb_raw(&jb, ",\"description\":");
+        jb_str(&jb, desc && desc->type == JV_STR ? desc->s : "");
+        jb_raw(&jb, ",\"parameter_definitions\":{");
+        for (int k = 0; props && props->type == JV_OBJ && k < props->n; k++) {
+            const JsonValue *pd = json_value_get(&props->v[k], "description");
+            if (k) jb_raw(&jb, ",");
+            jb_str(&jb, props->keys[k]);
+            jb_raw(&jb, ":{\"description\":");
+            jb_str(&jb, pd && pd->type == JV_STR ? pd->s : "");
+            jb_raw(&jb, ",\"type\":\"");
+            python_type(&jb, &props->v[k], 0);
+            jb_raw(&jb, "\",\"required\":");
+            jb_raw(&jb, schema_requires(params, props->keys[k]) ? "true" : "false");
+            jb_raw(&jb, "}");
+        }
+        jb_raw(&jb, "}}");
+    }
+    jb_raw(&jb, "]");
+    json_value_free(t);
+    return jb_finish(&jb);
+}
+
 /* Qwen XML's markers (TOOL_FMT_QWEN_XML). */
 static const char *const QX_PARAM_CLOSE = "</parameter>";
 

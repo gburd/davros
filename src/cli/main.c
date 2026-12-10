@@ -1232,6 +1232,10 @@ int main(int argc, char **argv) {
         } else {
             free(t.chat_template);
             t.chat_template = tmpl;
+            /* The file is the template for every request, as llama.cpp's
+             * override is: the GGUF's tool_use variant no longer applies. */
+            free(t.chat_template_tool_use);
+            t.chat_template_tool_use = NULL;
             chat_template_from_file = 1;
             fprintf(stderr, "[tokenizer] chat template from %s (%zu bytes)\n",
                     args.chat_template_file, tl);

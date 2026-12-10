@@ -24,7 +24,9 @@ E2E_BASE). Checks, for the model the server runs:
            follow-up turn with the call's reasoning sent back; and
            reasoning_format none keeping the analysis channel in content.
   cohere   Command-R's tool_use template (Action: and a ```json list): auto,
-           the follow-up turn, required, named and streamed calls.
+           the follow-up turn, required, named and streamed calls. aya-23 and
+           Command-R GGUFs carry it as tokenizer.chat_template.tool_use, which
+           the server uses for requests with tools (no --chat-template-file).
 
 Prints one "[PASS]"/"[FAIL]" line per check and exits 1 on any failure.
 """
