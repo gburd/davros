@@ -42,7 +42,8 @@ static int child_mode(const char *mode) {
     if (strcmp(mode, "alloc") == 0) {
         /* 512 MiB in 16 MiB steps, each page touched: past the 256 MiB cap. */
         for (int i = 0; i < 32; i++) {
-            char *p = (char *)VirtualAlloc(NULL, 16u << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            char *p = (char *)VirtualAlloc(NULL, 16u << 20, MEM_COMMIT | MEM_RESERVE,
+                                           PAGE_READWRITE);
             if (!p) return 42;   /* refused, as the cap makes it */
             memset(p, 1, 16u << 20);
         }

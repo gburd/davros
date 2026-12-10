@@ -576,7 +576,8 @@ static void win_sandbox_collect(HANDLE proc, HANDLE job, HANDLE out_r, int timeo
     char drop[4096];
     for (;;) {
         DWORD avail = 0, got = 0;
-        if (!PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL)) break;   /* EOF: the child is gone */
+        /* A broken pipe is EOF: the child is gone. */
+        if (!PeekNamedPipe(out_r, NULL, 0, NULL, &avail, NULL)) break;
         if (avail > 0) {
             const size_t room = out && cap > 1 && total < cap - 1 ? cap - 1 - total : 0;
             char *dst = room ? out + total : drop;
@@ -625,7 +626,8 @@ ExecResult cmd_exec_sandbox_run(const wchar_t *program, const wchar_t *args, int
     return res;
 }
 
-ExecResult execute_command(char *const argv[], int timeout_sec, char *out_buf, size_t out_buf_size) {
+ExecResult execute_command(char *const argv[], int timeout_sec, char *out_buf,
+                           size_t out_buf_size) {
     ExecResult res = { .exit_code = -1, .timed_out = 0, .stdout_len = 0 };
     if (!argv || !argv[0]) return res;
     if (!exec_policy_allows_args(argv)) {
