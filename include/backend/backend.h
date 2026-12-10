@@ -180,7 +180,11 @@ typedef struct {
      * run_par in flight), and the caller then runs them itself. For a few
      * calls of tens of microseconds to a millisecond each that must not
      * wait for one another, such as one launch per device (5-186); the
-     * calls may not wait on each other. From the device thread. ABI 22. */
+     * calls may not wait on each other. From the device thread, whose
+     * device worker keeps the pool between calls (dv_par_pool_bind); off a
+     * device thread each call makes and frees a pool of its own, so it is
+     * cheap only on a device thread and has no place in a hot path
+     * elsewhere. ABI 22. */
     int (*run_par)(void (*fn)(void *arg, int i), void *arg, int n);
     /* Bytes a module's cache of compiled device graphs (the OpenVINO
      * module's .ovblob files) may take on disk: --device-cache-mb, 0 when
@@ -641,6 +645,20 @@ const DvHost *dv_backend_host(void);
 void dv_backend_set_device_cache_mb(long long mb);
 /* What dv_backend_set_device_cache_mb() was given (-1: never). */
 long long dv_backend_device_cache_mb(void);
+
+/* The pool DvHost.run_par uses on one device thread. dv_par_pool_bind
+ * names it the calling thread's (NULL unbinds): the device thread binds
+ * its worker's at start and unbinds it before it returns, and run_par
+ * makes the pool at its first call there. dv_par_pool_free frees it and
+ * may run only once that thread has stopped calling run_par (after the
+ * join). A zeroed DvParPool is an unused one. */
+typedef struct DvParPool DvParPool;
+struct DvParPool {
+    struct xtc_par *par;
+    int             failed;   /* the pool could not be made: run_par runs none here */
+};
+void dv_par_pool_bind(DvParPool *pool);
+void dv_par_pool_free(DvParPool *pool);
 
 /* Bytes n elements of DvKvType type take (Q8: n a multiple of 32), and
  * the conversions to and from F32 for KV that kv_read and kv_write move

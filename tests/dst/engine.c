@@ -909,6 +909,23 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    /* A replay must not depend on the seeds run before it in the process:
+     * 0xb48152b0967f2953's run_par order differed on its replay when
+     * 0x3ba36bca995538ff ran first, the run_par pool's virtual workers
+     * keeping their state from one run to the next (row 5-208). */
+    if (argc <= 2) {
+        RunResult p = run_one(0x3ba36bca995538ffULL);
+        RunResult a = run_one(0xb48152b0967f2953ULL), b = run_one(0xb48152b0967f2953ULL);
+        if (!p.ok || !a.ok || !b.ok || a.fp != b.fp) {
+            const char *why = "replay differs";
+            if (!p.ok) why = p.why;
+            else if (!a.ok) why = a.why;
+            else if (!b.ok) why = b.why;
+            printf("FAIL seed 0xb48152b0967f2953 after 0x3ba36bca995538ff: %s (fingerprint "
+                   "%llx vs %llx)\n", why, (unsigned long long)a.fp, (unsigned long long)b.fp);
+            return 1;
+        }
+    }
     printf("=== engine under deterministic simulation: %d seeds from 0x%llx ===\n", n,
            (unsigned long long)base);
     int distinct = 0;

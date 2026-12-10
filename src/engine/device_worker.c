@@ -2,6 +2,7 @@
  * engine/device_worker.c — see engine/device_worker.h.
  */
 #include "core/log.h"
+#include "backend/backend.h"
 #include "engine/device_worker.h"
 #include "runtime/xtc_rt.h"
 #include "runtime/rt_stats.h"
@@ -54,6 +55,9 @@ struct DeviceWorker {
      * unread, so each completion fiber consumes its predecessor's, and
      * stop_join the last one. */
     xtc_future_t    *last_done;
+    /* DvHost.run_par's pool for this thread (backend.h): bound by
+     * device_main, freed by stop_join after the join. */
+    DvParPool        par;
 };
 
 /* A DONE nobody takes in this long is dropped (no engine came back). */
@@ -130,6 +134,7 @@ static void *device_main(void *arg) {
     DeviceWorker *dw = (DeviceWorker *)arg;
     int registered = 0;
     if (dw->cpu >= 0) (void)xtc_thread_set_cpus(&dw->cpu, 1);
+    dv_par_pool_bind(&dw->par);
     for (;;) {
         (void)xtc_notify_wait(dw->go, -1);   /* a plain thread: spins briefly, then a condvar */
         DeviceJob *j = (DeviceJob *)atomic_exchange(&dw->job, (uintptr_t)0);
@@ -155,6 +160,7 @@ static void *device_main(void *arg) {
          * it before the simulation goes on) */
         XTC_INJECTION_POINT("davros.device.completed");
     }
+    dv_par_pool_bind(NULL);
     return NULL;
 }
 
@@ -236,6 +242,7 @@ void device_worker_stop_join(DeviceWorker *dw) {
     atomic_store(&dw->stopping, 1);
     (void)xtc_notify_signal(dw->go);
     pthread_join(dw->thread, NULL);
+    dv_par_pool_free(&dw->par);   /* the thread makes no more run_par calls */
     /* The last completion fiber may still run on the loop (its send, or
      * the return after `busy` went to 0): wait for its future, which
      * resolves when it returns, or when the loop is finalized with it

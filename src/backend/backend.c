@@ -98,24 +98,35 @@ static int wait_offload(DvWaitFn fn, void *arg) {
     return 0;
 }
 
-/* DvHost.run_par: the calls run on one xtc_par pool, made at the first
- * call with one worker per item (a tensor-parallel group's ranks, fixed
- * for the process) up to the CPUs this process may use (xtc_ncpus), the
- * device thread being worker 0. The pool polls 20 us between dispatches
- * (a step's launches come once a step, not back to back), so its threads
- * sleep while the GPU runs. One dispatch at a time: the pool refuses a
- * second (XTC_E_STATE), and so does run_par, at once, with an atomic it
- * takes first. Under the simulator xtc_par steps its workers on the
- * caller's thread, in the run's seeded order. */
+/* DvHost.run_par: the calls run on an xtc_par pool with one worker per
+ * item (a tensor-parallel group's ranks) up to the CPUs this process may
+ * use (xtc_ncpus), the caller being worker 0. On a device thread the pool
+ * is that worker's (DvParPool, bound by dv_par_pool_bind): made at its
+ * first run_par, freed after the thread stops (dv_par_pool_free), so a
+ * restarted engine or an --isolate-engine child, each with its own device
+ * workers, gets a fresh one. Off a device thread a pool is made and freed
+ * per call. The pool polls 20 us between dispatches (a step's launches
+ * come once a step, not back to back), so its threads sleep while the GPU
+ * runs. One dispatch at a time in the process: run_par refuses a second
+ * at once, with an atomic it takes first. Under the simulator xtc_par
+ * steps its workers on the caller's thread, in the run's seeded order.
+ * A process-lifetime pool here (row 5-186) carried its virtual workers'
+ * state from one DST seed to the next, so a seed's replay differed by
+ * the seeds before it (row 5-208). */
 typedef struct {
     void (*fn)(void *arg, int i);
     void *arg;
 } RunPar;
 
-static xtc_par_t *g_run_par;
-static int g_run_par_failed;           /* the pool could not be made: none from now on */
+static TN_THREAD_LOCAL DvParPool *t_par_pool;   /* this device thread's, or NULL */
 static atomic_int g_run_par_busy;
-static pthread_mutex_t g_run_par_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void dv_par_pool_bind(DvParPool *pool) { t_par_pool = pool; }
+
+void dv_par_pool_free(DvParPool *pool) {
+    if (pool && pool->par) xtc_par_destroy(pool->par);
+    if (pool) memset(pool, 0, sizeof(*pool));
+}
 
 static void run_par_items(void *arg, int worker, int start, int end) {
     (void)worker;
@@ -123,30 +134,30 @@ static void run_par_items(void *arg, int worker, int start, int end) {
     for (int i = start; i < end; i++) rp->fn(rp->arg, i);
 }
 
-static xtc_par_t *run_par_pool(int items) {
-    pthread_mutex_lock(&g_run_par_lock);
-    if (!g_run_par && !g_run_par_failed) {
-        int n = xtc_ncpus();
-        xtc_par_opts_t o = XTC_PAR_OPTS_INIT;
-        o.n_workers = n < items ? n : items;
-        o.spin_ns = 20000;
-        o.name = "dv-par";
-        if (xtc_par_create(&o, &g_run_par) != XTC_OK) {
-            g_run_par = NULL;
-            g_run_par_failed = 1;
-        }
-    }
-    pthread_mutex_unlock(&g_run_par_lock);
-    return g_run_par;
+/* A pool for items calls, or NULL when one cannot be made. */
+static xtc_par_t *run_par_create(int items) {
+    int n = xtc_ncpus();
+    xtc_par_opts_t o = XTC_PAR_OPTS_INIT;
+    o.n_workers = n < items ? n : items;
+    o.spin_ns = 20000;
+    o.name = "dv-par";
+    xtc_par_t *p = NULL;
+    return xtc_par_create(&o, &p) == XTC_OK ? p : NULL;
 }
 
 static int run_par(void (*fn)(void *arg, int i), void *arg, int n) {
     if (!fn || n < 1 || n > DV_TP_MAX) return -1;
     int idle = 0;
     if (!atomic_compare_exchange_strong(&g_run_par_busy, &idle, 1)) return -1;
-    xtc_par_t *p = run_par_pool(n);
+    DvParPool *pool = t_par_pool;
+    if (pool && !pool->par && !pool->failed) {
+        pool->par = run_par_create(n);
+        pool->failed = pool->par == NULL;
+    }
+    xtc_par_t *p = pool ? pool->par : run_par_create(n);
     RunPar rp = { fn, arg };
     int rc = p ? xtc_par_run(p, run_par_items, &rp, n, 1) : XTC_E_STATE;
+    if (!pool && p) xtc_par_destroy(p);
     atomic_store(&g_run_par_busy, 0);
     return rc == XTC_OK ? 0 : -1;
 }

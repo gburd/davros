@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: run_par's pool belongs to the device worker (wip/w9-xtc28, row 5-208)
+
+- What: `DvHost.run_par`'s xtc_par pool (5-186) is a `DvParPool` in each `DeviceWorker`:
+  device_main binds it (`dv_par_pool_bind`) before its first job and unbinds it before it
+  returns, run_par makes it at its first call there (min(xtc_ncpus(), n) workers, as before;
+  a failed create still means the caller runs the items itself), and
+  `device_worker_stop_join` frees it after the join. Off a device thread run_par makes and
+  frees a pool per call. The engine DST runs seed 0x3ba36bca995538ff, then
+  0xb48152b0967f2953 twice, before its sweep.
+- Why: 5-186 (74cadb59, with the DST probe 80e930b3) kept one pool for the process. Under the
+  simulator its virtual workers carried their parked and late state from one seed's run to the
+  next, so 0xb48152b0967f2953's replay dispatched its 4 items in another order whenever
+  0x3ba36bca995538ff ran first: `engine_bug0 1000` and the default 151-seed run failed
+  "replay differs". In production the pool outlived every engine incarnation.
+- Tests: the old backend.c fails the pair at the start of the default run; the fix passes it,
+  `engine_bug0 1000`, and check-dst at 200 seeds with gcc and clang. A libxtc question (should
+  a virtual pool reset or refuse across activations?) is drafted for the lead.
+
 ### 2026-12-10: exact registry lookups in the store DST's checks (wip/w9-xtc28, row 3-105)
 
 - What: the store DST's checks look names up with `xtc_reg_whereis_wait` (a `whereis()` helper)
