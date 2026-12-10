@@ -1378,6 +1378,14 @@ static size_t partial_tail(const char *buf, size_t len, const char *marker) {
     return 0;
 }
 
+/* The first occurrence of lit in [p, e), or NULL. */
+static const char *find_in(const char *p, const char *e, const char *lit) {
+    size_t n = strlen(lit);
+    for (; p + n <= e; p++)
+        if (memcmp(p, lit, n) == 0) return p;
+    return NULL;
+}
+
 static void skip_ws(const char **p, const char *e) {
     while (*p < e && (**p == ' ' || **p == '\n' || **p == '\r' || **p == '\t')) (*p)++;
 }
@@ -1427,13 +1435,18 @@ static int mistral_try(ToolStream *ts, int final) {
     const char *s = ts->buf + strlen(tag), *e = ts->buf + ts->len;
     const char *p = s;
     skip_ws(&p, e);
+    /* Text up to a second tag that does not parse as a call is content:
+     * the parse looks at this call's text only, so a later call that
+     * arrived in the same piece cannot change how this one reads. */
+    const char *next = strstr(s, tag);
+    if (next) e = next;
     if (ts->fmt != TOOL_FMT_MISTRAL_ARGS || (p < e && *p == '[')) {
         const char *end = NULL;
         JsonValue *v = p < e ? json_value_parse(p, (size_t)(e - p), &end, NULL, 0) : NULL;
-        if (!v && !final) return 0;
+        if (!v && !final && !next) return 0;
         int ok = v && v->type == JV_ARR && v->n > 0;
         for (int i = 0; ok && i < v->n; i++) ok = add_call_object(ts, &v->v[i]);
-        size_t used = v ? (size_t)(value_end(p, end) - ts->buf) : ts->len;
+        size_t used = v ? (size_t)(value_end(p, end) - ts->buf) : (size_t)(e - ts->buf);
         json_value_free(v);
         if (!ok) put_content(ts, ts->buf, used);
         buf_drop(ts, used);
@@ -1441,27 +1454,27 @@ static int mistral_try(ToolStream *ts, int final) {
         return 1;
     }
     /* [TOOL_CALLS]name[CALL_ID]id[ARGS]{...} */
-    const char *args = strstr(s, "[ARGS]");
+    const char *args = find_in(s, e, "[ARGS]");
     if (!args) {
-        if (!final) return 0;
-        put_content(ts, ts->buf, ts->len);
-        buf_drop(ts, ts->len);
+        if (!final && !next) return 0;
+        put_content(ts, ts->buf, (size_t)(e - ts->buf));
+        buf_drop(ts, (size_t)(e - ts->buf));
         ts->mode = TS_TEXT;
         return 1;
     }
     const char *a = args + 6, *end = NULL;
     JsonValue *v = json_value_parse(a, (size_t)(e - a), &end, NULL, 0);
-    if (!v && !final) return 0;
-    const char *cid = strstr(s, "[CALL_ID]");
-    const char *name_end = cid && cid < args ? cid : args;
+    if (!v && !final && !next) return 0;
+    const char *cid = find_in(s, args, "[CALL_ID]");
+    const char *name_end = cid ? cid : args;
     char id[32] = "";
-    if (cid && cid < args) {
+    if (cid) {
         size_t il = (size_t)(args - cid - 9) < sizeof(id) - 1 ? (size_t)(args - cid - 9) : sizeof(id) - 1;
         memcpy(id, cid + 9, il);
         id[il] = '\0';
     }
     int ok = v && v->type == JV_OBJ && name_end > s && add_call(ts, s, (size_t)(name_end - s), v, id);
-    size_t used = v ? (size_t)(value_end(a, end) - ts->buf) : ts->len;
+    size_t used = v ? (size_t)(value_end(a, end) - ts->buf) : (size_t)(e - ts->buf);
     json_value_free(v);
     if (!ok) put_content(ts, ts->buf, used);
     buf_drop(ts, used);
@@ -1633,7 +1646,6 @@ static const char *const L4_PY_OPEN = "<|python_start|>";
 static const char *const L4_PY_CLOSE = "<|python_end|>";
 
 static int py_value(JsonBuf *jb, const char **p, const char *e, int depth);
-static const char *find_in(const char *p, const char *e, const char *lit);
 static int eat(const char **p, const char *e, const char *lit);
 
 /* A Python string literal at *p ('...' or "...", with backslash escapes) as
@@ -2205,14 +2217,6 @@ static void put_reason(ToolStream *ts, const char *s, size_t n) {
     memcpy(ts->reason + ts->rlen, s, n);
     ts->rlen += n;
     ts->reason[ts->rlen] = '\0';
-}
-
-/* The first occurrence of lit in [p, e), or NULL. */
-static const char *find_in(const char *p, const char *e, const char *lit) {
-    size_t n = strlen(lit);
-    for (; p + n <= e; p++)
-        if (memcmp(p, lit, n) == 0) return p;
-    return NULL;
 }
 
 /* 1 when [p, e) starts with lit; *p moves past it. */
