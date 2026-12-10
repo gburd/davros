@@ -142,7 +142,7 @@ curl -s -m 60 -o /dev/null -w '%{http_code} %{num_connects}\n' -X POST \
      "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
      -d '{"messages":"not a list"}' > "$TMP/ka.txt"
 wait_spans 5 || true
-ka=$(tr '\n' ' ' < "$TMP/ka.txt")
+ka=$(tr -d '\r' < "$TMP/ka.txt" | tr '\n' ' ')   # a native curl.exe writes CRLF
 st=$(tail -2 "$TMP/spans.jsonl" | span_status | tr '\n' ' ')
 [ "$ka" = "200 1 400 0 " ] && [ "$st" = "200 400 " ] \
     && pass "one kept-alive connection: each request's span has its own status" \

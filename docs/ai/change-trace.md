@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the Windows e2e failures left after 4-21 (wip/w9-win, row 4-45)
+
+- What: e2e_server_io sends its long prompts with `--data-binary @file` (a 5.7k-id body passed
+  Windows' 32 KB command line) and streams 2000 tokens for the /debug/procs label check (200 took
+  0.4 s on wini, ending before Git Bash started the probe's curl; davros labelled the request
+  proc when probed mid-stream). bind_addr's ipv4_loopback refuses a part with a leading zero:
+  Winsock's lookup of `0127.0.0.1` gave no answer, so the text decided, sscanf read 127, and
+  the server bound nothing and failed with no word of --api-key. e2e_kv_disk sets
+  `MSYS=winsymlinks:nativestrict` before its symlinks (Git Bash's default ln -s copies the
+  target and refuses a dangling link). e2e_otlp strips the CR a native curl.exe writes after
+  `-w` output.
+- Why: the five proposed rows P1-P5 of w9-win2 (report.md); on wini every one passed after:
+  e2e_server_io 51/51 (was 48), e2e_kv_disk 33/33 (32), e2e_otlp 16/16 (15).
+- Affected: src/api/bind_addr.c, tests/test_bind_addr.c, tests/e2e_server_io.sh,
+  tests/e2e_kv_disk.sh, tests/e2e_otlp.sh, CHANGELOG.md (the --host entry).
+
 ### 2026-12-10: the agent's command tool on Windows (wip/w9-win, row 4-10)
 
 - What: on Windows execute_command runs `ls`, `cat`, `id` and `uname` as `tree.com /F /A`,

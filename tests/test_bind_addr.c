@@ -26,6 +26,11 @@ static void parse_cases(void) {
     check("0.0.0.0", 1, "0.0.0.0", 0, 0);
     check("192.168.1.5", 1, "192.168.1.5", 0, 0);
     check("128.0.0.1", 1, "128.0.0.1", 0, 0);
+    /* A leading zero is octal to a resolver (87.0.0.1), and Winsock's may
+     * not answer at all: judged by the text, it is not loopback. */
+    check("0127.0.0.1", 1, "0127.0.0.1", 0, 0);
+    check("127.0.0.01", 1, "127.0.0.01", 0, 0);
+    check("127.0.0.0", 1, "127.0.0.0", 0, 1);
     check("::1", 1, "::1", 1, 1);
     check("[::1]", 1, "::1", 1, 1);
     check("0:0:0:0:0:0:0:1", 1, "0:0:0:0:0:0:0:1", 1, 1);

@@ -6,12 +6,19 @@
 #include <stdio.h>
 #include <string.h>
 
-/* 1 when s is a dotted-quad IPv4 address in 127.0.0.0/8. */
+/* 1 when s is a dotted-quad IPv4 address in 127.0.0.0/8, each part in
+ * plain decimal. A part with a leading zero is octal to inet_aton and to
+ * most resolvers ("0127.0.0.1" is 87.0.0.1), so it is not judged loopback
+ * here, where the resolver's answer is missing. */
 static int ipv4_loopback(const char *s) {
     unsigned a, b, c, d;
     char tail;
-    return sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 && a == 127 && b < 256 &&
-           c < 256 && d < 256;
+    if (sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4 || a != 127 || b > 255 ||
+        c > 255 || d > 255)
+        return 0;
+    for (const char *p = s; *p; p++)   /* no part may start with 0 and go on */
+        if ((p == s || p[-1] == '.') && p[0] == '0' && p[1] >= '0' && p[1] <= '9') return 0;
+    return 1;
 }
 
 /* 1 when s is ::1 in any of its spellings (::1, 0:0:0:0:0:0:0:1, ...):

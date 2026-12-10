@@ -750,6 +750,9 @@ victim=$(find "$DIR" -name '*.dvkv' | head -1)
 cp "$victim" "$TMP/outside/target.dvkv"
 mkfifo "$DIR/fifo.dvkv"
 mkdir "$DIR/dir.dvkv"
+# Git Bash's ln -s copies the target, and makes no dangling link, unless
+# MSYS asks for a real Windows symlink: the case the server must survive.
+export MSYS="${MSYS:+$MSYS }winsymlinks:nativestrict"
 ln -s "$DIR/loop.dvkv" "$DIR/loop.dvkv"
 ln -s "$TMP/outside/target.dvkv" "$DIR/0000000000000ccc.dvkv"
 sum0=$(cksum <"$TMP/outside/target.dvkv")

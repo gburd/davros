@@ -191,9 +191,12 @@ eng = [p for p in d["procs"] if p["name"] == "engine"][0]
 sys.exit(0 if {"engine", "listener"} <= names and eng["mailbox"]["received"] > 0 and d["count"] >= 3
          and all("crit_depth" in p and "label" in p for p in d["procs"]) else 1)
 PY
-# A request proc carries its request id as its label while it streams.
+# A request proc carries its request id as its label while it streams. The
+# stream runs 2000 tokens so the probe lands inside it: 200 took 0.4 s on a
+# Core Ultra 7 258V, less than Git Bash takes to start the probe's curl.
 curl -s -N -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
-    -d "$(body 'Count from one to one hundred.' 200 ',"stream":true')" > "$TMP/lbl.sse" &
+    -d "$(body 'Count from one to one hundred.' 2000 ',"stream":true,"ignore_eos":true')" \
+    > "$TMP/lbl.sse" &
 LBL_PID=$!
 for _ in $(seq 1 100); do grep -q '"id":"chatcmpl-' "$TMP/lbl.sse" 2>/dev/null && break; sleep 0.05; done
 curl -s "http://127.0.0.1:$PORT/debug/procs" > "$TMP/procs2.json"
@@ -273,8 +276,12 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) want_modes=$modes;; esac
 # enough to finish first (2000 tokens: 8.7 s on a c7i.4xlarge).
 long_request() {   # long_request <label> <timing field> <body>
     local code ms
+    # The body goes through a file: a long prompt's ids pass Windows' 32 KB
+    # command-line limit under Git Bash.
+    printf '%s' "$3" > "$TMP/long.json"
     code=$(curl -s -m 600 -o "$TMP/long.out" -w '%{http_code}' -X POST \
-        "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" -d "$3")
+        "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" \
+        --data-binary @"$TMP/long.json")
     ms=$(grep -o "\"$2\":[0-9.]*" "$TMP/long.out" | head -1 | cut -d: -f2)
     if [ "$code" != 200 ] || ! kill -0 "$SERVER_PID" 2>/dev/null; then
         fail "$1 under --step-timeout 3: HTTP $code, $(tail -2 "$TMP/server.log")"
@@ -305,8 +312,9 @@ ids = [base + (i * 7) % 20000 for i in range(n)]
 print(json.dumps({"prompt": ids, "max_tokens": 1, "echo": True, "logprobs": 1,
                   "temperature": 0}))' "$1" "$2"
 }
+echo_body 1024 1001 > "$TMP/probe.json"
 probe_ms=$(curl -s -m 600 -X POST "http://127.0.0.1:$PORT/v1/completions" \
-    -H "Content-Type: application/json" -d "$(echo_body 1024 1001)" |
+    -H "Content-Type: application/json" --data-binary @"$TMP/probe.json" |
     grep -o '"prompt_ms":[0-9.]*' | head -1 | cut -d: -f2)
 n_ids=$(python3 -c 'import math, sys
 ms = float(sys.argv[1] or 0)
