@@ -185,6 +185,12 @@ static void test_template_round_trip(void) {
         { "tests/assets/chat_templates/MiniMax-M2.jinja", TOOL_FMT_MINIMAX,
           "<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris"
           "</parameter>\n<parameter name=\"days\">3</parameter>\n</invoke>\n</minimax:tool_call>" },
+        { "tests/assets/chat_templates/GigaChat3-10B-A1.8B.jinja", TOOL_FMT_GIGACHAT,
+          "<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": \"get_weather\", \"arguments\": "
+          "{\"city\": \"Paris\", \"days\": 3}}" },
+        { "tests/assets/chat_templates/GigaChat3.1-10B-A1.8B.jinja", TOOL_FMT_GIGACHAT31,
+          "<|function_call|>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", "
+          "\"days\": 3}}" },
     };
     for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         char *tmpl = slurp(c[i].tmpl);

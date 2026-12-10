@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: GigaChat3 and GigaChat3.1 tool calls (row 3-91 item 9, wip/w9-tools4)
+
+- What: TOOL_FMT_GIGACHAT (`<|message_sep|>\n\nfunction call<|role_sep|>\n` then one JSON call) and
+  TOOL_FMT_GIGACHAT31 (`<|function_call|>` then that JSON), each reading either marker, one call
+  per turn, with grammars in the template's own marker.
+- Why: the owner requires tool calls from every family davros runs (deepseek2 arch, GigaChat3).
+- Where: api/tool_calls.c; tests test_tool_calls, test_tool_replay; e2e_tools on
+  GigaChat3.1-10B-A1.8B.
+
 ### 2026-12-10: MiniMax-M2 tool calls (row 3-91 item 8, wip/w9-tools4)
 
 - What: TOOL_FMT_MINIMAX (`<minimax:tool_call>` with several `<invoke name=...>` `<parameter

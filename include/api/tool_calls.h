@@ -65,6 +65,10 @@
  *                          name="K">V</parameter>...</invoke>\n...</minimax:tool_call>,
  *                          several calls per section, V typed as TOOL_FMT_QWEN_XML's
  *                          (SGLang's minimax_m2.py)
+ *   TOOL_FMT_GIGACHAT      GigaChat3: content<|message_sep|>\n\nfunction call<|role_sep|>\n
+ *                          {"name": N, "arguments": {...}}; TOOL_FMT_GIGACHAT31 (GigaChat3.1):
+ *                          content<|function_call|> then that JSON; either marker is read
+ *                          in both; one call per turn (SGLang's gigachat3_detector.py)
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -101,7 +105,9 @@ typedef enum {
     TOOL_FMT_GRANITE,
     TOOL_FMT_LFM2,
     TOOL_FMT_LLAMA4,
-    TOOL_FMT_MINIMAX
+    TOOL_FMT_MINIMAX,
+    TOOL_FMT_GIGACHAT,
+    TOOL_FMT_GIGACHAT31
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);

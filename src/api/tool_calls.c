@@ -52,6 +52,10 @@ static const char *const CR_FENCE = "```json";
 static const char *const C7_ACTION = "<|START_ACTION|>";
 static const char *const C7_ACTION_END = "<|END_ACTION|>";
 
+/* GigaChat3 and 3.1: their call markers. A call is the reply's last message. */
+static const char *const GC3_CALL = "<|message_sep|>\n\nfunction call<|role_sep|>\n";
+static const char *const GC31_CALL = "<|function_call|>";
+
 /* LFM2's markers around its list of calls (TOOL_FMT_LFM2). */
 static const char *const LF_OPEN = "<|tool_call_start|>";
 static const char *const LF_CLOSE = "<|tool_call_end|>";
@@ -65,6 +69,9 @@ ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, CR_ACTION) && strstr(tmpl, "tool_name")) return TOOL_FMT_COMMAND_R;
     if (tmpl && strstr(tmpl, "<|tool_call|>")) return TOOL_FMT_GRANITE;
     if (tmpl && strstr(tmpl, "<minimax:tool_call>")) return TOOL_FMT_MINIMAX;
+    /* GigaChat3.1 names <|function_call|>; GigaChat3 writes a "function call" role. */
+    if (tmpl && strstr(tmpl, "<|role_sep|>") && strstr(tmpl, "<|message_sep|>"))
+        return strstr(tmpl, GC31_CALL) ? TOOL_FMT_GIGACHAT31 : TOOL_FMT_GIGACHAT;
     /* LFM2 lists the tools between markers; LFM2.5 writes "List of tools: ["
      * bare (llama.cpp's chat.cpp:1344-1354). */
     if (tmpl && (strstr(tmpl, "<|tool_list_start|>") || strstr(tmpl, "List of tools: [")))
@@ -114,6 +121,8 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_LFM2:         return "lfm2";
     case TOOL_FMT_LLAMA4:       return "llama4";
     case TOOL_FMT_MINIMAX:      return "minimax-m2";
+    case TOOL_FMT_GIGACHAT:     return "gigachat";
+    case TOOL_FMT_GIGACHAT31:   return "gigachat3.1";
     case TOOL_FMT_HERMES:
     default:                    return "hermes";
     }
@@ -773,6 +782,8 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
             break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_GRANITE:
+        case TOOL_FMT_GIGACHAT:
+        case TOOL_FMT_GIGACHAT31:
         case TOOL_FMT_HERMES:
         default:
             jb_raw(&body, "\"{\" space \"\\\"name\\\"\" space \":\" space "); jb_raw(&body, nlit);
@@ -814,6 +825,13 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     case TOOL_FMT_GRANITE:
         root = parallel ? "\"<|tool_call|>\" \"[\" space tool-call (\",\" space tool-call)* space \"]\""
                         : "\"<|tool_call|>\" \"[\" space tool-call space \"]\"";
+        break;
+    case TOOL_FMT_GIGACHAT:
+    case TOOL_FMT_GIGACHAT31:
+        /* One call per turn (gigachat-v3.cpp:48), in the template's own marker. */
+        root = f == TOOL_FMT_GIGACHAT31
+            ? "\"<|function_call|>\" tool-call"
+            : "\"<|message_sep|>\\n\\nfunction call<|role_sep|>\\n\" tool-call";
         break;
     case TOOL_FMT_LFM2:
     case TOOL_FMT_LLAMA4:
@@ -1750,6 +1768,43 @@ static int minimax_try(ToolStream *ts, int final) {
     return xml_section_try(ts, final, &MM_XML);
 }
 
+
+/* GigaChat: buf starts at either marker, then one {"name", "arguments"}
+ * object; text after it may be only whitespace and a closing <|message_sep|>.
+ * Read at the reply's end (one call per turn), else back as content. */
+static int gigachat_try(ToolStream *ts, int final) {
+    if (!final) return 0;
+    const char *s = ts->buf, *e = ts->buf + ts->len, *end = NULL;
+    if (!eat(&s, e, GC31_CALL)) (void)eat(&s, e, GC3_CALL);
+    JsonValue *v = json_value_parse(s, (size_t)(e - s), &end, NULL, 0);
+    if (v) (void)eat(&end, e, "<|message_sep|>");
+    if (v) skip_ws(&end, e);
+    int ok = v && end == e && v->type == JV_OBJ && json_value_get(v, "arguments") &&
+             add_call_object(ts, v);
+    json_value_free(v);
+    if (!ok) put_content(ts, ts->buf, ts->len);
+    buf_drop(ts, ts->len);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* GigaChat's text: content until either call marker (GigaChat3's begins
+ * with the <|message_sep|> that would end the content message). */
+static void scan_gigachat(ToolStream *ts) {
+    const char *m3 = strstr(ts->buf, GC3_CALL), *m31 = strstr(ts->buf, GC31_CALL);
+    const char *m = m3 && (!m31 || m3 < m31) ? m3 : m31;
+    if (m) {
+        put_content(ts, ts->buf, (size_t)(m - ts->buf));
+        buf_drop(ts, (size_t)(m - ts->buf));
+        ts->mode = TS_CALL;
+        return;
+    }
+    size_t h3 = partial_tail(ts->buf, ts->len, GC3_CALL), h31 = partial_tail(ts->buf, ts->len, GC31_CALL);
+    size_t hold = h3 > h31 ? h3 : h31;
+    put_content(ts, ts->buf, ts->len - hold);
+    buf_drop(ts, ts->len - hold);
+}
+
 /* Harmony: the reasoning side (keep_reasoning), as put_content. */
 static void put_reason(ToolStream *ts, const char *s, size_t n) {
     if (ts->oom || n == 0) return;
@@ -2262,6 +2317,8 @@ static void step(ToolStream *ts, int final) {
         if (ts->mode == TS_TEXT) {
             if (ts->fmt == TOOL_FMT_LLAMA3) scan_llama3(ts);
             else if (ts->fmt == TOOL_FMT_LLAMA4) scan_llama4(ts);
+            else if (ts->fmt == TOOL_FMT_GIGACHAT || ts->fmt == TOOL_FMT_GIGACHAT31)
+                scan_gigachat(ts);
             else if (ts->fmt == TOOL_FMT_COMMAND_R7B) scan_command_r7b(ts);
             else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML ||
                                        ts->fmt == TOOL_FMT_GLM
@@ -2295,6 +2352,8 @@ static void step(ToolStream *ts, int final) {
                  : ts->fmt == TOOL_FMT_LFM2 ? lfm2_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA4 ? llama4_try(ts, final)
                  : ts->fmt == TOOL_FMT_MINIMAX ? minimax_try(ts, final)
+                 : ts->fmt == TOOL_FMT_GIGACHAT || ts->fmt == TOOL_FMT_GIGACHAT31
+                     ? gigachat_try(ts, final)
                  : ts->fmt == TOOL_FMT_GEMMA4 ? gemma4_try(ts, final)
                  : ts->fmt == TOOL_FMT_LLAMA3 ? llama3_try(ts, final) : mistral_try(ts, final);
         if (!took || ts->len == 0) return;
