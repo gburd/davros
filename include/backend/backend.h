@@ -167,12 +167,12 @@ typedef struct {
      * on Vulkan); I8 or I4 asks for 8-bit KV where the backend has it
      * (Vulkan). part_create and kv_bytes_per_pos read it alike. ABI 11. */
     int (*kv_type)(void);
-    /* Called by begin, on the device thread, for a step whose completion
-     * no fd can signal: returns 0 when the host takes the wait (the step's
-     * caller runs fn until it returns 0 or -1, then calls end), or -1 when
-     * it does not (begin's caller is not the engine, or it is not the
-     * step it can wait on): end then waits itself. begin returns *fence_fd
-     * -1 either way. ABI 14. */
+    /* Called by begin (or prefill_begin), on the device thread, for a step
+     * whose completion no fd can signal: returns 0 when the host takes the
+     * wait (the step's caller runs fn until it returns 0 or -1, then calls
+     * end or prefill_end), or -1 when it does not (begin's caller is not
+     * the engine, or it is not the step it can wait on): end then waits
+     * itself. begin returns *fence_fd -1 either way. ABI 14. */
     int (*wait_offload)(DvWaitFn fn, void *arg);
     /* Runs fn(arg, i) once for each i in [0, n) at once, the caller taking
      * part as one of the workers, and returns when every call has
@@ -437,7 +437,10 @@ typedef struct DvBackendOps {
      * elsewhere too). prefill_end waits for it, hands its K and V over (kv_put)
      * and returns the rows' hidden states after the last layer, before the
      * final norm, [n][dim], valid until the next begin; NULL on failure.
-     * One chunk in flight per part. */
+     * One chunk in flight per part. prefill_begin may hand the host the
+     * chunk's wait (DvHost.wait_offload, from dv_part_prefill_begin's
+     * caller only): the host then runs it off the device thread and calls
+     * prefill_end once it returned, and prefill_end does not wait again. */
     int         (*prefill_begin)(DvPart *p, const DvPrefill *s);
     const float *(*prefill_end)(DvPart *p);
 
@@ -629,6 +632,13 @@ typedef struct {
  * step off the device thread. Any other caller's begin gets no wait
  * offload, and end waits. Returns begin's result. */
 int dv_part_begin(const DvBackendOps *ops, DvPart *p, const DvStep *s, DvFence *f);
+
+/* ops->prefill_begin(p, s), taking the module's wait into *f as
+ * dv_part_begin does (a prefill part has no fence fd: f->fd stays -1).
+ * With f->fn set, the caller waits for the chunk (dv_fence_wait_any, or the
+ * engine's waiter) before prefill_end, which then does not wait. Returns
+ * prefill_begin's result; f holds no wait unless it returned 0. */
+int dv_part_prefill_begin(const DvBackendOps *ops, DvPart *p, const DvPrefill *s, DvFence *f);
 
 /* Waits for *f with a limit of timeout_ms (-1: none) on this thread and
  * releases it (closes the fd). Returns 0, or -1 when it did not complete

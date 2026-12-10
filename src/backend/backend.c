@@ -407,6 +407,18 @@ int dv_part_begin(const DvBackendOps *ops, DvPart *p, const DvStep *s, DvFence *
     return rc;
 }
 
+int dv_part_prefill_begin(const DvBackendOps *ops, DvPart *p, const DvPrefill *s, DvFence *f) {
+    f->fd = -1;
+    f->fn = NULL;
+    f->arg = NULL;
+    t_capture = f;
+    int rc = ops->prefill_begin(p, s);
+    t_capture = NULL;
+    /* A chunk that did not start has nothing to wait for. */
+    if (rc != 0) f->fn = NULL;
+    return rc;
+}
+
 /* The slice a wait offload's fn waits at a time here: a step that never
  * completes is noticed at the limit, give or take one slice. */
 #define DV_WAIT_SLICE_NS (100LL * 1000 * 1000)

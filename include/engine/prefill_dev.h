@@ -34,6 +34,13 @@ typedef struct {
     int                 exact;    /* t1 - t0 is the device's time: the caller's own work
                                    * before prefill_dev_end took under half of it; else
                                    * an upper bound (the device finished earlier) */
+    /* The module's wait when it handed one over (prefill_dev_begin's f
+     * runs it through prefill_dev's own, which stamps tw at its first call
+     * and td when it returned done: the times prefill_dev_end reads in
+     * place of its own when the wait ran before it). */
+    DvWaitFn            wfn;
+    void               *warg;
+    double              tw, td;
 } PrefillDevRun;
 
 /* Starts tokens[0 .. n) of the sequence in s, at positions pos0 .. pos0 +
@@ -41,9 +48,12 @@ typedef struct {
  * the device, which reads the past KV from s now. Returns 0 (call
  * prefill_dev_end before touching s again), 1 when the part declined the
  * chunk (no graph ready for it: nothing changed, run it elsewhere), -1 on
- * failure. */
+ * failure. f takes the chunk's wait when the module hands it over
+ * (dv_part_prefill_begin): the caller then waits on f (dv_fence_wait_any)
+ * before prefill_dev_end. */
 int prefill_dev_begin(PrefillDevRun *run, const DvBackendOps *ops, DvPart *p, RunState *s,
-                      const int *tokens, int n, int pos0, const Config *cfg, const TransformerWeights *w);
+                      const int *tokens, int n, int pos0, const Config *cfg,
+                      const TransformerWeights *w, DvFence *f);
 
 /* Waits for the chunk; its K and V land in s's KV. With logits set, the
  * last row's logits ([vocab]) from the host head (final norm and

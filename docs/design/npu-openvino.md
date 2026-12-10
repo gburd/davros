@@ -162,8 +162,11 @@ what the code does.
   near ties too. Short prompts (under the floor, 32 rows until it is measured) never reach the device. Running the CPU-only
   server's prompt rows on unrounded activations was measured and not kept: one more prompt in
   eight agrees, at 3-3.7x its prompt time. Measurements: `docs/reports/npu-openvino-wini-2026-11-25.md`.
-- **Completion.** `prefill_end` blocks the device thread in `ov_infer_request_wait_for`, as the
-  plan below says for Windows; no fence fd.
+- **Completion.** `prefill_begin` hands the host the chunk's wait (`DvHost.wait_offload`): the
+  engine runs it on libxtc's blocking pool while the device thread goes on (the step is left in
+  flight once the CPU's rows are done, as a GPU stage's is), and calls `prefill_end` once it
+  returned. A caller that does not take the wait gets the old way: `prefill_end` blocks in
+  `ov_infer_request_wait_for`. No fence fd either way.
 - **Compiling beside serving.** The NPU's compiler runs on the CPU. A compile runs at idle
   priority (nice 19 on Linux) and the compiler gets `COMPILATION_NUM_THREADS` 1
   (`DAVROS_OV_COMPILE_THREADS` overrides) where the device lists the property: at normal
@@ -211,12 +214,12 @@ NPU compiles the attention.
 ### Completion
 
 `begin`'s contract asks for a pollable fd or -1 when the step already finished. OpenVINO
-completes through `ov_infer_request_set_callback`, on an OpenVINO thread. On Linux the callback
-writes an `eventfd` that `begin` returns as the fence. On Windows there is no pollable fd: the
-device thread waits in `end` (`ov_infer_request_wait`), as the Vulkan module does on Windows
-today. Neither needs a libxtc change. A libxtc `xtc_future` that a foreign thread can complete
-would let the device fiber park instead of the device thread blocking; that is the gap to report
-to libxtc if the blocking wait shows up in step gaps.
+completes on an OpenVINO thread and has no pollable fd on Windows, so the module hands the host
+the chunk's wait instead (`DvHost.wait_offload`, as CUDA does; row 2-09): `prefill_begin` starts
+the request and passes `chunk_wait`, which calls `ov_infer_request_wait_for` with the host's
+slice. The engine's waiter runs it on libxtc's blocking pool, the CPU step whose chunk it is
+stays in flight meanwhile, and the device thread is free; `prefill_end` then only collects. This
+needs no libxtc change (`xtc_blocking_run` works on Windows).
 
 ## Placement
 

@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the prefill device's wait off the device thread (wip/w9-win, row 2-09)
+
+- What: ovb_prefill_begin hands the host the chunk's wait (`chunk_wait`, through the existing
+  DvHost.wait_offload) instead of prefill_end blocking the device thread in
+  ov_infer_request_wait_for. The host calls prefill_begin through dv_part_prefill_begin (the
+  capture dv_part_begin sets for GPU steps). batch_core's CPU step splits at the chunk's end as a
+  GPU stage does: with may_fence it leaves the step in flight once the CPU's rows are done
+  (pf_flight), returns the wait, and the next run collects the chunk; batch_core_iterate (may_fence
+  0) runs the wait itself. engine.c's fence_path is on for every CPU core with a loop (only a
+  prefill chunk can fence there, and its wait is a module's, so accel support is not needed:
+  Windows gets it); davros_gpu_fence_waits_total still counts GPU steps only. prefill_dev wraps the
+  module's wait so 5-47's chunk timing reads the wait's own start and end.
+- Why: ROADMAP 2.9 item 9 (fence-less runtimes complete through a waiter). wini A/B (Core Ultra
+  7 258V NPU, SmolLM2-135M Q8_0, one 256-row chunk per request, A/A/B rotated, 6 rounds x 3):
+  device thread busy per request A 31.3 ms, A2 30.9, B 5.1; NPU chunk 26.1-26.2 ms and prompt_ms
+  31.2-31.7 in all three arms.
+- ABI: none. No layout changes; a module of ABI 22 or older never calls wait_offload from
+  prefill_begin (the host's prefill_end waits as before), and DvHost.wait_offload refuses a wait
+  outside dv_part_begin/dv_part_prefill_begin, so the module's end waits there.
+- Affected: src/ov/ov_backend.c, src/backend/backend.c, include/backend/backend.h,
+  src/engine/batch_core.c, src/engine/engine.c, src/engine/prefill_dev.c,
+  include/engine/prefill_dev.h, tests/test_prefill_dev.c (case 11), tests/test_engine.c (the
+  prefill phase), docs/design/npu-openvino.md, CHANGELOG.md (the --device openvino entry).
 ### 2026-12-10: the Windows e2e failures left after 4-21 (wip/w9-win, row 4-45)
 
 - What: e2e_server_io sends its long prompts with `--data-binary @file` (a 5.7k-id body passed

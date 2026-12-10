@@ -627,7 +627,8 @@ static void device_run_core(void *arg) {
  *
  * Pool capacity: a slice holds one blocking-pool thread. An engine holds
  * one fence at a time (adopt_submitted_step), and only engine 0 can have
- * GPU parts (--engines N and the extra --serve-model models are CPU-only),
+ * GPU parts or a prefill device (--engines N and the extra --serve-model
+ * models are CPU-only),
  * so a process has at most one module wait in flight: one thread of a
  * pool that has max(4, CPUs) and grows to 64 when work queues
  * (xtc_blocking.h). No cap of its own. */
@@ -702,7 +703,10 @@ static void fence_waiter_main(void *arg) {
 static int g_accel_waits = -1;
 
 static int fence_path(const EngineShared *sh) {
-    if (!sh->loop || !sh->core || !batch_core_gpu(sh->core)) return 0;
+    if (!sh->loop || !sh->core) return 0;
+    /* A CPU core leaves only a prefill device's chunk in flight, whose
+     * wait is a module's (DvFence.fn, never an fd): no accel support needed. */
+    if (!batch_core_gpu(sh->core)) return 1;
     if (g_accel_waits < 0) g_accel_waits = xtc_accel_wait_fence(-1, 0) != XTC_E_NOSYS;
     return g_accel_waits;
 }
@@ -1170,8 +1174,10 @@ static void on_fence_done(Engine *e, int rc) {
         g_ft.sum[0] += g_ft.t_waiter_woke - g_ft.t_engine_got_done;
         g_ft.sum[1] += now - g_ft.t_waiter_woke;
     }
-    e->fence_waits++;
-    atomic_fetch_add(&e->sh->fence_waits, 1);
+    if (batch_core_gpu(e->sh->core)) {   /* davros_gpu_fence_waits_total: GPU steps only */
+        e->fence_waits++;
+        atomic_fetch_add(&e->sh->fence_waits, 1);
+    }
     int d = e->fence_dev;
     close_fence(e);
     if (e->recovering) {

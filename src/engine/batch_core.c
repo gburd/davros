@@ -293,6 +293,13 @@ struct BatchCore {
     atomic_int   pf_floor;
     float     *pf_logits;
     int       *pf_tok, *pf_pos;                /* [prefill_max_rows] the chunk's rows */
+    /* The chunk a step left in flight (step_cpu with may_fence): its
+     * wait went to the caller, and the next run collects it
+     * (prefill_collect). pf_run lives here because the module's kv_put
+     * reads it in prefill_end. */
+    PrefillDevRun pf_run;
+    int        pf_flight, pf_slot, pf_n, pf_want;
+    double     pf_t0;                          /* the step's start (last_secs) */
 };
 
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
@@ -2075,9 +2082,12 @@ static int device_chunk(BatchCore *bc, int idx, int take) {
  * alone. A chunk shorter than dev_floor stays with the CPU.
  * Returns the slot index of the chunk begun, or -1 when none was (no
  * candidate, or the device declined: the CPU runs the planned rows).
- * *n_out gets its rows, *want_out whether its last row wants logits. */
+ * *n_out gets its rows, *want_out whether its last row wants logits, and
+ * f the chunk's wait when the module hands it over (NULL: it waits in
+ * prefill_end). */
 
-static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int *n_out, int *want_out) {
+static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int *n_out,
+                              int *want_out, DvFence *f) {
     const BatchCoreOptions *o = &bc->opt;
     if (!o->prefill_ops || !o->prefill_part) return -1;
     int pick = -1, n = 0;
@@ -2086,7 +2096,7 @@ static int prefill_begin_step(BatchCore *bc, Group *gr, PrefillDevRun *run, int 
     if (pick < 0) return -1;
     Slot *sl = &bc->slots[pick];
     int rc = prefill_dev_begin(run, o->prefill_ops, o->prefill_part, sl->s, bc->pf_tok, n, bc->pf_pos[0],
-                               bc->cfg, bc->w);
+                               bc->cfg, bc->w, f);
     if (rc != 0) {
         /* Declined (1), or failed to start (-1: nothing was written): the
          * CPU runs the rows plan() gave the job. */
@@ -2157,17 +2167,43 @@ static void prefill_end_step(BatchCore *bc, PrefillDevRun *run, int idx, int n, 
     }
 }
 
+/* The end of step_cpu's step: the prefill device's chunk (slot pf, -1:
+ * none; its wait already run when it was in flight) is collected after
+ * the CPU's rows, then the step's bookkeeping. t0 is the step's start;
+ * err the CPU's result. */
+static void step_cpu_finish(BatchCore *bc, int pf, double t0, TernaryError err) {
+    Group *gr = &bc->grp[0];
+    if (pf >= 0) prefill_end_step(bc, &bc->pf_run, pf, bc->pf_n, bc->pf_want);
+    gr->steps++;
+    gr->last_rows = gr->rows;
+    gr->last_secs = now_s() - t0;
+    /* A step the device took part in says nothing about drafting on the CPU. */
+    if (err == TN_OK && pf < 0) spec_learn(bc, gr);
+}
+
+/* The step's chunk in flight (step_cpu with may_fence): its wait has
+ * returned, so the device is done with it; the step ends here. */
+static void prefill_collect(BatchCore *bc) {
+    bc->pf_flight = 0;
+    step_cpu_finish(bc, bc->pf_slot, bc->pf_t0, TN_OK);
+}
+
 /* The CPU forward pass over every active job (no parts): one row (a lone
  * job decoding) runs the single-sequence forward, ~5% faster than a
  * one-row batch and exactly what generate_ex runs. A prompt chunk may run
- * on the prefill device meanwhile (prefill_begin_step). */
-static void step_cpu(BatchCore *bc) {
+ * on the prefill device meanwhile (prefill_begin_step). With may_fence, a
+ * chunk whose module handed its wait over (DvHost.wait_offload) stays in
+ * flight once the CPU's rows are done: its wait goes to *fence and the
+ * step returns 1, so this device thread is free while the device runs;
+ * the next run collects it (prefill_collect). Else the step ends here (the
+ * wait run on this thread, or prefill_end's) and returns 0. */
+static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
     Group *gr = &bc->grp[0];
     double t0 = now_s();   /* from planning: a draft model's passes run in plan */
-    if (plan(bc, 0) == 0) return;
+    if (plan(bc, 0) == 0) return 0;
     (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(gr->rows, bc->trace_id));
-    PrefillDevRun run;
-    int pf_n = 0, pf_want = 0, pf = prefill_begin_step(bc, gr, &run, &pf_n, &pf_want);
+    DvFence f = DV_FENCE_NONE;
+    int pf = prefill_begin_step(bc, gr, &bc->pf_run, &bc->pf_n, &bc->pf_want, &f);
     /* A prefill device's job whose rows a cold run computes on the device
      * run here (its chunk declined) no longer holds a cold run's KV: the
      * disk store does not get it (and canon stops, so neither does the
@@ -2207,12 +2243,21 @@ static void step_cpu(BatchCore *bc) {
         slot_register_blocks(bc, &bc->slots[gr->order[o]]);
         spec_trim(bc, &bc->slots[gr->order[o]]);
     }
-    if (pf >= 0) prefill_end_step(bc, &run, pf, pf_n, pf_want);
-    gr->steps++;
-    gr->last_rows = gr->rows;
-    gr->last_secs = now_s() - t0;
-    /* A step the device took part in says nothing about drafting on the CPU. */
-    if (err == TN_OK && pf < 0) spec_learn(bc, gr);
+    if (pf >= 0 && f.fn) {
+        /* The CPU's rows are done and the chunk may still run: the step
+         * goes on once its wait returned. A failed chunk (-1) shows in
+         * prefill_end, which then returns NULL. */
+        if (may_fence) {
+            bc->pf_flight = 1;
+            bc->pf_slot = pf;
+            bc->pf_t0 = t0;
+            *fence = f;
+            return 1;
+        }
+        (void)dv_fence_wait_any(&f, -1);
+    }
+    step_cpu_finish(bc, pf, t0, err);
+    return 0;
 }
 
 /* After part p's step failed: whether its device is lost, asked only now
@@ -2449,9 +2494,8 @@ static int boundary(BatchCore *bc, int gi) {
 
 void batch_core_iterate(BatchCore *bc) {
     if (!bc->opt.n_parts) {
-        if (boundary(bc, 0)) step_cpu(bc);
-        finish_done(bc);
-        if (!batch_core_busy(bc) && bc->dm.put) demote_step(bc);   /* as batch_core_run */
+        DvFence f;
+        (void)batch_core_run(bc, 0, 0, 0, &f);
         return;
     }
     /* Each group to its next boundary: stages run on this thread, whatever
@@ -2477,7 +2521,11 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
     int n = bc->opt.n_parts, p1 = gr->p1, last_dev = n ? part_device(bc, p1 - 1) : 0;
     *fence = (DvFence)DV_FENCE_NONE;
     if (!n) {   /* no parts: one CPU iteration */
-        if (boundary(bc, 0)) step_cpu(bc);
+        /* A step whose prefill chunk was left in flight ends first, and
+         * the run goes on to the next step, as a fenced GPU stage's
+         * collect does. */
+        if (bc->pf_flight) prefill_collect(bc);
+        if (boundary(bc, 0) && step_cpu(bc, may_fence, fence)) return 1;
         finish_done(bc);
         /* The jobs finish_done ended may have been the last: with none left
          * the engine calls no further boundary, so a demote under way is
@@ -2559,6 +2607,10 @@ int batch_core_next(const BatchCore *bc, int gi, int *collect) {
     const Group *gr = &bc->grp[gi];
     int n = bc->opt.n_parts;
     *collect = 0;
+    if (!n && bc->pf_flight && gi == 0) {   /* the step's prefill chunk: collected first */
+        *collect = 1;
+        return 0;
+    }
     if (!n) return gi == 0 && batch_core_busy(bc) ? 0 : -1;
     if (gr->in_flight) {
         *collect = 1;
@@ -2955,6 +3007,11 @@ int batch_core_device_lost(const BatchCore *bc) {
 
 void batch_core_reset(BatchCore *bc) {
     if (!bc) return;
+    /* A prefill chunk whose wait the caller saw return but never
+     * collected: the device is done with it, so its end only releases
+     * the part (its K and V land in a slot about to be emptied). */
+    if (bc->pf_flight) (void)bc->opt.prefill_ops->prefill_end(bc->opt.prefill_part);
+    bc->pf_flight = 0;
     /* Pending jobs were never prepared, except those back from their
      * checkpoint reads (and those still out: the engine's, but their
      * sessions are the core's); the staged one and the active ones hold

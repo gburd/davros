@@ -22,10 +22,13 @@
  * first.
  *
  * Completion: prefill_begin starts the request (ov_infer_request_start_async)
- * and prefill_end waits for it (ov_infer_request_wait_for) on the device
- * thread. OpenVINO completes on its own thread; a pollable fence would need
- * an eventfd written from OpenVINO's callback (Linux) and has no Windows
- * twin, so the device thread blocks in end, as the design says.
+ * and hands the host its wait (chunk_wait, through DvHost.wait_offload):
+ * the engine runs it on libxtc's blocking pool while the device thread
+ * goes on, and calls prefill_end once it returned, which then only
+ * collects. A caller that does not take the wait (tests, a host that
+ * cannot) gets the old way: prefill_end waits (ov_infer_request_wait_for)
+ * on the device thread. OpenVINO completes on its own thread, with no fd
+ * to poll on Windows, so there is no fence fd.
  */
 #include "backend/backend.h"
 #include "ov/ov_cache.h"
@@ -426,6 +429,8 @@ struct DvPart {
     Graph                    *run;            /* the graph of the chunk in flight */
     DvPrefill                 cur;
     unsigned long long        t_begin;
+    unsigned long long        t_done;         /* when chunk_wait saw the chunk finish */
+    int                       host_waits;     /* the host took run's wait (chunk_wait) */
     atomic_int                stop;           /* part_free: the compile thread ends */
     /* The compile thread is inside a graph's compile, which OpenVINO's C
      * API cannot stop; part_free then hands the part to the thread
@@ -839,8 +844,27 @@ static const float *get_output(ov_infer_request_t *rq, size_t i) {
     return (const float *)p;
 }
 
+/* The chunk's wait the host runs (a DvWaitFn, DvHost.wait_offload), on a
+ * thread of its own: 0 when the request finished, 1 while it runs, -1 when
+ * it failed or has run OVB_WAIT_MS since begin (prefill_end then reports
+ * it and retires the graph, as its own wait did). */
+static int chunk_wait(void *arg, int64_t timeout_ns) {
+    DvPart *p = (DvPart *)arg;
+    const long long ran_ms = (long long)((now_ns() - p->t_begin) / 1000000ULL);
+    const long long left_ms = (long long)OVB_WAIT_MS - ran_ms;
+    if (left_ms <= 0) return -1;
+    long long ms = timeout_ns > 0 ? (timeout_ns + 999999) / 1000000 : 0;
+    if (ms > left_ms) ms = left_ms;
+    ov_status_e st = ov_infer_request_wait_for(p->run->rq, ms);
+    if (st == RESULT_NOT_READY) return 1;
+    if (st != OK) return -1;
+    p->t_done = now_ns();
+    return 0;
+}
+
 static int ovb_prefill_begin(DvPart *p, const DvPrefill *s) {
     p->run = NULL;
+    p->host_waits = 0;
     if (!s || s->n < 1 || s->n > p->C || s->pos0 < 0 || !s->x || !s->kv_get || !s->kv_put) return -1;
     /* Step 1: the smallest compiled past that holds pos0. */
     Graph *g = NULL;
@@ -887,11 +911,13 @@ static int ovb_prefill_begin(DvPart *p, const DvPrefill *s) {
         s->kv_get(s->ud, i / 2, i % 2, dst, P);
         ov_tensor_free(t);
     }
-    /* Step 3: start it. */
+    /* Step 3: start it, and hand the host its wait (chunk_wait). */
     p->t_begin = now_ns();
     if (ov_infer_request_start_async(rq) != OK) return -1;
     p->run = g;
     p->cur = *s;
+    p->t_done = 0;
+    p->host_waits = g_host->wait_offload && g_host->wait_offload(chunk_wait, p) == 0;
     return 0;
 }
 
@@ -899,7 +925,10 @@ static const float *ovb_prefill_end(DvPart *p) {
     Graph *g = p->run;
     if (!g) return NULL;
     p->run = NULL;
-    if (ov_infer_request_wait_for(g->rq, OVB_WAIT_MS) != OK) {
+    /* The host's wait returned (done, failed or given up): only ask. */
+    const int64_t ms = p->host_waits ? 0 : OVB_WAIT_MS;
+    p->host_waits = 0;
+    if (ov_infer_request_wait_for(g->rq, ms) != OK) {
         /* The request may still be running: this graph's inputs must not
          * be written again, so its chunks go to the CPU from now on. */
         atomic_store(&g->ready, 2);
@@ -908,7 +937,7 @@ static const float *ovb_prefill_end(DvPart *p) {
                 ov_get_last_err_msg());
         return NULL;
     }
-    atomic_fetch_add(&p->d->busy_ns, now_ns() - p->t_begin);
+    atomic_fetch_add(&p->d->busy_ns, (p->t_done ? p->t_done : now_ns()) - p->t_begin);
     atomic_fetch_add(&p->d->steps, 1);
     const Config *cfg = p->cfg;
     const float *h = get_output(g->rq, 0);

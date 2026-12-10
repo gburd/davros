@@ -46,7 +46,9 @@
 #include "kv_cache/kvstore.h"
 #include "runtime/xtc_rt.h"
 #include "cli/model_load.h"
+#include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
+#include "transformer/forward.h"
 #include "math/simd_dispatch.h"
 #include "tokenizer/tokenizer_gguf.h"
 
@@ -780,6 +782,7 @@ static void pipeline_tests(void) {
 }
 
 static void lost_tests(void);
+static void prefill_tests(void);
 
 static void driver(void *arg) {
     (void)arg;
@@ -797,6 +800,8 @@ static void driver(void *arg) {
         RUN_TEST(batched_tests);
     } else if (g_phase_rc == 3) {
         RUN_TEST(lost_tests);
+    } else if (g_phase_rc == 4) {
+        RUN_TEST(prefill_tests);
     } else {
         RUN_TEST(pipeline_tests);
     }
@@ -1786,6 +1791,155 @@ static void three_part_phase(PrefixCache *pc) {
     threadpool_destroy(pools[2]);
 }
 
+/* ── A prefill device's wait off the device thread (row 2-09) ────────────── */
+
+/* A prefill part (the davros-openvino module's prefill_begin and
+ * prefill_end) that computes the chunk on the CPU at begin, into a
+ * RunState of its own, as tests/test_prefill_dev.c's does, and hands the
+ * host the chunk's wait (DvHost.wait_offload), as the module does. The
+ * wait records whether device thread cpu0 was idle while it ran: the
+ * engine takes the wait to its waiter, so the device thread is free for
+ * the chunk's duration. A part nobody took the wait from waits in end. */
+#define PF_ROWS 32
+#define PF_CTX 256    /* the fake device's own KV: the test's prompts are far shorter */
+typedef struct {
+    RunState         rs;
+    SpecBatchScratch sb;
+    DvPrefill        cur;
+    float           *out, *buf;
+    int              host_wait, polls;
+    atomic_int       chunks, offloaded, waits, busy_waits;
+} FakePf;
+
+static int pf_wait(void *arg, int64_t timeout_ns) {
+    FakePf *f = (FakePf *)arg;
+    (void)timeout_ns;
+    atomic_fetch_add(&f->waits, 1);
+    if (!device_worker_idle(SH.device[0])) atomic_fetch_add(&f->busy_waits, 1);
+    return ++f->polls % 2 ? 1 : 0;   /* "still running" once, then done */
+}
+
+static int pf_begin(DvPart *part, const DvPrefill *s) {
+    FakePf *f = (FakePf *)(void *)part;
+    const Config *cfg = &M.config;
+    const int hd = cfg->dim / cfg->n_heads, n_kv = cfg->n_kv_heads, ms = f->rs.max_seq_len;
+    if (s->pos0 + s->n > ms) return 1;   /* past the fake's own KV: the CPU's */
+    for (int l = 0; l < cfg->n_layers && s->pos0 > 0; l++)
+        for (int v = 0; v < 2; v++) {
+            s->kv_get(s->ud, l, v, f->buf, ms);
+            float *dst = v ? f->rs.value_cache : f->rs.key_cache;
+            for (int h = 0; h < n_kv; h++)
+                for (int t = 0; t < s->pos0; t++)
+                    memcpy(dst + kv_row(&f->rs, l, h, t, n_kv) * hd,
+                           f->buf + ((size_t)h * ms + t) * hd, (size_t)hd * sizeof(float));
+        }
+    int pos[PF_ROWS];
+    RunState *st[PF_ROWS];
+    for (int r = 0; r < s->n; r++) { pos[r] = s->pos0 + r; st[r] = &f->rs; }
+    if (transformer_forward_multi_rows(NULL, s->x, pos, st, s->n, 0, NULL, cfg, &M.weights, &f->sb,
+                                       &M.moe_config, TP, NULL) != TN_OK)
+        return -1;
+    memcpy(f->out, f->sb.x, (size_t)s->n * cfg->dim * sizeof(float));
+    f->cur = *s;
+    f->polls = 0;
+    f->host_wait = dv_backend_host()->wait_offload(pf_wait, f) == 0;
+    return 0;
+}
+
+static const float *pf_end(DvPart *part) {
+    FakePf *f = (FakePf *)(void *)part;
+    const Config *cfg = &M.config;
+    const DvPrefill *s = &f->cur;
+    const int hd = cfg->dim / cfg->n_heads, n_kv = cfg->n_kv_heads;
+    atomic_fetch_add(&f->chunks, 1);
+    if (f->host_wait) atomic_fetch_add(&f->offloaded, 1);
+    else while (pf_wait(f, 0) == 1) {}
+    for (int l = 0; l < cfg->n_layers; l++)
+        for (int v = 0; v < 2; v++) {
+            const float *src = v ? f->rs.value_cache : f->rs.key_cache;
+            for (int h = 0; h < n_kv; h++)
+                for (int r = 0; r < s->n; r++)
+                    memcpy(f->buf + ((size_t)h * PF_ROWS + r) * hd,
+                           src + kv_row(&f->rs, l, h, s->pos0 + r, n_kv) * hd,
+                           (size_t)hd * sizeof(float));
+            s->kv_put(s->ud, l, v, f->buf, PF_ROWS);
+        }
+    return f->out;
+}
+
+static FakePf g_pf;
+
+/* Four requests through the engine with g_pf as the prefill device, the
+ * fence path on (the app's loop): the text equals the sequential text,
+ * chunks ran on the device, and every chunk's wait went to the engine's
+ * waiter and ran while device thread cpu0 was idle. */
+static void prefill_tests(void) {
+    static Out seq[N_REQ];
+    static BatchReq par[N_REQ];
+    sequential(0.0f, seq);
+    run_batched(par, 0.0f, 0, -1, 0);
+    TEST_ASSERT(same(seq, par, "prefill device"),
+                "prefill device: batched text == sequential text");
+    int chunks = atomic_load(&g_pf.chunks), waits = atomic_load(&g_pf.waits);
+    printf("  prefill device: %d chunks, %d taken by the host, %d wait calls, %d with cpu0 busy\n",
+           chunks, atomic_load(&g_pf.offloaded), waits, atomic_load(&g_pf.busy_waits));
+    TEST_ASSERT(chunks > 0 && batch_core_prefill_rows(SH.core) > 0,
+                "prefill device: chunks ran on it");
+    TEST_ASSERT(atomic_load(&g_pf.offloaded) == chunks,
+                "prefill device: the host took every chunk's wait");
+    TEST_ASSERT(waits >= 2 * chunks && atomic_load(&g_pf.busy_waits) == 0,
+                "prefill device: every wait ran while the device thread was free");
+    TEST_ASSERT(atomic_load(&SH.fence_waits) == 0,
+                "prefill device: davros_gpu_fence_waits_total stays 0");
+}
+
+static void prefill_phase(PrefixCache *pc) {
+    static DvBackendOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.size = sizeof(ops);
+    ops.abi = DV_BACKEND_ABI;
+    ops.name = "fakeprefill";
+    ops.prefill_begin = pf_begin;
+    ops.prefill_end = pf_end;
+    memset(&g_pf, 0, sizeof(g_pf));
+    const int hd = M.config.dim / M.config.n_heads;
+    int ok = run_state_alloc(&g_pf.rs, &M.config, PF_CTX) == TN_OK &&
+             spec_batch_scratch_alloc(&g_pf.sb, &M.config, PF_ROWS) == TN_OK;
+    if (ok) sw_init(&g_pf.rs.sw, g_pf.rs.max_seq_len, 0);
+    g_pf.out = (float *)malloc((size_t)PF_ROWS * M.config.dim * sizeof(float));
+    g_pf.buf = (float *)malloc((size_t)M.config.n_kv_heads * PF_CTX * hd * sizeof(float));
+    TEST_ASSERT(ok && g_pf.out && g_pf.buf, "a fake prefill part");
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = N_REQ; o.max_batch_rows = 64; o.groups = 1;
+    o.prefill_ops = &ops; o.prefill_part = (DvPart *)(void *)&g_pf;
+    o.prefill_min_rows = 4; o.prefill_max_rows = PF_ROWS;
+    memset(&SH, 0, sizeof(SH));
+    SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+    SH.slot0 = M.state; SH.slot0_cache = pc;
+    SH.core = ok ? batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T,
+                                     TP, &o)
+                 : NULL;
+    SH.capacity = N_REQ;
+    SH.max_waiting = 16;
+    SH.queue_timeout_s = 120;
+    SH.run_exclusive = fake_exclusive;
+    SH.device[0] = device_worker_start("cpu0");
+    TEST_ASSERT(SH.core != NULL, "a CPU batch core with a prefill device");
+    g_run_loop = 1;
+    if (SH.core) { g_phase_rc = 4; run_app(); }
+    g_run_loop = 0;
+    device_worker_stop_join(SH.device[0]);
+    engine_shared_fini(&SH);
+    batch_core_destroy(SH.core);
+    prefix_cache_free(pc);
+    run_state_free(&g_pf.rs);
+    spec_batch_scratch_free(&g_pf.sb);
+    free(g_pf.out);
+    free(g_pf.buf);
+}
+
 /* ── A lost GPU device (row 5-132) ───────────────────────────────────────── */
 
 /* The CPU backend whose g_fail_at-th end (counting from 1, 0: never) fails
@@ -1980,6 +2134,7 @@ int main(void) {
             pipeline_phase(&pc);
             three_part_phase(&pc);
             lost_phase(&pc);
+            prefill_phase(&pc);
         }
         if (T.vocab_size) tokenizer_free(&T);
         loaded_model_free(&M);

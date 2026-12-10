@@ -38,8 +38,19 @@ static void kv_put(void *ud, int l, int v, const float *src, int stride) {
                    src + ((size_t)h * stride + r) * k->hd, (size_t)k->hd * sizeof(float));
 }
 
+/* The wait prefill_dev_begin hands its caller in place of the module's:
+ * the module's, with the times of its first call and of its completion. */
+static int run_wait(void *arg, int64_t timeout_ns) {
+    PrefillDevRun *run = (PrefillDevRun *)arg;
+    if (run->tw == 0.0) run->tw = (double)xtc_clock_mono() * 1e-9;
+    int rc = run->wfn(run->warg, timeout_ns);
+    if (rc == 0) run->td = (double)xtc_clock_mono() * 1e-9;
+    return rc;
+}
+
 int prefill_dev_begin(PrefillDevRun *run, const DvBackendOps *ops, DvPart *p, RunState *s,
-                      const int *tokens, int n, int pos0, const Config *cfg, const TransformerWeights *w) {
+                      const int *tokens, int n, int pos0, const Config *cfg,
+                      const TransformerWeights *w, DvFence *f) {
     if (!run || !ops || !dv_op_has(ops, prefill_begin) || !dv_op_has(ops, prefill_end) || !p || !s ||
         !tokens || n < 1 || pos0 < 0 || pos0 + n > s->max_seq_len || prefill_dev_supported(s))
         return -1;
@@ -53,20 +64,32 @@ int prefill_dev_begin(PrefillDevRun *run, const DvBackendOps *ops, DvPart *p, Ru
     }
     /* Step 2: the device copies its inputs (the past KV through kv_get) now. */
     PrefillDevRun r0 = { ops, p, s, pos0, n, cfg->n_kv_heads, cfg->dim / cfg->n_heads, dim,
-                         0.0, 0.0, 0 };
+                         0.0, 0.0, 0, NULL, NULL, 0.0, 0.0 };
     *run = r0;
     run->t0 = (double)xtc_clock_mono() * 1e-9;
     DvPrefill pf = { n, pos0, x, kv_get, kv_put, run };
-    int rc = ops->prefill_begin(p, &pf);
+    int rc = dv_part_prefill_begin(ops, p, &pf, f);
     free(x);
+    if (rc == 0 && f->fn) {
+        run->wfn = f->fn;
+        run->warg = f->arg;
+        f->fn = run_wait;
+        f->arg = run;
+    }
     return rc;
 }
 
 int prefill_dev_end(PrefillDevRun *run, const Config *cfg, const TransformerWeights *w,
                     SpecBatchScratch *sb, ThreadPool *tp, float *logits) {
-    const double tw = (double)xtc_clock_mono() * 1e-9;
+    double tw = (double)xtc_clock_mono() * 1e-9;
     const float *h = run->ops->prefill_end(run->p);
     run->t1 = (double)xtc_clock_mono() * 1e-9;
+    /* A wait the caller ran: the chunk was done when it returned, and the
+     * caller's own work ended at its first call. */
+    if (run->td > 0.0) {
+        tw = run->tw;
+        run->t1 = run->td;
+    }
     /* The span t0 .. t1 is the device's chunk (and its KV copy) when the
      * caller's rows took less than half of it; longer, and the device may
      * have finished long before it was collected. */

@@ -50,9 +50,15 @@
  *      from the 16 rows given to above a prompt tail, which then runs on
  *      the CPU; a CPU slower than that device lowers it below the 16;
  *      the text is unchanged. prefill_dev_floor() and prefill_dev_cost()
- *      themselves on known costs.
+ *      themselves on known costs;
+ *  11. a device whose begin hands the host its chunk's wait
+ *      (DvHost.wait_offload, row 2-09), stepped as the engine steps the
+ *      core (batch_core_run with may_fence: the step stays in flight
+ *      until its wait returned) and by batch_core_iterate (the core
+ *      waits): text unchanged, every wait run before its chunk's end.
  */
 #include "test_harness.h"
+#include "backend/backend.h"
 #include "cli/model_load.h"
 #include "engine/batch_core.h"
 #include "engine/prefill_dev.h"
@@ -79,7 +85,7 @@ static ThreadPool *TP;
 /* ── The fake prefill part ───────────────────────────────────────────── */
 
 enum { FAKE_OK = 0, FAKE_DECLINE = 1, FAKE_DROP_KV = 2, FAKE_SKEW = 3, FAKE_FAIL = 4,
-       FAKE_SLOW = 5 };
+       FAKE_SLOW = 5, FAKE_OFFLOAD = 6 };
 
 /* What FAKE_SKEW scales its K and V by: a power-of-two step, so the
  * device's rows differ from the CPU's by the same factor every run. */
@@ -92,7 +98,20 @@ struct DvPart {
     DvPrefill        cur;
     float           *out, *buf;
     int              hd, n_kv;
+    /* FAKE_OFFLOAD: begin hands the host the chunk's wait (fake_wait). */
+    int              host_wait, waited, polls;
+    int              ends, offloaded, early;   /* chunks ended; host waits; ends before the wait */
 };
+
+/* FAKE_OFFLOAD's wait, run by the host: "still running" on every other
+ * call, so a caller's slice loop runs, then done. */
+static int fake_wait(void *arg, int64_t timeout_ns) {
+    DvPart *p = (DvPart *)arg;
+    (void)timeout_ns;
+    if (++p->polls % 2) return 1;
+    p->waited = 1;
+    return 0;
+}
 
 static int fake_begin(DvPart *p, const DvPrefill *s) {
     if (p->mode == FAKE_DECLINE) return 1;
@@ -119,6 +138,10 @@ static int fake_begin(DvPart *p, const DvPrefill *s) {
     if (e != TN_OK) return -1;
     memcpy(p->out, p->sb.x, (size_t)s->n * cfg->dim * sizeof(float));
     p->cur = *s;
+    if (p->mode == FAKE_OFFLOAD) {
+        p->waited = 0;
+        p->host_wait = dv_backend_host()->wait_offload(fake_wait, p) == 0;
+    }
     return 0;
 }
 
@@ -128,6 +151,9 @@ static const float *fake_end(DvPart *p) {
      * fixed-shape graph does whatever its rows (case 10). */
     if (p->mode == FAKE_SLOW) (void)xtc_thrd_sleep_ns(1000LL * 1000 * 1000);
     const int L = M.config.n_layers;
+    p->ends++;
+    p->offloaded += p->host_wait;
+    p->early += p->host_wait && !p->waited;
     for (int l = 0; l < L && p->mode != FAKE_DROP_KV; l++)
         for (int v = 0; v < 2; v++) {
             const float *src = v ? p->rs.value_cache : p->rs.key_cache;
@@ -175,6 +201,27 @@ static int g_cancel = -1;    /* run(): abort this job once its first device chun
 static int g_reason[N];      /* run(): each job's finish reason */
 static int g_max_tok = MAX_TOK;   /* run(): tokens each job generates */
 static double g_cpu_w, g_cpu_r;   /* the next core()'s CPU prompt line (0: not probed) */
+/* run(): step the core as the engine does (batch_core_next, then
+ * batch_core_run with may_fence 1, the returned wait run here before the
+ * next run) instead of batch_core_iterate. g_fences counts the steps left
+ * in flight, g_fence_bad those whose wait or collect was not as the
+ * engine expects (no wait handed over, a failed wait, or no collect next). */
+static int g_engine_runs;
+static int g_fences, g_fence_bad;
+
+static void step(BatchCore *bc) {
+    if (!g_engine_runs) {
+        batch_core_iterate(bc);
+        return;
+    }
+    int collect = 0;
+    if (batch_core_next(bc, 0, &collect) < 0) return;
+    DvFence f;
+    if (!batch_core_run(bc, 0, 0, 1, &f)) return;
+    g_fences++;
+    int ok = f.fd < 0 && f.fn && dv_fence_wait_any(&f, -1) == 0;
+    if (!ok || batch_core_next(bc, 0, &collect) != 0 || !collect) g_fence_bad++;
+}
 
 static BatchCore *core(int paged, DvPart *part, PrefixCache *pc, int min_rows) {
     prefix_cache_init(pc, M.state->max_seq_len);
@@ -222,7 +269,7 @@ static void run(BatchCore *bc, int n, char prompts[][2048], char text[N][1024], 
     int finished = 0;
     long long rows0 = batch_core_prefill_rows(bc);
     for (int it = 0; finished < n && it < 10000; it++) {
-        batch_core_iterate(bc);
+        step(bc);
         if (g_cancel >= 0 && g_cancel < n && batch_core_prefill_rows(bc) > rows0) {
             atomic_store(&ab[g_cancel], 1);   /* the first device chunk ran: stop that job */
             g_cancel = -1;
@@ -530,6 +577,32 @@ int main(void) {
     serve(1, p, prompts, got, &rows, &declined);
     fake_free(p);
     TEST_ASSERT(rows > 0 && !same(base, got), "a device that drops its KV changes the text (the check bites)");
+
+    /* Case 11: a module that hands the host its chunk's wait
+     * (DvHost.wait_offload), the core stepped as the engine steps it: each
+     * chunk's step is left in flight once the CPU's rows are done, its wait
+     * runs off the step (here, between runs), and the next run ends the
+     * step. The text is the CPU's, and no chunk ends before its wait.
+     * Stepped by batch_core_iterate instead (may_fence 0), the core waits
+     * itself before the end. */
+    for (int eng = 1; eng >= 0; eng--) {
+        g_engine_runs = eng;
+        g_fences = g_fence_bad = 0;
+        p = fake_part(FAKE_OFFLOAD);
+        serve(1, p, prompts, got, &rows, &declined);
+        printf("  offload (%s): %d chunks, %d host waits, %d steps in flight\n",
+               eng ? "engine runs" : "iterate", p->ends, p->offloaded, g_fences);
+        TEST_ASSERT(rows >= 2 * CHUNK && same(base, got),
+                    eng ? "offloaded wait, engine runs: chunks on the device, text == the CPU's"
+                        : "offloaded wait, iterate: chunks on the device, text == the CPU's");
+        TEST_ASSERT(p->ends > 0 && p->offloaded == p->ends && p->early == 0,
+                    eng ? "engine runs: every chunk's wait went to the host and ran before its end"
+                        : "iterate: every chunk's wait went to the host and ran before its end");
+        if (eng)
+            TEST_ASSERT(g_fences == p->ends && g_fence_bad == 0,
+                        "engine runs: each chunk's step was left in flight and collected next");
+        fake_free(p);
+    }
 
     test_reuse(prompts);
     test_floor(prompts, base);
