@@ -40,6 +40,56 @@ static atomic_int g_heavy;
 static atomic_llong g_mapped;
 static atomic_llong g_room = -2;
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <pthread.h>
+/* The open mappings' bases, sizes and descriptors, so mapped_file_release
+ * can find the file range behind a pointer. A model opens a handful of
+ * files (a split GGUF one per shard); one past MAP_SLOTS is simply not
+ * found, and its released pages keep their cache, as before. */
+#define MAP_SLOTS 64
+static struct { const char *base; size_t size; int fd; } g_maps[MAP_SLOTS];
+static pthread_mutex_t g_maps_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void maps_set(const void *base, size_t size, int fd) {
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < MAP_SLOTS; i++)
+        if (!g_maps[i].base) {
+            g_maps[i].base = (const char *)base;
+            g_maps[i].size = size;
+            g_maps[i].fd = fd;
+            break;
+        }
+    pthread_mutex_unlock(&g_maps_mu);
+}
+
+static void maps_clear(const void *base) {
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < MAP_SLOTS; i++)
+        if (g_maps[i].base == (const char *)base) {
+            g_maps[i].base = NULL;
+            break;
+        }
+    pthread_mutex_unlock(&g_maps_mu);
+}
+
+/* Drops the page cache of [lo, hi) of the mapping that holds it: whole
+ * clean folios no process maps, so a page someone still maps (another
+ * process's mapping of the same file, a neighbouring tensor's large folio)
+ * stays. */
+static void maps_drop_cache(uintptr_t lo, uintptr_t hi) {
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < MAP_SLOTS; i++) {
+        uintptr_t b = (uintptr_t)g_maps[i].base;
+        if (!b || lo < b || hi > b + g_maps[i].size) continue;
+        (void)posix_fadvise(g_maps[i].fd, (off_t)(lo - b), (off_t)(hi - lo),
+                            POSIX_FADV_DONTNEED);
+        break;
+    }
+    pthread_mutex_unlock(&g_maps_mu);
+}
+#endif
+
 #if TN_POSIX
 /* The memory the process could take now; -1 when the platform cannot say.
  * DAVROS_TEST_FREE_RAM (bytes) stands in for it in tests. */
@@ -177,6 +227,9 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
 #endif
 
     hints_note_mapping(file_size, g_populate && MAP_POPULATE != 0);
+#if defined(__linux__)
+    maps_set(data, file_size, fd);
+#endif
     mf->data = data;
     mf->size = file_size;
     mf->fd   = fd;
@@ -195,6 +248,9 @@ void mapped_file_close(MappedFile *mf) {
      * is documented to make exactly this zeroed-struct call). */
     if (mf->data) {
         atomic_fetch_sub(&g_mapped, (long long)mf->size);
+#if defined(__linux__)
+        maps_clear(mf->data);
+#endif
         munmap(mf->data, mf->size);
         if (mf->fd >= 0) {
             flock(mf->fd, LOCK_UN);
@@ -313,8 +369,12 @@ void mapped_file_release(const void *p, size_t n) {
     if (hi <= lo) return;
 #if defined(__linux__)
     /* MADV_DONTNEED unmaps the pages; the next access refaults them from
-     * the file, never zero-fills. */
+     * the file, never zero-fills. The page cache still holds them, and a
+     * converted tensor's pages are read again only by a reload: drop them
+     * too, or reclaim weighs gigabytes of them (an x8 repack's sources)
+     * against the weights every token reads (row 5-177). */
     (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
+    maps_drop_cache(lo, hi);
 #else
     /* FreeBSD's MADV_DONTNEED keeps the pages mapped (RSS unchanged on
      * FreeBSD 15.1); msync MS_INVALIDATE drops them, here and on illumos

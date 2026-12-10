@@ -12,6 +12,11 @@
  *  - tokenizer_collect_eog: declared ids first, end-of-turn names, special-only
  *    filter, duplicates dropped.
  */
+/* mincore() is a BSD/GNU extension, declared only under _DEFAULT_SOURCE,
+ * which must come before the first system header. */
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #include "test_harness.h"
 #include "core/bw_cache.h"
 #include "core/text_file.h"
@@ -30,6 +35,10 @@
 #include <sys/user.h>
 #elif defined(__sun)
 #include <procfs.h>
+#elif defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/vfs.h>
 #endif
 
 static char g_dir[512];
@@ -175,6 +184,37 @@ static long rss_kib(void) {
 }
 #endif
 
+#if defined(__linux__)
+/* KiB of path's pages in the page cache (mincore on a fresh mapping of it),
+ * or -1. */
+static long cached_kib(const char *path, size_t n) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    void *m = mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return -1;
+    const long pg = sysconf(_SC_PAGESIZE);
+    const size_t pages = (n + (size_t)pg - 1) / (size_t)pg;
+    unsigned char *v = (unsigned char *)malloc(pages);
+    long in = -1;
+    if (v && mincore(m, n, v) == 0) {
+        in = 0;
+        for (size_t i = 0; i < pages; i++) in += v[i] & 1;
+        in *= pg / 1024;
+    }
+    free(v);
+    munmap(m, n);
+    return in;
+}
+
+/* Whether path is on a tmpfs, whose pages are the file and cannot be
+ * dropped from the cache. */
+static int on_tmpfs(const char *path) {
+    struct statfs sf;
+    return statfs(path, &sf) == 0 && sf.f_type == 0x01021994;   /* TMPFS_MAGIC */
+}
+#endif
+
 /* Where mapped_file_release drops pages (Linux, FreeBSD, illumos), a
  * released 8 MiB range leaves the resident set: the pages read in before
  * it are gone after it, and the bytes read the same. */
@@ -184,6 +224,13 @@ static void test_release_drops_rss(void) {
     char path[256];
     path_in_dir(path, sizeof(path), "rss.bin");
     write_n(path, n);
+#if defined(__linux__)
+    {   /* written back, as a model file is: a dirty page stays in the cache */
+        int fd = open(path, O_RDONLY);
+        TEST_ASSERT(fd >= 0 && fdatasync(fd) == 0, "write the file back");
+        if (fd >= 0) close(fd);
+    }
+#endif
     MappedFile mf;
     TEST_ASSERT_EQ(mapped_file_open(&mf, path), TN_OK, "map the 8 MiB file");
     const volatile unsigned char *d = (const volatile unsigned char *)mf.data;
@@ -192,10 +239,23 @@ static void test_release_drops_rss(void) {
     const long in = rss_kib();
     mapped_file_release(mf.data, mf.size);
     const long out = rss_kib();
+#if defined(__linux__)
+    /* Before the reads below bring the pages back: the release drops the
+     * file's page cache too, not only this process's mapping of it. */
+    const long cached = cached_kib(path, n);
+#endif
     for (size_t i = 0; i < n; i += 4096) sum1 += d[i];
     printf("  resident %ld KiB with the file read in, %ld KiB after the release\n", in, out);
     TEST_ASSERT(in > 0 && out >= 0 && in - out >= 6 * 1024,
                 "a released mapping's pages leave the resident set");
+#if defined(__linux__)
+    printf("  %ld KiB of the file in the page cache after the release\n", cached);
+    if (on_tmpfs(path))
+        printf("  (the page cache check skipped: a tmpfs file is its pages)\n");
+    else
+        TEST_ASSERT(cached >= 0 && cached <= 2 * 1024,
+                    "and the page cache, where a converted tensor's pages would sit unread");
+#endif
     TEST_ASSERT(sum0 == sum1, "and read back the file's bytes");
     mapped_file_close(&mf);
 #else
