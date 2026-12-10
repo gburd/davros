@@ -19,11 +19,100 @@
 #include "agent/cmd_exec.h"
 
 #if defined(_WIN32)
-/* The command tool refuses every command on Windows (agent/cmd_exec.c;
- * test_cmd_exec checks that): no POSIX exec, path or rlimit policy to test. */
-int main(void) {
-    printf("=== %s: skipped (the command tool is off on Windows) ===\n", __FILE__);
-    return 0;
+/* The Windows sandbox's limits (cmd_exec_sandbox_run), white-box as on
+ * POSIX: this binary runs itself, in the sandbox, as a child that spins,
+ * allocates, sleeps or starts another process. */
+#include <string.h>
+#include <windows.h>
+
+static DWORD WINAPI spin_thread(LPVOID a) {
+    (void)a;
+    volatile unsigned long long x = 0;
+    for (;;) x++;
+}
+
+static int child_mode(const char *mode) {
+    if (strcmp(mode, "spin") == 0) {
+        /* One spinner per CPU: CPU time grows that many times faster than
+         * the wall clock, so the job's CPU limit comes first. */
+        DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        for (DWORD i = 1; i < n; i++) (void)CreateThread(NULL, 0, spin_thread, NULL, 0, NULL);
+        spin_thread(NULL);
+    }
+    if (strcmp(mode, "alloc") == 0) {
+        /* 512 MiB in 16 MiB steps, each page touched: past the 256 MiB cap. */
+        for (int i = 0; i < 32; i++) {
+            char *p = (char *)VirtualAlloc(NULL, 16u << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!p) return 42;   /* refused, as the cap makes it */
+            memset(p, 1, 16u << 20);
+        }
+        return 0;
+    }
+    if (strcmp(mode, "sleep") == 0) {
+        Sleep(60000);
+        return 0;
+    }
+    if (strcmp(mode, "spawn") == 0) {
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        wchar_t cmd[] = L"cmd.exe /c exit 0";
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 43;
+        return 0;   /* the job let a second process start */
+    }
+    return 2;
+}
+
+/* Runs this binary as `mode` in the sandbox. */
+static ExecResult run_self(const char *mode, int timeout_sec, ULONGLONG *ms) {
+    wchar_t self[MAX_PATH], args[64];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    _snwprintf(args, 64, L" --sandbox-child %hs", mode);
+    char out[256];
+    ULONGLONG t0 = GetTickCount64();
+    ExecResult r = cmd_exec_sandbox_run(self, args, timeout_sec, out, sizeof(out));
+    *ms = GetTickCount64() - t0;
+    return r;
+}
+
+static void test_win_cpu_limit(void) {
+    /* Timeout 30 s, so the job's CPU limit is 32 s (RLIMIT_CPU's timeout +
+     * 2 s): a child spinning on every CPU reaches it in a few seconds of
+     * wall time, and the job ends it before the wall-clock kill. */
+    ULONGLONG ms;
+    ExecResult r = run_self("spin", 30, &ms);
+    TEST_ASSERT(!r.timed_out && r.exit_code != 0 && ms < 29000,
+                "the job's CPU-time limit ends a spinning child before the timeout");
+}
+
+static void test_win_memory_limit(void) {
+    ULONGLONG ms;
+    ExecResult r = run_self("alloc", 10, &ms);
+    TEST_ASSERT(r.exit_code == 42 && !r.timed_out,
+                "the child cannot commit 512 MiB: the job caps it at 256 MiB");
+}
+
+static void test_win_one_process(void) {
+    ULONGLONG ms;
+    ExecResult r = run_self("spawn", 10, &ms);
+    TEST_ASSERT(r.exit_code == 43, "the child cannot start a process of its own");
+}
+
+static void test_win_timeout_kill(void) {
+    ULONGLONG ms;
+    ExecResult r = run_self("sleep", 2, &ms);
+    TEST_ASSERT(r.timed_out == 1 && ms >= 1900 && ms < 6000,
+                "a sleeping child is killed at the 2 s timeout");
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--sandbox-child") == 0) return child_mode(argv[2]);
+    RUN_TEST(test_win_cpu_limit);
+    RUN_TEST(test_win_memory_limit);
+    RUN_TEST(test_win_one_process);
+    RUN_TEST(test_win_timeout_kill);
+    TEST_SUMMARY();
 }
 #else
 

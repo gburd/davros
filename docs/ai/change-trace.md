@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the agent's command tool on Windows (wip/w9-win, row 4-10)
+
+- What: on Windows execute_command runs `ls`, `cat`, `id` and `uname` as `tree.com /F /A`,
+  `more.com`, `whoami.exe` and `hostname.exe` from GetSystemDirectoryW (win_tools; ls's and
+  cat's POSIX flags are dropped, their paths passed on, quoted), through cmd_exec_sandbox_run:
+  CreateProcessAsUserW with a DISABLE_MAX_PRIVILEGE restricted token, suspended, put in a job
+  object (kill on close, one active process, per-process CPU time of timeout + 2 s, 256 MiB
+  committed memory, no fault dialog), CREATE_NO_WINDOW, stdout and stderr on one pipe and the
+  only inherited handle (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), output past the cap read and
+  dropped, TerminateJobObject at the time limit. The path rule refuses what POSIX does plus a
+  drive, a root or UNC path, ':' (alternate data streams), `* ? < > | "`, a segment ending in a
+  space, a DOS device name in any segment, and a final path (GetFinalPathNameByHandleW) outside
+  the working directory's. `echo`, `pwd` and `date` answer in davros on every platform
+  (run_builtin): no shell builtin, no child; date's +FORMAT may use C99 strftime conversions only.
+- Why: the tool refused every command on Windows (ROADMAP 4.3 item 3, the CreateProcess agent
+  sandbox). Lead's ruling (2026-12-10): the POSIX names stay, mapped to System32 twins; the
+  three trivial commands built in on both platforms rather than an ls of davros's own.
+- Not done: network isolation (the POSIX sandbox has none either); an AppContainer token
+  (it would also hide the working directory the commands read).
+- Affected: src/agent/cmd_exec.c, include/agent/cmd_exec.h, tests/test_cmd_exec.c,
+  tests/test_cmd_exec_rlimits.c.
+
 ### 2026-12-10: run_par's pool belongs to the device worker (wip/w9-xtc28, row 5-208)
 
 - What: `DvHost.run_par`'s xtc_par pool (5-186) is a `DvParPool` in each `DeviceWorker`:
