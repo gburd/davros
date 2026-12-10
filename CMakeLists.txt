@@ -559,6 +559,7 @@ set(CLI_SOURCES
 set(API_SOURCES
     src/api/chat_compile.c
     src/api/http_server.c
+    src/api/http_request.c
     src/api/json_parse.c
     src/api/sse_stream.c
     src/api/server_config.c

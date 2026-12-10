@@ -141,6 +141,7 @@
 #include "kv_cache/kv_records.h"
 #include "backend/isolate.h"
 #include "api/otlp.h"
+#include "api/http_request.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -175,9 +176,6 @@
 
 /* ── Tuning constants ────────────────────────────────────────────────────── */
 #define HTTP_RECV_BUF        8192       /* receive buffer per connection */
-#define HTTP_MAX_BODY_BYTES  API_MAX_BODY_BYTES /* 8 MiB max request body — raised from
-                                             * 512 KiB (Phase 21) to fit base64
-                                             * image uploads (Phase 22.2). */
 #define HTTP_MAX_PROMPT_BYTES (65536)   /* compiled prompt size cap       */
 #define HTTP_PARSE_ON_POOL   (256*1024) /* parse larger chat bodies off the loop */
 #define SHUTDOWN_DRAIN_NS    (30LL * 1000 * 1000 * 1000)
@@ -3830,149 +3828,7 @@ static void otlp_span_end(Conn *c, const ChatOut *o) {
 
 /* ── Per-connection request proc ─────────────────────────────────────────── */
 
-/* ── HTTP request parser ─────────────────────────────────────────────────── */
-
-typedef struct {
-    char method[16];
-    char path[256];
-    char *body;          /* pointer into recv_buf or separately allocated */
-    size_t body_len;
-    long long content_length; /* from Content-Length header, -1 if not present */
-    char origin[256];
-    char authorization[512];
-    char content_type[128];
-    char host[256];
-    char traceparent[64];   /* W3C trace context (--otlp-endpoint) */
-    int  has_origin;
-    int  has_authorization;
-    int  http11;         /* the request line says HTTP/1.1 (or later) */
-    int  conn_close;     /* Connection: close */
-    int  conn_keep;      /* Connection: keep-alive (an HTTP/1.0 client's opt-in) */
-    char session_id[128];   /* X-Session-ID (vLLM's header for session_id) */
-    char last_event_id[24]; /* Last-Event-ID: an SSE client resuming /v1/kv_events */
-} HttpRequest;
-
-/* Copies a header value starting at *p up to (not including) \r or \n into
- * dst (NUL-terminated, truncated to dst_cap - 1). */
-static void copy_header_value(const char *p, char *dst, size_t dst_cap) {
-    size_t i = 0;
-    while (*p == ' ') p++;
-    while (*p && *p != '\r' && *p != '\n' && i < dst_cap - 1) dst[i++] = *p++;
-    dst[i] = '\0';
-}
-
-/* A Content-Length value (RFC 9110 8.6): one decimal number, no sign and
- * no list, with optional blanks around it. Returns the length, -1 when it
- * is not such a number, or -2 when it is above HTTP_MAX_BODY_BYTES. */
-static long long parse_content_length(const char *v) {
-    while (*v == ' ' || *v == '\t') v++;
-    if (*v < '0' || *v > '9') return -1;
-    long long n = 0;
-    for (; *v >= '0' && *v <= '9'; v++)
-        if (n <= HTTP_MAX_BODY_BYTES) n = n * 10 + (*v - '0');   /* stops growing past the cap */
-    while (*v == ' ' || *v == '\t') v++;
-    if (*v != '\r' && *v != '\n') return -1;
-    return n > HTTP_MAX_BODY_BYTES ? -2 : n;
-}
-
-/* Where the head (request line and headers) of buf[0..total) ends: one
- * past the empty line after the last header. A line ends in \n, with or
- * without a \r before it, here and in http_parse alike. Returns the head's
- * length, 0 while it is not all in, or -1 when it holds a NUL byte or a \r
- * that does not end a line (RFC 9112 2.2). *scan is where the next call on
- * the same buffer starts (0 the first time), so a head that arrives in many
- * reads is looked at once. */
-static long head_length(const char *buf, size_t total, size_t *scan) {
-    size_t i = *scan;
-    for (; i < total; i++) {
-        if (buf[i] == '\0' || (buf[i] == '\r' && i + 1 < total && buf[i + 1] != '\n')) return -1;
-        if (buf[i] != '\n') continue;
-        if (i + 1 < total && buf[i + 1] == '\n') return (long)(i + 2);
-        if (i + 2 < total && buf[i + 1] == '\r' && buf[i + 2] == '\n') return (long)(i + 3);
-    }
-    *scan = i > 2 ? i - 2 : 0;   /* a line end split across reads is looked at again */
-    return 0;
-}
-
-/*
- * Parses the head of a request (head_length bytes of a NUL-terminated
- * buffer), the one parse that both frames the request and feeds its
- * handler. Returns 0, or the status to refuse it with: 400 for a malformed
- * request line or header line (no colon, blanks in or before the name, an
- * obs-fold continuation), a Content-Length that is not a number or two
- * that differ (RFC 9112 6.3); 413 for a Content-Length above
- * HTTP_MAX_BODY_BYTES; 501 for any Transfer-Encoding, since request bodies
- * other than Content-Length ones are not read. The body itself is not
- * looked at (req->body is set by the caller).
- */
-static int http_parse(const char *buf, HttpRequest *req) {
-    memset(req, 0, sizeof(*req));
-    req->content_length = -1;
-
-    /* Method */
-    const char *p = buf;
-    size_t i = 0;
-    while (*p && *p != ' ' && i < sizeof(req->method) - 1) req->method[i++] = *p++;
-    req->method[i] = '\0';
-    if (*p != ' ') return 400;
-    p++;
-
-    /* Path */
-    i = 0;
-    while (*p && *p != ' ' && *p != '\r' && *p != '\n' && i < sizeof(req->path) - 1)
-        req->path[i++] = *p++;
-    req->path[i] = '\0';
-    if (*p != ' ') return 400;
-    req->http11 = strncmp(p + 1, "HTTP/1.", 7) == 0 && p[8] >= '1' && p[8] <= '9';
-
-    /* Skip to end of request line */
-    while (*p && *p != '\n') p++;
-    if (*p) p++;
-
-    /* Parse headers until blank line */
-    while (*p) {
-        if (*p == '\r' && *(p+1) == '\n') break;
-        if (*p == '\n') break;
-        /* name ":" value, the name a run of non-blank characters. */
-        size_t name = strcspn(p, ": \t\r\n");
-        if (name == 0 || p[name] != ':') return 400;
-
-        if (strncasecmp(p, "content-length:", 15) == 0) {
-            long long n = parse_content_length(p + 15);
-            if (n == -2) return 413;
-            if (n < 0 || (req->content_length >= 0 && n != req->content_length)) return 400;
-            req->content_length = n;
-        } else if (strncasecmp(p, "origin:", 7) == 0) {
-            copy_header_value(p + 7, req->origin, sizeof(req->origin));
-            req->has_origin = 1;
-        } else if (strncasecmp(p, "authorization:", 14) == 0) {
-            copy_header_value(p + 14, req->authorization, sizeof(req->authorization));
-            req->has_authorization = 1;
-        } else if (strncasecmp(p, "content-type:", 13) == 0) {
-            copy_header_value(p + 13, req->content_type, sizeof(req->content_type));
-        } else if (strncasecmp(p, "host:", 5) == 0) {
-            copy_header_value(p + 5, req->host, sizeof(req->host));
-        } else if (strncasecmp(p, "connection:", 11) == 0) {
-            char v[64];
-            copy_header_value(p + 11, v, sizeof(v));
-            req->conn_close |= strcasestr(v, "close") != NULL;
-            req->conn_keep |= strcasestr(v, "keep-alive") != NULL;
-        } else if (strncasecmp(p, "x-session-id:", 13) == 0) {
-            copy_header_value(p + 13, req->session_id, sizeof(req->session_id));
-        } else if (strncasecmp(p, "last-event-id:", 14) == 0) {
-            copy_header_value(p + 14, req->last_event_id, sizeof(req->last_event_id));
-        } else if (strncasecmp(p, "transfer-encoding:", 18) == 0) {
-            return 501;
-        } else if (strncasecmp(p, "traceparent:", 12) == 0) {
-            copy_header_value(p + 12, req->traceparent, sizeof(req->traceparent));
-        }
-        /* Skip to next line */
-        while (*p && *p != '\n') p++;
-        if (*p) p++;
-    }
-    return 0;
-}
-
+/* The request head parser is api/http_request.c. */
 /* Reads one request, after any bytes a previous request read past its
  * end: the head, parsed once by http_parse into *req, then the
  * Content-Length bytes of body it names (none without the header). Returns
@@ -3999,7 +3855,7 @@ static char *read_request(Conn *c, HttpRequest *req) {
     int status = 0;
     for (;;) {
         if (!head) {
-            head = head_length(buf, total, &scan);
+            head = http_head_length(buf, total, &scan);
             if (head < 0) { status = 400; break; }
             if (head > 0) {
                 status = http_parse(buf, req);
