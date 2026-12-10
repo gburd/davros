@@ -441,6 +441,24 @@
   copies), proposed as a row.
 - Affected: src/gpu/vk.c, tests/e2e_gpu_step_fail.sh.
 
+### 2026-12-10: fuzz harnesses for the untrusted-input parsers, and nine fixes (wip/w9-fuzz, row 1-21)
+
+- What: tests/fuzz/ holds ten libFuzzer harnesses (GGUF loader, HTTP head parser, request JSON,
+  chat templates, messages into fixed templates, GBNF, regex/choice, JSON schema, tool-call
+  streams, pre-tokenizer), each through the server's or loader's own entry point; `make fuzz
+  CC=clang` builds them, and the same files link a replay main() that `make test` runs over the
+  committed corpora (seed-* from the repo's tests, crash-* reproducers). http_parse() and the head
+  scanner moved to api/http_request.c so the harness calls them. Fixes: GGUF meta count stored
+  before its check (OOB read and free), NaN/inf LM-head weight to int (UB), block_count with no
+  bound (multi-GB calloc), string copies leaked by a failed header, a request line without a
+  space read past its end, and four tool-call stream results that depended on the piece split
+  (Mistral whitespace after a call, a second [TOOL_CALLS], a second or a split Command-R
+  "Action:", harmony's 256-byte header wait).
+  tests/security_fuzzer.py removed (it checked nothing).
+- Why: P0 for v1 (owner, 2026-12-09): every byte of a model file, a request and a model's reply
+  is input someone else controls.
+- Verified: see report.md (nuc FreeBSD clang 19 campaigns and plants; arnold Linux campaigns).
+
 ### 2026-12-10: a chat template that fails to render answers with its own error (wip/w9-tools4)
 
 - What: chat_template_apply_err() and render_structured() hand the template's message back;
@@ -566,7 +584,6 @@
   prefill device beside a part) came out scrambled.
 - Tests: test_backend_split test_kv_io_layout (the host's KV packed in the documented order,
   written into a CPU part and decoded there; fails on the old order).
-
 ### 2026-12-10: the agent-shaped benchmark (wip/w9-agent, row 1-22)
 
 - What: `tools/bench_serve.py --prompt-set agent` and `tools/agent_sessions.py`: seeded multi-turn
@@ -607,7 +624,6 @@
 - Why: the lead's answer for 5-48: `--device openvino` keeps meaning the NPU prefills, and auto
   may decline it where it loses to the CPU, saying so; a probe keeps a device that got faster.
 - Verified: arnold gcc+clang test_prefill_dev (case 12), plants: see the commit.
-
 ### 2026-12-10: CUDA MoE layers keep a row's bits whatever else is in its step (wip/w9-cudainv, row 5-181)
 
 - What: record_moe runs the router on cu_gemv_wide (one launch, a block row per input row, the
