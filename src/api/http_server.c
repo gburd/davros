@@ -5911,6 +5911,78 @@ static void on_engine_drained(EngineShared *sh) {
     }
 }
 
+/* The server's engine half (api_server.h): everything server_setup sets up
+ * after its listener, which the CLI's --device run uses without one. */
+TernaryError api_engine_setup(ApiContext *ctx) {
+    /* Phase 21.5 / 26: the live prefix record and snapshot store exist for
+     * the server's lifetime (the batch core's slot 0 shares them). */
+    if (!ctx->prefix_cache.tokens && ctx->run_state)
+        prefix_cache_init(&ctx->prefix_cache, ctx->run_state->max_seq_len);
+    if (!ctx->prompt_store_ready) {
+        prompt_store_init(&ctx->prompt_store,
+                          (size_t)(ctx->server_config.prompt_cache_mb > 0
+                                   ? ctx->server_config.prompt_cache_mb : 0) * 1024u * 1024u,
+                          ctx->server_config.prompt_cache_min_tokens);
+        ctx->prompt_store_ready = 1;
+    }
+
+    config_writer_init(&ctx->config_writer, ctx);
+    kv_store_setup(ctx);
+
+    EngineShared *sh = &ctx->engine;
+    sh->cfg = ctx->cfg;
+    sh->w = ctx->weights;
+    sh->mc = ctx->moe_cfg;
+    sh->tok = ctx->tok;
+    sh->tp = ctx->tp;
+    sh->slot0 = ctx->run_state;
+    sh->slot0_cache = &ctx->prefix_cache;
+    sh->pstore = &ctx->prompt_store;
+    sh->max_waiting = ctx->server_config.queue_size;
+    sh->max_queued_tokens = ctx->server_config.max_queued_tokens;
+    sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
+    sh->step_timeout_s = ctx->server_config.step_timeout_s;
+    sh->isolated = ctx->server_config.isolate_engine;
+    if (sh->isolated) {
+        dv_isolate_set_engine(&sh->pid, sh->step_timeout_s);
+        sh->device_live_since = dv_isolate_live_since;
+    }
+    if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
+    if (!sh->on_hang) sh->on_hang = on_engine_hang;
+    if (!sh->on_lost) sh->on_lost = on_engine_lost;
+    if (kvstore_enabled(&ctx->kv_store)) sh->on_drained = on_engine_drained;
+    TernaryError pe = admission_check(ctx);
+    if (pe == TN_OK) pe = engines_plan(ctx);
+    if (pe == TN_OK) {
+        start_parallel(ctx);
+        sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
+        pe = start_devices(ctx) != 0 ? TN_ERR_THREAD_CREATE : start_engines(ctx);
+        if (pe == TN_OK) kv_events_setup(ctx);
+        if (pe == TN_OK) kv_demote_setup(ctx);
+    }
+    if (pe == TN_OK) {
+        /* The startup probes (placement, the MoE split's groups, an
+         * encoder's rounds) ran on the GPU and the SIMD pools: each
+         * mirrored series starts from their totals, so /metrics counts
+         * serving alone (review w8-place-4, F2). */
+        ctx->metrics.mirror_seed = 1;
+        devices_metrics_mirror(ctx);
+        ctx->metrics.mirror_seed = 0;
+    }
+    if (pe != TN_OK) {
+        stop_devices(ctx);
+        batch_core_destroy(sh->core);
+        sh->core = NULL;
+        threadpool_destroy(ctx->engine0_tp);
+        ctx->engine0_tp = NULL;
+        threadpool_destroy(ctx->draft_tp);
+        ctx->draft_tp = NULL;
+        free(ctx->engine_cpus);
+        ctx->engine_cpus = NULL;
+    }
+    return pe;
+}
+
 static TernaryError server_setup(int port, ApiContext *ctx) {
     if (!ctx) return TN_ERR_INVALID_ARGS;
 
@@ -6039,72 +6111,9 @@ static TernaryError server_setup(int port, ApiContext *ctx) {
         return TN_ERR_OOM;
     }
 
-    /* Phase 21.5 / 26: the live prefix record and snapshot store exist for
-     * the server's lifetime (the batch core's slot 0 shares them). */
-    if (!ctx->prefix_cache.tokens && ctx->run_state)
-        prefix_cache_init(&ctx->prefix_cache, ctx->run_state->max_seq_len);
-    if (!ctx->prompt_store_ready) {
-        prompt_store_init(&ctx->prompt_store,
-                          (size_t)(ctx->server_config.prompt_cache_mb > 0
-                                   ? ctx->server_config.prompt_cache_mb : 0) * 1024u * 1024u,
-                          ctx->server_config.prompt_cache_min_tokens);
-        ctx->prompt_store_ready = 1;
-    }
-
-    config_writer_init(&ctx->config_writer, ctx);
-    kv_store_setup(ctx);
-
-    EngineShared *sh = &ctx->engine;
-    sh->cfg = ctx->cfg;
-    sh->w = ctx->weights;
-    sh->mc = ctx->moe_cfg;
-    sh->tok = ctx->tok;
-    sh->tp = ctx->tp;
-    sh->slot0 = ctx->run_state;
-    sh->slot0_cache = &ctx->prefix_cache;
-    sh->pstore = &ctx->prompt_store;
-    sh->max_waiting = ctx->server_config.queue_size;
-    sh->max_queued_tokens = ctx->server_config.max_queued_tokens;
-    sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
-    sh->step_timeout_s = ctx->server_config.step_timeout_s;
-    sh->isolated = ctx->server_config.isolate_engine;
-    if (sh->isolated) {
-        dv_isolate_set_engine(&sh->pid, sh->step_timeout_s);
-        sh->device_live_since = dv_isolate_live_since;
-    }
-    if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
-    if (!sh->on_hang) sh->on_hang = on_engine_hang;
-    if (!sh->on_lost) sh->on_lost = on_engine_lost;
-    if (kvstore_enabled(&ctx->kv_store)) sh->on_drained = on_engine_drained;
-    TernaryError pe = admission_check(ctx);
-    if (pe == TN_OK) pe = engines_plan(ctx);
-    if (pe == TN_OK) {
-        start_parallel(ctx);
-        sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
-        pe = start_devices(ctx) != 0 ? TN_ERR_THREAD_CREATE : start_engines(ctx);
-        if (pe == TN_OK) kv_events_setup(ctx);
-        if (pe == TN_OK) kv_demote_setup(ctx);
-    }
-    if (pe == TN_OK) {
-        /* The startup probes (placement, the MoE split's groups, an
-         * encoder's rounds) ran on the GPU and the SIMD pools: each
-         * mirrored series starts from their totals, so /metrics counts
-         * serving alone (review w8-place-4, F2). */
-        ctx->metrics.mirror_seed = 1;
-        devices_metrics_mirror(ctx);
-        ctx->metrics.mirror_seed = 0;
-    }
+    TernaryError pe = api_engine_setup(ctx);
     if (pe != TN_OK) {
-        stop_devices(ctx);
         tls_ctx_free(ctx);
-        batch_core_destroy(sh->core);
-        sh->core = NULL;
-        threadpool_destroy(ctx->engine0_tp);
-        ctx->engine0_tp = NULL;
-        threadpool_destroy(ctx->draft_tp);
-        ctx->draft_tp = NULL;
-        free(ctx->engine_cpus);
-        ctx->engine_cpus = NULL;
         xtc_gate_destroy(ctx->req_gate);
         ctx->req_gate = NULL;
         xtc_net_close(ctx->server_fd);
@@ -6571,6 +6580,30 @@ void api_server_stop(ApiContext *ctx) {
     server_teardown(ctx);
 }
 
+void api_engine_set_loop(ApiContext *ctx, xtc_loop_t *loop) { set_devices_loop(ctx, loop); }
+
+void api_engine_teardown(ApiContext *ctx) {
+    stop_devices(ctx);
+    batch_core_destroy(ctx->engine.core);
+    ctx->engine.core = NULL;
+    threadpool_destroy(ctx->engine0_tp);   /* after the core that ran on it */
+    ctx->engine0_tp = NULL;
+    threadpool_destroy(ctx->draft_tp);
+    ctx->draft_tp = NULL;
+    free(ctx->engine_cpus);
+    ctx->engine_cpus = NULL;
+    engine_shared_fini(&ctx->engine);
+    /* What api_engine_setup made beside the engine: the prefix record, the
+     * snapshot store, the disk KV store and the KV events hub. */
+    prefix_cache_free(&ctx->prefix_cache);
+    if (ctx->prompt_store_ready) {
+        prompt_store_free(&ctx->prompt_store);
+        ctx->prompt_store_ready = 0;
+    }
+    kvstore_fini(&ctx->kv_store);
+    kv_events_teardown(ctx);   /* the engines that published to it are gone */
+}
+
 /* After the app's loop stopped: frees the app and everything server_setup
  * made. */
 static void server_teardown(ApiContext *ctx) {
@@ -6601,28 +6634,12 @@ static void server_teardown(ApiContext *ctx) {
     /* No fiber is left, so the device thread finishes its job (if any) and
      * stops before main frees the model: the 2026-10-22 shutdown
      * use-after-free cannot happen. */
-    stop_devices(ctx);
-    batch_core_destroy(ctx->engine.core);
-    ctx->engine.core = NULL;
-    threadpool_destroy(ctx->engine0_tp);   /* after the core that ran on it */
-    ctx->engine0_tp = NULL;
-    threadpool_destroy(ctx->draft_tp);
-    ctx->draft_tp = NULL;
-    free(ctx->engine_cpus);
-    ctx->engine_cpus = NULL;
-    engine_shared_fini(&ctx->engine);
+    api_engine_teardown(ctx);
     xtc_net_close(ctx->server_fd);
     ctx->server_fd = -1;
     (void)xtc_res_attach_net(NULL);   /* net_res lives in ctx; stop charging to it */
-    /* Server-lifetime state from api_server_start and main's strdup'd
-     * settings (LSan found these after a full server run, 2026-11-10). */
-    prefix_cache_free(&ctx->prefix_cache);
-    if (ctx->prompt_store_ready) {
-        prompt_store_free(&ctx->prompt_store);
-        ctx->prompt_store_ready = 0;
-    }
-    kvstore_fini(&ctx->kv_store);
-    kv_events_teardown(ctx);   /* the engines that published to it are gone */
+    /* main's strdup'd settings (LSan found these after a full server run,
+     * 2026-11-10). */
     server_config_free(&ctx->server_config);
     metrics_fini(&ctx->metrics);
     lora_registry_fini(&ctx->loras);   /* no job holds an adapter any more */

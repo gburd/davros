@@ -343,6 +343,19 @@ int api_batch_route(const char *path);
  * server could not start. */
 TernaryError api_server_run(int port, ApiContext *ctx);
 
+/* The server's engine without its listener (the CLI's --device run): the
+ * prefix record and snapshot store, the disk KV store, the engine's shared
+ * state, the batch core (start_parallel: --parallel, the device parts), its
+ * device workers and the --engines copies. Call after device_setup; the
+ * engine runs as a child of the caller's app (engine_main on &ctx->engine),
+ * whose loop the device workers take (api_engine_set_loop). TN_OK, or an
+ * error with nothing of it left. */
+TernaryError api_engine_setup(ApiContext *ctx);
+/* Gives the device workers loop (NULL before the loop goes). */
+void api_engine_set_loop(ApiContext *ctx, xtc_loop_t *loop);
+/* Stops what api_engine_setup started, after the engine stopped. */
+void api_engine_teardown(ApiContext *ctx);
+
 /* Signal the server to stop accepting new connections and
  * wait for the listener thread to exit. */
 void api_server_stop(ApiContext *ctx);
