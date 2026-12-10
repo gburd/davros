@@ -10,6 +10,7 @@
  */
 #include "test_harness.h"
 #include "tokenizer/tokenizer.h"
+#include "transformer/gen_session.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -73,9 +74,36 @@ static void test_chat_mode_turn_ends(void) {
     free(st2);
 }
 
+/* A chat template that fails to render (here on a missing attribute, as
+ * aya-23's legacy tool_use template does on OpenAI tools) ends the session
+ * before any token, with the template's own message in the stats; the
+ * server answers with it instead of "does not fit in the context". */
+static void test_template_error_reported(void) {
+    Tokenizer t = make();
+    t.chat_template = (char *)"{% for k, v in messages[0].nope.items() %}{{ k }}{% endfor %}";
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.vocab_size = T_N;
+    cfg.seq_len = 64;
+    GenerationParams gp;
+    gen_params_default(&gp);
+    GenerationStats stats;
+    memset(&stats, 0, sizeof(stats));
+    gp.stats = &stats;
+    gp.max_tokens = 4;
+    GenSession g;
+    int rc = gen_session_prepare(&g, &cfg, NULL, NULL, &t, NULL, "hi", &gp, NULL, NULL);
+    gen_session_end(&g);
+    TEST_ASSERT(rc == -1 && stats.prompt_tokens == 0, "a template that fails ends the session");
+    TEST_ASSERT(strstr(stats.template_error, "has no method 'items'") != NULL,
+                "the template's own message is in the stats");
+    if (!strstr(stats.template_error, "items")) printf("    got '%s'\n", stats.template_error);
+}
+
 int main(void) {
     printf("=== chat-mode end of turn from CONTROL tokens ===\n");
     RUN_TEST(test_raw_mode_declared_only);
     RUN_TEST(test_chat_mode_turn_ends);
+    RUN_TEST(test_template_error_reported);
     TEST_SUMMARY();
 }

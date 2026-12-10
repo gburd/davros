@@ -3221,7 +3221,24 @@ char *chat_template_apply_at(const char *tmpl_cstr, const char * const *roles,
                              const char *bos_token_str, const char *eos_token_str,
                              int add_generation_prompt, long long now)
 {
-    if (!tmpl_cstr) return nullptr;
+    char err[256];
+    char *r = chat_template_apply_err(tmpl_cstr, roles, contents, n_messages, bos_token_str,
+                                      eos_token_str, add_generation_prompt, now, err, sizeof err);
+    if (!r) fprintf(stderr, "[chat-template] %s\n", err);
+    return r;
+}
+
+char *chat_template_apply_err(const char *tmpl_cstr, const char * const *roles,
+                              const char * const *contents, int n_messages,
+                              const char *bos_token_str, const char *eos_token_str,
+                              int add_generation_prompt, long long now, char *err,
+                              size_t err_size)
+{
+    if (err_size) err[0] = '\0';
+    if (!tmpl_cstr) {
+        if (err_size) snprintf(err, err_size, "no template");
+        return nullptr;
+    }
     std::string json;
     try {
         /* Build the messages JSON; the strings go through json_str so any
@@ -3238,7 +3255,7 @@ char *chat_template_apply_at(const char *tmpl_cstr, const char * const *roles,
         }
         json += ']';
     } catch (...) {
-        fprintf(stderr, "[chat-template] messages too large\n");
+        if (err_size) snprintf(err, err_size, "messages too large");
         return nullptr;
     }
     ChatTemplateInput in;
@@ -3248,9 +3265,8 @@ char *chat_template_apply_at(const char *tmpl_cstr, const char * const *roles,
     in.eos_token = eos_token_str;
     in.add_generation_prompt = add_generation_prompt;
     in.now = now;
-    char err[256];
-    char* r = chat_template_render(tmpl_cstr, &in, err, sizeof err);
-    if (!r) fprintf(stderr, "[chat-template] %s\n", err[0] ? err : "render failed");
+    char* r = chat_template_render(tmpl_cstr, &in, err, err_size);
+    if (!r && err_size && !err[0]) snprintf(err, err_size, "render failed");
     return r;
 }
 

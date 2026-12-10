@@ -2780,15 +2780,26 @@ static void chat_out_finish(ChatOut *o) {
     if (failed && (!o->headers_sent || o->stream)) {
         if (chat_out_grammar_failed(o)) return;
         /* Nothing was generated: a session that never started (prompt_tokens
-         * still 0) could not render or tokenize its prompt, which happens
-         * only when it does not fit the context; one that started failed in
-         * a forward pass. Either way an error, not an empty 200, streamed or
-         * not; a stream whose headers already went out (a queue-position
-         * comment, or another choice's tokens) gets it as its final event. */
+         * still 0) could not render its prompt (template_error says why) or
+         * tokenize it, which happens only when it does not fit the context;
+         * one that started failed in a forward pass. Either way an error,
+         * not an empty 200, streamed or not; a stream whose headers already
+         * went out (a queue-position comment, or another choice's tokens)
+         * gets it as its final event. */
         int bad_prompt = 0;
-        for (int i = 0; i < o->n; i++)
-            bad_prompt |= o->ch[i].failed && o->ch[i].cj->job.stats.prompt_tokens == 0;
-        const char *why = bad_prompt ? PROMPT_TOO_LONG : "Generation failed on the server (see its log)";
+        const char *tmpl_err = NULL;
+        for (int i = 0; i < o->n; i++) {
+            const GenerationStats *st = &o->ch[i].cj->job.stats;
+            bad_prompt |= o->ch[i].failed && st->prompt_tokens == 0;
+            if (o->ch[i].failed && st->template_error[0] && !tmpl_err) tmpl_err = st->template_error;
+        }
+        /* A template that failed to render says why, in its own words, as
+         * llama-server's "Failed to format input" 400 does. */
+        char tbuf[224];
+        if (tmpl_err) snprintf(tbuf, sizeof(tbuf), "The chat template failed to render the request: %s",
+                               tmpl_err);
+        const char *why = tmpl_err ? tbuf : bad_prompt ? PROMPT_TOO_LONG
+                        : "Generation failed on the server (see its log)";
         if (!o->headers_sent) send_error_ex(o->c, bad_prompt ? 400 : 500, why, o->extra_headers);
         else if (!dialect_stream_error(o, why, NULL, NULL)) send_sse_error(o->c, why);
         return;

@@ -84,6 +84,15 @@ char *chat_template_apply_at(const char *tmpl, const char * const *roles,
                              const char *bos_token_str, const char *eos_token_str,
                              int add_generation_prompt, long long now);
 
+/* chat_template_apply_at() that also leaves the reason for a NULL in err
+ * (the template's own message, e.g. "line 17: 'undefined' has no method
+ * 'items'"). */
+char *chat_template_apply_err(const char *tmpl, const char * const *roles,
+                              const char * const *contents, int n_messages,
+                              const char *bos_token_str, const char *eos_token_str,
+                              int add_generation_prompt, long long now, char *err,
+                              size_t err_size);
+
 /* Maps one string from the request (message text, tool definitions) to the
  * text the template sees, e.g. tokenizer_neutralize_control(). Returns a
  * malloc'd string, or NULL on out-of-memory. */

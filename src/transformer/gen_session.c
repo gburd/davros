@@ -50,8 +50,10 @@ static char *neutralize_cb(const char *text, void *ud) {
 
 /* The conversation as OpenAI messages JSON (tool calls and results) with
  * the request's tools, through the template's structured input; every
- * string in them is neutralised like message text. */
-static char *render_structured(GenSession *g, const char *tmpl, const char *bos, const char *eos) {
+ * string in them is neutralised like message text. On failure the
+ * template's message goes to err. */
+static char *render_structured(GenSession *g, const char *tmpl, const char *bos, const char *eos,
+                               char *err, size_t err_size) {
     ChatTemplateInput in;
     memset(&in, 0, sizeof(in));
     in.messages_json = g->gp->messages_json;
@@ -63,9 +65,8 @@ static char *render_structured(GenSession *g, const char *tmpl, const char *bos,
     in.now = g->gp->template_now;
     in.sanitize = neutralize_cb;
     in.sanitize_ud = g->tok;
-    char err[256];
-    char *out = in.messages_json ? chat_template_render(tmpl, &in, err, sizeof(err)) : NULL;
-    if (!out) DLOG_ERROR("[chat-template] {}", in.messages_json ? err : "no messages");
+    char *out = in.messages_json ? chat_template_render(tmpl, &in, err, err_size) : NULL;
+    if (!in.messages_json) snprintf(err, err_size, "no messages");
     return out;
 }
 
@@ -140,20 +141,31 @@ static int build_prompt(GenSession *g, const char *prompt) {
             contents[n_safe] = safe[n_safe];
         }
         int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+        char terr[sizeof(((GenerationStats *)0)->template_error)] = "";
         char *formatted = n_safe < n_msg ? NULL
                         : gp->messages_json || gp->tools_json || gp->template_kwargs
-                        ? render_structured(g, chat_tmpl, bos_str, eos_str)
-                        : chat_template_apply_at(chat_tmpl,
-                                                 roles, contents, n_msg,
-                                                 bos_str, eos_str,
-                                                 /*add_generation_prompt=*/1,
-                                                 gp->template_now);
+                        ? render_structured(g, chat_tmpl, bos_str, eos_str, terr, sizeof(terr))
+                        : chat_template_apply_err(chat_tmpl,
+                                                  roles, contents, n_msg,
+                                                  bos_str, eos_str,
+                                                  /*add_generation_prompt=*/1,
+                                                  gp->template_now, terr, sizeof(terr));
         for (int i = 0; i < n_safe; i++) free(safe[i]);
         if (t_step) {
             tn_step_timing_add(TN_STEP_2_BOS_INJECTION,
                                tn_step_timing_now_ns() - t_step);
         }
-        if (!formatted) return -1;
+        if (!formatted) {
+            /* A template that fails is the template's fault, not the
+             * prompt's length: say so, in the template's own words. */
+            if (terr[0]) {
+                DLOG_ERROR("[chat-template] {}", terr);
+                if (gp->stats)
+                    snprintf(gp->stats->template_error, sizeof(gp->stats->template_error), "%s",
+                             terr);
+            }
+            return -1;
+        }
 
         if (g_tn_verbose)
             DLOG_DEBUG("[DBG] formatted prompt: {}", formatted);
@@ -257,6 +269,7 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
         gp->stats->tokens_per_sec = 0.0;
         gp->stats->hit_eos = false;
         gp->stats->grammar_error[0] = '\0';
+        gp->stats->template_error[0] = '\0';
     }
 
     stop_matcher_init(&g->stop, gp->stop, gp->n_stop);

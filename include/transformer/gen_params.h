@@ -41,6 +41,9 @@ typedef struct {
     /* Why finish_reason is GEN_FINISH_ERROR when the request's grammar
      * caused it (a grammar limit, gbnf_state_error); "" otherwise. */
     char            grammar_error[128];
+    /* Why the chat template failed to render the prompt (its own message,
+     * e.g. "line 17: 'undefined' has no method 'items'"); "" otherwise. */
+    char            template_error[160];
 } GenerationStats;
 
 /* "stop" | "length" | "cancelled" | "error" — OpenAI finish_reason strings. */

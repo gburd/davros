@@ -137,6 +137,14 @@ static atomic_int g_n_state;
 
 static void fake_exclusive(EngineJob *job, void *ud) {
     (void)ud;
+    /* "templatefail": the template failed to render, as gen_session reports
+     * it (no prompt tokens, no pieces, the template's message). */
+    if (job->prompt && strstr(job->prompt, "templatefail")) {
+        job->stats.finish_reason = GEN_FINISH_ERROR;
+        snprintf(job->stats.template_error, sizeof(job->stats.template_error),
+                 "line 3: 'undefined' has no method 'items'");
+        return;
+    }
     if (job->prompt && strstr(job->prompt, "state")) {
         int k = atomic_fetch_add(&g_n_state, 1);
         if (k < 4) {
@@ -554,6 +562,32 @@ static void grammar_limit_is_400(void) {
     api_server_stop(&CTX);
 }
 
+/* A chat template that fails to render answers 400 with the template's
+ * message, never "does not fit in the model's context". */
+static void template_error_is_400(void) {
+    static Config cfg;
+    static Tokenizer tok;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&tok, 0, sizeof(tok));
+    cfg.vocab_size = 50;
+    cfg.seq_len = 64;
+    tok.vocab_size = 50;
+    tok.chat_template = (char *)"{{ messages }}";
+    g_cfg = &cfg;
+    g_tok = &tok;
+    server_up(5LL * 1000 * 1000 * 1000, 2);
+    static char buf[1 << 16];
+    int ok = post_read("/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":"
+                       "\"templatefail\"}]}", buf, sizeof(buf)) && strstr(buf, "HTTP/1.1 400") &&
+             strstr(buf, "chat template failed to render the request: line 3: 'undefined' has no "
+                         "method 'items'") && !strstr(buf, "does not fit");
+    TEST_ASSERT(ok, "a template error: 400 with the template's message");
+    if (!ok) printf("    got %.300s\n", buf);
+    api_server_stop(&CTX);
+    g_cfg = NULL;
+    g_tok = NULL;
+}
+
 /* Review F4: the same failure on /v1/responses and /v1/messages streams
  * ends in each API's own error events, without the chat path's [DONE]. */
 static void dialect_stream_errors(void) {
@@ -969,6 +1003,7 @@ int main(void) {
     RUN_TEST(token_ids_within_both_vocabularies);
     RUN_TEST(seed_plus_choice_wraps);
     RUN_TEST(grammar_limit_is_400);
+    RUN_TEST(template_error_is_400);
     RUN_TEST(dialect_stream_errors);
     RUN_TEST(tools_400s_name_their_param);
     RUN_TEST(tool_use_template_for_tools);

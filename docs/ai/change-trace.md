@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: a chat template that fails to render answers with its own error (wip/w9-tools4)
+
+- What: chat_template_apply_err() and render_structured() hand the template's message back;
+  gen_session puts it in GenerationStats.template_error and logs it; the chat reply's failure path
+  answers 400 "The chat template failed to render the request: <message>" (llama-server: "Failed
+  to format input: ...") instead of PROMPT_TOO_LONG, which it gave for any session with no prompt
+  tokens.
+- Why: a template error looked like a too-long prompt (aya-23's legacy tool_use template).
+- Where: tokenizer/chat_template.cpp, transformer/gen_session.c, transformer/gen_params.h,
+  api/http_server.c; tests test_chat_stops, test_server_procs.
+
 ### 2026-12-10: the GGUF's tool_use template for requests with tools (row 3-91, aya-23, wip/w9-tools4)
 
 - What: Tokenizer.chat_template_tool_use from `tokenizer.chat_template.tool_use` (not `.rag`);
