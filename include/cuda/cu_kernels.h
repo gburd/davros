@@ -139,7 +139,8 @@ int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int
             int hd, const CuRope *r);
 /* x[r][i] += b[i], rows of width. */
 int cu_add_bias(void *st, float *x, const float *b, int rows, int width);
-/* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2, 3 GPT-OSS's clamped
+/* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2, 2 GELU-tanh (Gemma's
+ * GeGLU, ffn.c's ffn_activate), 3 GPT-OSS's clamped
  * SwiGLU (moe_experts.c's swiglu_oai: g clamped above and u both ways at 7,
  * g sigmoid(1.702 g) (u + 1)). */
 int cu_act_mul(void *st, float *g, const float *u, size_t n, int act);

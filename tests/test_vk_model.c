@@ -1180,6 +1180,32 @@ static void supported_refusals(void) {
         TEST_ASSERT(vk_model_supported(&c0, &we, &mc) == NULL,
                     "vk_model_supported takes a file-kept Q8_0 embedding with a Q8_0 head");
     }
+    /* Gemma 3 (2026-12-10): GeGLU, the embedding and query scales, both post-norms and the
+     * sliding layers' own RoPE base; its soft caps (Gemma 2), a partial rotary width with
+     * that base and a post-FFN norm after routed experts stay refused. */
+    {
+        Config cg = c0;
+        TransformerWeights wg = w0;
+        cg.act_type = 2; cg.embd_scale = 16.0f; cg.attn_scale = 0.0625f;
+        cg.swa_window = 512; cg.swa_pattern = 6;
+        wg.rms_post_att_weight = wg.rms_post_ffn_weight = sr_norms;
+        wg.rope_freq_swa = sr_bias;
+        why = vk_model_supported(&cg, &wg, &mc);
+        char m3[200];
+        snprintf(m3, sizeof(m3), "vk_model_supported takes Gemma 3's GeGLU, scales, post-norms "
+                 "and sliding RoPE base (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, m3);
+        Config cr = cg;
+        cr.rope_dim = 8;
+        TEST_ASSERT(vk_model_supported(&cr, &wg, &mc) != NULL,
+                    "vk_model_supported refuses the sliding layers' base with a partial rotary");
+        TransformerWeights wp = wm;
+        wp.rms_post_ffn_weight = sr_norms;
+        TEST_ASSERT(vk_model_supported(&c0, &wp, &moe) != NULL,
+                    "vk_model_supported refuses a post-FFN norm after routed experts");
+        TEST_ASSERT(vk_model_supported(&cg, &wm, &moe) != NULL,
+                    "vk_model_supported refuses GeGLU in routed experts");
+    }
     TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
     static int tern_types[SR_L];
     for (int l = 0; l < SR_L; l++) tern_types[l] = WEIGHT_TYPE_TERNARY;
@@ -1190,10 +1216,10 @@ static void supported_refusals(void) {
     TEST_ASSERT(vk_model_supported(&c0, &wt, &mc) == NULL,
                 "vk_model_supported takes ternary projections with sub-norms (BitNet)");
     static const char *const what[] = {
-        "GeGLU (act_type 2)", "an embedding scale", "an attention soft-cap", "a final soft-cap",
-        "an attention scale", "-", "-", "-",
+        "-", "-", "an attention soft-cap", "a final soft-cap",
+        "-", "-", "-", "-",
         "Llama 4 NoPE layers", "Llama 4 chunked attention",
-        "Llama 4 QK L2 norm", "Gemma post-attention norms", "Gemma post-FFN norms",
+        "Llama 4 QK L2 norm", "-", "-",
         "-", "-", "-",
         "an encoder", "-", "Llama 4's gating",
         "group-limited routing", "interleaved MoE layers", "routing weights before the FFN",
@@ -1212,7 +1238,7 @@ static void supported_refusals(void) {
         "a layer without attn_v (V from K: Gemma 4 31B)",
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
-        "sliding layers' own RoPE base (Gemma 3)",
+        "-",
         "hyper-connections (Qwen4)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {

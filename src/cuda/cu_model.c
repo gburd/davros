@@ -481,6 +481,7 @@ typedef struct {
     CuW       wq, wk, wv, wo, w1, w2, w3;
     float    *rms_att, *rms_ffn, *bq, *bk, *bv, *qn, *kn;
     float    *bo, *sinks;   /* output bias [dim] and sink logits [nq] (GPT-OSS); NULL: none */
+    float    *post_att, *post_ffn;   /* Gemma's norms of wo's and w2's outputs; NULL: none */
     CuExperts ex;   /* ex.router NULL: no device experts (dense, or the MoE split's host layer) */
 } CuLayer;
 
@@ -500,7 +501,9 @@ struct CuModel {
     CuLayer *L;
     CuW cls;
     float *rms_final, *freq;
+    float *freq_swa;          /* the sliding layers' own RoPE table [hd / 2] (Gemma 3), or NULL */
     CuRope rope;              /* the RoPE options (rot, YaRN's ramp), set at create */
+    CuRope rope_swa;          /* freq_swa's: the whole head, unscaled */
     void *kc, *vc;            /* the KV cache: F16 elements, or 8-bit codes (kv_q8) */
     int kv_q8;                /* 8-bit KV (cu_kv_q8 at create) */
     CuKvScales kv_sc;         /* kv_q8: the codes' scales */
@@ -665,8 +668,10 @@ static const char *layer_unsupported(const TransformerWeights *w, int l, int hos
     }
     if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
         return "sub-norms are not on the " CU_API " path yet";
-    if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) || (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
-        return "post-norms (Gemma) are not on the " CU_API " path yet";
+    /* Gemma's post-norms run in a dense layer (post_norm); a routed-expert
+     * layer's FFN adds into x itself. */
+    if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && host_ffn)
+        return "a post-FFN norm after routed experts is not on the " CU_API " path yet";
     if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
         return "FFN and attention-norm biases (Phi-2) are not on the " CU_API " path yet";
     if (!host_ffn && !w->w3[l]) return "a gateless FFN (Phi-2) is not on the " CU_API " path yet";
@@ -773,17 +778,21 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (hd != cfg->dim / cfg->n_heads && !(mc && mc->has_qk_norm)) return "head width differs from dim/heads";
     /* rope_kernel rotates rope_dim dims (Phi-3) as pairs of the same layout. */
     if (cfg->rope_dim % 2) return "an odd partial-rotary width";
-    if (w->rope_freq_swa)
-        return "sliding layers' own RoPE base (Gemma 3) is not on the " CU_API " path yet";
-    if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
-        cfg->attn_scale != 0.0f)
-        return "Gemma's scales and soft caps are not on the " CU_API " path yet";
-    /* act_type 3 (GPT-OSS's clamped SwiGLU) is the routed experts' alone:
-     * a model with it has no dense FFN for the dense kernels to gate. */
-    if (cfg->act_type != 0 && cfg->act_type != 1 &&
+    /* Gemma 3's sliding layers' own base runs (freq_swa, rope_swa) over the whole head. */
+    if (w->rope_freq_swa && cfg->rope_dim > 0 && cfg->rope_dim < hd)
+        return "sliding layers' own RoPE base with a partial rotary width is not on the " CU_API
+               " path yet";
+    /* Gemma's embedding and query scales run; its soft caps (Gemma 2, 3n) do not. */
+    if (cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f)
+        return "Gemma's soft caps are not on the " CU_API " path yet";
+    /* act_type 2 is Gemma's GeGLU in a dense FFN; act_type 3 (GPT-OSS's clamped
+     * SwiGLU) is the routed experts' alone: a model with it has no dense FFN for
+     * the dense kernels to gate. */
+    if (cfg->act_type != 0 && cfg->act_type != 1 && !(cfg->act_type == 2 && !(mc && mc->is_moe)) &&
         !(cfg->act_type == 3 && mc && mc->is_moe && mc->first_k_dense_replace == 0 &&
           mc->moe_layer_step <= 1))
-        return "only SiLU and ReLU^2 gates (and GPT-OSS's experts' clamped SwiGLU) run on " CU_API;
+        return "only SiLU, ReLU^2 and GeGLU gates (and GPT-OSS's experts' clamped SwiGLU) run on "
+               CU_API;
     if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "NoPE layers and chunked attention (Llama 4, SmolLM3) are not on the " CU_API
                " path yet";
@@ -1568,6 +1577,14 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
         y->sinks = (float *)dev_upload(m, w->attn_sinks[l] + m->q0, (size_t)m->nq * 4);
         if (!y->sinks) return -1;
     }
+    if (w->rms_post_att_weight && w->rms_post_att_weight[l]) {
+        y->post_att = (float *)dev_upload(m, w->rms_post_att_weight[l], (size_t)dim * 4);
+        if (!y->post_att) return -1;
+    }
+    if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]) {
+        y->post_ffn = (float *)dev_upload(m, w->rms_post_ffn_weight[l], (size_t)dim * 4);
+        if (!y->post_ffn) return -1;
+    }
     return 0;
 }
 
@@ -1713,6 +1730,12 @@ static void rope_setup(CuModel *m, const Config *cfg) {
     r->ext_factor = cfg->rope_yarn_ext_factor;
     r->attn_factor = cfg->rope_yarn_attn_factor;
     r->corr0 = r->corr1 = 0.0f;
+    /* Gemma 3's sliding layers: the whole head, no scaling (q3_rope_rotate). */
+    m->rope_swa = *r;
+    m->rope_swa.rot = m->hd;
+    m->rope_swa.freq_scale = 1.0f;
+    m->rope_swa.ext_factor = 0.0f;
+    m->rope_swa.attn_factor = 1.0f;
     if (r->ext_factor == 0.0f) return;
     const float pi = 3.14159265358979323846f, log_base = logf(cfg->rope_theta);
     const float rd = (float)r->rot, ctx = (float)cfg->rope_orig_ctx_len;
@@ -1750,8 +1773,12 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         return NULL;
     }
     const char *why = cu_model_supported_split(cfg, w, mc, host ? host->layers : NULL);
-    for (int l = l0; !why && tp && l < l1; l++)
+    for (int l = l0; !why && tp && l < l1; l++) {
         if (device_moe(mc, NULL, l)) why = "tensor parallel does not split routed experts yet";
+        else if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
+                 (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
+            why = "tensor parallel does not take Gemma's post-norms yet";
+    }
     if (why) {
         if (err && err_cap) snprintf(err, err_cap, "%s", why);
         return NULL;
@@ -1832,6 +1859,10 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     g_host->rope_freqs(fr, m->rope.rot, cfg->rope_theta, ff, cfg->rope_n_freq_factors);
     m->freq = (float *)dev_upload(m, fr, (size_t)(m->rope.rot / 2) * 4);
     free(fr);
+    if (w->rope_freq_swa) {
+        m->freq_swa = (float *)dev_upload(m, w->rope_freq_swa, (size_t)(m->hd / 2) * 4);
+        if (!m->freq_swa) FAIL("out of device memory (RoPE table)");
+    }
     m->weight_bytes = m->arena_used;
     if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
     make_f16_copies(m);
@@ -1985,6 +2016,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         }
         if (w->bo && w->bo[l]) PIECE(dim * 4);
         if (w->attn_sinks && w->attn_sinks[l]) PIECE((size_t)sh.nq * 4);
+        if (w->rms_post_att_weight && w->rms_post_att_weight[l]) PIECE(dim * 4);
+        if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]) PIECE(dim * 4);
     }
     /* Step 2: the head and the RoPE table. */
     if (head) {
@@ -1992,6 +2025,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         PIECE(cls_bytes(w, (int)dim, tv.vn));
     }
     PIECE(rope_rot(cfg, (int)hd) / 2 * 4);
+    if (w->rope_freq_swa) PIECE(hd / 2 * 4);
     /* Step 3: alloc_buffers' scratch (the KV is its own allocation). */
     size_t wide = hid > dim ? hid : dim;
     if (qd > wide) wide = qd;
@@ -2485,6 +2519,18 @@ static void tp_out(CuModel *m, const CuW *wt, const float *in, int n) {
                         m->tp_counter, m->tp_err, m->tp_rank, m->tp_n, count, m->tp_budget));
 }
 
+/* Gemma's post-norms (one rank: tensor parallel refuses them): x += rmsnorm(wt . in + b) by
+ * the norm w, as qwen3moe_attention.c and ffn.c order them; b NULL: no bias. */
+static void post_norm(CuModel *m, const CuW *wt, const float *in, const float *w,
+                      const float *b, int n) {
+    void *st = (void *)m->dev->stream;
+    mm(m, wt, in, m->xb, n, 0);
+    if (b) CHK(cu_add_bias(st, m->xb, b, n, m->dim));
+    CHK(cu_rmsnorm(st, m->xb, w, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+    CHK(cu_add_bias(st, m->x, m->xb, 1, n * m->dim));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+}
+
 /* m->xb = the RMSNorm of m->x's n rows by w, as the input of the ws's
  * matmuls (fix 1 of w9-gpufill): when one of them reads it as F16, the
  * norm writes m->xh too, with the bits cu_f32_to_f16 would give it, and
@@ -2530,7 +2576,8 @@ static void record_attn(CuModel *m, int l, int n) {
     void *st = (void *)m->dev->stream;
     const Config *cfg = m->cfg;
     int dim = m->dim, R = m->max_rows;
-    float scale = 1.0f / sqrtf((float)m->hd), eps = cfg->rms_norm_eps;
+    float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)m->hd);
+    float eps = cfg->rms_norm_eps;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
     const int *blocks = idx + R, *rest = blocks + 2 * R;
     float *part = m->attn_split > 1 && m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_part : NULL;
@@ -2549,7 +2596,9 @@ static void record_attn(CuModel *m, int l, int n) {
         CHK(cu_add_bias(st, m->v, y->bv, n, m->kv_dim));
     }
     if (y->qn) CHK(cu_qk_norm(st, m->q, m->k, y->qn, y->kn, n, m->nq, m->nk, m->hd, eps));
-    CHK(cu_rope(st, m->q, m->k, pos, m->freq, n, m->nq, m->nk, m->hd, &m->rope));
+    const int own = m->freq_swa && config_layer_is_swa(cfg, m->l0 + l);
+    CHK(cu_rope(st, m->q, m->k, pos, own ? m->freq_swa : m->freq, n, m->nq, m->nk, m->hd,
+                own ? &m->rope_swa : &m->rope));
     const CuAttnOpt ao = { config_layer_is_swa(cfg, m->l0 + l) ? cfg->swa_window : 0, y->sinks };
     const CuKvScales *ksc = m->kv_q8 ? &m->kv_sc : NULL;
     CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, ksc, pos, slot, n, m->nk, m->hd, m->max_seq, l,
@@ -2559,6 +2608,10 @@ static void record_attn(CuModel *m, int l, int n) {
     CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, part, m->n_rest, m->nq,
                      m->nk, m->hd, m->max_seq, l, m->n_layers, scale, m->n_split, m->attn_chunk,
                      rmap, &ao));
+    if (y->post_att) {
+        post_norm(m, &y->wo, m->att, y->post_att, y->bo, n);
+        return;
+    }
     tp_out(m, &y->wo, m->att, n);
     if (y->bo) CHK(cu_add_bias(st, m->x, y->bo, n, dim));
 }
@@ -2664,6 +2717,10 @@ static void record_ffn(CuModel *m, int l, int n) {
         m->xh_of = m->hb;
     } else {
         CHK(cu_act_mul(st, m->hb, m->hb2, hn, m->cfg->act_type));
+    }
+    if (y->post_ffn) {
+        post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n);
+        return;
     }
     tp_out(m, &y->w2, m->hb, n);
 }
@@ -2922,15 +2979,18 @@ static int mask_row(CuModel *m, const DvStep *st, int r, int nw) {
  * keeps (embd_raw, GPT-OSS's Q8_0 token_embd, decoded by the host's
  * dequant as the CPU's embed_token_raw; a row that does not decode becomes
  * zeros, as there), else embd_f32 or the BF16 table (DvHost.embed_token). */
-static void embed_row(const TransformerWeights *w, float *out, int t, int dim) {
+static void embed_row(const Config *cfg, const TransformerWeights *w, float *out, int t, int dim) {
     if (!w->embd_raw) {
         g_host->embed_token(out, t, w->embd_f32, w->token_embedding_table, dim);
-        return;
+    } else {
+        const size_t rb = gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)dim);
+        const unsigned char *row = (const unsigned char *)w->embd_raw + (size_t)t * rb;
+        if (g_host->dequant(out, row, w->embd_raw_type, (size_t)dim) != 0)
+            memset(out, 0, (size_t)dim * sizeof(float));
     }
-    const size_t rb = gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)dim);
-    const unsigned char *row = (const unsigned char *)w->embd_raw + (size_t)t * rb;
-    if (g_host->dequant(out, row, w->embd_raw_type, (size_t)dim) != 0)
-        memset(out, 0, (size_t)dim * sizeof(float));
+    /* Gemma's sqrt(dim), as transformer_embed_token. */
+    if (cfg->embd_scale > 0.0f)
+        for (int i = 0; i < dim; i++) out[i] *= cfg->embd_scale;
 }
 
 /* The host side of a step for m: the rows, positions, slots and wanted
@@ -2984,7 +3044,7 @@ static int stage_meta(CuModel *m, const DvStep *st) {
         } else {
             int t = st->tokens[r];
             if (t < 0 || t >= m->vocab) memset(row, 0, (size_t)dim * 4);
-            else embed_row(m->w, row, t, dim);
+            else embed_row(m->cfg, m->w, row, t, dim);
         }
         posb[i] = st->pos[r];
         slotb[i] = st->slot[r];

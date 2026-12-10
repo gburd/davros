@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-11: Gemma 3 on Vulkan and CUDA (wip/w9-gpufam, row 5-13)
+
+- What: vk_model and cu_model run Gemma 3: the sqrt(dim) embedding scale on the embedded row,
+  the post-attention and post-FFN norms (x += rmsnorm(wo . att) and rmsnorm(w2 . h), the CPU's
+  order), act_type 2 (GeGLU in its tanh form, ffn.c's ffn_activate) in silu_mul.comp and
+  act_mul_kernel, the query scale Config.attn_scale, and the sliding layers' own RoPE table
+  (rope_freq_swa over the whole head, unscaled, as qwen3moe_attention.c's q3_rope_rotate).
+  vk_model_fixed_bytes counts that table. The supported checks lift the post-norm, GeGLU and
+  sliding-RoPE refusals; soft caps (Gemma 2, 3n), Gemma 4's per-layer pieces, a post-FFN norm
+  after routed experts, the sliding table with a partial rotary width, and on CUDA post-norms
+  under tensor parallel stay refused.
+- Why: P0 item 3 for v1 (the agent families on both GPU backends); Gemma 3 ran on the CPU only.
+- Tests: test_cu_model's dense parts take the first 8 tokens of a fixed sentence in the
+  model's own tokenizer (test_vk_model's prompt_tokens). SmolLM2's ids, which they used, are
+  junk in Gemma's vocabulary: a per-layer probe (one GPU part per layer against
+  transformer_forward_layers, on llvmpipe and the RTX) found every layer's own error at
+  1.5-9.7e-05 and the F16 cache's rounding growing to 3.7e-03 of the logit range over 26 layers
+  on those ids, 6.8-8.0e-05 on the sentence's. No bound changed.
+- Verified: floki RTX 3070 Ti, google_gemma-3-1b-it Q8_0: test_vk_model 871/871, test_cu_model
+  540/540; Gemma greedy CPU against --device vulkan (arnold llvmpipe) and --device cuda (T4),
+  3 prompts x 32 tokens, identical. Six plants each (GeGLU, both post-norms, the sliding RoPE
+  table, the embedding scale, the attention scale) fail test_vk_model and test_cu_model on
+  gemma.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/silu_mul.comp, src/cuda/cu_model.c,
+  src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_vk_model.c,
+  tests/test_cu_model.c.
+
 ### 2026-12-10: GPT-OSS on CUDA (wip/w9-gpufam, row 5-13)
 
 - What: cu_model runs GPT-OSS as vk_model does. cu_moe_route takes the router's logit bias and a

@@ -111,6 +111,7 @@
 #include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "threading/thread_pool.h"
+#include "tokenizer/tokenizer_gguf.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/forward.h"
 #include "transformer/gemma4.h"
@@ -738,6 +739,30 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
  * wait from cu_model_begin as the engine's device thread does. */
 static int part7_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     return cu_model_begin((CuModel *)(void *)p, s, fence_fd);
+}
+
+/* The first 8 tokens of a fixed English sentence in the model's own
+ * tokenizer, BOS first where the model adds one, as test_vk_model's
+ * prompt_tokens. Ids written for one vocabulary are junk in another: on
+ * Gemma 3, SmolLM2's ids carry the F16 cache's rounding through 26 layers
+ * to 3.7e-3 of the logit range against 8e-5 on the sentence's own ids
+ * (llvmpipe, per-layer probe, 2026-12-10). Returns 0, or -1 when the
+ * tokenizer does not load or gives fewer than 8 tokens. */
+static int prompt_tokens(LoadedModel *M, int toks[8]) {
+    static const char text[] = "The capital of France is Paris, and the capital of Italy is Rome.";
+    static Tokenizer T;
+    memset(&T, 0, sizeof(T));
+    int ids[64], n = 0;
+    if (tokenizer_load_from_gguf(&T, &M->gguf_hdr) == TN_OK) {
+        int bos = M->config.bos_token_id >= 0 ? M->config.bos_token_id : T.bos_token_id;
+        if (T.add_bos_token && bos >= 0) ids[n++] = bos;
+        int k = tokenizer_encode(&T, text, strlen(text), ids + n, 64 - n);
+        n = k < 0 ? 0 : n + k;
+    }
+    if (T.vocab) tokenizer_free(&T);
+    if (n < 8) return -1;
+    memcpy(toks, ids, 8 * sizeof(int));
+    return 0;
 }
 
 /* Parts 1 and 7: single rows against the CPU; one step's wait taken by the
@@ -2132,6 +2157,29 @@ static void supported_refusals(void) {
                  "Q8_0 head (%s)", why ? why : "taken");
         TEST_ASSERT(why == NULL, msg);
     }
+    /* Gemma 3 (2026-12-10): GeGLU, the embedding and query scales, both post-norms and the
+     * sliding layers' own RoPE base. A final soft-cap (Gemma 2) and GeGLU in routed experts
+     * stay refused. */
+    {
+        Config c = c0;
+        TransformerWeights w = w0;
+        c.act_type = 2; c.embd_scale = 16.0f; c.attn_scale = 0.0625f;
+        c.swa_window = 512; c.swa_pattern = 6;
+        w.rms_post_att_weight = w.rms_post_ffn_weight = sr_norms;
+        w.rope_freq_swa = sr_bias;
+        why = cu_model_supported(&c, &w, &mc);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes Gemma 3's GeGLU, scales, post-norms "
+                 "and sliding RoPE base (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+        c.final_softcap = 30.0f;
+        TEST_ASSERT(cu_model_supported(&c, &w, &mc) != NULL,
+                    "cu_model_supported refuses a final soft-cap");
+        MoEConfig m = mc;
+        m.is_moe = true; m.num_experts = 4; m.num_experts_per_tok = 2;
+        c.final_softcap = 0.0f;
+        TEST_ASSERT(cu_model_supported(&c, &w0, &m) != NULL,
+                    "cu_model_supported refuses GeGLU in routed experts");
+    }
     static const char *const what[] = {
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
@@ -2147,7 +2195,7 @@ static void supported_refusals(void) {
         "a layer without attn_v (V from K: Gemma 4 31B)",
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
-        "sliding layers' own RoPE base (Gemma 3)", "an attention soft-cap",
+        "sliding layers' own RoPE base with a partial rotary width", "an attention soft-cap",
         "hyper-connections (Qwen4)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
@@ -2182,7 +2230,7 @@ static void supported_refusals(void) {
         case 24: c.altup_n = 4; break;
         case 25: w.g3n = &sr_g3n; break;
         case 26: w.ffn_sparsity = sr_sparsity; break;
-        case 27: w.rope_freq_swa = sr_bias; break;
+        case 27: w.rope_freq_swa = sr_bias; c.rope_dim = 8; break;
         case 28: c.attn_softcap = 50.0f; break;
         case 29: w.q4 = &sr_q4; break;
         default: break;
@@ -2271,7 +2319,15 @@ int main(void) {
     printf("  device memory: %.1f MB\n", (double)cu_model_device_bytes(gm) / 1e6);
     if (room_for_copy(gm, "part bytes")) fixed_bytes(d, &M);
     cu_model_set_q8_activations(gm, 0);
-    static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
+    int toks[8];
+    const int tok_ok = prompt_tokens(&M, toks) == 0;
+    TEST_ASSERT(tok_ok, "the model's tokenizer gives the 8 prompt tokens");
+    if (!tok_ok) {
+        cu_model_free(gm); loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
+        TEST_SUMMARY();
+    }
+    printf("  prompt tokens: %d %d %d %d %d %d %d %d\n", toks[0], toks[1], toks[2], toks[3],
+           toks[4], toks[5], toks[6], toks[7]);
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
     single_rows(gm, &M, tp, toks, gl);
     /* 2. Slot 1 prefills the 8 tokens in one step (cuBLAS). */

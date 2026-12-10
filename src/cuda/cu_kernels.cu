@@ -1321,6 +1321,9 @@ __global__ void act_mul_kernel(float *g, const float *u, __half *h, size_t n, si
     if (act == 3) {
         const float xc = fminf(x, 7.0f), y = fminf(fmaxf(u[i], -7.0f), 7.0f);
         v = xc / (1.0f + expf(-1.702f * xc)) * (y + 1.0f);
+    } else if (act == 2) {   /* Gemma's GeGLU: ffn.c's ffn_activate */
+        const float c = 0.79788456080286535587989211986876f, a = 0.044715f;
+        v = 0.5f * x * (1.0f + tanhf(c * x * (1.0f + a * x * x))) * u[i];
     } else {
         float a = act == 1 ? (x > 0.0f ? x * x : 0.0f) : x / (1.0f + expf(-x));
         v = a * u[i];

@@ -341,6 +341,7 @@ typedef struct {
     int    tq, tk, tv, to, t1, t2, t3;
     VkBuf *rms_att, *rms_ffn;
     VkBuf *sub_att, *sub_ffn;             /* BitNet sub-norms before wo and w2, or NULL */
+    VkBuf *post_att, *post_ffn;           /* Gemma's norms of wo's and w2's outputs, or NULL */
     VkBuf *bq, *bk, *bv;      /* NULL when the model has no bias */
     VkBuf *bo, *sinks;        /* output bias [dim] and sink logits [nq] (GPT-OSS); NULL: none */
     VkBuf *qn, *kn;           /* per-head QK-norm weights [hd] (Qwen3); NULL: none */
@@ -373,6 +374,7 @@ struct VkModel {
     int first, last;                      /* embeds tokens (l0 == 0); runs the head (ends the model) */
     Layer *L;                             /* [n_layers], layer l0 + i at i */
     VkBuf *rms_final, *wcls, *freq;
+    VkBuf *freq_swa;   /* the sliding layers' own RoPE table [hd / 2] (Gemma 3), or NULL */
     int rot;                              /* rotated dims per head (rope.comp): hd or rope_dim */
     float yarn_corr[2];                   /* YaRN ramp bounds (rope.comp), as attention.c's */
     int tcls;
@@ -626,17 +628,23 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
      * Phi-4 file loaded and ran a wrong forward pass (2026-12-01). */
     /* rope.comp rotates rot = rope_dim dims (Phi-3) as pairs of the same layout. */
     if (cfg->rope_dim % 2) return "an odd partial-rotary width";
-    if (w->rope_freq_swa)
-        return "sliding layers' own RoPE base (Gemma 3) is not on the GPU path yet";
-    if (cfg->embd_scale != 0.0f || cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f ||
-        cfg->attn_scale != 0.0f)
-        return "Gemma's scales and soft caps are not on the GPU path yet";
+    /* Gemma 3's sliding layers' own base runs (freq_swa) when they rotate the whole head;
+     * Gemma 4's own sliding head width is refused below. */
+    if (w->rope_freq_swa && cfg->rope_dim > 0 && cfg->rope_dim < hd)
+        return "sliding layers' own RoPE base with a partial rotary width is not on the GPU path "
+               "yet";
+    /* Gemma's embedding and query scales run; its soft caps (Gemma 2, 3n) do not. */
+    if (cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f)
+        return "Gemma's soft caps are not on the GPU path yet";
     if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "Llama 4's chunked and NoPE attention is not on the GPU path yet";
-    /* act_type 3 (GPT-OSS's clamped SwiGLU) is the experts' alone: a model with it has no
-     * dense FFN (moe_supported refuses leading dense layers and interleaved MoE layers). */
-    if (cfg->act_type != 0 && cfg->act_type != 1 && !(cfg->act_type == 3 && mc && mc->is_moe))
-        return "only SiLU and ReLU^2 gates (and GPT-OSS's experts' clamped SwiGLU) run on the GPU";
+    /* act_type 2 is Gemma's GeGLU (silu_mul.comp); act_type 3 (GPT-OSS's clamped SwiGLU) is
+     * the experts' alone: a model with it has no dense FFN (moe_supported refuses leading
+     * dense layers and interleaved MoE layers). */
+    if (cfg->act_type != 0 && cfg->act_type != 1 && !(cfg->act_type == 2 && !(mc && mc->is_moe)) &&
+        !(cfg->act_type == 3 && mc && mc->is_moe))
+        return "only SiLU, ReLU^2 and GeGLU gates (and GPT-OSS's experts' clamped SwiGLU) run on "
+               "the GPU";
     if (cfg->layer_norm || cfg->parallel_ffn)
         return "LayerNorm and the parallel attention + FFN block (Phi-2) are not on the GPU path "
                "yet";
@@ -666,9 +674,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->embd_raw && (!g_host->dequant || gguf_row_bytes((GGUFType)w->embd_raw_type, 32) == 0))
         return "a quantized embedding table of a type the host cannot decode";
     for (int l = 0; l < cfg->n_layers; l++) {
-        if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
-            (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]))
-            return "post-norms (Gemma) are not on the GPU path yet";
+        /* Gemma's post-norms run in a dense layer (record_step); a routed-expert layer's FFN
+         * adds into x itself. */
+        if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && mc && moe_layer_is_moe(mc, l))
+            return "a post-FFN norm after routed experts is not on the GPU path yet";
         if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
             return "FFN and attention-norm biases (Phi-2) are not on the GPU path yet";
         if (!w->w3[l] && !(mc && moe_layer_is_moe(mc, l)))
@@ -719,12 +728,15 @@ static void embed_row(const VkModel *m, float *out, int t) {
     const TransformerWeights *w = m->w;
     if (!w->embd_raw) {
         g_host->embed_token(out, t, w->embd_f32, w->token_embedding_table, m->dim);
-        return;
+    } else {
+        const size_t rb = gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)m->dim);
+        const unsigned char *row = (const unsigned char *)w->embd_raw + (size_t)t * rb;
+        if (g_host->dequant(out, row, w->embd_raw_type, (size_t)m->dim) != 0)
+            memset(out, 0, (size_t)m->dim * sizeof(float));
     }
-    const size_t rb = gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)m->dim);
-    const unsigned char *row = (const unsigned char *)w->embd_raw + (size_t)t * rb;
-    if (g_host->dequant(out, row, w->embd_raw_type, (size_t)m->dim) != 0)
-        memset(out, 0, (size_t)m->dim * sizeof(float));
+    /* Gemma's sqrt(dim), as transformer_embed_token. */
+    if (m->cfg->embd_scale > 0.0f)
+        for (int i = 0; i < m->dim; i++) out[i] *= m->cfg->embd_scale;
 }
 
 int vk_q8_0_source_type(int weight_type) {
@@ -1263,7 +1275,7 @@ void vk_model_free(VkModel *m) {
         VkBuf *bs[] = { y->wq, y->wk, y->wv, y->wo, y->w1, y->w2, y->w3, y->rms_att, y->rms_ffn,
                         y->bq, y->bk, y->bv, y->bo, y->sinks, y->qn, y->kn,
                         y->router, y->e1, y->e2, y->e3, y->rb, y->eb1, y->eb3, y->eb2,
-                        y->sub_att, y->sub_ffn,
+                        y->sub_att, y->sub_ffn, y->post_att, y->post_ffn,
                         y->c_e1, y->c_e3, y->c_e2 };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         free(y->slot_of);
@@ -1273,7 +1285,8 @@ void vk_model_free(VkModel *m) {
         for (int i = 0; i < 7; i++) free(y->tr[i]);   /* their buffers are wq .. w3 */
     }
     free(m->L);
-    VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->kc, m->vc, m->x, m->xb, m->q, m->k, m->v,
+    VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->freq_swa, m->kc, m->vc, m->x, m->xb, m->q,
+                    m->k, m->v,
                     m->att, m->attn_part, m->rows_part, m->hb, m->hb2, m->logits, m->logits_host,
                     m->hidden_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
@@ -1957,6 +1970,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             y->sub_att = upload(m, w->rms_attn_sub_norm[l], (size_t)qd * 4);
         if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l])
             y->sub_ffn = upload(m, w->rms_ffn_sub_norm[l], (size_t)hid * 4);
+        if (w->rms_post_att_weight && w->rms_post_att_weight[l])
+            y->post_att = upload(m, w->rms_post_att_weight[l], (size_t)dim * 4);
+        if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l])
+            y->post_ffn = upload(m, w->rms_post_ffn_weight[l], (size_t)dim * 4);
         if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)qd * 4);
         const float *qn = qk_norm(w, mc, l, 0), *kn = qk_norm(w, mc, l, 1);
         if (qn) y->qn = upload(m, qn, (size_t)m->hd * 4);
@@ -1975,7 +1992,9 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (!y->wq || !y->wk || !y->wv || !y->wo || (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
             !y->rms_att || !y->rms_ffn ||
             (qn && !y->qn) || (kn && !y->kn) || (w->bo && w->bo[l] && !y->bo) ||
-            (w->attn_sinks && w->attn_sinks[l] && !y->sinks))
+            (w->attn_sinks && w->attn_sinks[l] && !y->sinks) ||
+            (w->rms_post_att_weight && w->rms_post_att_weight[l] && !y->post_att) ||
+            (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && !y->post_ffn))
             FAIL("out of device memory uploading the weights");
     }
     if (m->last) {
@@ -2011,6 +2030,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     g_host->rope_freqs(fr, m->rot, cfg->rope_theta, ff, cfg->rope_n_freq_factors);
     m->freq = upload(m, fr, (size_t)(m->rot / 2) * 4);
     free(fr);
+    if (w->rope_freq_swa) {
+        m->freq_swa = upload(m, w->rope_freq_swa, (size_t)(m->hd / 2) * 4);
+        if (!m->freq_swa) FAIL("out of device memory (RoPE table)");
+    }
     /* The YaRN ramp's bounds, attention.c's expression for the CPU's pass (over the rotated
      * dims, as qwen3moe_attention.c's q3_rope_rotate). */
     if (cfg->rope_yarn_ext_factor != 0.0f) {
@@ -2198,6 +2221,8 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     b += 2 * (size_t)dim * 4;
     if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) b += (size_t)qd * 4;
     if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) b += (size_t)hid * 4;
+    if (w->rms_post_att_weight && w->rms_post_att_weight[l]) b += (size_t)dim * 4;
+    if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]) b += (size_t)dim * 4;
     if (w->bq && w->bq[l]) b += (size_t)qd * 4;
     if (w->bk && w->bk[l]) b += (size_t)kvd * 4;
     if (w->bv && w->bv[l]) b += (size_t)kvd * 4;
@@ -2236,6 +2261,7 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
                                  &tr_wide);
     if (last) total += dim * 4 + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
     total += (size_t)rope_rot(cfg, (int)hd) / 2 * 4;
+    if (w->rope_freq_swa) total += hd / 2 * 4;   /* freq_swa, Gemma 3's sliding layers' table */
     /* Step 2: the step scratch for R rows, as vk_model_create_split makes
      * it. The 8-bit input codes are taken at R rows wherever the device
      * has integer dots (an upper bound: without an int8 matmul the part
@@ -2568,6 +2594,13 @@ static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
     vk_dispatch(m->vk, m->p_add, &p, (uint32_t)((rows * width + LOCAL - 1) / LOCAL), 1, 1);
 }
 
+/* x += y over n elements (add.comp), then a barrier. */
+static void add_rows(VkModel *m, VkBuf *x, const VkBuf *y, int n) {
+    PAdd p = { vk_buf_addr(x), vk_buf_addr(y), (uint32_t)n, 0 };
+    vk_dispatch(m->vk, m->p_add, &p, (uint32_t)((n + LOCAL - 1) / LOCAL), 1, 1);
+    vk_barrier(m->vk);
+}
+
 int vk_model_forward(VkModel *m, const int *tokens, const int *pos, const int *slot,
                      const unsigned char *want, int n, float *logits) {
     int fd = -1;
@@ -2749,7 +2782,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
                        uint64_t pos_addr, uint64_t slot_addr, int from, int *stop) {
     const Config *cfg = m->cfg;
     int dim = m->dim, kvd = m->kv_dim, hid = m->hidden, qd = m->qd;
-    float scale = 1.0f / sqrtf((float)m->hd);
+    float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)m->hd);
     *stop = -1;
     m->trh_used = 0;
     if (m->st_lead >= 0) {
@@ -2792,11 +2825,16 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             vk_barrier(m->vk);
         }
         const int swa = config_layer_is_swa(cfg, m->l0 + l);
-        PRope ro = { vk_buf_addr(m->q), vk_buf_addr(m->k), pos_addr, vk_buf_addr(m->freq), (uint32_t)n,
+        /* Gemma 3's sliding layers: their own base over the whole head, no scaling
+         * (qwen3moe_attention.c's q3_rope_rotate). */
+        const int own = swa && m->freq_swa;
+        PRope ro = { vk_buf_addr(m->q), vk_buf_addr(m->k), pos_addr,
+                     vk_buf_addr(own ? m->freq_swa : m->freq), (uint32_t)n,
                      (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)cfg->rope_layout,
-                     cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f,
-                     cfg->rope_yarn_ext_factor, cfg->rope_yarn_attn_factor, m->yarn_corr[0],
-                     m->yarn_corr[1], (uint32_t)m->rot };
+                     own ? 1.0f : cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f,
+                     own ? 0.0f : cfg->rope_yarn_ext_factor,
+                     own ? 1.0f : cfg->rope_yarn_attn_factor, m->yarn_corr[0],
+                     m->yarn_corr[1], (uint32_t)(own ? m->hd : m->rot) };
         vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
@@ -2855,9 +2893,18 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (y->sub_att) sub_norm(m, m->att, y->sub_att, qd, n);
         quant_x(m, m->att, qd, n, reads_xq(m, y->to, n));
         tr_rotate(m, y, O, 1, m->att, qd, n);
-        mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
-        vk_barrier(m->vk);
-        if (y->bo) { add_bias(m, m->x, y->bo, n, dim); vk_barrier(m->vk); }
+        if (y->post_att) {
+            /* Gemma: x += rmsnorm(wo . att + bo), qwen3moe_attention.c's order. */
+            mmw(m, y, 3, y->wo, y->to, m->att, m->xb, qd, dim, n, 0);
+            vk_barrier(m->vk);
+            if (y->bo) { add_bias(m, m->xb, y->bo, n, dim); vk_barrier(m->vk); }
+            sub_norm(m, m->xb, y->post_att, dim, n);
+            add_rows(m, m->x, m->xb, n * dim);
+        } else {
+            mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
+            vk_barrier(m->vk);
+            if (y->bo) { add_bias(m, m->x, y->bo, n, dim); vk_barrier(m->vk); }
+        }
         if (host_layer(m->host ? m->host->layers : NULL, m->l0 + l)) {
             if (!m->st_on)
                 vk_copy(m->vk, m->x, 0, m->hidden_host, (size_t)m->seg_row0 * dim * 4,
@@ -2886,8 +2933,16 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (y->sub_ffn) sub_norm(m, m->hb, y->sub_ffn, hid, n);
         quant_x(m, m->hb, hid, n, reads_xq(m, y->t2, n));
         tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
-        mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
-        vk_barrier(m->vk);
+        if (y->post_ffn) {
+            /* Gemma: x += rmsnorm(w2 . h), ffn.c's order. */
+            mmw(m, y, 5, y->w2, y->t2, m->hb, m->xb, hid, dim, n, 0);
+            vk_barrier(m->vk);
+            sub_norm(m, m->xb, y->post_ffn, dim, n);
+            add_rows(m, m->x, m->xb, n * dim);
+        } else {
+            mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
+            vk_barrier(m->vk);
+        }
     }
     /* A part that does not end the model: its rows' hidden states out. */
     if (!m->last) {
