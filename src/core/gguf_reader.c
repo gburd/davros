@@ -255,7 +255,7 @@ int gguf_magic_ok(const void *buf) {
     return memcmp(buf, "GGUF", 4) == 0;
 }
 
-TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t mapped_size) {
+static TernaryError read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t mapped_size) {
     if (!hdr || !mapped_ptr) return TN_ERR_INVALID_ARGS;
     if (mapped_size < 24) return TN_ERR_INVALID_WEIGHTS;
 
@@ -426,6 +426,19 @@ TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t ma
     }
 
     return TN_OK;
+}
+
+/* A header that fails to read frees the strings its metadata entries
+ * already copied: callers free only a header that read (gguf_reader.h). */
+TernaryError gguf_read_header(GGUFHeader *hdr, const void *mapped_ptr, size_t mapped_size) {
+    TernaryError e = read_header(hdr, mapped_ptr, mapped_size);
+    /* Before its memset (no header, no buffer, under 24 bytes) read_header
+     * stored nothing, and hdr may hold what the caller left there. */
+    if (e != TN_OK && hdr && mapped_ptr && mapped_size >= 24) {
+        gguf_header_free(hdr);
+        hdr->n_meta = 0;
+    }
+    return e;
 }
 
 const GGUFTensor *gguf_find_tensor(const GGUFHeader *hdr, const char *name) {
