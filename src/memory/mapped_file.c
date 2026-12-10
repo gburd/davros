@@ -23,8 +23,7 @@ static atomic_int g_hints = HINTS_NO_MAPPING;
 static atomic_llong g_majflt = -1;
 /* Hints come back on after FAULT_PASSES forward passes in a row with
  * FAULT_PAGES_PER_PASS or more major faults each. A model that stays
- * evicted takes thousands a pass (its mapping is MADV_RANDOM: one fault
- * per page touched), pass after pass. A server start took 2 (pages of
+ * evicted takes thousands a pass, pass after pass. A server start took 2 (pages of
  * shared libraries read in late), and an RTX split's start 822 in its
  * first pass and 6 in the next 16 (host experts' pages evicted while the
  * GPU part loaded, read back once): neither must count. */
@@ -146,11 +145,17 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
         return TN_ERR_MMAP_FAILED;
     }
 
-    /* RANDOM: MoE routing accesses expert weights in arbitrary order —
-     * disable read-ahead which would waste bandwidth pre-loading unused pages.
+    /* RANDOM, on a lazy mapping only (--expert-stream): MoE routing reads
+     * expert weights in arbitrary order, so read-ahead would pre-load unused
+     * pages. A populated mapping is read in whole and meant to stay
+     * resident, and RANDOM there makes Linux's reclaim ignore its pages'
+     * accessed bits (vma_has_recency() is false for VM_RAND_READ), so the
+     * weights every token reads age out like cold cache (row 5-177: Gemma 4
+     * 31B on a 30 GB host decoded at 0.03 tok/s with 10 GB still
+     * "available").
      * WILLNEED: belt-and-suspenders for kernels that ignore MAP_POPULATE. */
-    posix_madvise(data, file_size, POSIX_MADV_RANDOM);
     if (g_populate) posix_madvise(data, file_size, POSIX_MADV_WILLNEED);
+    else posix_madvise(data, file_size, POSIX_MADV_RANDOM);
 
     /*
      * K-3 RAM optimization: request Transparent Huge Pages (THP) backing.

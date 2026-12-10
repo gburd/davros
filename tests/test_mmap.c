@@ -2,6 +2,7 @@
 #include "memory/mapped_file.h"
 #include "core/platform.h"
 #include <string.h>
+#include <stdint.h>
 #if TN_POSIX
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -219,11 +220,73 @@ static void hints_lazy_child(void) {
     remove(b);
 }
 
+#if defined(__linux__)
+/* The VmFlags of the mapping that starts at addr in /proc/self/smaps
+ * (into flags), or -1 when there is no such mapping. */
+static int vm_flags(const void *addr, char *flags, size_t cap) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) return -1;
+    char line[512];
+    int found = 0, rc = -1;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo, hi;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3)
+            found = lo == (unsigned long)(uintptr_t)addr;
+        else if (found && strncmp(line, "VmFlags:", 8) == 0) {
+            snprintf(flags, cap, "%s", line + 8);
+            rc = 0;
+            break;
+        }
+    }
+    fclose(f);
+    return rc;
+}
+
+/* Whether the mapping at addr carries VM_RAND_READ ("rr"): -1 unknown. */
+static int rand_read(const void *addr) {
+    char flags[256], *tok, *save = NULL;
+    if (vm_flags(addr, flags, sizeof(flags)) != 0) return -1;
+    for (tok = strtok_r(flags, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save))
+        if (strcmp(tok, "rr") == 0) return 1;
+    return 0;
+}
+#endif
+
+/* A populated mapping is not MADV_RANDOM, also once the major-fault check
+ * has turned the hints back on: on Linux reclaim ignores the accessed bits
+ * of a VM_RAND_READ mapping, so the weights every token reads would age out
+ * like cold cache (row 5-177). A lazy mapping (populate off) keeps it. */
+static void rand_read_child(void) {
+#if defined(__linux__)
+    const char *a = tn_test_tmp("tn_test_hints_g.bin"), *b = tn_test_tmp("tn_test_hints_h.bin");
+    TEST_ASSERT(write_file(a, 8192) == 0 && write_file(b, 8192) == 0, "rr: files written");
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    MappedFile ma, mb;
+    TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "rr: populated file mapped");
+    TEST_ASSERT_EQ(rand_read(ma.data), 0, "rr: a populated mapping is not MADV_RANDOM");
+    /* Hints on, as after two passes of heavy faults: the populated mapping
+     * keeps its flags. */
+    mapped_file_set_populate(0);
+    TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "rr: lazy file mapped");
+    TEST_ASSERT(mapped_file_hints_wanted(), "rr: the hints are on");
+    TEST_ASSERT_EQ(rand_read(mb.data), 1, "rr: a lazy mapping is MADV_RANDOM");
+    mapped_file_fault_check();
+    mapped_file_willneed(ma.data, ma.size);
+    TEST_ASSERT_EQ(rand_read(ma.data), 0, "rr: hints on leave the populated mapping alone");
+    mapped_file_close(&mb);
+    mapped_file_close(&ma);
+    remove(a);
+    remove(b);
+#endif
+}
+
 static void test_mmap_hints(void) {
     TEST_ASSERT(in_child(hints_fit_child) == 0, "hints follow whether the mappings fit");
     TEST_ASSERT(in_child(hints_lazy_child) == 0,
                 "a mapping opened with populate off keeps them on");
     TEST_ASSERT(in_child(hints_fault_child) == 0, "hints come back on after major faults");
+    TEST_ASSERT(in_child(rand_read_child) == 0, "only a lazy mapping is MADV_RANDOM");
 }
 #endif
 
