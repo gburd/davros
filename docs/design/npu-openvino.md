@@ -131,7 +131,7 @@ what the code does.
 - **Placement (`engine/prefill_dev.c`, `batch_core.c`).** With a prefill device the model runs on
   the CPU (no device parts, the batch core even at `--parallel 1`). Each step, the oldest job
   whose next rows are prompt rows sends its next C rows (`--parallel-batch`, 256 by default with
-  a `--device`) or the rest of its prompt to the device, if at least 32 rows, and the CPU runs
+  `--device openvino`) or the rest of its prompt to the device, if at least 32 rows, and the CPU runs
   the step's other rows (decode rows of other requests) at the same time; the device's chunk is
   collected after the CPU's rows. Other jobs' device chunks wait for a later step instead of
   running on the CPU. A request with a LoRA adapter, steering or prompt logprobs stays on the

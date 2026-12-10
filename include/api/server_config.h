@@ -26,6 +26,11 @@
  * the cost is the inter-token p99 (+40-65%: more prompt rows beside each
  * decode step). docs/reports/serve-t4-batch-2026-12-04.md. */
 #define DAVROS_PARALLEL_BATCH_GPU_DEFAULT 512
+/* A prefill-only device (--device openvino): its graphs have one shape,
+ * one prompt chunk of these rows, measured on the NPU at 256 (the NPU
+ * report and the 5-47 floor runs); a larger graph pads every short tail
+ * further and changes which rows share a chunk. Row 5-206. */
+#define DAVROS_PARALLEL_BATCH_PREFILL_DEFAULT 256
 #define DAVROS_PARALLEL_BATCH_MAX      4096
 /* --spec-tokens bound (ROADMAP 3.7): draft tokens per step or round. */
 #define SPEC_TOKENS_MAX                64

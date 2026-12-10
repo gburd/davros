@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: --device openvino's prompt chunk is 256 rows again (wip/w9-npu, row 5-206)
+
+- What: args_batch_tokens() gives `--device openvino` its own default,
+  DAVROS_PARALLEL_BATCH_PREFILL_DEFAULT (256), before the GPU's 512.
+- Why: fee8d6e24 (2026-12-04) moved the GPU default to 512, and `--device openvino` took it
+  (any device but cpu), so the NPU compiled 512-row graphs while the CHANGELOG, the design doc and
+  the NPU report measured and documented 256.
+- Verified: test_args (the openvino case fails on the old code).
+
 ### 2026-12-10: Qwen2 biases, Qwen3 QK-norm and YaRN in the OpenVINO graph (wip/w9-npu, row 5-49)
 
 - What: ov_graph.c adds the Q, K, V and O biases after their projections, Qwen3's per-head RMSNorm

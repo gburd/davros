@@ -65,6 +65,7 @@ static void test_max_batched_tokens_and_max_seqs(void) {
     char *a4[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan:1"};
     char *a5[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan", "--max-batched-tokens", "64"};
     char *a6[] = {"prog", "--model", "m.gguf", "--device", "cpu"};
+    char *aov[] = {"prog", "--model", "m.gguf", "--server", "--device", "openvino:NPU"};
     TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args_batch_tokens(&args) == DAVROS_PARALLEL_BATCH_DEFAULT &&
                 args.max_seqs == 0, "defaults: 128 tokens per pass, every sequence");
     TEST_ASSERT(parse_args(&args, 6, a4) == TN_OK && args_batch_tokens(&args) == DAVROS_PARALLEL_BATCH_GPU_DEFAULT,
@@ -73,6 +74,9 @@ static void test_max_batched_tokens_and_max_seqs(void) {
                 "an explicit --max-batched-tokens wins on a GPU");
     TEST_ASSERT(parse_args(&args, 5, a6) == TN_OK && args_batch_tokens(&args) == DAVROS_PARALLEL_BATCH_DEFAULT,
                 "--device cpu: 128");
+    TEST_ASSERT(parse_args(&args, 6, aov) == TN_OK &&
+                args_batch_tokens(&args) == DAVROS_PARALLEL_BATCH_PREFILL_DEFAULT,
+                "--device openvino: its 256-row prompt chunk, not the GPU's 512");
     TEST_ASSERT(parse_args(&args, 7, a1) == TN_OK && args.parallel_batch == 64 && args.max_seqs == 4,
                 "--max-batched-tokens 64 --max-seqs 4");
     TEST_ASSERT_EQ(parse_args(&args, 5, a2), TN_ERR_INVALID_CONFIG, "--max-batched-tokens 0 is rejected");
