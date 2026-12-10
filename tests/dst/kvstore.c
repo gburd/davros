@@ -344,6 +344,17 @@ static void on_synced(const char *name, void *user) {
  * destructors give back (row 3-83). */
 static int g_loads_in, g_lookups_out, g_kill_server;
 
+/* Looks up name, waiting up to ns for it to be registered. xtc_reg_get
+ * answers a simulated transient miss under buggify (reg.whereis.transient_miss),
+ * so a check that reads its miss as "not there" decides on a lie: the
+ * coordinator skipped the drain wait and read a put still in hand as a
+ * leak (row 3-105). xtc_reg_whereis_wait looks up exactly. Returns 1 with
+ * *pid set, or 0. Only the chaos proc's picks of a victim still use
+ * xtc_reg_get: a miss there skips one action and decides nothing. */
+static int whereis(const char *name, int64_t ns, xtc_pid_t *pid) {
+    return xtc_reg_whereis_wait(xtc_app_registry(g_app), name, XTC_PID_NONE, ns, pid) == XTC_OK;
+}
+
 static int mailbox_empty(xtc_pid_t p) {
     xtc_mailbox_stats_t ms = XTC_MAILBOX_STATS_INIT;
     return xtc_proc_mailbox_stats(p, &ms) == XTC_OK && ms.depth + ms.saved == 0;
@@ -374,7 +385,7 @@ static void on_load(const char *name, void *user) {
     if (draw(3) == 0) (void)xtc_proc_sleep((int64_t)(1 + draw(10)) * MS);
     if (!g_kill_server || g_stopping || !mailbox_empty(xtc_self())) return;
     xtc_pid_t w = XTC_PID_NONE;
-    if (xtc_reg_get(xtc_app_registry(g_app), KVSTORE_WRITER, &w) == XTC_OK && !mailbox_empty(w))
+    if (whereis(KVSTORE_WRITER, 0, &w) && !mailbox_empty(w))
         return;
     g_kill_server = 0;
     g_kills_hit++;
@@ -584,10 +595,9 @@ static void snapshot(void) {
  * rescan ended). */
 static int server_settled(void) {
     xtc_pid_t s, w;
-    xtc_reg_t *reg = xtc_app_registry(g_app);
-    return xtc_reg_get(reg, "kvstore", &s) == XTC_OK && g_ks.n_pending == 0 &&
+    return whereis("kvstore", 0, &s) && g_ks.n_pending == 0 &&
            atomic_load(&g_ks.inflight) == 0 && !g_writing &&
-           (xtc_reg_get(reg, KVSTORE_WRITER, &w) != XTC_OK || mailbox_empty(w));
+           (!whereis(KVSTORE_WRITER, 0, &w) || mailbox_empty(w));
 }
 
 
@@ -597,9 +607,10 @@ static void coordinator_main(void *arg) {
     g_stopping = 1;
     if (g_drain) {
         xtc_pid_t s, w;
-        xtc_reg_t *reg = xtc_app_registry(g_app);
-        const int have_s = xtc_reg_get(reg, "kvstore", &s) == XTC_OK;
-        const int have_w = xtc_reg_get(reg, KVSTORE_WRITER, &w) == XTC_OK;
+        /* Both are up unless a kill caught one between incarnations, which
+         * the supervisor ends within its restart delay. */
+        const int have_s = whereis("kvstore", 2000 * MS, &s);
+        const int have_w = whereis(KVSTORE_WRITER, 2000 * MS, &w);
         uint64_t sref = 0;
         if (have_s) (void)xtc_monitor(s, &sref);
         if (have_w) (void)xtc_send(w, XTC_APP_SHUTDOWN_MSG, sizeof XTC_APP_SHUTDOWN_MSG);
@@ -926,8 +937,13 @@ int main(int argc, char **argv) {
      * the drain's stop marker refused by a full mailbox stopped the server
      * with a write pending (row 3-99). 0xea33f0ddc54b2ca4: the run was
      * called quiet with a killed server's write still in the writer, and
-     * its file landed after the snapshot (row 3-102). */
-    static const uint64_t pinned[] = { 0x93517228625d4d47ULL, 0xea33f0ddc54b2ca4ULL };
+     * its file landed after the snapshot (row 3-102). 0x99c0099aa6d6fdc8,
+     * 0xbd04c34881f8320c and 0xadd5d62b210ee7: a simulated registry miss
+     * had the coordinator skip the drain wait and read a put still in hand
+     * as bytes in flight (row 3-105). */
+    static const uint64_t pinned[] = { 0x93517228625d4d47ULL, 0xea33f0ddc54b2ca4ULL,
+                                       0x99c0099aa6d6fdc8ULL, 0xbd04c34881f8320cULL,
+                                       0xadd5d62b210ee7ULL };
     for (size_t i = 0; argc <= 2 && i < sizeof(pinned) / sizeof(pinned[0]); i++) {
         const int was = g_buggify;
         g_buggify = 1;

@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: exact registry lookups in the store DST's checks (wip/w9-xtc28, row 3-105)
+
+- What: the store DST's checks look names up with `xtc_reg_whereis_wait` (a `whereis()` helper)
+  instead of `xtc_reg_get`: the drain's lookups of the server and the writer (waiting up to 2 s),
+  `server_settled()`, and on_load's writer check (no wait). Seeds 0x99c0099aa6d6fdc8,
+  0xbd04c34881f8320c and 0xadd5d62b210ee7 are pinned.
+- Why: under buggify `xtc_reg_get` answers a simulated transient miss
+  (`reg.whereis.transient_miss`, 1 in 4). In a drain run both lookups missed, so the coordinator
+  sent no shutdown and skipped the drain wait; its snapshot read the bytes of a put the server
+  was still writing as in flight, and S2 failed. `xtc_reg_whereis_wait` looks up exactly. The
+  product releases every byte (the probe's trace releases them right after the snapshot).
+- Not changed: the chaos procs' picks of a victim (store and engine DSTs) keep `xtc_reg_get`; a
+  miss there skips one kill and decides nothing. The engine DST has no other registry lookup.
+- Tests: the plant (`whereis()` on `xtc_reg_get`) fails all three seeds' S2; the fix passes them,
+  the store DST's 50 seeds, and a 1000-seed buggify-on sweep (0 failing).
+
 ### 2026-12-10: the prefill device's floor from measured costs (wip/w9-npu, row 5-47)
 
 - What: the batch core times the prefill device's chunks (prefill_dev_cost(); a chunk collected
