@@ -1322,6 +1322,14 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
             "[gguf_loader] Architecture in file: '%s'\n", arch);
         return TN_ERR_INVALID_CONFIG;
     }
+    /* Every layer has tensors of its own in the file's table of at most
+     * GGUF_MAX_TENSORS, so a larger block_count cannot load; refused here,
+     * before weights_alloc_pointers() sizes its per-layer arrays by it. */
+    if (cfg->n_layers > GGUF_MAX_TENSORS) {
+        fprintf(stderr, "[gguf_loader] %s: block_count %d is more than the %d tensors a GGUF "
+                        "can hold\n", arch, cfg->n_layers, GGUF_MAX_TENSORS);
+        return TN_ERR_INVALID_CONFIG;
+    }
     /* The single-row attention and FFN quantize the normed row into stack
      * buffers of 16384 inputs (attention.c, ffn.c, qwen3moe_attention.c,
      * the dense dispatch's Q8K blocks): a wider model would write past them. */
