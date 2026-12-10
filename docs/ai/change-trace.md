@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: CUDA prompt steps write F16 activations from the norm and act_mul; a KL tool (wip/w9-gpufill, row 5-197)
+
+- What: `norm_rows()` runs the RMSNorm in front of Q/K/V and gate/up as `cu_rmsnorm_h()` when
+  one of those projections reads F16 activations this step (cuBLAS or cu_kq_gemm): it writes
+  `m->xh` with `cu_f32_to_f16()`'s bits (`half_sat()`, saturated at 65504) and F32 only for the
+  decode rows a GEMV still reads, and marks `xh_of`, so `mm()` skips its conversion.
+  `cu_act_mul_h()` does the same for the down projection's input. Logits are bit-identical to
+  master (Llama-3.2-1B F16, SmolLM2-1.7B Q8_0 and Q4_K_M; prompt steps of 8 to 2048 rows, mixed
+  and decode steps; T4 and L4). L4 2048-row prompt step: F16 115.6 to 106.2 ms, Q8_0 200.6 to
+  183.0, Q4_K_M 198.4 to 180.5.
+- Why: the w9-gpufill diagnosis (an L4 2048-row step 118.7 ms against vLLM's 75.9) found the
+  casts and the F32 act_mul at 21.9 against vLLM's 6.4 ms of elementwise work a step.
+- `tools/kl_divergence.c`: llama-perplexity's `--kl-divergence` on any DvBackendOps backend,
+  reading and writing its base format; `tools/kl_bootstrap.py`, a paired chunk bootstrap of two
+  runs' per-row KL. Llama-3.2-1B F16, 40 chunks of 512 against davros's CPU: CUDA KLD 8.6e-7,
+  top-1 99.96% (master and the branch alike); llama.cpp CUDA 3.6e-4, top-1 98.77%.
+- Not done: fused QKV/gate-up (gate-up measured slower on cuBLASLt, QKV 2% of a layer: proposed
+  row); two cuBLASLt plans per shape (fix B: faster at 512-2048 rows, 11% slower at 64 and 37% on
+  F16 mixed steps; kept off the prefix, proposed row).
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  tests/test_cu_ops.c (part 8), tests/test_cu_prefill.c (DAVROS_CU_BENCH_DUMP),
+  tools/kl_divergence.c, tools/kl_bootstrap.py, Makefile, docs/EVAL.md, CHANGELOG.md.
+
 ### 2026-12-10: one thread per core by default on x86 without SMT (wip/w9-prefill-444, row 4-44)
 
 - What: tn_threads_for_x86_avx2(logical, physical) (threading/cpu_probe.c): every logical CPU

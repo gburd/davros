@@ -102,6 +102,10 @@ int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int j0, int nr
 int cu_f32_to_f16(void *st, const float *x, void *dst, size_t count);
 /* out[r] = x[r] / rms(x[r]) * w, rows of n. out may be x. */
 int cu_rmsnorm(void *st, const float *x, const float *w, float *out, int n, int rows, float eps);
+/* cu_rmsnorm's rows into outh as half, with cu_f32_to_f16's bits, and into
+ * out's first rows32 rows only (out may not be x). */
+int cu_rmsnorm_h(void *st, const float *x, const float *w, float *out, void *outh, int n, int rows,
+                 int rows32, float eps);
 /* Per-head RMSNorm of q [rows][nq][hd] and k [rows][nk][hd] (Qwen3). */
 int cu_qk_norm(void *st, float *q, float *k, const float *qn, const float *kn, int rows, int nq, int nk,
                int hd, float eps);
@@ -122,6 +126,9 @@ int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int
 int cu_add_bias(void *st, float *x, const float *b, int rows, int width);
 /* g = act(g) * u over n elements; act 0 SiLU, 1 ReLU^2. */
 int cu_act_mul(void *st, float *g, const float *u, size_t n, int act);
+/* act(g) * u over n elements into h as half, with cu_f32_to_f16's bits,
+ * and into g's first n32 elements only (the rest of g is left as is). */
+int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t n, size_t n32, int act);
 /* Routed experts (row 5-18). The most picks a row and experts a layer. */
 #define CU_MOE_MAXK 16
 #define CU_MOE_MAXE 512

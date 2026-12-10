@@ -46,7 +46,11 @@
  *      of 6 experts, top 2: the picks are the host's top-k, every entry's
  *      output is within float rounding of a double reference through its
  *      expert's dequantized Q4_K weights, and each row count 1..16 gives
- *      its entries the 16-row step's bits.
+ *      its entries the 16-row step's bits;
+ *   8. the norm and the SiLU-multiply with F16 outputs (cu_rmsnorm_h,
+ *      cu_act_mul_h): the F16 has cu_f32_to_f16's bits of cu_rmsnorm's and
+ *      cu_act_mul's F32, saturated at 65504, and the F32 they write (only
+ *      the rows or elements asked for) has those functions' bits.
  * The KV cache has two slots and two layers and the rows use slot 1,
  * layer 1, so the cache offsets are exercised.
  */
@@ -1169,6 +1173,77 @@ static void moe_parts(void) {
     cudaFree(pick_d); cudaFree(eid_d); cudaFree(er_d); cudaFree(ofs_d);
     free(wf); free(x); free(lg); free(out); free(all); free(wgt); free(wq);
 }
+
+/* Part 8: the F16 outputs of cu_rmsnorm_h and cu_act_mul_h. */
+static void f16_out_parts(void) {
+    enum { R = 5, N = 1000, R32 = 2 };
+    const size_t E = (size_t)R * N;
+    float *x = (float *)malloc(E * 4), *w = (float *)malloc(N * 4), *u = (float *)malloc(E * 4);
+    float *a = (float *)malloc(E * 4), *b = (float *)malloc(E * 4);
+    uint16_t *ha = (uint16_t *)malloc(E * 2), *hb = (uint16_t *)malloc(E * 2);
+    unsigned z = 12345;
+    for (size_t i = 0; i < E; i++) {
+        z = z * 1103515245u + 12345u;
+        x[i] = ((float)(z >> 8) / 16777216.0f - 0.5f) * 8.0f;
+        u[i] = ((float)(z & 0xffff) / 65536.0f - 0.5f) * 4.0f;
+    }
+    for (int i = 0; i < N; i++) w[i] = 0.5f + (float)(i % 7) * 0.25f;
+    x[3] = 3e5f;   /* a row whose norm stays in range, and a product past F16's */
+    u[N + 1] = 1e5f;
+    x[N + 1] = 4.0f;
+    float *x_d = (float *)dev_copy(x, E * 4), *w_d = (float *)dev_copy(w, N * 4);
+    float *u_d = (float *)dev_copy(u, E * 4), *o_d = (float *)dev_copy(NULL, E * 4);
+    float *g_d = (float *)dev_copy(NULL, E * 4);
+    void *h_d = dev_copy(NULL, E * 2), *h2_d = dev_copy(NULL, E * 2);
+    TEST_ASSERT(x && w && u && a && b && ha && hb && x_d && w_d && u_d && o_d && g_d && h_d && h2_d,
+                "part 8 buffers");
+    if (x_d && w_d && u_d && o_d && g_d && h_d && h2_d) {
+        /* The norm: F32 as cu_rmsnorm's in rows [0, R32), the rest untouched;
+         * F16 as cu_f32_to_f16 of cu_rmsnorm's in every row. */
+        TEST_ASSERT(cu_rmsnorm(NULL, x_d, w_d, o_d, N, R, 1e-5f) == 0 &&
+                    cu_f32_to_f16(NULL, o_d, h2_d, E) == 0 &&
+                    cudaMemcpy(a, o_d, E * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(hb, h2_d, E * 2, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemset(o_d, 0x7f, E * 4) == cudaSuccess &&
+                    cu_rmsnorm_h(NULL, x_d, w_d, o_d, h_d, N, R, R32, 1e-5f) == 0 &&
+                    cudaMemcpy(b, o_d, E * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(ha, h_d, E * 2, cudaMemcpyDeviceToHost) == cudaSuccess,
+                    "run the norms");
+        int untouched = 1;
+        for (size_t i = (size_t)R32 * N; i < E; i++) {
+            uint32_t v;
+            memcpy(&v, &b[i], 4);
+            untouched &= v == 0x7f7f7f7fu;
+        }
+        TEST_ASSERT(memcmp(a, b, (size_t)R32 * N * 4) == 0,
+                    "cu_rmsnorm_h: F32 rows of cu_rmsnorm's bits");
+        TEST_ASSERT(untouched, "cu_rmsnorm_h: no F32 write past rows32");
+        TEST_ASSERT(memcmp(ha, hb, E * 2) == 0, "cu_rmsnorm_h: F16 rows of cu_f32_to_f16's bits");
+        /* act_mul: the same, over the elements, a product past 65504 saturated. */
+        TEST_ASSERT(cudaMemcpy(g_d, x, E * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cu_act_mul(NULL, g_d, u_d, E, 0) == 0 &&
+                    cu_f32_to_f16(NULL, g_d, h2_d, E) == 0 &&
+                    cudaMemcpy(a, g_d, E * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(hb, h2_d, E * 2, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(g_d, x, E * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cu_act_mul_h(NULL, g_d, u_d, h_d, E, (size_t)R32 * N, 0) == 0 &&
+                    cudaMemcpy(b, g_d, E * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    cudaMemcpy(ha, h_d, E * 2, cudaMemcpyDeviceToHost) == cudaSuccess,
+                    "run act_mul");
+        TEST_ASSERT(memcmp(a, b, (size_t)R32 * N * 4) == 0,
+                    "cu_act_mul_h: F32 of cu_act_mul's bits");
+        const size_t e32 = (size_t)R32 * N;
+        TEST_ASSERT(memcmp(b + e32, x + e32, (E - e32) * 4) == 0,
+                    "cu_act_mul_h: g past n32 untouched");
+        TEST_ASSERT(memcmp(ha, hb, E * 2) == 0, "cu_act_mul_h: F16 of cu_f32_to_f16's bits");
+        TEST_ASSERT(a[N + 1] > 65504.0f && ha[N + 1] == 0x7bff, "cu_act_mul_h saturates to 65504");
+        printf("  F16 outputs of the norm and act_mul: the bits of cu_f32_to_f16 (%d x %d)\n", R,
+               N);
+    }
+    cudaFree(x_d); cudaFree(w_d); cudaFree(u_d); cudaFree(o_d); cudaFree(g_d); cudaFree(h_d);
+    cudaFree(h2_d);
+    free(x); free(w); free(u); free(a); free(b); free(ha); free(hb);
+}
 #endif
 
 int main(void) {
@@ -1206,6 +1281,7 @@ int main(void) {
     fgemv_parts();
     kq_parts();
     moe_parts();
+    f16_out_parts();
     attn_parts(mask);
     rope_parts();
     allreduce_parts();

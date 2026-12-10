@@ -2331,6 +2331,26 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
     gemm_rows(m, wt, nd, rows - nd, out, acc);
 }
 
+/* Whether mm(m, wt, x, ., rows) converts x itself to F16 (cu_f32_to_f16
+ * into m->xh) for this step: some of its rows take cuBLAS or cu_kq_gemm
+ * on the F16 activations. Trellis weights convert their rotated input,
+ * not x. */
+static int mm_reads_xh(const CuModel *m, const CuW *wt, int rows) {
+    const int nd = m->n_gr < rows ? m->n_gr : rows, g = gemm_from(m, wt);
+    if (wt->wt == CU_WT_TR) return 0;
+    return nd == rows || g > m->max_rows ? rows >= g : 1;
+}
+
+/* The rows of x that mm(m, wt, x, ., rows) reads in F32 when xh already
+ * holds x as F16 (the rest it reads from xh only): the decode rows that
+ * run a GEMV, all of them for a trellis weight (its rotation). */
+static int mm_f32_rows(const CuModel *m, const CuW *wt, int rows) {
+    const int nd = m->n_gr < rows ? m->n_gr : rows, g = gemm_from(m, wt);
+    if (wt->wt == CU_WT_TR) return rows;
+    if (nd == rows || g > m->max_rows) return rows >= g ? 0 : rows;
+    return nd >= g ? 0 : nd;
+}
+
 /* Whether mm() runs weight wt for a step of n rows on cu_gemv_kq8 (a Q4_K
  * or Q6_K weight on 8-bit activations, every row on the GEMV). */
 static int on_kq8(const CuModel *m, const CuW *wt, int n) {
@@ -2390,6 +2410,29 @@ static void tp_out(CuModel *m, const CuW *wt, const float *in, int n) {
                         m->tp_counter, m->tp_err, m->tp_rank, m->tp_n, count, m->tp_budget));
 }
 
+/* m->xb = the RMSNorm of m->x's n rows by w, as the input of the ws's
+ * matmuls (fix 1 of w9-gpufill): when one of them reads it as F16, the
+ * norm writes m->xh too, with the bits cu_f32_to_f16 would give it, and
+ * F32 only for the rows a GEMV reads. So no projection's output changes,
+ * and the prompt rows skip a conversion pass and an F32 write. */
+static void norm_rows(CuModel *m, const float *w, const CuW *const *ws, int nw, int n) {
+    void *st = (void *)m->dev->stream;
+    const float eps = m->cfg->rms_norm_eps;
+    int h = 0, r32 = 0;
+    for (int i = 0; i < nw; i++) {
+        const int f = mm_f32_rows(m, ws[i], n);
+        h |= mm_reads_xh(m, ws[i], n);
+        if (f > r32) r32 = f;
+    }
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    if (!h) {
+        CHK(cu_rmsnorm(st, m->x, w, m->xb, m->dim, n, eps));
+        return;
+    }
+    CHK(cu_rmsnorm_h(st, m->x, w, m->xb, m->xh, m->dim, n, r32, eps));
+    m->xh_of = m->xb;
+}
+
 /* A step's pieces, queued on m's stream: the meta copy in (record_in),
  * layer l (record_layer), the head or the hidden rows out (record_out).
  * record_step queues them in order; a tensor-parallel group without
@@ -2418,8 +2461,8 @@ static void record_attn(CuModel *m, int l, int n) {
     float *part = m->attn_split > 1 && m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_part : NULL;
     const int *rmap = m->n_blocks > 0 ? rest : NULL;
     const CuLayer *y = &m->L[l];
-    CHK(cu_rmsnorm(st, m->x, y->rms_att, m->xb, dim, n, eps));
-    m->xh_of = m->xq_of = m->xr_of = NULL;
+    const CuW *qkv[3] = { &y->wq, &y->wk, &y->wv };
+    norm_rows(m, y->rms_att, qkv, 3, n);
     if (!qkv_segs(m, y, n)) {
         mm(m, &y->wq, m->xb, m->q, n, 0);
         mm(m, &y->wk, m->xb, m->k, n, 0);
@@ -2498,15 +2541,26 @@ static void record_moe(CuModel *m, const CuExperts *ex, int n) {
 static void record_ffn(CuModel *m, int l, int n) {
     void *st = (void *)m->dev->stream;
     const CuLayer *y = &m->L[l];
-    CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
-    m->xh_of = m->xq_of = m->xr_of = NULL;
     if (y->ex.router) {
+        CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+        m->xh_of = m->xq_of = m->xr_of = NULL;
         record_moe(m, &y->ex, n);
         return;
     }
+    const CuW *gu[2] = { &y->w1, &y->w3 };
+    norm_rows(m, y->rms_ffn, gu, 2, n);
     mm(m, &y->w1, m->xb, m->hb, n, 0);
     mm(m, &y->w3, m->xb, m->hb2, n, 0);
-    CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * m->hidden, m->cfg->act_type));
+    /* As norm_rows: the down projection's F16 input straight from the
+     * product where it reads one. */
+    const size_t hn = (size_t)n * m->hidden;
+    if (mm_reads_xh(m, &y->w2, n)) {
+        CHK(cu_act_mul_h(st, m->hb, m->hb2, m->xh, hn,
+                         (size_t)mm_f32_rows(m, &y->w2, n) * m->hidden, m->cfg->act_type));
+        m->xh_of = m->hb;
+    } else {
+        CHK(cu_act_mul(st, m->hb, m->hb2, hn, m->cfg->act_type));
+    }
     tp_out(m, &y->w2, m->hb, n);
 }
 

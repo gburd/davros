@@ -1062,10 +1062,15 @@ extern "C" int cu_dequant_f16(void *st, const void *w, int wt, int n, int d, int
 
 /* Saturated, as kv_store_kernel's: an activation past F16's range (FFN
  * down inputs of models with outlier channels) would become inf and the
- * GEMM's output NaN. */
+ * GEMM's output NaN. rmsnorm_kernel and act_mul_kernel round their F16
+ * outputs with it too, so those have the bits of this kernel's. */
+static __device__ __forceinline__ __half half_sat(float v) {
+    return __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+}
+
 __global__ void f32_to_f16_kernel(const float *x, __half *y, size_t count) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) y[i] = __float2half_rn(fminf(fmaxf(x[i], -65504.0f), 65504.0f));
+    if (i < count) y[i] = half_sat(x[i]);
 }
 
 extern "C" int cu_f32_to_f16(void *st, const float *x, void *dst, size_t count) {
@@ -1073,18 +1078,32 @@ extern "C" int cu_f32_to_f16(void *st, const float *x, void *dst, size_t count) 
     return LAUNCHED();
 }
 
-__global__ void rmsnorm_kernel(const float *x, const float *w, float *out, int n, float eps) {
+/* oh (NULL: none) takes each output's F16 rounding as well (half_sat);
+ * out takes rows [0, rows32) only. */
+__global__ void rmsnorm_kernel(const float *x, const float *w, float *out, __half *oh, int n,
+                               int rows32, float eps) {
     const float *xr = x + (size_t)blockIdx.x * n;
     float *o = out + (size_t)blockIdx.x * n;
+    const int f32 = (int)blockIdx.x < rows32;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
     ss = block_sum(ss);
     float sc = 1.0f / sqrtf(ss / (float)n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) o[i] = xr[i] * sc * w[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = xr[i] * sc * w[i];
+        if (f32) o[i] = v;
+        if (oh) oh[(size_t)blockIdx.x * n + i] = half_sat(v);
+    }
 }
 
 extern "C" int cu_rmsnorm(void *st, const float *x, const float *w, float *out, int n, int rows, float eps) {
-    rmsnorm_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(x, w, out, n, eps);
+    rmsnorm_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(x, w, out, NULL, n, rows, eps);
+    return LAUNCHED();
+}
+
+extern "C" int cu_rmsnorm_h(void *st, const float *x, const float *w, float *out, void *outh,
+                            int n, int rows, int rows32, float eps) {
+    rmsnorm_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(x, w, out, (__half *)outh, n, rows32, eps);
     return LAUNCHED();
 }
 
@@ -1152,17 +1171,26 @@ extern "C" int cu_add_bias(void *st, float *x, const float *b, int rows, int wid
     return LAUNCHED();
 }
 
-/* SiLU as the CPU's tn_silu: x / (1 + exp(-x)). */
-__global__ void act_mul_kernel(float *g, const float *u, size_t n, int act) {
+/* SiLU as the CPU's tn_silu: x / (1 + exp(-x)). The product goes to g's
+ * first n32 elements and, h set, to all n of h as F16 (half_sat). */
+__global__ void act_mul_kernel(float *g, const float *u, __half *h, size_t n, size_t n32, int act) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float x = g[i];
     float a = act == 1 ? (x > 0.0f ? x * x : 0.0f) : x / (1.0f + expf(-x));
-    g[i] = a * u[i];
+    const float v = a * u[i];
+    if (i < n32) g[i] = v;
+    if (h) h[i] = half_sat(v);
 }
 
 extern "C" int cu_act_mul(void *st, float *g, const float *u, size_t n, int act) {
-    act_mul_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(g, u, n, act);
+    act_mul_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(g, u, NULL, n, n, act);
+    return LAUNCHED();
+}
+
+extern "C" int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t n, size_t n32,
+                            int act) {
+    act_mul_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(g, u, (__half *)h, n, n32, act);
     return LAUNCHED();
 }
 
