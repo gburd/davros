@@ -3395,7 +3395,64 @@ static TernaryError weights_from_gguf_qwen4(TransformerWeights *w, const Config 
     }
     TernaryError e = q4_mixer(&q->head, hdr, store, "output_hc", 0, hc, lr, cfg->dim);
     if (e != TN_OK) return e;
+    /* An MTP block's file (gguf_qwen4_mtp_view): its input projection and
+     * norms. */
+    if (gguf_find_tensor(hdr, "blk.0.nextn.eh_proj.weight")) {
+        e = q35_proj(hdr, store, "blk.0.nextn.eh_proj.weight", cfg->dim, 2 * cfg->dim, &q->mtp_eh,
+                     &q->mtp_eh_type);
+        if (e != TN_OK) return e;
+        q->mtp_enorm = norm_to_f32(hdr, "blk.0.nextn.enorm.weight", (size_t)cfg->dim, store);
+        q->mtp_hnorm = norm_to_f32(hdr, "blk.0.nextn.hnorm.weight", (size_t)hc * cfg->dim, store);
+        if (!q->mtp_enorm || !q->mtp_hnorm) return TN_ERR_INVALID_WEIGHTS;
+    }
     return q4_ple(q, cfg, mc, hdr, store);
+}
+
+/* A tensor name's "blk.<from>." prefix as "blk.<to>.", in place; 1 when it
+ * had it. */
+static int blk_rename(char *name, size_t cap, int from, int to) {
+    char pre[24], to_pre[24];
+    const int np = snprintf(pre, sizeof(pre), "blk.%d.", from);
+    const int nt = snprintf(to_pre, sizeof(to_pre), "blk.%d.", to);
+    const size_t rest = strlen(name) - (size_t)np;
+    if (strncmp(name, pre, (size_t)np) != 0 || (size_t)nt + rest + 1 > cap) return 0;
+    memmove(name + nt, name + np, rest + 1);
+    memcpy(name, to_pre, (size_t)nt);
+    return 1;
+}
+
+int gguf_qwen4_mtp_view(GGUFHeader *hdr) {
+    if (strcmp(hdr->arch, "qwen4exp") != 0) return 0;
+    char k[128], nb[GGUF_MAX_KEY_LEN];
+    snprintf(k, sizeof(k), "%s.block_count", hdr->arch);
+    GGUFMeta *bc = (GGUFMeta *)gguf_meta_find(hdr, k);
+    snprintf(k, sizeof(k), "%s.nextn_predict_layers", hdr->arch);
+    GGUFMeta *nx = (GGUFMeta *)gguf_meta_find(hdr, k);
+    if (!bc || !nx || bc->val_type != GGUF_VAL_UINT32 || nx->val_type != GGUF_VAL_UINT32 ||
+        nx->val.u32 != 1 || bc->val.u32 < 2)
+        return 0;
+    const int last = (int)bc->val.u32 - 1;
+    snprintf(nb, sizeof(nb), "blk.%d.nextn.eh_proj.weight", last);
+    if (!gguf_find_tensor(hdr, nb) || gguf_find_tensor(hdr, "blk.0.attn_q.weight")) return 0;
+    /* The block's tensors as layer 0's, its head mixer as the model's. */
+    static const char *const head[3][2] = {
+        { "blk.0.nextn.hc_head_norm.weight", "output_hc_norm.weight" },
+        { "blk.0.nextn.hc_head_down.weight", "output_hc_down.weight" },
+        { "blk.0.nextn.hc_head_up.weight", "output_hc_up.weight" },
+    };
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        char *name = hdr->tensors[i].name;
+        if (!blk_rename(name, sizeof(hdr->tensors[i].name), last, 0)) continue;
+        for (int h = 0; h < 3; h++)
+            if (strcmp(name, head[h][0]) == 0) snprintf(name, GGUF_MAX_KEY_LEN, "%s", head[h][1]);
+    }
+    /* One full-attention layer, no MTP layer past it. */
+    bc->val.u32 = 1;
+    nx->val.u32 = 0;
+    snprintf(k, sizeof(k), "%s.full_attention_interval", hdr->arch);
+    GGUFMeta *fi = (GGUFMeta *)gguf_meta_find(hdr, k);
+    if (fi && fi->val_type == GGUF_VAL_UINT32) fi->val.u32 = 1;
+    return 1;
 }
 
 #define Q35_PROJ(field, types, tname, d_rows, n_inner) do {                \

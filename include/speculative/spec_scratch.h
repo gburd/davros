@@ -46,6 +46,10 @@ typedef struct {
      * classifier; the caller sets both for one step and clears them. */
     const unsigned char *row_hidden;   /* [n_tokens], or NULL */
     float               *hidden_out;
+    /* Qwen4 with an MTP draft (qwen4_forward_rows): when set, each row's
+     * hc streams before the head's mixer, [n_tokens][hc * dim], the MTP
+     * block's trunk input. The caller sets it for one call and clears it. */
+    float               *hc_res_out;
     /* A caller's stop flag (NULL: never), checked by the batched forward
      * before each layer: once it is non-zero the pass returns
      * TN_ERR_INVALID_ARGS, with the rows' KV written for the layers before

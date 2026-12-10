@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-11: Qwen4's MTP block as a draft (wip/w9-mtp, row 5-204 part 3)
+
+- What: `gguf_qwen4_mtp_view()` reads ggml-org's MTP sidecar (`mtp-*.gguf`: arch qwen4exp,
+  block_count N with nextn_predict_layers 1 and only `blk.<N-1>.*`) as a one-layer
+  full-attention Qwen4, its `nextn.hc_head_*` as the head mixer; the Qwen4 loader also reads
+  `nextn.eh_proj`, `enorm` and `hnorm` (`Qwen4Weights.mtp_*`). `load_gguf_model` applies the
+  view to every non-primary load, so `--draft-model` takes the sidecar. `qwen4_mtp_rows()` runs
+  the block (llama.cpp qwen4exp.cpp graph_mtp): eh_proj of [enorm(embedding) | hnorm(h)_s] per
+  stream, hnorm one RMS over all hc * dim, the layer's hc mixers, attention and MoE, then the head
+  mixer. `SpecBatchScratch.hc_res_out` hands out the trunk's streams before its head mixer. The
+  batch core (`bc->mtp`): every CPU step runs the rows pass for the streams; `mtp_process` runs
+  each session's kept rows through the block after consume (row j paired with the trunk's
+  streams of row j - 1), and `mtp_propose` chains drafts at plan (the first from the slot's
+  kept streams, the next from the block's own). `/v1/config` `spec` reports `mtp`.
+- Why: P0 item 4, the MTP head Qwen4 ships for speculative decoding.
+- Measured (arnold, i7-8850H, 8 threads pinned, Qwen4-35B-A3B Q4_K_M with the Q8_0 sidecar,
+  `--parallel 4`, 64-token replies, 6 rounds rotated, paired to plain decode): c1 1.19x [1.10,
+  1.28] with 85% of drafts kept, c4 0.99x [0.95, 1.04] with 90%; prompt lookup 1.09x and 0.85x.
+  A/A 0.98 and 0.93. At 4 requests the CPU's verify rows cost what the drafts save.
+- Tests: test_gguf_loader_checks' `test_qwen4_mtp_sidecar` (the view, the block's weights, its
+  rows; planting out the view or the eh_proj load fails it); e2e_parallel's recurrent leg with
+  Qwen4-35B-A3B Q4_K_M and its Q8_0 sidecar: `--spec off`'s text and logprobs with 42 of 47
+  drafts kept; planting out `mtp_process` gives no drafts, and pairing the block with streams
+  that are not the trunk's keeps 4 of 30, which the leg's floor (more than half kept) fails.
+
 ### 2026-12-10: Qwen4 takes drafts: the n-gram embedding steps back too (wip/w9-mtp, 5-204 part 2)
 
 - What: the rollback record (`Q35Rollback`) gains Qwen4's n-gram embedding part

@@ -628,6 +628,7 @@ long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 int batch_core_drafts(const BatchCore *bc) { (void)bc; return 0; }   /* never drafts */
+int batch_core_drafts_mtp(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_spec_proposed(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_spec_accepted(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }

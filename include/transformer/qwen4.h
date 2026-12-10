@@ -89,6 +89,13 @@ typedef struct Qwen4Weights {
     int key_type, value_type;
     const float *norm_key, *norm_query, *norm_conv;   /* [hc * dim] */
     float *conv;                   /* [hc * dim][conv_k], F32 */
+    /* An MTP block's model (gguf_qwen4_mtp_view): the input projection of
+     * [enorm(embedding) | hnorm(trunk stream)] per stream, [dim][2 * dim],
+     * and the two norms (hnorm one RMS over all hc * dim values). NULL for
+     * a trunk. */
+    tn_i8 *mtp_eh;
+    int mtp_eh_type;
+    const float *mtp_enorm, *mtp_hnorm;   /* [dim], [hc * dim] */
 } Qwen4Weights;
 
 void qwen4_weights_free(Qwen4Weights *q);
@@ -114,6 +121,19 @@ TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, cons
  * and the head's input there on return. */
 TernaryError qwen4_forward_one(RunState *s, int token, int pos, const Config *cfg,
                                const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp);
+
+/* Qwen4's MTP block (a one-layer model from gguf_qwen4_mtp_view) over n
+ * rows: row k is token tokens[k] at pos_arr[k] of states[k] (the block's
+ * own KV), paired with h_in's row k, [n][hc * dim], the hc streams the
+ * trunk (sb->hc_res_out) or the block's previous draft step left for the
+ * row before. h_out gets the block's streams of each row (the next draft
+ * step's h_in), and sb->x [n][dim] the head's input. The block's input is
+ * eh_proj of [enorm(embedding) | hnorm(h)_s] per stream, hnorm one RMS
+ * over all hc * dim values (llama.cpp qwen4exp.cpp graph_mtp). */
+TernaryError qwen4_mtp_rows(const int *tokens, const float *h_in, float *h_out,
+                            RunState *const *states, const int *pos_arr, int n,
+                            SpecBatchScratch *sb, const Config *cfg, const TransformerWeights *w,
+                            const MoEConfig *mc, ThreadPool *tp);
 
 /* Gives s's rollback record (q35_rollback_reserve) the n-gram embedding's
  * part: its history and predecessors before the draft rows, and each draft

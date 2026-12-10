@@ -11,6 +11,7 @@
 #include "memory/aligned_alloc.h"
 #include "memory/thread_buf.h"
 #include "transformer/dense_matmul_dispatch.h"
+#include "transformer/forward.h"
 #include "transformer/moe_ffn.h"
 #include "transformer/qwen35_attention.h"
 
@@ -311,6 +312,68 @@ TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, cons
     }
 
     /* Step 4: the head's mixer is the output norm. */
+    if (sb->hc_res_out) memcpy(sb->hc_res_out, res, nr * (size_t)wide * sizeof(float));
+    hc_mix(sb->x, NULL, res, n, &q->head, 0, q, cfg, &mb, tp);
+    return TN_OK;
+}
+
+TernaryError qwen4_mtp_rows(const int *tokens, const float *h_in, float *h_out,
+                            RunState *const *states, const int *pos_arr, int n,
+                            SpecBatchScratch *sb, const Config *cfg, const TransformerWeights *w,
+                            const MoEConfig *mc, ThreadPool *tp) {
+    const Qwen4Weights *q = w ? w->q4 : NULL;
+    if (!q || !q->mtp_eh || !tokens || !h_in || !h_out || !states || !pos_arr || n <= 0 || !sb ||
+        n > sb->n_tokens || cfg->n_layers != 1)
+        return TN_ERR_INVALID_ARGS;
+    const int dim = cfg->dim, hc = q->hc, wide = hc * dim, lr = q->low_rank;
+    const float eps = cfg->rms_norm_eps;
+    const size_t nr = (size_t)n;
+    for (int k = 0; k < n; k++)
+        if (tokens[k] < 0 || tokens[k] >= cfg->vocab_size || pos_arr[k] < 0 ||
+            pos_arr[k] >= states[k]->max_seq_len)
+            return TN_ERR_INVALID_ARGS;
+
+    /* Step 1: scratch: the streams, the mixers' buffers, and the eh
+     * projection's input [n][hc][2 * dim] (enorm(e) then hnorm(h)_s). */
+    size_t f_res = nr * wide, f_xn = nr * wide, f_lo = nr * (size_t)(lr + hc), f_gate = nr * wide;
+    size_t f_inj = nr * (size_t)hc, f_eh = nr * (size_t)hc * 2 * (size_t)dim;
+    float *buf = (float *)tn_thread_buf(&s_q4_buf, (f_res + f_xn + f_lo + f_gate + f_inj + f_eh) *
+                                                       sizeof(float));
+    if (!buf) return TN_ERR_OOM;
+    float *res = buf, *inject = res + f_res;
+    MixBufs mb = { inject + f_inj, inject + f_inj + f_xn, inject + f_inj + f_xn + f_lo };
+    float *eh = mb.gate + f_gate;
+
+    /* Step 2: per row, the token's embedding RMS-normed (enorm) beside each
+     * stream of the trunk's row RMS-normed as one hc * dim vector (hnorm),
+     * then eh_proj over all n * hc rows: the block's streams. */
+    for (int k = 0; k < n; k++) {
+        float *e = sb->xb + (size_t)k * dim;
+        transformer_embed_token(e, tokens[k], cfg, w);
+        tn_rmsnorm(e, e, q->mtp_enorm, dim, eps);
+        float *row = eh + (size_t)k * hc * 2 * dim;
+        float *hn = res + (size_t)k * wide;   /* res is free until the projection */
+        tn_rmsnorm(hn, h_in + (size_t)k * wide, q->mtp_hnorm, wide, eps);
+        for (int s = 0; s < hc; s++) {
+            memcpy(row + (size_t)s * 2 * dim, e, (size_t)dim * sizeof(float));
+            memcpy(row + (size_t)s * 2 * dim + dim, hn + (size_t)s * dim,
+                   (size_t)dim * sizeof(float));
+        }
+    }
+    tn_dense_matmul_dispatch_batch(res, eh, q->mtp_eh, q->mtp_eh_type, 2 * dim, dim, n * hc, tp);
+
+    /* Step 3: the one full-attention layer and its MoE, as the trunk's
+     * layers run them; the streams it leaves are the next draft step's h. */
+    hc_mix(sb->x, inject, res, n, &q->attn[0], 1, q, cfg, &mb, tp);
+    TernaryError e = qwen35_attention_forward_rows(states, pos_arr, sb, w, cfg, mc, 0, n, tp);
+    if (e != TN_OK) return e;
+    hc_combine(res, sb->x, inject, n, hc, dim);
+    hc_mix(sb->x, inject, res, n, &q->ffn[0], 1, q, cfg, &mb, tp);
+    if (moe_ffn_forward_rows(sb, n, w, cfg, mc, 0, tp) != 0) return TN_ERR_UNSUPPORTED;
+    hc_combine(res, sb->x, inject, n, hc, dim);
+    memcpy(h_out, res, nr * (size_t)wide * sizeof(float));
+
+    /* Step 4: the head's mixer, as the trunk's. */
     hc_mix(sb->x, NULL, res, n, &q->head, 0, q, cfg, &mb, tp);
     return TN_OK;
 }

@@ -19,6 +19,15 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr);
  * For deepseek2: reads expert counts, MLA dimensions, etc. */
 TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr);
 
+/* Qwen4's MTP block file (ggml-org's mtp-*.gguf sidecar: arch qwen4exp,
+ * block_count N with nextn_predict_layers 1 and only blk.<N-1>.* layer
+ * tensors): rewrites hdr in place as a one-layer full-attention Qwen4 model
+ * (blk.<N-1>.* as blk.0.*, its nextn.hc_head_* mixer as output_hc_*,
+ * block_count 1), whose loader then also reads the block's nextn.eh_proj,
+ * enorm and hnorm (Qwen4Weights.mtp_*). Returns 1 when hdr was such a file,
+ * else 0 (hdr unchanged). */
+int gguf_qwen4_mtp_view(GGUFHeader *hdr);
+
 /* Allocate and populate TransformerWeights from a parsed GGUFHeader.
  * Supported tensor types: F32, F16, BF16 (others emit error and return TN_ERR).
  * F16/BF16 tensors are dequantized to float32 at load time (heap-allocated).

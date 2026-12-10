@@ -3221,6 +3221,89 @@ static float q4_rollback_diff(Loaded *L) {
     return worst;
 }
 
+/* Qwen4's MTP sidecar (gguf_qwen4_mtp_view): a live qwen4exp fixture made
+ * into the sidecar's shape (block_count QL + 1, nextn_predict_layers 1,
+ * the full-attention layer QL - 1's tensors as blk.QL.*, the head mixer as
+ * blk.QL.nextn.hc_head_*, the other layers' tensors dropped, the n-gram
+ * embedding's metadata gone) loads as a one-layer full-attention Qwen4
+ * with the block's eh_proj and norms, and its rows run; a trunk file is
+ * left as it is. */
+static void test_qwen4_mtp_sidecar(void) {
+    GGUFHeader *h = build_qwen4(1);
+    TEST_ASSERT(gguf_qwen4_mtp_view(h) == 0, "a trunk file is not an MTP block");
+    char n[GGUF_MAX_KEY_LEN];
+    const char *pre = "blk.3.";
+    uint64_t w = 0;
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        GGUFTensor *x = &h->tensors[i];
+        if ((strncmp(x->name, "blk.", 4) == 0 && strncmp(x->name, pre, strlen(pre)) != 0) ||
+            strncmp(x->name, "unused.", 7) == 0 || strncmp(x->name, "per_layer_", 10) == 0)
+            continue;
+        if (strncmp(x->name, "output_hc_", 10) == 0)
+            snprintf(n, sizeof(n), "blk.%d.nextn.hc_head_%s", QL, x->name + 10);
+        else if (strncmp(x->name, pre, strlen(pre)) == 0)
+            snprintf(n, sizeof(n), "blk.%d.%s", QL, x->name + strlen(pre));
+        else
+            snprintf(n, sizeof(n), "%s", x->name);
+        h->tensors[w] = *x;
+        snprintf(h->tensors[w].name, sizeof(h->tensors[w].name), "%s", n);
+        w++;
+    }
+    h->n_tensors = w;
+    for (uint64_t i = 0; i < h->n_meta; i++)
+        if (strstr(h->meta[i].key, ".ple.")) snprintf(h->meta[i].key, GGUF_MAX_KEY_LEN, "x.%llu",
+                                                      (unsigned long long)i);
+    snprintf(n, sizeof(n), "%s.block_count", h->arch);
+    GGUFMeta *bc = (GGUFMeta *)gguf_meta_find(h, n);
+    TEST_ASSERT(bc != NULL, "the fixture has a block_count");
+    if (bc) bc->val.u32 = QL + 1;
+    meta_arch_u32(h, "nextn_predict_layers", 1);
+    snprintf(n, sizeof(n), "blk.%d.nextn.eh_proj.weight", QL);
+    tensor_f32(h, n, 2 * QD, QD);
+    q4_fill(h, n, 20.0f, 0.0f);
+    snprintf(n, sizeof(n), "blk.%d.nextn.enorm.weight", QL);
+    tensor_f32(h, n, QD, 0);
+    q4_fill(h, n, 0.0f, 1.0f);
+    snprintf(n, sizeof(n), "blk.%d.nextn.hnorm.weight", QL);
+    tensor_f32(h, n, Q4HC * QD, 0);
+    q4_fill(h, n, 0.0f, 1.0f);
+    TEST_ASSERT(gguf_qwen4_mtp_view(h) == 1, "the sidecar's header becomes a one-layer model");
+    Loaded L;
+    const TernaryError le = load(h, &L);
+    char msg[200];
+    snprintf(msg, sizeof(msg), "the MTP block loads: one full-attention layer, eh_proj and its "
+             "norms, nothing left unused (%d)", weights_gguf_last_unused_count());
+    TEST_ASSERT(le == TN_OK && L.cfg.n_layers == 1 && L.w.q4 && L.w.q4->ple_layer < 0 &&
+                    L.w.q4->mtp_eh && L.w.q4->mtp_enorm && L.w.q4->mtp_hnorm &&
+                    q35_layer_is_full_attn(&L.mc, 0) && weights_gguf_last_unused_count() == 0,
+                msg);
+    if (le == TN_OK) {
+        RunState s;
+        SpecBatchScratch sb;
+        memset(&sb, 0, sizeof(sb));
+        L.cfg.seq_len = 8;
+        static float hin[2][Q4HC * QD], hout[2][Q4HC * QD];
+        for (int i = 0; i < Q4HC * QD; i++) hin[0][i] = hin[1][i] = 0.01f * (float)(i % 7);
+        int ok = run_state_alloc_ex(&s, &L.cfg, 8, true) == TN_OK &&
+                 q35_run_state_alloc(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+                 spec_batch_scratch_alloc(&sb, &L.cfg, 2) == TN_OK;
+        if (ok) {
+            sw_init(&s.sw, 8, 0);
+            const int toks[2] = { 1, 3 }, pos[2] = { 0, 1 };
+            RunState *st[2] = { &s, &s };
+            ok = qwen4_mtp_rows(toks, &hin[0][0], &hout[0][0], st, pos, 2, &sb, &L.cfg, &L.w,
+                                &L.mc, NULL) == TN_OK;
+            for (int i = 0; ok && i < 2 * QD; i++) ok = isfinite(sb.x[i]);
+            ok = ok && memcmp(hin, hout, sizeof(hin)) != 0;
+        }
+        TEST_ASSERT(ok, "the MTP block's rows run: finite head inputs, streams of its own");
+        q35_run_state_free(&s, &L.cfg, &L.mc);
+        spec_batch_scratch_free(&sb);
+        run_state_free(&s);
+    }
+    unload(&L, h);
+}
+
 static void test_qwen4_hyper_connections_and_ngrams(void) {
     const int toks[3] = { 1, 2, 3 };
     float ref[3 * V], one[3 * V], rows[3 * V];
@@ -8468,6 +8551,7 @@ int main(void) {
     RUN_TEST(test_qwen35moe_matches_dense);
     RUN_TEST(test_qwen3next_matches_qwen35moe);
     RUN_TEST(test_qwen4_hyper_connections_and_ngrams);
+    RUN_TEST(test_qwen4_mtp_sidecar);
     RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);

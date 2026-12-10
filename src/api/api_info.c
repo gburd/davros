@@ -392,7 +392,9 @@ char *api_config_json(const ApiContext *ctx) {
     /* ROADMAP 3.7: prompt-lookup drafts, the default for requests (--spec)
      * and the tokens per step (--spec-tokens). */
     jb_raw(&jb, ","); jb_key(&jb, "spec");
-    jb_str(&jb, ctx && ctx->spec_draft ? "draft" : ctx && ctx->server_config.spec_ngram ? "ngram" : "off");
+    jb_str(&jb, ctx && ctx->spec_draft
+                    ? (batch_core_drafts_mtp(ctx->engine.core) ? "mtp" : "draft")
+                    : ctx && ctx->server_config.spec_ngram ? "ngram" : "off");
     jb_raw(&jb, ","); jb_key(&jb, "draft_model"); jb_str(&jb, ctx && ctx->spec_draft ? ctx->draft_name : NULL);
     jb_raw(&jb, ","); jb_key(&jb, "spec_tokens"); jb_int(&jb, ctx ? ctx->server_config.spec_tokens : 0);
     jb_raw(&jb, ","); jb_key(&jb, "draft_threads");   /* the draft's own pool, 0: none */

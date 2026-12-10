@@ -385,6 +385,8 @@ int  batch_core_gpu(const BatchCore *bc);       /* the core steps on device part
  * its plan thread has the SIMD pool to itself (no CPU part beside a
  * GPU's) or the draft has a pool of its own (opt.draft_tp). */
 int  batch_core_drafts(const BatchCore *bc);
+/* 1 when that draft is Qwen4's MTP block (transformer/qwen4.h). */
+int  batch_core_drafts_mtp(const BatchCore *bc);
 
 /* 1 while any job is queued, staged or running. */
 int batch_core_busy(const BatchCore *bc);

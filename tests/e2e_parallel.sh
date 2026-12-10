@@ -18,7 +18,8 @@
 # (the second: a Mamba or Nemotron-H file, for the --admission checks, or
 # ""; the third: a Qwen3.5/3.6 file for the recurrent speculation leg, the
 # fourth its draft, default the model itself; a smaller Qwen3.5, e.g.
-# Qwen3.5-0.8B for Qwen3.5-2B, makes the draft leg reject drafts too)
+# Qwen3.5-0.8B for Qwen3.5-2B, makes the draft leg reject drafts too; for
+# Qwen4, its MTP sidecar, mtp-*.gguf)
 # Requires real downloaded models; not part of `make test`.
 # E2E_PARALLEL_ARGS: extra flags for the parallel server only, e.g.
 # "--device vulkan" (the sequential reference stays on the CPU, so the GPU
@@ -638,7 +639,16 @@ print(sys.argv[2], repr(c["message"].get("content")), [t["logprob"] for t in c["
         k=$(same_as_off $leg)
         # The model as its own draft proposes only what it then picks.
         want_rej=1; [ $leg = draft ] && [ "$RECURRENT_DRAFT" = "$RECURRENT_MODEL" ] && want_rej=0
-        if [ "$spec" = $leg ] && [ "$k" = "$N" ] && [ "$acc" -gt 0 ] &&
+        # /v1/config names a Qwen4 MTP sidecar's draft "mtp". The block reads
+        # the model's own last streams, so on these repeated lists it keeps
+        # most of its drafts (42 of 47 on Qwen4-35B-A3B; 4 of 30 when the
+        # streams it reads are not the model's): at least half.
+        mtp_ok=1
+        if [ $leg = draft ] && [ "$spec" = mtp ]; then
+            spec=draft
+            [ $((2 * acc)) -gt "$prop" ] || mtp_ok=0
+        fi
+        if [ "$spec" = $leg ] && [ "$k" = "$N" ] && [ "$acc" -gt 0 ] && [ $mtp_ok = 1 ] &&
            { [ $want_rej = 0 ] || [ "$prop" -gt "$acc" ]; }; then
             pass "recurrent model, --spec $leg: $N requests, --spec off's text and logprobs ($prop drafts, $acc kept)"
         else
