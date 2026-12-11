@@ -148,9 +148,10 @@ template; davros replaces it at load with the model card's.
 - A CPU thread pool that keeps its speed when another process shares a core: work is split
   into small chunks the free threads claim, so a thread that loses its core does not stall the
   step (86-93% of quiet speed with one busy core on floki, where a barrier pool keeps about 25%)
-- A Vulkan GPU backend for the server (`--device vulkan`, built with `make VULKAN=1`): dense
-  models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run whole on the GPU; Q4_0,
-  Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K are converted to Q8_0 at upload), Qwen3, and
+- A Vulkan GPU backend for the server and the CLI's `--prompt` (`--device vulkan`, built with
+  `make VULKAN=1`): dense models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run
+  whole on the GPU; Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K are converted to Q8_0 at
+  upload), Qwen3, and
   routed-expert MoE (Mixtral, Qwen3-MoE); a MoE model larger than the GPU runs its attention on
   the GPU and its routed experts on the CPU (`--cpu-moe`, `--n-cpu-moe N`, or by itself under
   `--placement auto`), with prompt steps streaming the experts to the GPU; `--list-devices` shows
