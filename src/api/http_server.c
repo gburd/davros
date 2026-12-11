@@ -114,6 +114,7 @@
 #include "api/tool_replay.h"
 #include "api/reasoning_split.h"
 #include "api/api_dialect.h"
+#include "api/ollama_api.h"
 #include "api/json_value.h"
 #include <stdatomic.h>
 #include "tokenizer/vocab_trie.h"
@@ -260,6 +261,7 @@ typedef struct {
      * submitted by request_release (every exit, faults and kills too). */
     int         status;         /* the response's HTTP status (send_response_ex) */
     int         span_on;        /* a generation request: export its span */
+    int         ollama;         /* an Ollama route (/api/...): errors are {"error": message} */
     OtlpSpan    span;
 } Conn;
 
@@ -409,9 +411,12 @@ static void send_error_retry(Conn *c, int status, const char *msg, const char *e
     jb_init(&jm);
     jb_str(&jm, msg);
     char *qmsg = jb_finish(&jm);
-    snprintf(body, sizeof(body),
-             "{\"error\":{\"message\":%s,\"type\":\"%s\"%s}}", qmsg ? qmsg : "\"error\"", type,
-             retryable ? ",\"retryable\":true" : "");
+    if (c->ollama)   /* Ollama's error shape (docs/api/errors.mdx) */
+        snprintf(body, sizeof(body), "{\"error\":%s}", qmsg ? qmsg : "\"error\"");
+    else
+        snprintf(body, sizeof(body),
+                 "{\"error\":{\"message\":%s,\"type\":\"%s\"%s}}", qmsg ? qmsg : "\"error\"", type,
+                 retryable ? ",\"retryable\":true" : "");
     free(qmsg);
     const char *extra = extra_headers ? extra_headers : "";
     char retry[40] = "";
@@ -2178,7 +2183,7 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     }
     /* The client sees "chatcmpl-<id>" ("cmpl-<id>" for /v1/completions) in
      * the response and may send it back to POST /v1/chat/completions/cancel. */
-    static const char *const prefix[] = { "chatcmpl", "resp", "msg" };
+    static const char *const prefix[] = { "chatcmpl", "resp", "msg", "chatcmpl", "chatcmpl" };
     snprintf(job->public_id, sizeof(job->public_id), "%s-%s",
              cj->completions ? "cmpl" : prefix[cj->dialect], id);
     /* ROADMAP Stage 1.7: a request without a seed (and no --seed default)
@@ -2284,6 +2289,7 @@ typedef struct ChatOut {
      * the response's id with the reply appended. */
     DialectOut  *dl;
     char        *store_messages;
+    OllamaReq    oq;               /* Ollama: what the body asked for beside the chat body */
     long long    created;          /* "created": one value for every chunk of a stream */
     /* Serving metrics (xtc_clock_mono ns): arrival, start, first and last token. */
     int64_t      t_arrival, t_started, t_first, t_last;
@@ -2408,7 +2414,8 @@ static int sse_event(Conn *c, char *ev, int64_t dl) {
 
 static void chat_out_headers(ChatOut *o) {
     if (o->headers_sent) return;
-    send_response_ex(o->c, 200, "text/event-stream", NULL, 1, o->ok_headers);
+    const char *type = o->c->ollama ? "application/x-ndjson" : "text/event-stream";
+    send_response_ex(o->c, 200, type, NULL, 1, o->ok_headers);
     o->headers_sent = 1;
 }
 
@@ -2808,6 +2815,11 @@ static void chat_out_finish(ChatOut *o) {
     }
     if (o->dl) {
         const GenerationStats *s0 = &o->ch[0].cj->job.stats;
+        /* Ollama's durations: the request's time, its prompt's (start to
+         * first token) and its generation's (first token to last). */
+        int64_t now = xtc_clock_mono(), t0 = o->t_started ? o->t_started : o->t_arrival;
+        dialect_out_timing(o->dl, now - o->t_arrival, o->t_first ? o->t_first - t0 : 0,
+                           o->t_first ? o->t_last - o->t_first : 0);
         char *ev = dialect_out_end(o->dl, choice_finish(&o->ch[0]), s0->prompt_tokens, s0->completion_tokens,
                                    s0->cached_tokens);
         if (o->store_messages && !failed) {
@@ -3147,9 +3159,13 @@ static void send_invalid_status(Conn *c, int status, const char *param, const ch
     /* why may quote the request (a schema keyword): escaped, not pasted. */
     JsonBuf jb;
     jb_init(&jb);
-    jb_raw(&jb, "{\"error\":{\"message\":"); jb_str(&jb, why);
-    jb_raw(&jb, ",\"type\":\"invalid_request_error\",\"param\":"); jb_str(&jb, param);
-    jb_raw(&jb, "}}");
+    if (c->ollama) {
+        jb_raw(&jb, "{\"error\":"); jb_str(&jb, why); jb_raw(&jb, "}");
+    } else {
+        jb_raw(&jb, "{\"error\":{\"message\":"); jb_str(&jb, why);
+        jb_raw(&jb, ",\"type\":\"invalid_request_error\",\"param\":"); jb_str(&jb, param);
+        jb_raw(&jb, "}}");
+    }
     char *eb = jb_finish(&jb);
     if (!eb) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     c->out = eb;
@@ -3220,17 +3236,21 @@ static int chat_job_grammar(Conn *c, ChatJob *cj, const char *extra_headers) {
     return 0;
 }
 
-/* /v1/responses and /v1/messages: the body as a chat body (on c->body), and
- * for Responses the stored conversation it continues (o->store_messages,
- * with previous_response_id) when the reply is to be stored. Returns 0, or
- * 1 when a 400 was sent. */
+/* /v1/responses, /v1/messages and Ollama's /api/chat and /api/generate: the
+ * body as a chat body (on c->body), and for Responses the stored
+ * conversation it continues (o->store_messages, with previous_response_id)
+ * when the reply is to be stored. Ollama's request is in o->oq. Returns 0,
+ * or 1 when a 400 was sent. */
 static int dialect_body(Conn *c, ChatOut *o, int dialect, char **body, size_t *body_len,
                         const char *extra_headers, char *prev_id, size_t prev_id_size) {
     const char *param = NULL;
     char err[200];
     int stream = 0, store = 0;
     char *chat;
-    if (dialect == DIALECT_MESSAGES) {
+    if (dialect_is_ollama(dialect)) {
+        chat = dialect_ollama_to_chat(*body, dialect == DIALECT_OLLAMA_GENERATE, &o->oq, &param,
+                                      err, sizeof(err));
+    } else if (dialect == DIALECT_MESSAGES) {
         chat = dialect_messages_to_chat(*body, &stream, &param, err, sizeof(err));
     } else {
         chat = dialect_responses_to_chat(*body, NULL, &stream, &store, prev_id, prev_id_size, &param, err,
@@ -3300,6 +3320,8 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     if (o && o->ch && dialect != DIALECT_CHAT &&
         dialect_body(c, o, dialect, &body, &body_len, extra_headers, prev_id, sizeof(prev_id)) != 0)
         return;
+    /* /api/generate's raw prompt runs as a completion: no template. */
+    if (o && o->oq.raw) completions = 1;
     ChatJob *cj = o && o->ch ? chat_job_new(ctx, completions, c->owner) : NULL;
     if (!cj) { send_error_ex(c, 500, "OOM", extra_headers); return; }
     cj->session_hdr = c->session_hdr;
@@ -3340,6 +3362,18 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
         return;
     }
     if (prompt_bad) { send_invalid(c, "prompt", prompt_why, extra_headers); return; }
+    if (o->oq.ping) {
+        /* Ollama's load: an empty prompt or no messages resolves (and with
+         * --models-dir loads) the model and runs nothing. keep_alive is
+         * accepted and not acted on (--keep-alive governs unloads), so even
+         * keep_alive 0, Ollama's unload, answers "load". */
+        const char *why = NULL;
+        int st = prc == TN_OK ? chat_job_model(cj, &why) : 0;
+        if (st) { send_invalid_status(c, st, "model", why, extra_headers); return; }
+        char *ping = dialect_ollama_ping(dialect == DIALECT_OLLAMA_GENERATE, o->oq.model, "load");
+        send_json_heap(c, 200, ping, extra_headers);
+        return;
+    }
     if (!completions && cj->req.num_messages == 0) {
         send_error_ex(c, 400, "No messages in request", extra_headers);
         return;
@@ -3354,6 +3388,10 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
      * server's default, as before. */
     int echo_only = cj->echo && (cj->req.set_mask & CHAT_SET_MAX_TOKENS) && cj->req.max_tokens == 0;
     if (cj->req.invalid) { send_invalid(c, cj->req.invalid, cj->req.invalid_why, extra_headers); return; }
+    if (cj->req.unsupported && c->ollama) {
+        send_invalid(c, cj->req.unsupported, cj->req.unsupported_why, extra_headers);
+        return;
+    }
     if (cj->req.unsupported) {
         /* A known field set to something this server cannot do: refuse it
          * (OpenAI error shape, "param" names the field) rather than return
@@ -3468,7 +3506,9 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->stream = cj->req.stream;
     o->include_usage = cj->req.include_usage;
     if (dialect != DIALECT_CHAT) {
-        DialectInfo di = { dialect, o->stream, cj->job.public_id, cj->mv.id, o->created,
+        /* Ollama's lines repeat the model as the request named it. */
+        const char *model = dialect_is_ollama(dialect) && o->oq.model[0] ? o->oq.model : cj->mv.id;
+        DialectInfo di = { dialect, o->stream, cj->job.public_id, model, o->created,
                            prev_id[0] ? prev_id : NULL };
         o->dl = dialect_out_new(&di);
         if (!o->dl) { send_error_ex(c, 500, "OOM", extra_headers); return; }
@@ -3575,8 +3615,9 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             } else if (kind == ENGINE_QUEUED && sz >= sizeof(EngineQueuedMsg)) {
                 (void)xtc_tail_app(DV_TAIL_QUEUED, (uint64_t)((EngineQueuedMsg *)msg)->position);
                 /* Phase 23 stage 1: streaming clients see their position
-                 * (also a keep-alive). A failed write means they left. */
-                if (o->stream && !o->client_gone) {
+                 * (also a keep-alive). A failed write means they left.
+                 * NDJSON has no comment line: an Ollama client waits. */
+                if (o->stream && !o->client_gone && !c->ollama) {
                     chat_out_headers(o);
                     char line[64];
                     int ln = snprintf(line, sizeof(line), ": queued %d\n\n",
@@ -3888,6 +3929,122 @@ static char *read_request(Conn *c, HttpRequest *req) {
     return buf;
 }
 
+/* ── Ollama's native routes (row 3-98, api/ollama_api.h) ─────────────────────── */
+
+static int run_rows(Conn *c, ApiContext *ctx, EngineJob **rows, int n, const char *id_prefix,
+                    int *status, const char *extra_headers);
+static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *id_prefix,
+                          const char *extra_headers);
+
+/* A model listing or show on the blocking pool: it stats and lists files. */
+typedef struct {
+    ApiContext *ctx;
+    int         which;      /* 0 tags, 1 ps, 2 show */
+    const char *name;       /* show: the model */
+    int         verbose;
+    int         status;
+    char       *json;
+} OllamaCall;
+
+static int pool_ollama(void *arg) {
+    OllamaCall *p = (OllamaCall *)arg;
+    p->status = 200;
+    if (p->which == 2) p->json = ollama_show_json(p->ctx, p->name, p->verbose, &p->status);
+    else p->json = ollama_models_json(p->ctx, p->which == 1);
+    return 0;
+}
+
+/* GET /api/tags (which 0), /api/ps (1), POST /api/show (2). */
+static int handle_ollama_models(Conn *c, ApiContext *ctx, int which, const char *body,
+                                const char *extra_headers) {
+    char *name = which == 2 ? json_field_string(body, "model") : NULL;
+    if (which == 2 && !name) name = json_field_string(body, "name");   /* the older field */
+    int verbose = 0;
+    if (which == 2) (void)json_field_bool(body, "verbose", &verbose);
+    OllamaCall pc = { ctx, which, name, verbose, 500, NULL };
+    int busy = run_on_pool(pool_ollama, &pc);
+    free(name);
+    if (busy) return pool_busy(c, extra_headers);
+    send_json_heap(c, pc.status, pc.json, extra_headers);
+    return pc.status;
+}
+
+/* POST /api/embed: the body as /v1/embeddings', run as that route runs it,
+ * the reply in Ollama's shape. */
+static int handle_ollama_embed(Conn *c, const HttpRequest *req, ApiContext *ctx,
+                               const char *extra_headers) {
+    int64_t t0 = xtc_clock_mono();
+    char model[CHAT_MAX_MODEL_LEN], why[200];
+    const char *param = NULL;
+    char *oai = ollama_embed_to_openai(req->body, model, sizeof(model), &param, why, sizeof(why));
+    if (!oai) { send_invalid(c, param ? param : "input", why, extra_headers); return 400; }
+    int status = 400;
+    const char *ewhy = NULL;
+    EmbedJob *ej = api_embeddings_parse(ctx, oai, strlen(oai), &status, &ewhy, &param);
+    free(oai);
+    if (!ej) {
+        if (status == 400) send_invalid(c, param, ewhy, extra_headers);
+        else send_error_ex(c, status, ewhy, extra_headers);
+        return status;
+    }
+    int r;
+    if (api_embeddings_batched(ctx)) {
+        int n = 0;
+        EngineJob **rows = api_embeddings_rows(ej, &n);
+        r = run_rows(c, ctx, rows, n, "embd", &status, extra_headers);
+        if (r == 1) api_embeddings_rows_done(ctx, ej, 1);
+    } else {
+        EngineJob *job = api_embeddings_job(ej);
+        r = exclusive_wait(c, ctx, job, "embd", extra_headers);
+        if (r == 2) status = job->reject_status ? job->reject_status : 503;
+        else if (r != 1 && r != -503) status = r;
+    }
+    if (r == -503) return 503;   /* leaked with the stopping engine */
+    if (r != 1) { api_embeddings_free(ej); return status; }
+    char *json = api_embeddings_reply(ctx, ej, &status);
+    api_embeddings_free(ej);
+    if (status != 200) {
+        JsonValue *ev = json ? json_value_parse(json, strlen(json), NULL, NULL, 0) : NULL;
+        const JsonValue *m = json_value_get(json_value_get(ev, "error"), "message");
+        send_error_ex(c, status, m && m->type == JV_STR ? m->s : "embedding failed", extra_headers);
+        json_value_free(ev);
+        free(json);
+        return status;
+    }
+    char *out = ollama_embed_json(json, model, xtc_clock_mono() - t0);
+    free(json);
+    send_json_heap(c, out ? 200 : 500, out, extra_headers);
+    return out ? 200 : 500;
+}
+
+static int handle_ollama(Conn *c, const HttpRequest *req, ApiContext *ctx,
+                         const char *extra_headers, int get, int post) {
+    const char *p = req->path + 5;
+    /* A span for each generation request, as the OpenAI routes have. */
+    if (post && (strcmp(p, "chat") == 0 || strcmp(p, "generate") == 0 || strcmp(p, "embed") == 0))
+        otlp_span_begin(c, req->path, req->traceparent);
+    if (post && (strcmp(p, "chat") == 0 || strcmp(p, "generate") == 0)) {
+        int dialect = p[0] == 'c' ? DIALECT_OLLAMA_CHAT : DIALECT_OLLAMA_GENERATE;
+        handle_chat_completions(c, req->body, req->body_len, ctx, extra_headers, 0, dialect);
+        return c->status ? c->status : 200;
+    }
+    if (post && strcmp(p, "embed") == 0) return handle_ollama_embed(c, req, ctx, extra_headers);
+    if (get && strcmp(p, "tags") == 0) return handle_ollama_models(c, ctx, 0, NULL, extra_headers);
+    if (get && strcmp(p, "ps") == 0) return handle_ollama_models(c, ctx, 1, NULL, extra_headers);
+    if (post && strcmp(p, "show") == 0)
+        return handle_ollama_models(c, ctx, 2, req->body, extra_headers);
+    if (get && strcmp(p, "version") == 0) {
+        const char *v = ctx->update.current[0] ? ctx->update.current : "dev";
+        send_json_heap(c, 200, ollama_version_json(v), extra_headers);
+        return 200;
+    }
+    /* pull, push, create, copy, delete, blobs, the old /api/embeddings:
+     * a server of davros's does not manage models. */
+    send_error_ex(c, 404, "Not found: davros serves /api/chat, /api/generate, /api/embed, "
+                  "/api/tags, /api/show, /api/ps and /api/version of Ollama's API", extra_headers);
+    return 404;
+}
+
 static void handle_connection(Conn *c) {
     ApiContext *ctx = c->ctx;
     HttpRequest req;
@@ -4002,6 +4159,9 @@ static void handle_connection(Conn *c) {
     } else if (post && strcmp(req.path, "/v1/messages") == 0) {
         otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_MESSAGES);
+    } else if (strncmp(req.path, "/api/", 5) == 0) {
+        c->ollama = 1;
+        status = handle_ollama(c, &req, ctx, extra_headers, get, post);
     } else if (post && strcmp(req.path, "/v1/embeddings") == 0) {
         otlp_span_begin(c, req.path, req.traceparent);
         status = handle_embeddings(c, req.body, req.body_len, ctx, extra_headers);
@@ -4506,6 +4666,7 @@ static void request_reset(Conn *c) {
     if (c->chat && c->chat->eref) (void)xtc_demonitor(c->chat->eref, XTC_DEMONITOR_FLUSH);
     request_release(c);
     c->status = 0;   /* the next request's span takes its own reply's status */
+    c->ollama = 0;
     c->id[0] = '\0';
     (void)xtc_proc_set_label(NULL);
     (void)xtc_proc_set_class(c->ctx->cls_request);

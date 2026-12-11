@@ -573,6 +573,7 @@ set(API_SOURCES
     src/api/tool_replay.c
     src/api/reasoning_split.c
     src/api/api_dialect.c
+    src/api/ollama_api.c
     src/api/request_params.c
     src/api/api_info.c
     src/api/watermark_endpoint.c

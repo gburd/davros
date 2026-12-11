@@ -25,6 +25,7 @@
 #include "backend/backend.h"
 #include "core/error.h"
 #include "core/config.h"
+#include "core/gguf_reader.h"
 #include "core/moe_config.h"
 #include "core/run_state.h"
 #include "core/weights.h"
@@ -273,6 +274,10 @@ typedef struct {
     ModelRegistry    models;
     int              models_on;
     char            *models_dir;      /* --models-dir: loads by name read DIR/<name>.gguf */
+    /* The primary's file and GGUF metadata (main.c; NULL for a Hugging
+     * Face directory), for the Ollama routes (api/ollama_api.h). */
+    const char      *model_path;
+    const GGUFHeader *gguf_hdr;
     long long        keep_alive_ns;   /* --keep-alive: idle run-time models unload after it; 0 never */
     /* Entered by every model load, unload and sweep on the blocking pool:
      * the server's teardown shuts and drains it before it frees any

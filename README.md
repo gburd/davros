@@ -206,6 +206,8 @@ template; davros replaces it at load with the model card's.
   response is read back only by its random id and with the API key that stored it
   (`GET /v1/responses/{id}`); a tool call the model made is replayed byte for byte on the next
   turn, so the prefix cache hits
+- Ollama's native API (`/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/show`,
+  `/api/ps`, `/api/version`) on the same request path, so Ollama-only tools and editors connect
 - HTTPS with `--tls-cert`/`--tls-key` in builds with OpenSSL 3 (release binaries have none;
   `davros --version` says); `--host` binds another address (off loopback it needs `--api-key`)
 - `--otlp-endpoint` sends a span per request to an OpenTelemetry collector

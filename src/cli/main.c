@@ -1621,6 +1621,8 @@ int main(int argc, char **argv) {
             api_ctx.server_config.model_id = mp ? strdup(base ? base + 1 : mp) : NULL;
             free(mp);
             api_ctx.server_config.model_source = src_kind_name(src_kind);
+            api_ctx.model_path = args.model_path;   /* the file served (a --fit copy's) */
+            api_ctx.gguf_hdr = src_kind == SRC_KIND_GGUF ? &gguf_hdr : NULL;
             const FitInfo *fi = fit_cmd_info();
             if (fi->on) {
                 struct ServerFitInfo *sf = &api_ctx.server_config.fit;

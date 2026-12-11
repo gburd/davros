@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: Ollama's native API (wip/w9-ollama, row 3-98)
+
+- What: `POST /api/chat`, `/api/generate`, `/api/embed`, `GET /api/tags`, `POST /api/show`,
+  `GET /api/ps` and `GET /api/version`, following Ollama's docs/api.md and api/types.go at
+  v0.40.21. `dialect_ollama_to_chat` (api_dialect.c) turns a chat or generate body into a
+  /v1/chat/completions body (a raw generate into a /v1/completions one), and DialectOut writes
+  the reply as NDJSON lines or one object, as it writes the Responses and Messages shapes;
+  `Conn.ollama` makes every error `{"error": msg}`. The model routes (api/ollama_api.c) read the
+  primary's and served models' GGUF headers (ApiContext.gguf_hdr, served_model_header) and list
+  `--models-dir` files by name. Embed runs /v1/embeddings' job and converts its reply.
+- Why: row 3-98 (owner, 2026-12-09, in v1): clients that speak only Ollama connect.
+- Verified: test_api_dialect 90/90 under ASan/UBSan (three Ollama tests); seven unit plants each
+  fail their check; tests/e2e_ollama_api.sh on arnold, 32/32 with the ollama 0.6.5 Python client
+  (SmolLM2-1.7B wire and client checks, Qwen3-0.6B tools and think, Qwen3-Embedding-0.6B embed
+  parity and --models-dir loading); /api/chat and /v1/chat/completions give the same text at
+  temperature 0.
+
 ### 2026-12-10: greedy rows take their argmax on the CUDA device (wip/w9-cudainv, row 5-193)
 
 - What: backend ABI 24 (DV_ABI_END_IDS) appends the `end_ids` op and DvStep.mask; DvStep.want 2

@@ -22,10 +22,12 @@
 #include "api/api_dialect.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
+#include "core/log.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ── Request side ───────────────────────────────────────────────────────── */
 
@@ -453,6 +455,8 @@ struct DialectOut {
     int         begun;             /* streaming: the opening events went out */
     int         oom;
     const char *err_code, *err_msg;   /* Responses: the error of a failed response (resp_object) */
+    int64_t     total_ns, prompt_ns, eval_ns;   /* Ollama: the last line's durations */
+    int64_t     created_ns;                     /* Ollama: created_at, set once (xtc_clock_real) */
 };
 
 DialectOut *dialect_out_new(const DialectInfo *info) {
@@ -465,6 +469,7 @@ DialectOut *dialect_out_new(const DialectInfo *info) {
     d->info.id = d->id;
     d->info.model = d->model;
     d->info.previous_id = d->previous[0] ? d->previous : NULL;
+    if (dialect_is_ollama(info->dialect)) d->created_ns = xtc_clock_real();
     jb_init(&d->reason);
     jb_init(&d->text);
     jb_raw(&d->reason, "");
@@ -785,11 +790,131 @@ static void msg_object(JsonBuf *e, const DialectOut *d, int with_content, const 
     jb_raw(e, ",\"cache_creation_input_tokens\":0}}");
 }
 
+/* ---- Ollama: NDJSON lines ---- */
+
+void dialect_ollama_time(int64_t unix_ns, char *buf, size_t size) {
+    time_t t = (time_t)(unix_ns / 1000000000);
+    struct tm tm;
+#ifdef _MSC_VER
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char day[32];
+    strftime(day, sizeof(day), "%Y-%m-%dT%H:%M:%S", &tm);
+    snprintf(buf, size, "%s.%09lldZ", day, (long long)(unix_ns % 1000000000));
+}
+
+/* A line's head: {"model", "created_at", then message (chat) or response
+ * (generate) opened for the caller to fill and close. */
+static void ollama_head(JsonBuf *e, const DialectOut *d) {
+    char at[48];
+    dialect_ollama_time(d->created_ns, at, sizeof(at));
+    jb_raw(e, "{"); jb_key(e, "model"); jb_str(e, d->model);
+    jb_raw(e, ","); jb_key(e, "created_at"); jb_str(e, at);
+}
+
+/* Calls k0..k1 as Ollama's tool_calls (arguments an object). */
+static void ollama_calls(JsonBuf *e, const DialectOut *d, int k0, int k1) {
+    jb_raw(e, ",\"tool_calls\":[");
+    for (int k = k0; k < k1; k++) {
+        jb_raw(e, k > k0 ? ",{" : "{");
+        jb_key(e, "id"); jb_str(e, d->calls[k].call_id);
+        jb_raw(e, ",\"function\":{"); jb_key(e, "index"); jb_int(e, k);
+        jb_raw(e, ","); jb_key(e, "name"); jb_str(e, d->calls[k].name);
+        jb_raw(e, ",\"arguments\":");
+        jb_raw(e, d->calls[k].arguments[0] ? d->calls[k].arguments : "{}");
+        jb_raw(e, "}}");
+    }
+    jb_raw(e, "]");
+}
+
+/* One line ("\n" ended) with text as content (kind 2) or thinking (kind 1),
+ * or calls k0..k1, not done. */
+static char *ollama_line(DialectOut *d, int kind, const char *text, int k0, int k1) {
+    JsonBuf e; jb_init(&e);
+    ollama_head(&e, d);
+    int chat = d->info.dialect == DIALECT_OLLAMA_CHAT;
+    if (chat) {
+        jb_raw(&e, ",\"message\":{\"role\":\"assistant\",\"content\":");
+        jb_str(&e, kind == 2 ? text : "");
+        if (kind == 1) { jb_raw(&e, ","); jb_key(&e, "thinking"); jb_str(&e, text); }
+        if (k1 > k0) ollama_calls(&e, d, k0, k1);
+        jb_raw(&e, "}");
+    } else {
+        jb_raw(&e, ","); jb_key(&e, "response"); jb_str(&e, kind == 2 ? text : "");
+        if (kind == 1) { jb_raw(&e, ","); jb_key(&e, "thinking"); jb_str(&e, text); }
+        if (k1 > k0) ollama_calls(&e, d, k0, k1);
+    }
+    jb_raw(&e, ",\"done\":false}\n");
+    return jb_finish(&e);
+}
+
+/* Ollama's done_reason for a chat finish: length, else stop (a reply that
+ * called tools ends with stop, as Ollama's does). */
+static const char *ollama_done_reason(const char *finish) {
+    return strcmp(finish, "length") == 0 ? "length" : "stop";
+}
+
+/* The last line, or the whole reply unstreamed: the text so far when not
+ * streamed (streamed lines carried it), the done fields and the counts.
+ * pt counts the whole prompt, cached tokens too (Ollama's
+ * prompt_eval_count), with prompt_eval_cached_count beside it. */
+static char *ollama_end(DialectOut *d, const char *finish, int pt, int ct, int cached) {
+    JsonBuf e; jb_init(&e);
+    ollama_head(&e, d);
+    int whole = !d->info.stream, chat = d->info.dialect == DIALECT_OLLAMA_CHAT;
+    const char *text = whole && d->text.buf ? d->text.buf : "";
+    const char *think = whole && d->have_reason ? d->reason.buf : NULL;
+    if (chat) {
+        jb_raw(&e, ",\"message\":{\"role\":\"assistant\",\"content\":"); jb_str(&e, text);
+        if (think) { jb_raw(&e, ","); jb_key(&e, "thinking"); jb_str(&e, think); }
+        if (whole && d->n_calls > 0) ollama_calls(&e, d, 0, d->n_calls);
+        jb_raw(&e, "}");
+    } else {
+        jb_raw(&e, ","); jb_key(&e, "response"); jb_str(&e, text);
+        if (think) { jb_raw(&e, ","); jb_key(&e, "thinking"); jb_str(&e, think); }
+        if (whole && d->n_calls > 0) ollama_calls(&e, d, 0, d->n_calls);
+    }
+    jb_raw(&e, ",\"done\":true,");
+    jb_key(&e, "done_reason"); jb_str(&e, ollama_done_reason(finish));
+    jb_raw(&e, ","); jb_key(&e, "total_duration"); jb_int(&e, d->total_ns);
+    jb_raw(&e, ",\"load_duration\":0,"); jb_key(&e, "prompt_eval_count"); jb_int(&e, pt);
+    jb_raw(&e, ","); jb_key(&e, "prompt_eval_cached_count"); jb_int(&e, cached);
+    jb_raw(&e, ","); jb_key(&e, "prompt_eval_duration"); jb_int(&e, d->prompt_ns);
+    jb_raw(&e, ","); jb_key(&e, "eval_count"); jb_int(&e, ct);
+    jb_raw(&e, ","); jb_key(&e, "eval_duration"); jb_int(&e, d->eval_ns);
+    jb_raw(&e, d->info.stream ? "}\n" : "}");
+    return jb_finish(&e);
+}
+
+void dialect_out_timing(DialectOut *d, int64_t total_ns, int64_t prompt_ns, int64_t eval_ns) {
+    d->total_ns = total_ns > 0 ? total_ns : 0;
+    d->prompt_ns = prompt_ns > 0 ? prompt_ns : 0;
+    d->eval_ns = eval_ns > 0 ? eval_ns : 0;
+}
+
+char *dialect_ollama_ping(int generate, const char *model, const char *reason) {
+    int dialect = generate ? DIALECT_OLLAMA_GENERATE : DIALECT_OLLAMA_CHAT;
+    DialectInfo info = { dialect, 0, "", model, 0, NULL };
+    DialectOut *d = dialect_out_new(&info);
+    if (!d) return NULL;
+    JsonBuf e; jb_init(&e);
+    ollama_head(&e, d);
+    jb_raw(&e, generate ? ",\"response\":\"\""
+                        : ",\"message\":{\"role\":\"assistant\",\"content\":\"\"}");
+    jb_raw(&e, ",\"done\":true,"); jb_key(&e, "done_reason"); jb_str(&e, reason);
+    jb_raw(&e, "}");
+    dialect_out_free(d);
+    return jb_finish(&e);
+}
+
 /* ---- Common ---- */
 
 char *dialect_out_begin(DialectOut *d) {
     if (d->begun) return NULL;
     d->begun = 1;
+    if (dialect_is_ollama(d->info.dialect)) return NULL;   /* NDJSON opens with the first line */
     JsonBuf out; jb_init(&out); jb_raw(&out, "");
     JsonBuf e; jb_init(&e);
     if (d->info.dialect == DIALECT_RESPONSES) {
@@ -824,10 +949,12 @@ static char *after_begin(DialectOut *d, char *(*part)(DialectOut *, int, const c
 
 static char *call_events(DialectOut *d, int k, const char *unused) {
     (void)unused;
+    if (dialect_is_ollama(d->info.dialect)) return ollama_line(d, 0, NULL, k, k + 1);
     return d->info.dialect == DIALECT_RESPONSES ? resp_call_events(d, k) : msg_call_events(d, k);
 }
 
 static char *text_events(DialectOut *d, int kind, const char *text) {
+    if (dialect_is_ollama(d->info.dialect)) return ollama_line(d, kind, text, 0, 0);
     return d->info.dialect == DIALECT_RESPONSES ? resp_delta(d, kind, text) : msg_delta(d, kind, text);
 }
 
@@ -878,6 +1005,7 @@ char *dialect_out_response_json(DialectOut *d, const char *finish, int pt, int c
 
 char *dialect_out_end(DialectOut *d, const char *finish, int pt, int ct, int cached) {
     if (!finish) finish = "stop";
+    if (dialect_is_ollama(d->info.dialect)) return ollama_end(d, finish, pt, ct, cached);
     JsonBuf out; jb_init(&out); jb_raw(&out, "");
     char *head = d->info.stream ? dialect_out_begin(d) : NULL;
     if (head) { jb_raw(&out, head); free(head); }
@@ -921,6 +1049,12 @@ char *dialect_out_end(DialectOut *d, const char *finish, int pt, int ct, int cac
 char *dialect_out_error(DialectOut *d, const char *type, const char *message, const char *param) {
     JsonBuf out; jb_init(&out); jb_raw(&out, "");
     JsonBuf e; jb_init(&e);
+    if (dialect_is_ollama(d->info.dialect)) {
+        /* Ollama's mid-stream error: a line with only "error" (docs/api/errors.mdx). */
+        jb_free(&out);
+        jb_raw(&e, "{"); jb_key(&e, "error"); jb_str(&e, message); jb_raw(&e, "}\n");
+        return jb_finish(&e);
+    }
     if (d->info.dialect == DIALECT_RESPONSES) {
         /* The error event, then the response itself, failed with it. */
         const char *code = strcmp(type, "rate_limit_error") == 0 ? "rate_limit_exceeded" : "server_error";
@@ -1037,4 +1171,313 @@ void resp_store_clear(void) {
     while (g_store_n > 0) store_drop_oldest();
     g_store_head = 0;
     pthread_mutex_unlock(&g_store_mu);
+}
+
+/* ── Ollama: the request side ───────────────────────────────────────────── */
+
+int dialect_is_ollama(int dialect) {
+    return dialect == DIALECT_OLLAMA_CHAT || dialect == DIALECT_OLLAMA_GENERATE;
+}
+
+/* Ollama's options (docs/modelfile.mdx "Valid Parameters and Values", api/types.go
+ * Options and Runner) that have a davros field of the same meaning, under
+ * that field's name. repeat_last_n -1 (the whole context) is davros's -1. */
+static const char *const k_ollama_mapped[][2] = {
+    { "temperature", "temperature" },           { "top_k", "top_k" },
+    { "top_p", "top_p" },                       { "min_p", "min_p" },
+    { "seed", "seed" },                         { "stop", "stop" },
+    { "repeat_penalty", "repetition_penalty" }, { "presence_penalty", "presence_penalty" },
+    { "frequency_penalty", "frequency_penalty" }, { "repeat_last_n", "repeat_last_n" },
+};
+
+/* Options of the model's load and runtime that a server of davros's sets
+ * at its start (--ctx-size, --threads, --device, ...): accepted, as an
+ * Ollama server takes them, and ignored, as Ollama ignores a name it does
+ * not know (api/types.go FromMap). */
+static const char *const k_ollama_ignored[] = {
+    "num_ctx", "num_batch", "num_gpu", "main_gpu", "use_mmap", "num_thread", "numa", "num_keep",
+    "draft_num_predict", "low_vram", "penalize_newline", "vocab_only", "use_mlock",
+};
+
+/* options: each mapped option onto the chat body, num_predict as
+ * max_tokens (negative: as many as the context holds, Ollama's -1;
+ * absent: the server's --max-tokens, as /v1/chat/completions has it).
+ * 0, or -1 with err for a value davros cannot honour. */
+static int map_ollama_options(JsonBuf *jb, const JsonValue *opts, const char **param, char *err,
+                              size_t err_size) {
+    if (!opts || opts->type == JV_NULL) return 0;
+    if (opts->type != JV_OBJ)
+        return fail(err, err_size, param, "options", "options must be an object");
+    for (size_t i = 0; i < sizeof(k_ollama_mapped) / sizeof(k_ollama_mapped[0]); i++)
+        copy_member(jb, opts, k_ollama_mapped[i][0], k_ollama_mapped[i][1]);
+    const JsonValue *np = json_value_get(opts, "num_predict");
+    if (np && np->type == JV_NUM) {
+        double n = atof(np->s);
+        jb_raw(jb, ",\"max_tokens\":");
+        /* 0 or negative: the context's limit (request_params_resolve), as Ollama's -1. */
+        jb_int(jb, n < 1 ? 0 : n > 1e9 ? 1000000000LL : (long long)n);
+    } else if (np && np->type != JV_NULL) {
+        return fail(err, err_size, param, "options", "options.num_predict must be a number");
+    }
+    const JsonValue *tp = json_value_get(opts, "typical_p");
+    if (tp && tp->type == JV_NUM && atof(tp->s) != 1.0)
+        return fail(err, err_size, param, "options",
+                    "options.typical_p is not supported (only 1.0, off)");
+    const size_t n_mapped = sizeof(k_ollama_mapped) / sizeof(k_ollama_mapped[0]);
+    const size_t n_ignored = sizeof(k_ollama_ignored) / sizeof(k_ollama_ignored[0]);
+    for (int i = 0; i < opts->n; i++) {
+        const char *k = opts->keys[i];
+        int known = strcmp(k, "num_predict") == 0 || strcmp(k, "typical_p") == 0;
+        for (size_t j = 0; !known && j < n_mapped; j++)
+            known = strcmp(k, k_ollama_mapped[j][0]) == 0;
+        for (size_t j = 0; !known && j < n_ignored; j++)
+            known = strcmp(k, k_ollama_ignored[j]) == 0;
+        /* An unknown name (mirostat, which Ollama dropped) is not refused:
+         * Ollama logs it and goes on (api/types.go FromMap). */
+        if (!known) DLOG_WARN("[ollama] ignoring unknown option %s", k);
+    }
+    return 0;
+}
+
+/* format: "json" is JSON mode, an object a JSON schema; "" or null none. */
+static int map_ollama_format(JsonBuf *jb, const JsonValue *f, const char **param, char *err,
+                             size_t err_size) {
+    if (!f || f->type == JV_NULL || (f->type == JV_STR && f->len == 0)) return 0;
+    if (json_value_is_str(f, "json")) {
+        jb_raw(jb, ",\"response_format\":{\"type\":\"json_object\"}");
+        return 0;
+    }
+    if (f->type != JV_OBJ)
+        return fail(err, err_size, param, "format", "format must be \"json\" or a JSON schema");
+    char *schema = json_value_dump(f);
+    if (!schema) return fail(err, err_size, param, "format", "out of memory");
+    jb_raw(jb, ",\"response_format\":{\"type\":\"json_schema\",");
+    jb_raw(jb, "\"json_schema\":{\"name\":\"format\",\"schema\":");
+    jb_raw(jb, schema);
+    jb_raw(jb, "}}");
+    free(schema);
+    return 0;
+}
+
+/* think: false keeps a thinking model from thinking (enable_thinking false
+ * for the templates that read it, and a reasoning budget of 0 for those
+ * that do not); true or a level splits the thinking out (davros's default
+ * reasoning_format); a level also goes to the template as reasoning_effort
+ * (GPT-OSS reads it). Ollama's "max" is "high" there, as Ollama maps it. */
+static int map_ollama_think(JsonBuf *jb, const JsonValue *t, const char **param, char *err,
+                            size_t err_size) {
+    if (!t || t->type == JV_NULL) return 0;
+    if (t->type == JV_BOOL && !t->b) {
+        jb_raw(jb, ",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        jb_raw(jb, ",\"reasoning_budget_tokens\":0");
+        return 0;
+    }
+    if (t->type == JV_BOOL) {
+        jb_raw(jb, ",\"reasoning_format\":\"deepseek\"");
+        return 0;
+    }
+    int level = json_value_is_str(t, "low") || json_value_is_str(t, "medium") ||
+                json_value_is_str(t, "high");
+    if (!level && !json_value_is_str(t, "max"))
+        return fail(err, err_size, param, "think",
+                    "think must be true, false, \"low\", \"medium\", \"high\" or \"max\"");
+    jb_raw(jb, ",\"reasoning_format\":\"deepseek\"");
+    jb_raw(jb, ",\"chat_template_kwargs\":{\"reasoning_effort\":");
+    jb_str(jb, level ? t->s : "high");
+    jb_raw(jb, "}");
+    return 0;
+}
+
+/* An Ollama tool call ({"function": {"name", "arguments": {...}}, "id"?})
+ * as a chat one: arguments as JSON text, an id when the client sent none
+ * (each call needs one for its tool result to name). */
+static int map_ollama_call(JsonBuf *jb, const JsonValue *tc, int mi, int k, const char **param,
+                           char *err, size_t err_size) {
+    const JsonValue *fn = json_value_get(tc, "function");
+    const JsonValue *name = json_value_get(fn, "name");
+    if (!name || name->type != JV_STR || !name->len)
+        return fail(err, err_size, param, "messages", "each tool call needs function.name");
+    const JsonValue *args = json_value_get(fn, "arguments");
+    char *a = args && args->type == JV_OBJ ? json_value_dump(args)
+            : args && args->type == JV_STR ? strdup(args->s) : strdup("{}");
+    if (!a) return fail(err, err_size, param, "messages", "out of memory");
+    const char *id = str_of(tc, "id");
+    char gen[32];
+    snprintf(gen, sizeof(gen), "call_%d_%d", mi, k);
+    jb_raw(jb, k ? ",{" : "{");
+    jb_key(jb, "id"); jb_str(jb, id[0] ? id : gen);
+    jb_raw(jb, ",\"type\":\"function\",\"function\":{");
+    jb_key(jb, "name"); jb_str(jb, name->s);
+    jb_raw(jb, ","); jb_key(jb, "arguments"); jb_str(jb, a);
+    jb_raw(jb, "}}");
+    free(a);
+    return 0;
+}
+
+/* The id of the call a tool message answers: its tool_call_id, else the
+ * last earlier call of its tool_name (Ollama names results by tool), else
+ * the last call. Into id (empty when none). */
+static void ollama_result_id(const JsonValue *msgs, int upto, const JsonValue *m, char *id,
+                             size_t n) {
+    snprintf(id, n, "%s", str_of(m, "tool_call_id"));
+    if (id[0]) return;
+    const char *tool = str_of(m, "tool_name");
+    for (int i = upto - 1; i >= 0; i--) {
+        const JsonValue *tc = json_value_get(&msgs->v[i], "tool_calls");
+        for (int k = tc && tc->type == JV_ARR ? tc->n - 1 : -1; k >= 0; k--) {
+            const JsonValue *fn = json_value_get(&tc->v[k], "function");
+            if (tool[0] && !json_value_is_str(json_value_get(fn, "name"), tool)) continue;
+            const char *cid = str_of(&tc->v[k], "id");
+            if (cid[0]) snprintf(id, n, "%s", cid);
+            else snprintf(id, n, "call_%d_%d", i, k);
+            return;
+        }
+    }
+}
+
+/* One Ollama message as a chat message: role, content, thinking (an
+ * assistant's, as reasoning_content), tool_calls, and a tool result's
+ * call id. Images are refused: davros reads images only through
+ * /v1/chat/completions image_url parts (--vision). */
+static int map_ollama_message(JsonBuf *jb, const JsonValue *msgs, int i, const char **param,
+                              char *err, size_t err_size) {
+    const JsonValue *m = &msgs->v[i];
+    if (m->type != JV_OBJ)
+        return fail(err, err_size, param, "messages", "each message must be an object");
+    const JsonValue *im = json_value_get(m, "images");
+    if (im && im->type == JV_ARR && im->n > 0)
+        return fail(err, err_size, param, "messages",
+                    "images are not supported on /api/chat; send them as image_url parts to "
+                    "/v1/chat/completions (with --vision)");
+    const char *role = str_of(m, "role");
+    if (!role[0]) return fail(err, err_size, param, "messages", "each message needs a role");
+    const JsonValue *content = json_value_get(m, "content");
+    if (content && content->type != JV_STR && content->type != JV_NULL)
+        return fail(err, err_size, param, "messages", "a message's content must be a string");
+    jb_raw(jb, i ? ",{" : "{");
+    jb_key(jb, "role"); jb_str(jb, role);
+    jb_raw(jb, ","); jb_key(jb, "content");
+    jb_str(jb, content && content->type == JV_STR ? content->s : "");
+    const JsonValue *th = json_value_get(m, "thinking");
+    if (th && th->type == JV_STR && th->len) {
+        jb_raw(jb, ","); jb_key(jb, "reasoning_content"); jb_str(jb, th->s);
+    }
+    const JsonValue *tc = json_value_get(m, "tool_calls");
+    if (tc && tc->type == JV_ARR && tc->n > 0) {
+        jb_raw(jb, ",\"tool_calls\":[");
+        for (int k = 0; k < tc->n; k++)
+            if (map_ollama_call(jb, &tc->v[k], i, k, param, err, err_size) != 0) return -1;
+        jb_raw(jb, "]");
+    }
+    if (strcmp(role, "tool") == 0) {
+        char id[64];
+        ollama_result_id(msgs, i, m, id, sizeof(id));
+        if (id[0]) { jb_raw(jb, ","); jb_key(jb, "tool_call_id"); jb_str(jb, id); }
+        const char *tool = str_of(m, "tool_name");
+        if (tool[0]) { jb_raw(jb, ","); jb_key(jb, "name"); jb_str(jb, tool); }
+    }
+    jb_raw(jb, "}");
+    return 0;
+}
+
+/* The fields of either route that Ollama has and davros does not run:
+ * refused with 400 rather than answered without them. */
+static int ollama_refusals(const JsonValue *req, int generate, const char **param, char *err,
+                           size_t err_size) {
+    static const char *const keys[] = { "suffix", "template", "context", "images" };
+    for (size_t i = 0; generate && i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const JsonValue *v = json_value_get(req, keys[i]);
+        int set = v && v->type != JV_NULL && !(v->type == JV_STR && v->len == 0) &&
+                  !(v->type == JV_ARR && v->n == 0);
+        if (!set) continue;
+        const char *hint = strcmp(keys[i], "images") != 0 ? ""
+                         : " (send images as image_url parts to /v1/chat/completions, --vision)";
+        snprintf(err, err_size, "%s is not supported by davros's /api/generate%s", keys[i], hint);
+        *param = keys[i];
+        return -1;
+    }
+    const JsonValue *lp = json_value_get(req, "logprobs");
+    if (lp && lp->type == JV_BOOL && lp->b)
+        return fail(err, err_size, param, "logprobs",
+                    "logprobs is not supported on the Ollama routes; use /v1/chat/completions");
+    return 0;
+}
+
+/* /api/generate's body as the chat body: system, then the prompt as the
+ * user's message; with raw, a /v1/completions body of the prompt as is. */
+static int ollama_generate_messages(JsonBuf *jb, const JsonValue *req, OllamaReq *oq,
+                                    const char **param, char *err, size_t err_size) {
+    const JsonValue *p = json_value_get(req, "prompt");
+    if (p && p->type != JV_STR && p->type != JV_NULL)
+        return fail(err, err_size, param, "prompt", "prompt must be a string");
+    const char *prompt = p && p->type == JV_STR ? p->s : "";
+    oq->ping = prompt[0] == '\0';
+    const JsonValue *raw = json_value_get(req, "raw");
+    oq->raw = raw && raw->type == JV_BOOL && raw->b;
+    if (oq->raw) {
+        if (str_of(req, "system")[0])
+            return fail(err, err_size, param, "system", "raw mode does not support system");
+        jb_raw(jb, "{\"prompt\":"); jb_str(jb, prompt);
+        return 0;
+    }
+    int n = 0;
+    jb_raw(jb, "{\"messages\":[");
+    const char *sys = str_of(req, "system");
+    if (sys[0]) msg_text(jb, &n, "system", sys);
+    msg_text(jb, &n, "user", prompt);
+    jb_raw(jb, "]");
+    return 0;
+}
+
+static int ollama_chat_messages(JsonBuf *jb, const JsonValue *req, OllamaReq *oq,
+                                const char **param, char *err, size_t err_size) {
+    const JsonValue *msgs = json_value_get(req, "messages");
+    if (msgs && msgs->type != JV_ARR && msgs->type != JV_NULL)
+        return fail(err, err_size, param, "messages", "messages must be an array");
+    oq->ping = !msgs || msgs->type != JV_ARR || msgs->n == 0;
+    jb_raw(jb, "{\"messages\":[");
+    for (int i = 0; !oq->ping && i < msgs->n; i++)
+        if (map_ollama_message(jb, msgs, i, param, err, err_size) != 0) return -1;
+    jb_raw(jb, "]");
+    const JsonValue *tools = json_value_get(req, "tools");
+    char *t = tools && tools->type == JV_ARR && tools->n > 0 ? json_value_dump(tools) : NULL;
+    if (t) { jb_raw(jb, ",\"tools\":"); jb_raw(jb, t); free(t); }
+    else if (tools && tools->type != JV_ARR && tools->type != JV_NULL)
+        return fail(err, err_size, param, "tools", "tools must be an array");
+    return 0;
+}
+
+char *dialect_ollama_to_chat(const char *body, int generate, OllamaReq *oq, const char **param,
+                             char *err, size_t err_size) {
+    memset(oq, 0, sizeof(*oq));
+    JsonValue *req = json_value_parse(body, strlen(body), NULL, NULL, 0);
+    if (!req || req->type != JV_OBJ) {
+        json_value_free(req);
+        fail(err, err_size, param, NULL, "Invalid JSON in request body");
+        return NULL;
+    }
+    const JsonValue *s = json_value_get(req, "stream");
+    oq->stream = !(s && s->type == JV_BOOL && !s->b);
+    snprintf(oq->model, sizeof(oq->model), "%s", str_of(req, "model"));
+    JsonBuf jb;
+    jb_init(&jb);
+    int rc = ollama_refusals(req, generate, param, err, err_size);
+    if (rc == 0) rc = generate ? ollama_generate_messages(&jb, req, oq, param, err, err_size)
+                               : ollama_chat_messages(&jb, req, oq, param, err, err_size);
+    if (rc == 0) rc = map_ollama_options(&jb, json_value_get(req, "options"), param, err, err_size);
+    if (rc == 0) rc = map_ollama_format(&jb, json_value_get(req, "format"), param, err, err_size);
+    if (rc == 0 && !oq->raw)
+        rc = map_ollama_think(&jb, json_value_get(req, "think"), param, err, err_size);
+    /* "model:latest" is "model" (Ollama's default tag). */
+    char model[sizeof(oq->model)];
+    snprintf(model, sizeof(model), "%s", oq->model);
+    size_t ml = strlen(model);
+    if (ml > 7 && strcmp(model + ml - 7, ":latest") == 0) model[ml - 7] = '\0';
+    if (model[0]) { jb_raw(&jb, ","); jb_key(&jb, "model"); jb_str(&jb, model); }
+    jb_raw(&jb, oq->stream ? ",\"stream\":true}" : "}");
+    json_value_free(req);
+    char *out = jb_finish(&jb);
+    if (rc != 0) { free(out); return NULL; }
+    if (!out) fail(err, err_size, param, NULL, "out of memory");
+    return out;
 }

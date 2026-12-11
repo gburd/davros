@@ -144,6 +144,7 @@ the CLI.
 | `GET /v1/responses/{id}` | A stored Responses reply, as it finished (also a streamed one); `404` for an unknown id or another API key's |
 | `POST /v1/messages` | Anthropic Messages, run as a chat completion: `system`, `messages` with text, `tool_use` and `tool_result` blocks, `tools`, `tool_choice`, `max_tokens`, `stop_sequences`, `thinking` (`budget_tokens` is the reasoning budget, `disabled` a budget of 0); streamed as `message_start` .. `message_stop` events |
 | `POST /v1/embeddings` | OpenAI embeddings on an encoder or a decoder with a pooling type (see below) |
+| `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version` | Ollama's native API on the same request path (see "Ollama's API" below) |
 | `POST /v1/systemone` | Decisions on a laya decision model: choices, scores and yes/no with probabilities (see below) |
 | `POST /v1/systemone/batch` | The same questions over several states in one request (laya-serve's shape) |
 | `POST /v1/rerank` | Scores documents against a query on a reranker; also `/rerank`, `/v1/reranking`, `/reranking` (see below) |
@@ -160,7 +161,8 @@ the CLI.
 | `GET /`, `GET /assets/*` | The web UI (see `--web-ui` above) |
 
 With `--otlp-endpoint http://<collector>:4318`, each generation request (`/v1/chat/completions`,
-`/v1/completions`, `/v1/responses`, `/v1/messages`) is sent to an OpenTelemetry collector as one
+`/v1/completions`, `/v1/responses`, `/v1/messages`, and Ollama's `/api/chat`, `/api/generate` and
+`/api/embed`) is sent to an OpenTelemetry collector as one
 span (OTLP/HTTP JSON to `<url>/v1/traces`), kind SERVER, named `POST <path>`, with the HTTP status,
 the request id (`gen_ai.response.id`), the prompt and completion tokens
 (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`), and the time to first token and the
@@ -411,6 +413,58 @@ back unchanged (the same ids, names, arguments and content, on any of the three 
 turn rendered as the sampled text instead of the template's re-rendering of the JSON, so its
 prompt continues the cached KV of the earlier turn. A turn is replayed only for the API key that
 made it.
+
+### Ollama's API
+
+Tools and editors that speak only Ollama's API (its Python and JavaScript clients, Open WebUI's
+Ollama connection, editor plugins) connect to davros at its own address: the routes of Ollama's
+[docs/api.md](https://github.com/ollama/ollama/blob/v0.40.21/docs/api.md) that serve a model run
+beside the OpenAI ones. `/api/chat` and `/api/generate` translate the request into a chat
+completion, so sampling, grammars, tool parsing, logging and metrics are those of
+`/v1/chat/completions`; at temperature 0 both routes give the same text.
+
+- **Streaming**: on by default, as Ollama does, as NDJSON (`application/x-ndjson`): one JSON
+  object a line with `message.content` (chat) or `response` (generate), and a last line with
+  `"done": true`, `done_reason` (`stop` or `length`), `prompt_eval_count` (the whole prompt),
+  `prompt_eval_cached_count`, `eval_count`, and `total_duration`, `prompt_eval_duration` and
+  `eval_duration` in nanoseconds (`load_duration` is 0: the model is loaded at the start).
+  `"stream": false` gives one JSON object. A failure after the stream began is a line
+  `{"error": "..."}`; errors before it are `{"error": "..."}` with the HTTP status.
+- **Options** that map: `num_predict` (as `max_tokens`; negative means up to the context; absent,
+  the server's `--max-tokens`, not Ollama's unbounded default), `temperature`, `top_k`,
+  `top_p`, `min_p`, `seed`, `stop`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`
+  and `repeat_last_n`. Accepted and ignored, because the server sets them at its start
+  (`--ctx-size`, `--threads`, `--device`, ...): `num_ctx`, `num_batch`, `num_gpu`, `main_gpu`,
+  `use_mmap`, `use_mlock`, `num_thread`, `numa`, `num_keep`, `low_vram`, `vocab_only`,
+  `draft_num_predict` and `penalize_newline`; any other name is logged and ignored, as Ollama
+  does. Refused with `400`: `typical_p` other than 1.
+- **format**: `"json"` is JSON mode, a JSON schema constrains the reply to it.
+- **tools** (chat): the reply's `message.tool_calls` carry `function.name` and
+  `function.arguments` as an object, parsed with the model's own tool format; a tool result
+  (`role: tool`) names its call by `tool_call_id` or `tool_name`.
+- **think**: `false` keeps a thinking model from thinking (`enable_thinking` false and a
+  reasoning budget of 0); `true`, `"low"`, `"medium"`, `"high"` or `"max"` return the thinking
+  in `message.thinking` (generate: `thinking`), and a level goes to the template as
+  `reasoning_effort`.
+- **keep_alive** is accepted and not acted on: `--keep-alive` governs when run-time models
+  unload. An empty prompt (generate) or no messages (chat) loads the model and answers
+  `done_reason: "load"`.
+- **Refused** with `400`: `images` (send them as `image_url` parts to `/v1/chat/completions`
+  with `--vision`), and on `/api/generate` `suffix`, `template` and `context`, and `logprobs`.
+  `raw: true` runs the prompt without the chat template.
+- **Models**: `GET /api/tags` lists what a request may name: the `--model` (by its file name),
+  each `--serve-model` model, and with `--models-dir` the loaded models and every `<name>.gguf`
+  and Hugging Face directory there, which a request loads by naming it. `model:latest` is
+  `model`. `POST /api/show` gives a model's details (family, parameter size, quantization),
+  its GGUF metadata as `model_info` (arrays only with `verbose`), its chat template and
+  capabilities (`completion`, `tools`, `thinking`, `embedding`); a `--models-dir` file not yet
+  loaded shows only its file. `GET /api/ps` lists the loaded models. A model's `digest` hashes
+  its path, size and modification time, not its bytes.
+- `POST /api/embed` runs as `/v1/embeddings` (`input` a string or a list of strings,
+  `dimensions`) and answers `embeddings`; image and audio inputs are refused. `GET /api/version`
+  reports the Ollama release whose API davros follows (`0.40.21`) and davros's own version.
+- Not served (`404`): pull, push, create, copy, delete, the blob routes and the older
+  `/api/embeddings`; a davros server does not manage model files.
 
 CORS (`--cors`, `--cors-origin <origin>`, repeatable or `*`) and API-key auth (`--api-key
 <key>`, checked via `Authorization: Bearer <key>`) are both **off by default** — enable them

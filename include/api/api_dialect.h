@@ -21,11 +21,23 @@
  * the only secret between clients that share a server (128 random bits,
  * http_server.c make_id), and each entry is readable only with the API key
  * that stored it (auth_request_owner).
+ *
+ * Ollama's native routes (POST /api/chat and /api/generate, row 3-98) run
+ * the same way: dialect_ollama_to_chat translates the body, and DialectOut
+ * writes the reply as Ollama's NDJSON (one JSON object a line, "done": true
+ * on the last, with its counts and durations), or one object unstreamed.
  */
 
 #include <stddef.h>
+#include <stdint.h>
 
-enum { DIALECT_CHAT = 0, DIALECT_RESPONSES, DIALECT_MESSAGES };
+enum {
+    DIALECT_CHAT = 0, DIALECT_RESPONSES, DIALECT_MESSAGES,
+    DIALECT_OLLAMA_CHAT, DIALECT_OLLAMA_GENERATE
+};
+
+/* 1 for the Ollama dialects. */
+int dialect_is_ollama(int dialect);
 
 #define RESP_STORE_MAX       256          /* stored responses (previous_response_id) */
 #define RESP_STORE_MAX_BYTES (64u << 20)  /* their conversations, in all */
@@ -104,5 +116,38 @@ void  resp_store_clear(void);
 
 /* Joins two JSON arrays of messages into one (heap, NULL out of memory). */
 char *dialect_join_arrays(const char *a, const char *b);
+
+/* ── Ollama ─────────────────────────────────────────────────────────────── */
+
+/* What an Ollama body asked for beside the chat body it becomes. */
+typedef struct {
+    int  stream;      /* Ollama streams unless "stream": false */
+    int  ping;        /* no messages (chat) or an empty prompt (generate): load, run nothing */
+    int  raw;         /* /api/generate "raw": the body is a /v1/completions body */
+    char model[128];  /* the model as named, which every reply line repeats */
+} OllamaReq;
+
+/* Translates an /api/chat (generate 0) or /api/generate (generate 1) body
+ * to a /v1/chat/completions body, or with "raw" a /v1/completions body
+ * (heap; NULL with the reason in err and the field in *param). Options
+ * davros has map to its fields; the runtime options of a model load
+ * (num_ctx, num_gpu, ...) are accepted and ignored; images, suffix,
+ * template, context, logprobs and typical_p other than 1 are refused. */
+char *dialect_ollama_to_chat(const char *body, int generate, OllamaReq *oq, const char **param,
+                             char *err, size_t err_size);
+
+/* The durations of the reply's last line, in nanoseconds: the request's
+ * time in all, its prompt's evaluation and its generation. Before
+ * dialect_out_end. */
+void dialect_out_timing(DialectOut *d, int64_t total_ns, int64_t prompt_ns, int64_t eval_ns);
+
+/* The reply to an Ollama request with nothing to run (OllamaReq.ping):
+ * {"model", "created_at", "done": true, "done_reason": reason} and an
+ * empty message or response. Heap, NULL out of memory. */
+char *dialect_ollama_ping(int generate, const char *model, const char *reason);
+
+/* unix_ns (xtc_clock_real) as RFC 3339 UTC with nanoseconds
+ * ("2026-12-10T13:20:01.123456789Z"), Ollama's timestamps. */
+void dialect_ollama_time(int64_t unix_ns, char *buf, size_t size);
 
 #endif /* TN_API_DIALECT_H */

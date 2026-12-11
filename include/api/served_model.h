@@ -62,6 +62,7 @@
 #include "api/api_server.h"
 #include "api/json_write.h"
 #include "core/config.h"
+#include "core/gguf_reader.h"
 #include "core/moe_config.h"
 #include "core/weights.h"
 #include "engine/engine.h"
@@ -102,6 +103,12 @@ ModelView served_model_view(const ModelEntry *e);
  * in *ref (release with model_registry_release), or NULL when no served
  * model has that name. */
 LoraRegistry *served_model_loras(ApiContext *ctx, const char *name, ModelEntry **ref);
+
+/* A served model's file and GGUF metadata (NULL for a Hugging Face
+ * directory), for the Ollama routes (api/ollama_api.h). Valid while e is
+ * held. */
+const char *served_model_path(const ModelEntry *e);
+const GGUFHeader *served_model_header(const ModelEntry *e);
 
 /* Starts the model's engine under the app's supervisor. From a proc on
  * the app's loop (xtc_sup_add_child awaits the supervisor). Returns 0, or

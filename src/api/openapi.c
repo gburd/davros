@@ -157,6 +157,20 @@ static const char OPENAPI_JSON_4[] =
     "\"/v1/messages\":{\"post\":{\"summary\":\"Anthropic Messages: system, messages (text, tool_use, tool_result blocks), "
       "tools, tool_choice, max_tokens (required), stop_sequences, thinking {type enabled, budget_tokens} or {type disabled}, stream (message_start .. message_stop events)\","
       "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request (error.param)\"}}}},"
+    "\"/api/chat\":{\"post\":{\"summary\":\"Ollama chat: model, messages (tool_calls, tool_name), tools, format (json or a schema), "
+      "options (num_predict, temperature, top_k, top_p, min_p, seed, stop, penalties), think, keep_alive, stream (NDJSON, the default)\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request ({error})\"}}}},"
+    "\"/api/generate\":{\"post\":{\"summary\":\"Ollama generate: model, prompt, system, raw, format, options, think, stream (NDJSON)\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"400\":{\"description\":\"Invalid request ({error})\"}}}},"
+    "\"/api/embed\":{\"post\":{\"summary\":\"Ollama embeddings: model, input (string or list), dimensions\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
+    "\"/api/tags\":{\"get\":{\"summary\":\"Ollama: the models a request may name (--model, --serve-model, --models-dir)\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
+    "\"/api/show\":{\"post\":{\"summary\":\"Ollama: a model's details, GGUF metadata, template and capabilities\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"},\"404\":{\"description\":\"No such model\"}}}},"
+    "\"/api/ps\":{\"get\":{\"summary\":\"Ollama: the loaded models\",\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
+    "\"/api/version\":{\"get\":{\"summary\":\"Ollama: the API version followed, and davros's\","
+      "\"responses\":{\"200\":{\"description\":\"OK\"}}}},"
 "";
 
 static char *g_openapi;

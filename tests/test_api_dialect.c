@@ -352,6 +352,220 @@ static void test_store_owner(void) {
     resp_store_clear();
 }
 
+/* Ollama /api/chat: messages with an assistant's tool call and its result
+ * named by tool_name, tools, options, format, think, the model's tag. */
+static void test_ollama_chat_request(void) {
+    const char *param = NULL;
+    char err[200];
+    OllamaReq oq;
+    char *chat = dialect_ollama_to_chat(
+        "{\"model\":\"qwen3:latest\",\"messages\":[{\"role\":\"user\",\"content\":\"Weather?\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"hmm\",\"tool_calls\":"
+        "[{\"function\":{\"name\":\"w\",\"arguments\":{\"city\":\"Oslo\"}}}]},"
+        "{\"role\":\"tool\",\"content\":\"cold\",\"tool_name\":\"w\"}],"
+        "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"w\","
+        "\"parameters\":{\"type\":\"object\"}}}],"
+        "\"options\":{\"num_predict\":7,\"temperature\":0,\"top_k\":3,\"seed\":42,"
+        "\"stop\":[\"x\"],\"repeat_penalty\":1.1,\"num_ctx\":4096,\"num_gpu\":1},"
+        "\"format\":\"json\",\"think\":false,\"keep_alive\":\"5m\"}",
+        0, &oq, &param, err, sizeof(err));
+    JsonValue *c = parse(chat);
+    TEST_ASSERT(c != NULL, "ollama chat: a chat body");
+    TEST_ASSERT(oq.stream && !oq.ping && strcmp(oq.model, "qwen3:latest") == 0,
+                "streams by default; the model as named");
+    TEST_ASSERT(json_value_is_str(json_value_get(c, "model"), "qwen3"), ":latest is the bare name");
+    const JsonValue *m = json_value_get(c, "messages");
+    const JsonValue *calls = m && m->n > 1 ? json_value_get(&m->v[1], "tool_calls") : NULL;
+    const JsonValue *call = calls && calls->n == 1 ? &calls->v[0] : NULL;
+    const JsonValue *fn = json_value_get(call, "function");
+    TEST_ASSERT(json_value_is_str(json_value_get(fn, "arguments"), "{\"city\":\"Oslo\"}") &&
+                json_value_is_str(json_value_get(call, "id"), "call_1_0"),
+                "a call's object arguments as JSON text, with an id");
+    TEST_ASSERT(strcmp(msg_field(c, 1, "reasoning_content"), "hmm") == 0,
+                "thinking -> reasoning_content");
+    TEST_ASSERT(strcmp(msg_field(c, 2, "tool_call_id"), "call_1_0") == 0,
+                "tool_name finds the call it answers");
+    TEST_ASSERT(json_value_get(c, "tools") != NULL, "tools as sent");
+    const JsonValue *mt = json_value_get(c, "max_tokens");
+    TEST_ASSERT(mt && strcmp(mt->s, "7") == 0 && json_value_get(c, "repetition_penalty") &&
+                json_value_get(c, "top_k") && json_value_get(c, "seed") &&
+                json_value_get(c, "stop") && !json_value_get(c, "num_ctx"),
+                "options: num_predict -> max_tokens, the samplers, runtime ones dropped");
+    const JsonValue *rf = json_value_get(c, "response_format");
+    TEST_ASSERT(json_value_is_str(json_value_get(rf, "type"), "json_object"),
+                "format json -> json_object");
+    const JsonValue *kw = json_value_get(c, "chat_template_kwargs");
+    const JsonValue *rb = json_value_get(c, "reasoning_budget_tokens");
+    TEST_ASSERT(kw && json_value_get(kw, "enable_thinking") && rb && strcmp(rb->s, "0") == 0,
+                "think false: enable_thinking false and no reasoning budget");
+    const JsonValue *st = json_value_get(c, "stream");
+    TEST_ASSERT(st && st->b, "stream on the chat body");
+    json_value_free(c);
+    free(chat);
+
+    /* A schema format, negative num_predict, a think level, stream off. */
+    chat = dialect_ollama_to_chat("{\"model\":\"m\",\"messages\":[{\"role\":\"user\","
+                                  "\"content\":\"x\"}],\"format\":{\"type\":\"object\"},"
+                                  "\"options\":{\"num_predict\":-1},\"think\":\"high\","
+                                  "\"stream\":false}", 0, &oq, &param, err, sizeof(err));
+    c = parse(chat);
+    rf = json_value_get(c, "response_format");
+    TEST_ASSERT(json_value_is_str(json_value_get(rf, "type"), "json_schema") &&
+                json_value_get(json_value_get(rf, "json_schema"), "schema"),
+                "format schema -> json_schema");
+    mt = json_value_get(c, "max_tokens");
+    TEST_ASSERT(mt && strcmp(mt->s, "0") == 0,
+                "num_predict -1: the context's limit (max_tokens 0)");
+    kw = json_value_get(c, "chat_template_kwargs");
+    TEST_ASSERT(json_value_is_str(json_value_get(kw, "reasoning_effort"), "high") &&
+                json_value_is_str(json_value_get(c, "reasoning_format"), "deepseek"),
+                "think level -> reasoning_effort");
+    TEST_ASSERT(!oq.stream && !json_value_get(c, "stream"), "stream false");
+    json_value_free(c);
+    free(chat);
+
+    /* No messages: a load. */
+    chat = dialect_ollama_to_chat("{\"model\":\"m\"}", 0, &oq, &param, err, sizeof(err));
+    TEST_ASSERT(chat && oq.ping, "no messages: a load");
+    free(chat);
+}
+
+/* Ollama /api/generate: system and prompt as messages; raw as a
+ * completions body; the refused fields. */
+static void test_ollama_generate_request(void) {
+    const char *param = NULL;
+    char err[200];
+    OllamaReq oq;
+    char *chat = dialect_ollama_to_chat("{\"model\":\"m\",\"prompt\":\"Hi\","
+                                        "\"system\":\"Be brief.\"}", 1, &oq, &param, err,
+                                        sizeof(err));
+    JsonValue *c = parse(chat);
+    TEST_ASSERT(c && strcmp(msg_field(c, 0, "role"), "system") == 0 &&
+                strcmp(msg_field(c, 1, "content"), "Hi") == 0,
+                "generate: system then the prompt as the user's message");
+    json_value_free(c);
+    free(chat);
+    chat = dialect_ollama_to_chat("{\"model\":\"m\",\"prompt\":\"<s>Hi\",\"raw\":true}", 1, &oq,
+                                  &param, err, sizeof(err));
+    c = parse(chat);
+    TEST_ASSERT(oq.raw && json_value_is_str(json_value_get(c, "prompt"), "<s>Hi") &&
+                !json_value_get(c, "messages"), "raw: a completions body of the prompt as is");
+    json_value_free(c);
+    free(chat);
+    chat = dialect_ollama_to_chat("{\"model\":\"m\",\"prompt\":\"\"}", 1, &oq, &param, err,
+                                  sizeof(err));
+    TEST_ASSERT(chat && oq.ping, "an empty prompt: a load");
+    free(chat);
+    static const char *const bad[][2] = {
+        { "{\"prompt\":\"x\",\"images\":[\"aGk=\"]}", "images" },
+        { "{\"prompt\":\"x\",\"suffix\":\"y\"}", "suffix" },
+        { "{\"prompt\":\"x\",\"template\":\"{{ .Prompt }}\"}", "template" },
+        { "{\"prompt\":\"x\",\"context\":[1,2]}", "context" },
+        { "{\"prompt\":\"x\",\"options\":{\"typical_p\":0.5}}", "options" },
+        { "{\"prompt\":\"x\",\"think\":\"lots\"}", "think" },
+        { "{\"prompt\":\"x\",\"format\":\"yaml\"}", "format" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        param = NULL;
+        chat = dialect_ollama_to_chat(bad[i][0], 1, &oq, &param, err, sizeof(err));
+        char label[96];
+        snprintf(label, sizeof(label), "refused with param %s", bad[i][1]);
+        TEST_ASSERT(!chat && param && strcmp(param, bad[i][1]) == 0, label);
+        free(chat);
+    }
+    param = NULL;
+    chat = dialect_ollama_to_chat("{\"messages\":[{\"role\":\"user\",\"content\":\"x\","
+                                  "\"images\":[\"aGk=\"]}]}", 0, &oq, &param, err, sizeof(err));
+    TEST_ASSERT(!chat && param && strcmp(param, "messages") == 0 && strstr(err, "images"),
+                "chat: a message's images refused");
+    free(chat);
+}
+
+/* A string member of v is s, and a boolean member is b. */
+static int is_str(const JsonValue *v, const char *key, const char *s) {
+    return json_value_is_str(json_value_get(v, key), s);
+}
+
+static int is_bool(const JsonValue *v, const char *key, int b) {
+    const JsonValue *m = json_value_get(v, key);
+    return m && m->type == JV_BOOL && m->b == b;
+}
+
+/* A number member of v, as sent, is s. */
+static int is_num(const JsonValue *v, const char *key, const char *s) {
+    const JsonValue *m = json_value_get(v, key);
+    return m && m->type == JV_NUM && strcmp(m->s, s) == 0;
+}
+
+/* Ollama replies: NDJSON lines, one JSON object each, done last with the
+ * counts and durations; unstreamed, one object with the whole reply. */
+static void test_ollama_reply(void) {
+    DialectInfo info = { DIALECT_OLLAMA_CHAT, 1, "chatcmpl-x", "qwen3:latest", 1, NULL };
+    DialectOut *d = dialect_out_new(&info);
+    char *s = NULL;
+    TEST_ASSERT(dialect_out_begin(d) == NULL, "NDJSON has no opening events");
+    append(&s, dialect_out_reasoning(d, "hm"));
+    append(&s, dialect_out_text(d, "Hi"));
+    append(&s, dialect_out_tool_call(d, "c1", "w", "{\"a\":1}"));
+    dialect_out_timing(d, 3000, 1000, 2000);
+    append(&s, dialect_out_end(d, "tool_calls", 5, 3, 2));
+    int lines = 0, all_json = 1;
+    JsonValue *last = NULL, *first = NULL, *call = NULL;
+    for (char *p = s, *nl; p && *p; p = nl + 1) {
+        nl = strchr(p, '\n');
+        if (!nl) { all_json = 0; break; }
+        JsonValue *v = json_value_parse(p, (size_t)(nl - p), NULL, NULL, 0);
+        all_json &= v != NULL;
+        lines++;
+        if (lines == 1) first = v;
+        else if (lines == 3) call = v;
+        else { json_value_free(last); last = v; }
+    }
+    TEST_ASSERT(lines == 4 && all_json, "four lines, each one JSON object ending in a newline");
+    const JsonValue *fm = json_value_get(first, "message");
+    TEST_ASSERT(is_str(fm, "thinking", "hm") && is_bool(first, "done", 0) &&
+                is_str(first, "model", "qwen3:latest"),
+                "thinking as message.thinking, done false, the model as named");
+    const JsonValue *tc = json_value_get(json_value_get(call, "message"), "tool_calls");
+    const JsonValue *f0 = tc && tc->n == 1 ? json_value_get(&tc->v[0], "function") : NULL;
+    const JsonValue *args = json_value_get(f0, "arguments");
+    TEST_ASSERT(args && args->type == JV_OBJ, "a call's arguments as an object");
+    TEST_ASSERT(is_bool(last, "done", 1) && is_str(last, "done_reason", "stop"),
+                "the last line: done, stop after a call");
+    TEST_ASSERT(is_num(last, "prompt_eval_count", "5") && is_num(last, "eval_count", "3") &&
+                is_num(last, "total_duration", "3000") && is_num(last, "eval_duration", "2000") &&
+                is_num(last, "prompt_eval_cached_count", "2") && json_value_get(last, "created_at"),
+                "counts, durations in ns, created_at");
+    json_value_free(first); json_value_free(call); json_value_free(last);
+    free(s);
+    char *ev = dialect_out_error(d, "server_error", "boom", NULL);
+    TEST_ASSERT(ev && strcmp(ev, "{\"error\":\"boom\"}\n") == 0,
+                "a mid-stream error: an error line");
+    free(ev);
+    dialect_out_free(d);
+
+    DialectInfo whole = { DIALECT_OLLAMA_GENERATE, 0, "chatcmpl-y", "m", 1, NULL };
+    d = dialect_out_new(&whole);
+    TEST_ASSERT(dialect_out_text(d, "Par") == NULL && dialect_out_text(d, "is") == NULL,
+                "unstreamed: no lines");
+    char *body = dialect_out_end(d, "length", 4, 2, 0);
+    JsonValue *b = parse(body);
+    TEST_ASSERT(is_str(b, "response", "Paris") && is_str(b, "done_reason", "length") &&
+                body[strlen(body) - 1] == '}', "generate unstreamed: the whole response, length");
+    json_value_free(b);
+    free(body);
+    dialect_out_free(d);
+    char *ping = dialect_ollama_ping(1, "m", "load");
+    b = parse(ping);
+    TEST_ASSERT(is_str(b, "done_reason", "load") && is_str(b, "response", ""), "a load's reply");
+    json_value_free(b);
+    free(ping);
+    char at[48];
+    dialect_ollama_time(1765372801123456789LL, at, sizeof(at));
+    TEST_ASSERT(strcmp(at, "2025-12-10T13:20:01.123456789Z") == 0,
+                "created_at: RFC 3339 UTC with nanoseconds");
+}
+
 int main(void) {
     printf("=== /v1/responses and /v1/messages ===\n");
     RUN_TEST(test_responses_request);
@@ -360,5 +574,9 @@ int main(void) {
     RUN_TEST(test_stream_errors);
     RUN_TEST(test_store);
     RUN_TEST(test_store_owner);
+    printf("=== Ollama /api/chat and /api/generate ===\n");
+    RUN_TEST(test_ollama_chat_request);
+    RUN_TEST(test_ollama_generate_request);
+    RUN_TEST(test_ollama_reply);
     TEST_SUMMARY();
 }

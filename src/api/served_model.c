@@ -72,6 +72,7 @@ struct ServedModel {
     atomic_int    down;
     int           freeing;      /* claimed by a collector (under models_mu) */
     char          name[MODEL_NAME_MAX];   /* its served name (ModelLoadSpec.name) */
+    char          path[4096];             /* its file or directory (/api/show, /api/tags) */
     struct ServedModel *next;
     struct ServedModel *next_done;   /* a collector's own list */
 };
@@ -488,6 +489,7 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     if (!m) { snprintf(why, why_cap, "out of memory"); return NULL; }
     m->ctx = ctx;
     if (spec && spec->name) snprintf(m->name, sizeof(m->name), "%s", spec->name);
+    snprintf(m->path, sizeof(m->path), "%s", path);
     /* Step 1: the weights, at the context the slots will use (the header
      * is read first, so its trained length bounds the hint). On a device
      * the Q8_0 16-row repack waits for the placement, which decides the
@@ -801,6 +803,15 @@ LoraRegistry *served_model_loras(ApiContext *ctx, const char *name, ModelEntry *
     *ref = ctx->models_on && name && name[0] ? model_registry_acquire(&ctx->models, name) : NULL;
     if (!*ref) return NULL;
     return &((ServedModel *)model_registry_model(*ref))->loras;
+}
+
+const char *served_model_path(const ModelEntry *e) {
+    return ((const ServedModel *)model_registry_model(e))->path;
+}
+
+const GGUFHeader *served_model_header(const ModelEntry *e) {
+    const ServedModel *m = (const ServedModel *)model_registry_model(e);
+    return m->lm.src_kind == SRC_KIND_GGUF ? &m->lm.gguf_hdr : NULL;
 }
 
 int served_model_start(ApiContext *ctx, const ModelEntry *e) {
