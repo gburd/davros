@@ -122,7 +122,7 @@ lowest, rounded up to two digits:
 | Phi-2, SmolLM3-3B, Qwen3.5-0.8B, StarCoder2-3B, OLMo-2-1B, Gemma-1.1-2B, Falcon-7B, Granite-3.3-2B, Granite-4.0-H-Micro, Falcon-H1-0.5B (Q8_0) | 0 (no Q8_0 repack on x86) | 0.01 / 0.1 |
 
 (`-`: the fixture predates the noise-floor field.) What davros measures against each, and the
-one that failed on one host at an older base (Qwen3-30B-A3B on floki), is in
+one that failed with gcc at an older base (Qwen3-30B-A3B), is in
 `docs/reports/eval-2026-11-29.md`.
 
 Mixture-of-experts models show the widest floors: their routers sit on near ties, and an expert
@@ -134,8 +134,11 @@ about one engine against another; what the check catches is a mean or a top-1 sh
 Qwen3-30B-A3B passes on every host through both of davros's expert paths (the fused executor
 and `DAVROS_MOE_FUSED=0`); they differ by the rounding of the hidden activations before a Q6_K
 down projection (the report has the per-layer comparison). Rounding the embedding row through
-BF16 alone moves its largest KL by 0.37, a quarter of its limit, so its per-row limit leaves
-little room.
+BF16 alone moves its largest KL by 0.37, and a gcc build of one older tree, whose first layer
+differs from the clang build's by one rounding, moved the two `unicode` rows at positions 26 and
+27 from 0.68 to 1.50, past the 1.41 limit, while every other row stayed within 0.37. So the
+fixture sets `outliers` to 2, as Gemma-3n-E2B's does; a skipped top-k renormalization still
+fails it (0.54 mean, 10.4 max without the two).
 
 Gemma-4-26B-A4B is the one model where llama.cpp disagrees with itself on many rows: over all
 141 rows its builds are 0.12 to 0.24 mean KL apart (with and without `--no-repack`, on a newer

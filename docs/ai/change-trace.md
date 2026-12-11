@@ -4,6 +4,39 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: populated mappings stay in the LRU, released tensors leave the cache (wip/w9-cpufix, row 5-177)
+
+- What: mapped_file_open() puts POSIX_MADV_RANDOM only on a lazy mapping (populate off:
+  --expert-stream); a populated one gets WILLNEED only. mapped_file_release() also drops the
+  range's page cache (posix_fadvise DONTNEED after the MADV_DONTNEED, Linux): open mappings are
+  kept in a 64-slot table (base, size, fd) so the release finds the file range behind a pointer.
+- Why: on Linux reclaim ignores the accessed bits of a VM_RAND_READ mapping (vma_has_recency()
+  in mm_inline.h, used by folio_referenced() and the MGLRU walk), and MADV_DONTNEED unmaps a
+  converted tensor's pages but leaves them in the page cache. Gemma 4 31B Q4_K_M x8 on a 30.8 GiB
+  c7i: after the load 11.5 GB of the 355 repacked projections' pages sat in Inactive(file) while
+  the 3.9 GiB the forward pass reads from the mapping aged like cold cache; master decoded at
+  0.03 tok/s even at --ctx-size 2048 (KV 8 GB under the cap) in 3 of 5 runs, with MemAvailable
+  10.3 GB. drop_caches after the load (a stand-in for the fadvise) made 3 of 3 runs at master's
+  cap clean; no RANDOM alone still paged 2 of 2 at the cap.
+- Checked: mapped_file_fault_check() turning the hints back on re-enables only
+  mapped_file_willneed()'s WILLNEED; nothing re-applies RANDOM (test_mmap rand_read_child).
+  Unchanged: Windows (no change), macOS, FreeBSD, illumos (the same posix_madvise calls).
+- Tests: test_mmap rand_read_child (smaps VmFlags "rr": a populated mapping has none, a lazy
+  one has it, and the hints coming on leave the populated one alone); test_startup_paths
+  test_release_drops_rss (mincore: a released, written-back file leaves the page cache).
+
+### 2026-12-10: the Qwen3-30B-A3B fixture leaves out its 2 largest-KL rows (wip/w9-cpufix, row 1-01)
+
+- What: tests/eval/qwen3-30b-a3b-q4_k_m.json limits.outliers 2; the limits stay 0.028 / 1.41.
+- Why: the "floki only" failure (0.0275 / 1.498 at 8fea55fe) is the old tree's gcc builds on any
+  host (arnold gcc 16 is bit-identical to floki gcc 14); its clang builds pass (0.0195 / 0.681,
+  the arnold row in eval-2026-11-29.md). Not VNNI, -march, FMA contraction, calibration or
+  threads (floki, each bit-identical). The gcc and clang dumps first differ at layer 0's fused
+  MoE output by 1e-7 relative; router near ties carry it to unicode positions 26 and 27, where
+  llama.cpp's own A/A max is 0.469. Without those two rows every build measured sits at mean
+  0.0076-0.0116 and max 0.14-0.37; a skipped top-k renormalization still fails (0.54 / 10.4).
+- Known: a 5% RoPE base error passes this fixture with and without the change (short cases).
+
 ### 2026-12-11: DeepSeek-V3 / GLM nextn layers as a draft (wip/w9-mtp, row 5-200)
 
 - What: `gguf_nextn_view()` reads a deepseek2 file that keeps its nextn layer
