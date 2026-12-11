@@ -36,6 +36,9 @@
 # E2E_BI_MBT: a device leg's --max-batched-tokens instead of N. CUDA runs a step's decode rows
 # on the kernels of their own count and its prompt rows on fixed ones (rows 5-147, 5-181), so
 # on CUDA prompt chunks may share N decode rows' steps past N rows (e.g., E2E_BI_MBT=64).
+# E2E_SERVER_TIMEOUT: each server's time limit in seconds (default: from N and the device, see
+# server_timeout). A server killed at its limit, or one that exits early, fails the leg as an
+# infrastructure error, not as a mismatch.
 
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
@@ -108,11 +111,49 @@ known_row() {   # model, leg, classifier
 
 TMP=$(mktemp -d)
 SERVER_PID=
+SERVER_T0=0
+# The server's time limit (s): E2E_SERVER_TIMEOUT, else from the rows its three rounds compute.
+# A round is N requests of about 30 prompt and 40 reply rows (ask()), 3 x N x 70 rows in all.
+# On the CPU or a software Vulkan device (llvmpipe: --list-devices marks it "(cpu)") a row took
+# over 0.36 s (arnold under load 30-40: N = 16's 3,360 rows ran past 1,200 s), so allow 1 s, and
+# 0.1 s on a GPU; then twice that, at least 600 s. A server killed at the limit is reported as
+# that, not as a mismatch (stop_server).
+server_timeout() {   # leg
+    if [ -n "${E2E_SERVER_TIMEOUT:-}" ]; then echo "$E2E_SERVER_TIMEOUT"; return; fi
+    local per=10   # tenths of a second a row
+    case "$1" in
+    cuda|hip) per=1 ;;
+    vulkan)   # a GPU when the Vulkan section lists a device not marked "(cpu)"
+        "$BIN" --list-devices 2>/dev/null |
+            awk '/Vulkan device/ { on = 1; next }
+                 on && /^[0-9]+: / { if ($0 !~ /\(cpu\)$/) g = 1; next }
+                 on { on = 0 } END { exit !g }' && per=1 ;;
+    esac
+    local t=$((2 * 3 * N * 70 * per / 10))
+    [ "$t" -lt 600 ] && t=600
+    echo "$t"
+}
+# Stops the server; 1 when it had already died (killed at its limit, or exited) before this
+# call, after printing why: the replies of a dead server say nothing about batch invariance.
 stop_server() {
     [ -n "$SERVER_PID" ] || return 0
-    kill -TERM "$SERVER_PID" 2>/dev/null
-    wait "$SERVER_PID" 2>/dev/null
+    local rc=0 died=0
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+        kill -TERM "$SERVER_PID" 2>/dev/null
+        wait "$SERVER_PID" 2>/dev/null
+    else
+        died=1
+        wait "$SERVER_PID" 2>/dev/null
+        rc=$?
+    fi
     SERVER_PID=
+    [ "$died" = 0 ] && return 0
+    if [ "$rc" = 124 ]; then
+        SERVER_DIED="server killed after $(($(date +%s) - SERVER_T0)) s (timeout $SERVER_LIMIT s)"
+    else
+        SERVER_DIED="server exited with status $rc after $(($(date +%s) - SERVER_T0)) s"
+    fi
+    return 1
 }
 cleanup() {
     stop_server
@@ -124,8 +165,11 @@ trap cleanup EXIT
 start_server() {   # model, extra args...
     local model=$1
     shift
-    timeout 1200 $BIN --model "$model" --port "$PORT" --server --web-ui off --no-update-check \
-        --threads 4 --parallel "$N" --prompt-cache off "$@" > "$TMP/server.log" 2>&1 &
+    SERVER_LIMIT=$(server_timeout "$leg")
+    SERVER_T0=$(date +%s)
+    timeout "$SERVER_LIMIT" $BIN --model "$model" --port "$PORT" --server --web-ui off \
+        --no-update-check --threads 4 --parallel "$N" --prompt-cache off "$@" \
+        > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -246,8 +290,10 @@ for model in "$@"; do
         alone=$(ask alone)
         mixed1=$(ask mixed)
         mixed2=$(ask mixed)
-        stop_server
-        if grep -q '<error\|<no reply>' <<< "$alone$mixed1$mixed2"; then
+        if ! stop_server; then
+            fail "$name $what: $SERVER_DIED; an infrastructure failure, not a mismatch" \
+                "(E2E_SERVER_TIMEOUT raises the limit)"
+        elif grep -q '<error\|<no reply>' <<< "$alone$mixed1$mixed2"; then
             fail "$name $what: a request failed"
             grep -m2 '<error\|<no reply>' <<< "$alone$mixed1$mixed2" | cut -c1-160
         elif [ "$mixed1" = "$alone" ] && [ "$mixed2" = "$alone" ]; then
