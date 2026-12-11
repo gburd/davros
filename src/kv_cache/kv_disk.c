@@ -27,6 +27,7 @@
 #  define DAVROS_DST_BUG(n) 0
 #endif
 #define DST_BUG_OVER_BUDGET     20   /* a put ignores the budget, at prepare and finish (S5) */
+#define DST_BUG_NO_HEADER_HASH  23   /* header_ok skips the format 5 header hash (S6) */
 #define DST_BUG_NO_CHUNK_CHECK  19   /* kv_disk_load skips the chunk hashes (S3) */
 
 #if TN_WIN32
@@ -370,7 +371,8 @@ static int header_ok(const KvDiskHeader *h, uint64_t file_bytes) {
         h->n_layers < 1 || h->n_layers > KV_DISK_MAX_DIM || h->n_kv_heads < 1 ||
         h->n_kv_heads > KV_DISK_MAX_DIM || h->head_dim < 1 || h->head_dim > KV_DISK_MAX_DIM ||
         (h->kv_type == KV_DISK_Q8 && h->head_dim % 32 != 0) ||
-        (h->abi == KV_DISK_ABI && h->header_hash != header_hash(h)))
+        (h->abi == KV_DISK_ABI && h->header_hash != header_hash(h) &&
+         !DAVROS_DST_BUG(DST_BUG_NO_HEADER_HASH)))
         return 0;
     KvDiskModel m = { 0, h->n_layers, h->n_kv_heads, h->head_dim, 0, h->kv_type };
     const uint64_t bpp = kv_disk_bytes_per_pos(&m);   /* at most 2^39 with the caps */

@@ -22,7 +22,9 @@
  *     davros.kvstore.write injection point);
  *   - faults: in some runs the sim's file I/O defers completions and
  *     fails some (EIO, short), and in some it tears writes and corrupts
- *     reads, which the store's chunk hashes must catch;
+ *     reads, which the store's chunk hashes must catch, and some writes'
+ *     payload or model_key is flipped on disk before their rename
+ *     (on_synced), which the chunk and header hashes must catch;
  *   - chaos: the writer is killed at seeded times, often in a write, and
  *     so is the server, either at a lookup with its mailbox empty or from
  *     outside with 'P's and 'D's queued, which their cast destructors
@@ -55,13 +57,14 @@
  *   whose writes land after it (the writer asks the next server to settle,
  *   row 3-81); the summary counts those runs.
  *
- * Planted bugs 16-22 (-DDAVROS_DST_INJECT_BUG=n, in kvstore.c and
+ * Planted bugs 16-23 (-DDAVROS_DST_INJECT_BUG=n, in kvstore.c and
  * kv_disk.c): 16 a 'D' from any sender is taken, 17 the writer's DOWN
  * keeps its writes pending, 18 a failed write counts as a put, 19 a load
  * skips the chunk hashes, 20 a put ignores the budget, 21
  * kvstore_put_abort keeps its bytes, 22 a 'P' or 'D' queued at a server's
- * death is freed unread (no cast destructor). `make check-dst-bugs` requires the
- * sweep to catch each.
+ * death is freed unread (no cast destructor), 23 a scan skips the header
+ * hash (caught by S6 through the model_key flips). `make check-dst-bugs`
+ * requires the sweep to catch each.
  *
  * Usage: kvstore_bug0 [n_seeds] [base_seed]   (exit 1 on the first
  * failure, printing the seed; rerun with that seed as base and n_seeds 1
@@ -258,7 +261,7 @@ static long long g_q_puts, g_q_drops, g_q_inflight, g_q_reading, g_q_bytes;
 static long long g_t_puts, g_t_drops, g_t_started, g_t_hits, g_t_aborts, g_t_kills;
 static long long g_t_kills_in_write, g_t_corrupt, g_t_server_kills, g_t_server_kills_in_write;
 static int       g_t_drain, g_t_faults, g_t_corrupt_runs, g_t_tight, g_t_small_cap, g_t_orphaned;
-static int       g_t_forged, g_t_damaged, g_t_f16, g_t_full_cli, g_t_queued_kill;
+static int       g_t_forged, g_t_damaged, g_t_header_flips, g_t_f16, g_t_full_cli, g_t_queued_kill;
 
 /* davros.kvstore.write: the writer starts a write (masked). A slow disk:
  * it parks a seeded 1 to 30 ms, which a chaos kill often lands in. */
@@ -291,19 +294,28 @@ static void on_written(const char *name, void *user) {
  * must hold. g_forged counts the chaos proc's forged 'D' casts. */
 static int g_orphaned, g_forged;
 static int g_damaged;
+static int g_header_flips;     /* model_key bits flipped before a rename (row 3-104) */
 static int g_queued_at_kill;   /* server kills from outside with messages queued (row 3-83) */
 static uint64_t dir_walk(int *n, int rm);
 static char g_s5[200];       /* the first S5 breach while writes were pending */
 
-/* davros.kv_disk.synced: in a torn/corrupt I/O run, a seeded one in
- * four writes gets one bit of its payload flipped on disk once its temp
- * file is whole and before its rename (the file's last byte is payload):
- * a corruption only the chunk hashes can see, as the sim's own corrupt
- * reads seldom land on a payload read. S3 then requires that no lookup
- * returns it. */
+/* davros.kv_disk.synced: in a torn/corrupt I/O run, once a write's temp
+ * file is whole and before its rename, a seeded one in four writes gets
+ * one bit of its payload flipped on disk (the file's last byte is
+ * payload): a corruption only the chunk hashes can see, as the sim's own
+ * corrupt reads seldom land on a payload read. S3 then requires that no
+ * lookup returns it. Another one in four gets a bit of its header's
+ * model_key flipped (byte 16, ^0x40: 0xd57d57 reads as 0xd57d17), which
+ * only the header hash can see (row 3-100): without it the scan indexes
+ * the file as another model's, never matches it and counts it, and S6
+ * sees the index's entries disagree with the directory. Each write
+ * takes one draw, as before the header flips: a run with none runs as it
+ * did. */
 static void on_synced(const char *name, void *user) {
     (void)name; (void)user;
-    if (!g_corrupt || draw(4) != 0) return;
+    const uint64_t r = g_corrupt ? draw(4) : 4;
+    if (r > 1) return;
+    const int64_t at_payload = -1, at_model_key = 16;   /* KvDiskHeader.model_key's low byte */
     xtc_fs_dir_t *dir = NULL;
     if (xtc_fs_dir_open(g_dir, &dir) != XTC_OK) return;
     const char *e = NULL;
@@ -322,9 +334,13 @@ static void on_synced(const char *name, void *user) {
         return;
     unsigned char b = 0;
     size_t done = 0;
-    if (xtc_fs_pread(fd, &b, 1, st.bytes - 1, &done) == XTC_OK && done == 1) {
+    const int64_t off = r == 0 ? (int64_t)st.bytes + at_payload : at_model_key;
+    if (off < (int64_t)st.bytes && xtc_fs_pread(fd, &b, 1, off, &done) == XTC_OK && done == 1) {
         b ^= 0x40;
-        if (xtc_fs_pwrite(fd, &b, 1, st.bytes - 1, &done) == XTC_OK && done == 1) g_damaged++;
+        if (xtc_fs_pwrite(fd, &b, 1, off, &done) == XTC_OK && done == 1) {
+            if (r == 0) g_damaged++;
+            else g_header_flips++;
+        }
     }
     (void)xtc_fs_close(fd);
 }
@@ -788,7 +804,7 @@ static void reset_run(uint64_t seed) {
     g_clients_done = g_started = g_in_write = g_attempts = 0;
     g_writing = 0;
     g_loads_in = g_lookups_out = 0;
-    g_kill_server = g_orphaned = g_forged = g_damaged = 0;
+    g_kill_server = g_orphaned = g_forged = g_damaged = g_header_flips = 0;
     g_queued_at_kill = 0;
     g_kills_hit = g_kills_in_write = g_hits = g_aborts = g_drain_ended = 0;
     g_server_kills = g_server_kills_in_write = 0;
@@ -919,6 +935,7 @@ static RunResult run_one(uint64_t seed) {
     g_t_orphaned += g_orphaned > 0;
     g_t_forged += g_forged;
     g_t_damaged += g_damaged;
+    g_t_header_flips += g_header_flips;
     g_t_full_cli += g_full_cli > 0;
     g_t_queued_kill += g_queued_at_kill;
     return res;
@@ -999,6 +1016,7 @@ int main(int argc, char **argv) {
            "%d\n", g_t_orphaned);
     printf("  forged 'D' casts (not from the writer, naming a pending write): %d\n", g_t_forged);
     printf("  payloads damaged on disk before their rename: %d\n", g_t_damaged);
+    printf("  model_key bits flipped on disk before their rename: %d\n", g_t_header_flips);
     printf("  runs with an F16 store (a device part's): %d\n", g_t_f16);
     printf("  runs with clients at their mailbox cap beside a filler (row 3-80): %d\n",
            g_t_full_cli);

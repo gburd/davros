@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the store DST flips checkpoint headers; planted bug 23 (wip/w9-ollama, row 3-104)
+
+- What: tests/dst/kvstore.c's on_synced, in a torn/corrupt I/O run, flips a bit of model_key
+  (byte 16, ^0x40) in a seeded one in four written temp files before their rename, beside the
+  payload flips it made (the same draw, so those stay on their seeds). Planted bug 23
+  (DST_BUG_NO_HEADER_HASH, kv_disk.c header_ok skips the header hash) joins DST_KV_BUGS.
+- Why: 3-100's header hash had no DST guard: the sim's corrupt reads never reached a header
+  field at any rate tried (w9-xtc28). With the flips, a scan without the hash indexes the file
+  as another model's and S6 sees the index disagree with the directory.
+- Verified (arnold, gcc 16 and clang 22): check-dst 50 and 200 seeds pass with each compiler at
+  0 warnings (64 header flips in 200 seeds); a 1000-seed store sweep passes S1-S6 (420 flips);
+  check-dst-bugs catches 23 of 23, bug 23 on the pinned seed 0xea33f0ddc54b2ca4 (S6).
+
 ### 2026-12-10: Ollama's native API (wip/w9-ollama, row 3-98)
 
 - What: `POST /api/chat`, `/api/generate`, `/api/embed`, `GET /api/tags`, `POST /api/show`,
