@@ -370,7 +370,10 @@ static int map_thinking(JsonBuf *jb, const JsonValue *req, const char **param, c
     return 0;
 }
 
-char *dialect_messages_to_chat(const char *body, int *stream, const char **param, char *err, size_t err_size) {
+/* dialect_messages_to_chat(), or with count the body of
+ * /v1/messages/count_tokens: no max_tokens and no stream. */
+static char *messages_chat(const char *body, int count, int *stream, const char **param, char *err,
+                           size_t err_size) {
     JsonValue *req = json_value_parse(body, strlen(body), NULL, NULL, 0);
     if (!req || req->type != JV_OBJ) {
         json_value_free(req);
@@ -378,7 +381,7 @@ char *dialect_messages_to_chat(const char *body, int *stream, const char **param
         return NULL;
     }
     const JsonValue *s = json_value_get(req, "stream");
-    *stream = s && s->type == JV_BOOL && s->b;
+    *stream = !count && s && s->type == JV_BOOL && s->b;
     JsonBuf jb;
     jb_init(&jb);
     jb_raw(&jb, "{\"messages\":[");
@@ -393,7 +396,7 @@ char *dialect_messages_to_chat(const char *body, int *stream, const char **param
         rc = map_anthropic_message(&jb, &n, &msgs->v[i], param, err, err_size);
     jb_raw(&jb, "]");
     const JsonValue *mt = json_value_get(req, "max_tokens");
-    if (rc == 0 && (!mt || mt->type != JV_NUM))
+    if (rc == 0 && !count && (!mt || mt->type != JV_NUM))
         rc = fail(err, err_size, param, "max_tokens", "max_tokens is required");
     if (rc == 0) rc = map_tools(&jb, json_value_get(req, "tools"), 1, param, err, err_size);
     if (rc == 0) rc = map_tool_choice(&jb, json_value_get(req, "tool_choice"), 1, param, err, err_size);
@@ -411,6 +414,16 @@ char *dialect_messages_to_chat(const char *body, int *stream, const char **param
     if (rc != 0) { free(out); return NULL; }
     if (!out) fail(err, err_size, param, NULL, "out of memory");
     return out;
+}
+
+char *dialect_messages_to_chat(const char *body, int *stream, const char **param, char *err, size_t err_size) {
+    return messages_chat(body, 0, stream, param, err, err_size);
+}
+
+char *dialect_count_tokens_to_chat(const char *body, const char **param, char *err,
+                                   size_t err_size) {
+    int stream = 0;
+    return messages_chat(body, 1, &stream, param, err, err_size);
 }
 
 char *dialect_join_arrays(const char *a, const char *b) {

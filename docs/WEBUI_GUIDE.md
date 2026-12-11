@@ -143,6 +143,7 @@ the CLI.
 | `POST /v1/responses` | OpenAI Responses (`client.responses.create`), run as a chat completion: `input`, `instructions`, function `tools`, `tool_choice`, `max_output_tokens`, `text.format`, `previous_response_id`; streamed as `response.*` events |
 | `GET /v1/responses/{id}` | A stored Responses reply, as it finished (also a streamed one); `404` for an unknown id or another API key's |
 | `POST /v1/messages` | Anthropic Messages, run as a chat completion: `system`, `messages` with text, `tool_use` and `tool_result` blocks, `tools`, `tool_choice`, `max_tokens`, `stop_sequences`, `thinking` (`budget_tokens` is the reasoning budget, `disabled` a budget of 0); streamed as `message_start` .. `message_stop` events |
+| `POST /v1/messages/count_tokens` | Anthropic token counting: the Messages body without `max_tokens`; answers `{"input_tokens": N}`, the prompt tokens `/v1/messages` reports for the same body (the model's template and tokenizer) |
 | `POST /v1/embeddings` | OpenAI embeddings on an encoder or a decoder with a pooling type (see below) |
 | `POST /api/chat`, `POST /api/generate`, `POST /api/embed`, `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version` | Ollama's native API on the same request path (see "Ollama's API" below) |
 | `POST /v1/systemone` | Decisions on a laya decision model: choices, scores and yes/no with probabilities (see below) |

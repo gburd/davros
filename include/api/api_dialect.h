@@ -56,6 +56,11 @@ char *dialect_responses_to_chat(const char *body, const char *prev_messages, int
  * err; *param names the field). */
 char *dialect_messages_to_chat(const char *body, int *stream, const char **param, char *err, size_t err_size);
 
+/* The same for a /v1/messages/count_tokens body (row 3-109): the
+ * Messages body without max_tokens; stream does not apply. */
+char *dialect_count_tokens_to_chat(const char *body, const char **param, char *err,
+                                   size_t err_size);
+
 /* One reply being written in a dialect. The caller feeds it the reply's
  * parts in order and writes what each call returns (heap text, NULL when
  * nothing is due). */

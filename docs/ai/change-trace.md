@@ -19,6 +19,15 @@
 - Verified: see the commit message.
 - Affected: src/sampling/gbnf.c.
 
+### 2026-12-11: Anthropic /v1/messages/count_tokens (wip/w9-lazy, row 3-109)
+
+- What: `POST /v1/messages/count_tokens` translates the body as /v1/messages does (no
+  max_tokens), builds the job, and runs the session's own prompt build (gen_session_prepare:
+  template render and tokenization) on the blocking pool; answers {"input_tokens": N}.
+- Why: seven engines serve it and Claude Code calls it (w9-agent survey, P-1).
+- Verified: test_api_dialect; e2e_dialects checks the count equals /v1/messages's
+  usage.input_tokens for a text body and a body with tools and a system prompt.
+
 ### 2026-12-11: tool-call grammar under tool_choice auto (wip/w9-lazy, rows 3-108, 3-110)
 
 - What: a lazy grammar (sampling/gbnf_lazy.{h,c}): the reply samples freely while a watcher

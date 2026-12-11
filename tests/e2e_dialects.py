@@ -171,6 +171,20 @@ def messages_checks():
     st, e = post("/messages", {"model": "m", "max_tokens": 4, "speculative": "yes", "messages": one})
     check(st == 400 and "speculative" in json.dumps(e), "speculative not a boolean: 400 naming it", repr((st, e)))
 
+    # count_tokens (row 3-109): the prompt tokens /v1/messages reports for
+    # the same body, tools and system included.
+    for label, b in (("text", body), ("tools", {"model": "m", "max_tokens": 8, "tools": tools,
+                                               "system": "Be brief.", "messages": ask})):
+        st, m = post("/messages", b)
+        cb = {k: v for k, v in b.items() if k != "max_tokens"}
+        cst, cnt = post("/messages/count_tokens", cb)
+        want = m.get("usage", {}).get("input_tokens")
+        check(st == 200 and cst == 200 and isinstance(want, int) and cnt.get("input_tokens") == want,
+              f"count_tokens ({label}): input_tokens equals the message's usage", repr((cst, cnt, want)))
+    st, e = post("/messages/count_tokens", {"model": "m"})
+    check(st == 400 and "messages" in json.dumps(e), "count_tokens without messages: 400 naming it",
+          repr((st, e)))
+
 
 def main():
     what = sys.argv[1:] or ["responses", "messages"]

@@ -120,6 +120,7 @@
 #include "tokenizer/vocab_trie.h"
 #include "engine/engine.h"
 #include "engine/batch_core.h"
+#include "transformer/gen_session.h"
 #include "engine/spec_policy.h"
 #include "engine/device_worker.h"
 #include "kv_cache/kv_strategy.h"
@@ -3317,6 +3318,85 @@ static int dialect_body(Conn *c, ChatOut *o, int dialect, char **body, size_t *b
     return 0;
 }
 
+/* POST /v1/messages/count_tokens (row 3-109): the Messages body's prompt
+ * tokens, {"input_tokens": N}, counted as /v1/messages would feed them:
+ * the same translation, request build and tool setup, then the session's
+ * own prompt build (template render and tokenization) on the blocking
+ * pool, so the count equals that call's usage.input_tokens. */
+typedef struct { ChatJob *cj; int n; } CountCall;
+
+static int pool_count_tokens(void *arg) {
+    CountCall *cc = (CountCall *)arg;
+    ChatJob *cj = cc->cj;
+    GenSession g;
+    /* No MoEConfig: the prompt build needs none, and with one the prepare
+     * resets the engine's expert-use counters. */
+    cc->n = gen_session_prepare(&g, cj->mv.cfg, cj->mv.w, NULL, cj->mv.tok, NULL,
+                                cj->job.prompt, &cj->job.gp, NULL, NULL) == 0 ? g.n_prompt : -1;
+    gen_session_end(&g);
+    return 0;
+}
+
+static void handle_count_tokens(Conn *c, const char *body_start, size_t body_len, ApiContext *ctx,
+                                const char *extra_headers) {
+    char *body = copy_body(c, body_start, body_len);
+    if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    const char *param = NULL;
+    char err[200];
+    char *chat = dialect_count_tokens_to_chat(body, &param, err, sizeof(err));
+    if (!chat) {
+        if (param) send_invalid(c, param, err, extra_headers);
+        else send_error_ex(c, 400, err, extra_headers);
+        return;
+    }
+    body_len = strlen(chat);
+    body = copy_body(c, chat, body_len);
+    free(chat);
+    /* The job hangs off c->chat, so request_release frees it on every exit. */
+    ChatOut *o = body ? c->chat = (ChatOut *)calloc(1, sizeof(*o)) : NULL;
+    if (o) o->ch = (ChatChoice *)calloc(1, sizeof(ChatChoice));
+    ChatJob *cj = o && o->ch ? chat_job_new(ctx, 0, c->owner) : NULL;
+    if (!cj) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    cj->dialect = DIALECT_MESSAGES;
+    o->ch[0].cj = cj;
+    o->ch[0].job_state = CJ_OURS;
+    o->n = 1;
+    TernaryError prc = chat_job_parse(cj, body, body_len);
+    if (prc == TN_ERR_BUSY) { (void)pool_busy(c, extra_headers); return; }
+    if (prc != TN_OK) {
+        send_error_ex(c, 400, "Invalid JSON in request body", extra_headers);
+        return;
+    }
+    if (!cj->req.invalid) request_check(&cj->req, 0);
+    if (cj->req.invalid) {
+        send_invalid(c, cj->req.invalid, cj->req.invalid_why, extra_headers);
+        return;
+    }
+    if (cj->req.unsupported) {
+        send_invalid(c, cj->req.unsupported, cj->req.unsupported_why, extra_headers);
+        return;
+    }
+    const char *why = NULL;
+    int st = chat_job_build(cj, &why);
+    if (st != 0) {
+        if (st >= 400 && st < 500 && cj->why_param)
+            send_invalid_status(c, st, cj->why_param, why, extra_headers);
+        else
+            send_error_ex(c, st, why, extra_headers);
+        return;
+    }
+    CountCall cc = { cj, -1 };
+    if (run_on_pool(pool_count_tokens, &cc) != 0) { (void)pool_busy(c, extra_headers); return; }
+    if (cc.n < 0) {
+        send_invalid(c, "messages", "The messages do not render through the model's chat template, "
+                     "or do not fit in its context", extra_headers);
+        return;
+    }
+    char out[48];
+    snprintf(out, sizeof(out), "{\"input_tokens\":%d}", cc.n);
+    send_response_ex(c, 200, "application/json", out, 0, extra_headers);
+}
+
 static void handle_chat_completions(Conn *c, const char *body_start, size_t body_len,
                                     ApiContext *ctx, const char *extra_headers, int completions,
                                     int dialect) {
@@ -4185,6 +4265,8 @@ static void handle_connection(Conn *c) {
     } else if (post && strcmp(req.path, "/v1/responses") == 0) {
         otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_RESPONSES);
+    } else if (post && strcmp(req.path, "/v1/messages/count_tokens") == 0) {
+        handle_count_tokens(c, req.body, req.body_len, ctx, extra_headers);
     } else if (post && strcmp(req.path, "/v1/messages") == 0) {
         otlp_span_begin(c, req.path, req.traceparent);
         handle_chat_completions(c, req.body, req.body_len, ctx, extra_headers, 0, DIALECT_MESSAGES);

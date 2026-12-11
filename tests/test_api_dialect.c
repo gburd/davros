@@ -142,6 +142,14 @@ static void test_messages_request(void) {
                                     &stream, &param, err, sizeof(err));
     TEST_ASSERT(!chat && param && strcmp(param, "messages") == 0, "role system inside messages is refused");
     free(chat);
+    /* count_tokens (row 3-109): the same body without max_tokens. */
+    chat = dialect_count_tokens_to_chat("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],"
+                                        "\"stream\":true}", &param, err, sizeof(err));
+    c = parse(chat);
+    TEST_ASSERT(c && strcmp(msg_field(c, 0, "content"), "x") == 0 && !json_value_get(c, "stream"),
+                "count_tokens: a chat body without max_tokens, never streamed");
+    json_value_free(c);
+    free(chat);
 }
 
 /* The "event: X" names of a stream, in order, as one comma-joined string;
