@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: release packages and build-all.sh (wip/w9-rel, rows 4-38, 4-46)
+
+- What: `packaging/` recipes (davros.spec, debian/, APKBUILD, PKGBUILD, Formula/davros.rb,
+  README.md) and `tools/release/` (source-tarball.sh, build-all.sh, build-pkg.sh, check-all.sh,
+  check-pkg.sh): every artefact of a tag built in a container of its distro from the source
+  tarball, then installed, run and removed in a fresh one.  release.yml runs build-all.sh one job
+  per format, then check-all.sh, and publishes only on a tag.  `make dist-src`, `make install`; the
+  version comes from a VERSION file in a tarball, else `git describe --match 'v[0-9]*'
+  --abbrev=12`.  `make dist` probes the static libstdc++ link first and names the package.
+- Why: v1 ships distro packages, a static musl binary and a source tarball (owner's release
+  rules); Codeberg has no CI, so the same build runs by hand on any Linux host.  4-46: arnold
+  (Fedora 44) lacks libstdc++-static; chat_template.cpp puts libstdc++ in the binary, so the link
+  needs libstdc++.a.  Default describe abbreviation differs per clone, which made the tarball's
+  directory name (and bytes) differ between werk and arnold.
+- Verified: see /scratch/davros/w9-rel/report.md.
+
 ### 2026-12-10: the store DST flips checkpoint headers; planted bug 23 (wip/w9-ollama, row 3-104)
 
 - What: tests/dst/kvstore.c's on_synced, in a torn/corrupt I/O run, flips a bit of model_key

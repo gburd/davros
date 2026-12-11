@@ -1,43 +1,48 @@
-# Releasing davros — Prebuilt x86-64 Linux Binary
+# Releasing davros
 
-How a portable, prebuilt `davros` binary is built, verified, and
-published as a GitHub Release. The release pipeline lives in
-[`.github/workflows/release.yml`](../.github/workflows/release.yml); the build
-is driven by the Makefile `dist` target.
+How davros's release artefacts are built, checked and published.  The pipeline is
+[`.github/workflows/release.yml`](../.github/workflows/release.yml); it runs
+[`tools/release/build-all.sh`](../tools/release/build-all.sh), which builds each artefact in a
+container of its distro from the recipes in [`packaging/`](../packaging/README.md), and
+[`tools/release/check-all.sh`](../tools/release/check-all.sh), which installs and runs each one.
 
 ## TL;DR — cut a release
 
 ```bash
 # 1. Pick the version (SemVer, see below) and move the notes in CHANGELOG.md:
 #    "## [Unreleased]"  ->  keep an empty "## [Unreleased]" on top, then
-#    "## [0.3.0] - 2026-11-01" with the entries that were under Unreleased,
+#    "## [1.0.0] - 2026-12-30" with the entries that were under Unreleased,
 #    and update the link references at the bottom:
-#      [Unreleased]: https://codeberg.org/gregburd/davros/compare/v0.3.0...HEAD
-#      [0.3.0]: https://codeberg.org/gregburd/davros/compare/v0.2.0...v0.3.0
+#      [Unreleased]: https://codeberg.org/gregburd/davros/compare/v1.0.0...HEAD
+#      [1.0.0]: https://codeberg.org/gregburd/davros/compare/v0.2.0...v1.0.0
 python3 tools/changelog.py check            # format lint (also runs in CI)
-python3 tools/changelog.py notes v0.3.0     # preview the release notes
-git commit -am "Release v0.3.0"
-# 2. Tag that commit on the default branch and push the tag:
-git tag -a v0.3.0 -m "davros v0.3.0"
-git push origin v0.3.0   # tag push triggers .github/workflows/release.yml
+python3 tools/changelog.py notes v1.0.0     # preview the release notes
+git commit -m "Release v1.0.0" CHANGELOG.md
+# 2. Build and check every artefact on a Linux host with podman (or CONTAINER=docker):
+git tag -a v1.0.0 -m "davros v1.0.0"
+sh tools/release/build-all.sh v1.0.0 /scratch/davros-v1.0.0
+sh tools/release/check-all.sh /scratch/davros-v1.0.0 models/smollm2.gguf
+# 3. Push the tag: the workflow rebuilds, rechecks and publishes the GitHub release.
+git push origin v1.0.0
+# 4. Attach the files from step 2 (minus the *.log files) to the Codeberg release by hand.
 ```
 
-The workflow then: refuses the tag if `CHANGELOG.md` has no section for it, runs the full test suite (gcc + clang), builds the portable
-binary (`make dist`), packages it, smoke-tests it, runs it on a clean minimal
-container, attempts a real-model golden check, and publishes a **prerelease**
-with the `.tar.gz` and `SHA256SUMS` attached and that changelog section as its release notes.
-
-To test the build **without publishing**, run the workflow via
-**Actions → Release → Run workflow** (`workflow_dispatch`); the publish job only
-runs on a `v*` tag push.
+The workflow: refuses a tag that has no `CHANGELOG.md` section, runs the full test suite (gcc +
+clang), builds each artefact in its own job (a failing distro does not stop the others), checks
+them all in fresh containers, and publishes a release with every artefact, `install.sh` and
+`SHA256SUMS`, and that changelog section as its notes.  A tag with a pre-release part
+(`v1.0.0-rc1`) publishes as a prerelease.  `workflow_dispatch` builds and checks `HEAD` without
+publishing.  Codeberg has no CI for davros; `build-all.sh` exists so the owner builds the same
+files from the tag on any Linux host.
 
 ## Versioning and the changelog
 
 - **Versions** follow [Semantic Versioning 2.0](https://semver.org/): `MAJOR.MINOR.PATCH`, tags
-  `vX.Y.Z`. While on 0.x, a breaking change bumps MINOR (e.g. the Phase 39 rename → 0.2.0) and
-  releases are published as prereleases. The binary embeds `git describe --tags`
-  (`davros --version` → `davros v0.2.0`, or `v0.2.0-5-gabc1234` between releases), and the
-  update notifier compares it with the latest GitHub release.
+  `vX.Y.Z`, release candidates `vX.Y.Z-rcN`. The binary embeds
+  `git describe --tags --match 'v[0-9]*' --abbrev=12` (`davros --version` → `davros v1.0.0` on the
+  tag, `v1.0.0-5-g0123456789ab` between releases, with `-dirty` for uncommitted changes); a source
+  tarball carries the same string in its VERSION file. The update notifier compares it with the
+  latest release.
 - **`CHANGELOG.md`** (repo root) follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/):
   newest first, one `## [Unreleased]` section on top, sections in the order `Changed / Deprecated /
   Removed / Added / Fixed / Security`, written for users (what changed and which flag/API), not a commit
@@ -51,11 +56,14 @@ runs on a `v*` tag push.
 
 ## What gets shipped
 
-| Asset | Contents |
-|-------|----------|
-| `davros-<version>-x86_64-unknown-linux-gnu.tar.gz` | unpacks to `davros-<version>-x86_64-unknown-linux-gnu/`: `davros` + `LICENSE` + `README.md` + `CHANGELOG.md` |
-| `install.sh` | the installer (Phase 40.4): picks the asset for the machine, verifies it against `SHA256SUMS`, installs `davros` to `~/.local/bin` |
-| `SHA256SUMS` | checksums of the tarball and `install.sh` (`sha256sum -c --ignore-missing SHA256SUMS` to verify what you downloaded) |
+[`packaging/README.md`](../packaging/README.md) has the full matrix: the source tarball
+(`davros-<v>.tar.xz`, with a VERSION file and libxtc, built by `make dist-src` or
+`tools/release/source-tarball.sh`) and its `.sha256sum`; the portable glibc binary tarball
+(`davros-<v>-x86_64-unknown-linux-gnu.tar.gz`, `make dist`); a fully static musl binary tarball
+(`davros-<v>-x86_64-unknown-linux-musl.tar.gz`); `.deb`, `.rpm`, `.apk` and Arch `.pkg.tar.zst`
+packages with `davros-vulkan.so`; the Homebrew formula `davros.rb`; `install.sh`; and
+`SHA256SUMS` over all of them (`sha256sum -c --ignore-missing SHA256SUMS`).  The CUDA, HIP and
+OpenVINO modules are not packaged.
 
 `install.sh` finds the newest release through the release list (every release so far is a
 prerelease, which `/releases/latest` skips) and expects exactly the asset and directory names
@@ -111,9 +119,12 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
 - Before `main`, `src/core/isa_check.c` compares the features the build's
   global flags use with the CPU and exits 1 with a message naming any that are
   missing, instead of a `SIGILL` later.
-- Linking: `-static-libstdc++ -static-libgcc`, so the only runtime deps are
-  `libc` / `libm` (verify with `ldd`). Built on `ubuntu-22.04` (glibc 2.35);
-  runs on glibc ≥ 2.35.
+- Linking: `-static-libstdc++ -static-libgcc` (the chat-template engine,
+  `src/tokenizer/chat_template.cpp`, is C++), so the only runtime deps are
+  `libc` / `libm` (verify with `ldd`). That needs `libstdc++.a`: Fedora and RHEL
+  ship it in `libstdc++-static`, and `make dist` stops at once naming it when the
+  link cannot find it. The release tarball is built in `ubuntu:22.04` (glibc
+  2.35) and runs on glibc ≥ 2.35; the musl tarball is fully static.
 
 CMake parity: `cmake -DDAVROS_DIST=ON` produces the same portable binary (the
 Makefile remains canonical for releases).
@@ -162,14 +173,16 @@ curl -fsSL -o models/smollm2.gguf \
   --prompt "What is the capital of France?" --max-tokens 30 --temperature 0 --threads 2 | grep -i paris
 ```
 
-The release workflow runs all of the above; the golden job is `continue-on-error`
-because the HuggingFace download is gated by the environment's network policy.
+`tools/release/check-all.sh` runs these checks on every artefact (the version, `--help`, each
+SIMD tier, the static link, the Vulkan module of each package and, with a model, the golden
+prompt); the release workflow runs it after the builds, and skips only the golden prompt when the
+HuggingFace download fails.
 
 ## Versioning
 
-- SemVer; stay on `0.MINOR.PATCH` while pre-1.0 and publish as **prerelease**.
+- SemVer. A tag with a pre-release part (`v1.0.0-rc1`) publishes as a **prerelease**.
 - The tag (`vX.Y.Z`) is the version embedded in the binary (`--version`), via
-  `git describe` → `-DDAVROS_VERSION` (Makefile / CMake).
+  `git describe` (or the source tarball's VERSION file) → `-DDAVROS_VERSION` (Makefile / CMake).
 
 ## Maintaining published releases (standing rules, 2026-10-22)
 
@@ -203,8 +216,8 @@ MUST NOT be modified; any modifications MUST be released as a new version"), Kee
    no backports to older 0.x releases). Change the table when that policy changes.
 7. **Before tagging** (in addition to "Verification" above): every workflow green on the tag
    commit — CI (incl. macOS, golden, installer) **and** the Independent Security Audit;
-   `CHANGELOG.md` section promoted and `tools/changelog.py check` clean; artifacts built only by
-   `release.yml` from the tag.
+   `CHANGELOG.md` section promoted and `tools/changelog.py check` clean; artefacts built only from
+   the tag (`release.yml`, or `tools/release/build-all.sh` for the Codeberg copy).
 8. **After publishing**: download the live assets on a clean machine, verify `SHA256SUMS`, run
    `install.sh --version <v>` and `davros --version`; then add the superseded notice (rule 2) to
    the previous release when this one fixes something users of it should know about.
