@@ -1,0 +1,21 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: davros
+Source: https://codeberg.org/gregburd/davros
+
+Files: *
+Copyright: 2026 Project Zero Contributors
+License: MIT
+ The license text is /usr/share/doc/davros/LICENSE.
+
+Files: src/math/ternary_matmul_lut_avx512bw.c
+Copyright: tommyyliu and the Project Zero contributors
+License: LGPL-3.0-or-later
+ The license text is /usr/share/doc/davros/LICENSE-LGPL-3.0.txt, and on
+ Debian systems /usr/share/common-licenses/LGPL-3.
+
+Files: third_party/libxtc/*
+Copyright: 2026 The XTC Project
+License: ISC
+ The license text is /usr/share/doc/davros/LICENSE-libxtc.
+
+Comment: /usr/share/doc/davros/NOTICE lists every component and its license.

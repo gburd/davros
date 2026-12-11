@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+# The portable build (make dist): the baseline is x86-64-v2 and the SIMD
+# kernels are chosen at run time, so the package runs on any x86-64 CPU
+# from about 2009.  DIST_TLS=1 links the distro's OpenSSL for --tls-cert.
+# TLS_LIBDIR= keeps the system libdir out of the binary's rpath, which the
+# distro's package checks reject.  The Makefile sets its own compiler flags,
+# so dpkg-buildflags do not apply.
+# make install puts the binary beside its Vulkan module in /usr/lib/davros.
+JOBS = $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),1)
+
+%:
+	dh $@ --buildsystem=makefile
+
+override_dh_auto_build:
+	$(MAKE) dist VULKAN=1 DIST_TLS=1 TLS_LIBDIR= CC=gcc CXX=g++ -j$(JOBS)
+
+override_dh_auto_test:
+
+override_dh_auto_install:
+	$(MAKE) install DESTDIR=$(CURDIR)/debian/davros PREFIX=/usr
+
+override_dh_auto_clean:
+	$(MAKE) clean

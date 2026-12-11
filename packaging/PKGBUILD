@@ -1,0 +1,34 @@
+# davros PKGBUILD (Arch Linux).  tools/release/build-pkg.sh fills the @...@
+# tokens from the release tag and builds it with makepkg from the source
+# tarball beside this file.
+#
+# The portable build (make dist): the baseline is x86-64-v2 and the SIMD
+# kernels are chosen at run time.  DIST_TLS=1 links the system OpenSSL for
+# --tls-cert.  The binary lives beside its Vulkan module in /usr/lib/davros,
+# where davros looks for modules; /usr/bin/davros is a symlink to it.
+# TLS_LIBDIR= keeps the system libdir out of the binary's rpath, which the
+# distro's package checks reject.  The Makefile sets its own compiler flags
+# (-O3 and the per-file ISA flags).
+# Maintainer: Greg Burd <greg@burd.me>
+pkgname=davros
+pkgver=@ARCHVER@
+pkgrel=1
+pkgdesc='LLM inference engine for CPUs and Vulkan GPUs'
+arch=('x86_64')
+url='https://codeberg.org/gregburd/davros'
+license=('MIT AND LGPL-3.0-or-later AND ISC')
+depends=('glibc' 'openssl' 'vulkan-icd-loader')
+makedepends=('python' 'shaderc' 'vulkan-headers' 'linux-api-headers')
+options=('!debug' '!lto')
+source=("davros-@VERSION@.tar.xz")
+sha256sums=('@SHA256@')
+
+build() {
+  cd "davros-@VERSION@"
+  make dist VULKAN=1 DIST_TLS=1 TLS_LIBDIR= CC=gcc CXX=g++
+}
+
+package() {
+  cd "davros-@VERSION@"
+  make install DESTDIR="$pkgdir" PREFIX=/usr
+}

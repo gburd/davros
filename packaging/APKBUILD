@@ -1,0 +1,37 @@
+# davros APKBUILD (Alpine 3.22).  tools/release/build-pkg.sh fills the @...@
+# tokens from the release tag and builds it with abuild from the source
+# tarball beside this file.
+#
+# The portable build (make dist): the baseline is x86-64-v2 and the SIMD
+# kernels are chosen at run time.  DIST_TLS=1 links the system OpenSSL for
+# --tls-cert.  The binary lives beside its Vulkan module in /usr/lib/davros,
+# where davros looks for modules; /usr/bin/davros is a symlink to it.
+# TLS_LIBDIR= keeps the system libdir out of the binary's rpath, which the
+# distro's package checks reject.  The Makefile sets its own compiler flags
+# (-O3 and the per-file ISA flags).
+# Maintainer: Greg Burd <greg@burd.me>
+pkgname=davros
+pkgver=@APKVER@
+pkgrel=0
+pkgdesc="LLM inference engine for CPUs and Vulkan GPUs"
+url="https://codeberg.org/gregburd/davros"
+arch="x86_64"
+license="MIT AND LGPL-3.0-or-later AND ISC"
+makedepends="linux-headers python3 openssl-dev shaderc vulkan-headers vulkan-loader-dev"
+# The test suite needs models and sanitizer runtimes musl lacks; the release
+# check runs the package instead (tools/release/check-pkg.sh).
+options="!check"
+source="davros-@VERSION@.tar.xz"
+builddir="$srcdir/davros-@VERSION@"
+
+build() {
+	make dist VULKAN=1 DIST_TLS=1 TLS_LIBDIR= CC=gcc CXX=g++ -j"${JOBS:-1}"
+}
+
+package() {
+	make install DESTDIR="$pkgdir" PREFIX=/usr
+}
+
+sha512sums="
+@SHA512@  davros-@VERSION@.tar.xz
+"

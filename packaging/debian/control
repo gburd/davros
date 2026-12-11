@@ -1,0 +1,18 @@
+Source: davros
+Section: science
+Priority: optional
+Maintainer: Greg Burd <greg@burd.me>
+Build-Depends: debhelper-compat (= 13), gcc, g++, make, python3, pkgconf, libssl-dev,
+ libvulkan-dev, glslc, linux-libc-dev
+Standards-Version: 4.6.2
+Homepage: https://codeberg.org/gregburd/davros
+Rules-Requires-Root: no
+
+Package: davros
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: LLM inference engine for CPUs and Vulkan GPUs
+ davros runs GGUF and BitNet ternary language models on the CPU, and dense
+ models on a GPU through its Vulkan backend (davros-vulkan.so). It serves an
+ OpenAI-compatible HTTP API with a web chat, or answers one prompt from the
+ command line.

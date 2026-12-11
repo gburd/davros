@@ -1,0 +1,6 @@
+davros (@TILDE@) unstable; urgency=medium
+
+  * Release @VERSION@; the release notes are in
+    /usr/share/doc/davros/CHANGELOG.md.
+
+ -- Greg Burd <greg@burd.me>  @DATE_RFC2822@
