@@ -28,8 +28,9 @@
 # device (--placement single); no --simd family loop. The GPU promise is narrower than the
 # CPU's: a row's bits hold while every kernel stays the one a smaller step runs
 # (same_kernel_rows, ROADMAP 3.18), so a device leg caps each step at N rows
-# (--max-batched-tokens N; E2E_BI_N, default 4, inside every module's range) and runs prompt
-# attention a row at a time. An N past the weight type's range fails (F16 on Vulkan: 16).
+# (--max-batched-tokens N; E2E_BI_N, default 4, inside every module's range) and on Vulkan runs
+# prompt attention a row at a time (rows 3-29 and 3-60, below). An N past the weight type's
+# range fails (F16 on Vulkan: 16).
 # CUDA runs F16 projections on the GEMV through 8 rows and on cuBLAS past that, and a MoE
 # model's decode rows on its expert GEMV through 7 rows (same_kernel_rows 8 and 7), so those
 # models' CUDA legs run at most 8 and 7 requests and say so.
@@ -269,12 +270,16 @@ for model in "$@"; do
             N=$cap
         fi
         if [ -n "${E2E_BI_DEVICE:-}" ]; then
-            # No step past N rows, and prompt attention one row at a time: a run of 4+
-            # prompt rows takes another attention kernel, which same_kernel_rows does not
-            # cover, and a mixed step chunks a prompt differently from a lone one.
+            # A GPU keeps a row's bits within one choice of kernels (row 3-29), so the leg
+            # holds every choice still: no step past N rows (the matmuls by the step's rows,
+            # same_kernel_rows), and on Vulkan every row on attn.comp, since attn_rows.comp
+            # takes a run of 4 or more of one prompt's rows and how the engine cuts a prompt
+            # into runs depends on what shares its steps (row 3-60: no scheduling rule removes
+            # that without costing TTFT). CUDA's prompt attention is per row at any run
+            # length, so its leg runs the default kernels.
             flags=(--device "$leg" --placement single --max-batched-tokens "${E2E_BI_MBT:-$N}")
             what="--device $leg"
-            export DAVROS_VK_ATTN_ROWS=0 DAVROS_CU_ATTN_ROWS=0
+            export DAVROS_VK_ATTN_ROWS=0
         else
             flags=(--simd "$leg"); what="--simd $leg"
         fi

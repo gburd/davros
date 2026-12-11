@@ -238,7 +238,8 @@ fi
 # groups cut prompts into other runs than the serial steps do, so a near tie
 # flips: on floki's Iris Xe + RTX 1-4 of 8 replies differed (and 1-2 of 8
 # between two serial runs), none with DAVROS_VK_ATTN_ROWS=0 (2026-11-29),
-# which keeps every row on the one-row kernel for this comparison.
+# which keeps every row on the one-row kernel for this comparison: a GPU
+# keeps a row's bits within one choice of kernels (rows 3-29 and 3-60).
 ROWS="--max-batched-tokens 16"
 [ "$DEV" = cuda ] || [ "$DEV" = hip ] && ROWS="--max-batched-tokens 7"
 [ "$DEV" = vulkan ] && export DAVROS_VK_ATTN_ROWS=0
