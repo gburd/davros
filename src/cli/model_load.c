@@ -41,6 +41,8 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
      * a one-layer model (the draft source, transformer/qwen4.h). */
     if (!is_primary && gguf_qwen4_mtp_view(&out->gguf_hdr))
         printf("[draft-model] %s: Qwen4's MTP block, a one-layer model\n", model_path);
+    else if (!is_primary && gguf_nextn_view(&out->gguf_hdr))
+        printf("[draft-model] %s: its nextn (MTP) layer, a one-layer model\n", model_path);
     out->src_kind = src_model_kind(out->src);
     out->src_bytes = src_model_bytes(out->src);
     if (is_primary) printf("Model format: %s\n", out->src_kind == SRC_KIND_GGUF ? "GGUF"

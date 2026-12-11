@@ -19,6 +19,7 @@
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/qwen4.h"
+#include "transformer/nextn.h"
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
 #include "transformer/rwkv7.h"
@@ -1448,6 +1449,74 @@ static void ref_ds3_forward(GGUFHeader *h, int n_pos, float *logits) {
  * (head, row) item's own matmuls inline). A head reading another head's
  * k_b or v_b slice, the latent written before its norm, or a row reading a
  * position of its step not yet written all change the logits. */
+/* A DeepSeek-V3 / GLM file's nextn layer (gguf_nextn_view): the split-MLA
+ * fixture with a third layer, layer 2, given nextn.{eh_proj, enorm, hnorm,
+ * shared_head_norm, shared_head_head} and nextn_predict_layers 1, loads as
+ * that layer's one-layer model (its head as the model's, the trunk's
+ * layers out of the way), and its rows run; the trunk file without the
+ * view keeps its two layers. */
+static void test_deepseek_nextn_view(void) {
+    GGUFHeader *h = build_ds3_split();
+    char n[96];
+    snprintf(n, sizeof(n), "%s.block_count", h->arch);
+    GGUFMeta *bc = (GGUFMeta *)gguf_meta_find(h, n);
+    TEST_ASSERT(bc != NULL, "the fixture has a block_count");
+    if (!bc) { free(h); free_bufs(); return; }
+    TEST_ASSERT(gguf_nextn_view(h) == 0, "a file without a nextn layer is left as it is");
+    /* Layer 1 again as layer 2 (the nextn layer), with its own nextn
+     * tensors; a trunk of 2 layers and nextn_predict_layers 1. */
+    const uint64_t n0 = h->n_tensors;
+    for (uint64_t i = 0; i < n0; i++) {
+        if (strncmp(h->tensors[i].name, "blk.1.", 6) != 0) continue;
+        GGUFTensor *c = &h->tensors[h->n_tensors++];
+        *c = h->tensors[i];
+        c->name[4] = '2';   /* "blk.1." as "blk.2." */
+    }
+    bc->val.u32 = MDS3_LAYERS + 1;
+    meta_arch_u32(h, "nextn_predict_layers", 1);
+    tensor_f32(h, "blk.2.nextn.eh_proj.weight", 2 * MD, MD);
+    tensor_f32(h, "blk.2.nextn.enorm.weight", MD, 0);
+    tensor_f32(h, "blk.2.nextn.hnorm.weight", MD, 0);
+    tensor_f32(h, "blk.2.nextn.shared_head_norm.weight", MD, 0);
+    tensor_f32(h, "blk.2.nextn.shared_head_head.weight", MD, MV);
+    Loaded T;
+    TEST_ASSERT(load(h, &T) == TN_OK && T.cfg.n_layers == MDS3_LAYERS && !T.w.nextn,
+                "the trunk loads its two layers (the nextn layer cut)");
+    if (T.store) weights_free_gguf(T.store);
+    if (T.moe_ok) moe_weights_free(&T.w, &T.mc);
+    if (T.w_ok) weights_free_pointers(&T.w);
+    TEST_ASSERT(gguf_nextn_view(h) == 1, "the nextn layer's view");
+    Loaded L;
+    const TernaryError le = load(h, &L);
+    TEST_ASSERT(le == TN_OK && L.cfg.n_layers == 1 && L.w.nextn && L.w.nextn->eh &&
+                    L.w.nextn->enorm && L.w.nextn->hnorm && L.mc.first_k_dense_replace == 1,
+                "the nextn layer loads as a one-layer model with its eh_proj and norms");
+    if (le == TN_OK) {
+        RunState s;
+        memset(&s, 0, sizeof(s));
+        SpecBatchScratch sb;
+        memset(&sb, 0, sizeof(sb));
+        L.cfg.seq_len = 8;
+        static float hin[2][MD], hout[2][MD], lg[2][MV];
+        for (int i = 0; i < MD; i++) hin[0][i] = hin[1][i] = 0.1f * (float)(i % 5);
+        int ok = run_state_alloc_model(&s, &L.cfg, &L.mc, 8) == TN_OK &&
+                 spec_batch_scratch_alloc(&sb, &L.cfg, 2) == TN_OK;
+        if (ok) {
+            sw_init(&s.sw, 8, 0);
+            const int toks[2] = { 1, 3 }, pos[2] = { 0, 1 };
+            RunState *st[2] = { &s, &s };
+            ok = nextn_rows(toks, &hin[0][0], &hout[0][0], st, pos, 2, &sb, &L.cfg, &L.w, &L.mc,
+                            NULL, &lg[0][0]) == TN_OK;
+            for (int i = 0; ok && i < MV; i++) ok = isfinite(lg[0][i]) && isfinite(lg[1][i]);
+            ok = ok && memcmp(hin, hout, sizeof(hin)) != 0;
+        }
+        TEST_ASSERT(ok, "the nextn layer's rows run: finite logits, a hidden of its own");
+        run_state_free_model(&s, &L.cfg, &L.mc);
+        spec_batch_scratch_free(&sb);
+    }
+    unload(&L, h);
+}
+
 static void test_deepseek3_split_mla_matches_reference(void) {
     GGUFHeader *h = build_ds3_split();
     float ref[MV];
@@ -8552,6 +8621,7 @@ int main(void) {
     RUN_TEST(test_qwen3next_matches_qwen35moe);
     RUN_TEST(test_qwen4_hyper_connections_and_ngrams);
     RUN_TEST(test_qwen4_mtp_sidecar);
+    RUN_TEST(test_deepseek_nextn_view);
     RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);

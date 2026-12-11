@@ -28,6 +28,16 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr);
  * else 0 (hdr unchanged). */
 int gguf_qwen4_mtp_view(GGUFHeader *hdr);
 
+/* A DeepSeek-V3 / GLM file (arch deepseek2) with its nextn (MTP) layer,
+ * blk.<N-1> with nextn_predict_layers 1: rewrites hdr in place as that
+ * layer's one-layer MoE model, as gguf_qwen4_mtp_view does for Qwen4. The
+ * trunk's layers are hidden (their names start with '~'), the layer's
+ * nextn.shared_head_norm, shared_head_head and embed_tokens, when present,
+ * replace output_norm, output and token_embd, and the loader reads its
+ * nextn.eh_proj, enorm and hnorm (TransformerWeights.nextn). Returns 1
+ * when hdr was such a file, else 0 (hdr unchanged). */
+int gguf_nextn_view(GGUFHeader *hdr);
+
 /* Allocate and populate TransformerWeights from a parsed GGUFHeader.
  * Supported tensor types: F32, F16, BF16 (others emit error and return TN_ERR).
  * F16/BF16 tensors are dequantized to float32 at load time (heap-allocated).

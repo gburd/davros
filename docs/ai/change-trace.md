@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-11: DeepSeek-V3 / GLM nextn layers as a draft (wip/w9-mtp, row 5-200)
+
+- What: `gguf_nextn_view()` reads a deepseek2 file that keeps its nextn layer
+  (nextn_predict_layers 1, `blk.<N-1>.nextn.eh_proj`) as that layer's one-layer model: the
+  trunk's layers hidden (names starting with '~'), the layer as layer 0, its
+  `nextn.shared_head_norm`, `shared_head_head` and `embed_tokens` (when present) as
+  `output_norm`, `output` and `token_embd`; the DeepSeek-2 loader reads `nextn.eh_proj`,
+  `enorm` and `hnorm` into `TransformerWeights.nextn`. `nextn_rows()` (transformer/nextn.c)
+  runs it as llama.cpp's deepseek2 graph_mtp does: eh_proj([enorm(e) | hnorm(h)]) into the
+  layer and its head; h is the trunk's final-normed hidden of the row before, and the layer's
+  own final-normed hidden is the next step's h. The batch core's MTP draft has two kinds
+  (`MTP_QWEN4`, `MTP_NEXTN`); a nextn kind takes every row's final-normed hidden from the
+  trunk's step (`row_hidden`/`hidden_out`, which pooled rows read back from it).
+  `--draft-model` names the model's own file; it is mapped twice and shares the page cache.
+- Why: row 5-200, P1 item 9: the MTP heads DeepSeek-V3/R1 and GLM-4.5/4.7 ship.
+- Tests: test_gguf_loader_checks' `test_deepseek_nextn_view` (the trunk keeps its layers, the
+  view loads the layer with its eh_proj and norms, its rows run); planting out the view or the
+  eh_proj load fails it. e2e: GLM-4.7-Flash-MTP Q4_K_M with its own file as draft gives
+  `--spec off`'s text and logprobs, 71 drafts, 61 kept; pairing the layer with zeros instead of
+  the trunk's hidden keeps 0 of 22, which the leg fails.
+- Measured (arnold, 8 threads pinned, --parallel 4, 64-token replies, 6 rounds rotated, paired
+  to --spec off; GLM-4.7-Flash-MTP Q4_K_M, --spec-tokens 3; load 13-23): the nextn draft runs
+  at 0.95x [0.87, 1.03] at 1 request (85% kept) and 0.87x [0.81, 0.95] at 4 (90% kept);
+  prompt lookup 0.97x and 0.92x; A/A 1.08 and 0.82. It does not pay on the CPU; it is opt-in
+  (--draft-model), so no default changes.
+- Not covered: EAGLE-3 draft models (stage-3 handoff in /scratch/davros/w9-mtp/).
+
 ### 2026-12-11: Qwen4's MTP block as a draft (wip/w9-mtp, row 5-204 part 3)
 
 - What: `gguf_qwen4_mtp_view()` reads ggml-org's MTP sidecar (`mtp-*.gguf`: arch qwen4exp,

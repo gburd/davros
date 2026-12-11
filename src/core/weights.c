@@ -126,6 +126,8 @@ void weights_free_pointers(TransformerWeights *w) {
     w->g3n = NULL;
     qwen4_weights_free(w->q4);
     w->q4 = NULL;
+    free(w->nextn);   /* its tensors are the store's or the mapping's */
+    w->nextn = NULL;
     free(w->ffn_sparsity);
     w->ffn_sparsity = NULL;
     if (w->enc) { encoder_weights_free(w->enc); w->enc = NULL; }

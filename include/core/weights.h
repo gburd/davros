@@ -382,6 +382,15 @@ typedef struct {
      * When set, the Qwen3.5 attention and MoE blocks take their input as
      * given (no pre-norm) and return their output in x (no residual). */
     struct Qwen4Weights *q4;
+    /* A DeepSeek-V3 / GLM nextn (MTP) layer's model (gguf_nextn_view): the
+     * input projection of [enorm(embedding) | hnorm(h)], [dim][2 * dim],
+     * and the two norms [dim], h being the trunk's final-normed hidden of
+     * the row before. NULL otherwise; freed by weights_free_pointers(). */
+    struct NextnWeights {
+        tn_i8 *eh;
+        int eh_type;
+        float *enorm, *hnorm;
+    } *nextn;
     /* The gaussian top-k activation sparsity's multiplier per layer
      * ([n_layers]; Gemma 3n's activation_sparsity_scale): the FFN gate
      * keeps max(0, g - (mean + k * std)) before its activation where k is

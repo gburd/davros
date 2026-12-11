@@ -3111,6 +3111,20 @@ static TernaryError weights_from_gguf_deepseek2(
     w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
 
+    /* A nextn layer's model (gguf_nextn_view): its input projection and norms. */
+    if (gguf_find_tensor(hdr, "blk.0.nextn.eh_proj.weight")) {
+        w->nextn = (struct NextnWeights *)calloc(1, sizeof(*w->nextn));
+        if (!w->nextn) return TN_ERR_OOM;
+        const GGUFTensor *te = gguf_find_tensor(hdr, "blk.0.nextn.eh_proj.weight");
+        if (!tensor_shape_ok(te, (uint64_t)(2 * dim), (uint64_t)dim))
+            return TN_ERR_INVALID_WEIGHTS;
+        TernaryError ne = tensor_typed(te, dim, 2 * dim, store, &w->nextn->eh, &w->nextn->eh_type);
+        if (ne != TN_OK) return ne;
+        w->nextn->enorm = norm_to_f32(hdr, "blk.0.nextn.enorm.weight", (size_t)dim, store);
+        w->nextn->hnorm = norm_to_f32(hdr, "blk.0.nextn.hnorm.weight", (size_t)dim, store);
+        if (!w->nextn->enorm || !w->nextn->hnorm) return TN_ERR_INVALID_WEIGHTS;
+    }
+
     /* Set expert quant flags */
     {
         /* Determine gate/up quant type from blk.first_dense.ffn_gate_exps */
@@ -3452,6 +3466,54 @@ int gguf_qwen4_mtp_view(GGUFHeader *hdr) {
     snprintf(k, sizeof(k), "%s.full_attention_interval", hdr->arch);
     GGUFMeta *fi = (GGUFMeta *)gguf_meta_find(hdr, k);
     if (fi && fi->val_type == GGUF_VAL_UINT32) fi->val.u32 = 1;
+    return 1;
+}
+
+int gguf_nextn_view(GGUFHeader *hdr) {
+    if (strcmp(hdr->arch, "deepseek2") != 0) return 0;
+    char k[128], nb[GGUF_MAX_KEY_LEN];
+    snprintf(k, sizeof(k), "%s.block_count", hdr->arch);
+    GGUFMeta *bc = (GGUFMeta *)gguf_meta_find(hdr, k);
+    snprintf(k, sizeof(k), "%s.nextn_predict_layers", hdr->arch);
+    GGUFMeta *nx = (GGUFMeta *)gguf_meta_find(hdr, k);
+    if (!bc || !nx || bc->val_type != GGUF_VAL_UINT32 || nx->val_type != GGUF_VAL_UINT32 ||
+        nx->val.u32 != 1 || bc->val.u32 < 2)
+        return 0;
+    const int last = (int)bc->val.u32 - 1;
+    snprintf(nb, sizeof(nb), "blk.%d.nextn.eh_proj.weight", last);
+    if (!gguf_find_tensor(hdr, nb)) return 0;
+    /* The trunk's own head and layers out of the way, then the layer's
+     * tensors as layer 0's and its head (when it has one) as the model's. */
+    static const char *const head[3][2] = {
+        { "blk.0.nextn.shared_head_norm.weight", "output_norm.weight" },
+        { "blk.0.nextn.shared_head_head.weight", "output.weight" },
+        { "blk.0.nextn.embed_tokens.weight", "token_embd.weight" },
+    };
+    snprintf(nb, sizeof(nb), "blk.%d.", last);
+    const size_t np = strlen(nb);
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        char *name = hdr->tensors[i].name;
+        if (strncmp(name, "blk.", 4) == 0 && strncmp(name, nb, np) != 0) name[0] = '~';
+    }
+    for (int h = 0; h < 3; h++) {
+        snprintf(nb, sizeof(nb), "blk.%d.%s", last, head[h][0] + 6);
+        GGUFTensor *own = (GGUFTensor *)gguf_find_tensor(hdr, head[h][1]);
+        if (own && gguf_find_tensor(hdr, nb)) own->name[0] = '~';
+    }
+    for (uint64_t i = 0; i < hdr->n_tensors; i++) {
+        char *name = hdr->tensors[i].name;
+        if (!blk_rename(name, sizeof(hdr->tensors[i].name), last, 0)) continue;
+        for (int h = 0; h < 3; h++)
+            if (strcmp(name, head[h][0]) == 0) snprintf(name, GGUF_MAX_KEY_LEN, "%s", head[h][1]);
+    }
+    /* One layer, dense or MoE as the file's last layer is, no nextn layer
+     * past it. */
+    bc->val.u32 = 1;
+    nx->val.u32 = 0;
+    snprintf(k, sizeof(k), "%s.leading_dense_block_count", hdr->arch);
+    GGUFMeta *ld = (GGUFMeta *)gguf_meta_find(hdr, k);
+    if (ld && ld->val_type == GGUF_VAL_UINT32)
+        ld->val.u32 = gguf_find_tensor(hdr, "blk.0.ffn_gate_exps.weight") ? 0 : 1;
     return 1;
 }
 

@@ -14,6 +14,7 @@
 #include "transformer/encoder.h"
 #include "transformer/forward.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/nextn.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/qwen4.h"
 #include "speculative/spec_scratch.h"
@@ -291,11 +292,16 @@ struct BatchCore {
     unsigned char *d_want;
     SpecBatchScratch dsb;
     float     *d_logits;
-    /* The draft is Qwen4's MTP block (transformer/qwen4.h): the step's
-     * trunk streams [max_batch_rows][hc * dim] (SpecBatchScratch.
-     * hc_res_out), the block's input and output streams of a pass. */
-    int        mtp;
+    /* The draft is an MTP layer: Qwen4's block (transformer/qwen4.h),
+     * paired with the trunk's hc streams, or a DeepSeek / GLM nextn layer
+     * (transformer/nextn.h), paired with its final-normed hidden. mtp_res
+     * [max_batch_rows][mtp_wide] holds the step's rows of it, mtp_hin and
+     * mtp_hout a pass's input and output. */
+    int        mtp;                /* MTP_NONE, MTP_QWEN4 or MTP_NEXTN */
+    int        mtp_wide;           /* floats of one row's pairing: hc * dim or dim */
     float     *mtp_res, *mtp_hin, *mtp_hout;
+    unsigned char *mtp_all;        /* [max_batch_rows] ones (MTP_NEXTN's row_hidden) */
+    float     *mtp_logits;         /* [max_batch_rows][vocab] MTP_NEXTN's passes */
     /* The prefill device (opt.prefill_ops): rows it ran and rows it
      * declined, and the logits row of the chunk it ran this step. */
     atomic_llong prefill_rows, prefill_declined;
@@ -1574,6 +1580,9 @@ static struct {
     long   steps, sampled;
 } g_st;
 
+/* The kinds of MTP draft (BatchCore.mtp). */
+enum { MTP_NONE, MTP_QWEN4, MTP_NEXTN };
+
 /* One session's rows of a step: gr->order[o]'s rows from row r, its wanted
  * rows' logits from the out-th packed row. */
 static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, TernaryError err,
@@ -1870,25 +1879,31 @@ static int draft_pass(BatchCore *bc, int n) {
     return 0;
 }
 
-/* Qwen4's MTP block (bc->mtp) over the rows [0, n) of the d_* arrays, each
- * paired with mtp_hin's row; its streams to mtp_hout, and when want the
- * argmax of each row's logits into its slot's proposals. Returns 0, or -1
- * when a pass failed. */
+/* The MTP layer (bc->mtp) over the rows [0, n) of the d_* arrays, each
+ * paired with mtp_hin's row; its own pairing for the next row to mtp_hout,
+ * and when want the argmax of each row's logits into its slot's proposals.
+ * Returns 0, or -1 when a pass failed. */
 static int mtp_pass(BatchCore *bc, int n, int want) {
     const Config *dc = bc->opt.draft_cfg;
     ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
-    if (qwen4_mtp_rows(bc->d_tok, bc->mtp_hin, bc->mtp_hout, bc->d_state, bc->d_pos, n, &bc->dsb,
-                       dc, bc->opt.draft_w, bc->opt.draft_mc, tp) != TN_OK)
-        return -1;
-    if (!want) return 0;
-    if (transformer_forward_layers(NULL, bc->dsb.x, bc->d_pos, bc->d_state, n, 1, 1, 1, NULL, dc,
-                                   bc->opt.draft_w, &bc->dsb, bc->opt.draft_mc, tp,
-                                   bc->d_logits) != TN_OK)
-        return -1;
-    for (int r = 0; r < n; r++) {
+    float *lg = bc->mtp == MTP_NEXTN ? bc->mtp_logits : bc->d_logits;
+    if (bc->mtp == MTP_NEXTN) {
+        /* The layer's head runs with it (its hidden is the next h). */
+        if (nextn_rows(bc->d_tok, bc->mtp_hin, bc->mtp_hout, bc->d_state, bc->d_pos, n, &bc->dsb,
+                       dc, bc->opt.draft_w, bc->opt.draft_mc, tp, lg) != TN_OK)
+            return -1;
+    } else {
+        if (qwen4_mtp_rows(bc->d_tok, bc->mtp_hin, bc->mtp_hout, bc->d_state, bc->d_pos, n,
+                           &bc->dsb, dc, bc->opt.draft_w, bc->opt.draft_mc, tp) != TN_OK)
+            return -1;
+        if (want && transformer_forward_layers(NULL, bc->dsb.x, bc->d_pos, bc->d_state, n, 1, 1, 1,
+                                               NULL, dc, bc->opt.draft_w, &bc->dsb,
+                                               bc->opt.draft_mc, tp, lg) != TN_OK)
+            return -1;
+    }
+    for (int r = 0; want && r < n; r++) {
         Slot *sl = &bc->slots[bc->d_slot[r]];
-        sl->dprop[sl->n_dprop++] = sample_argmax(bc->d_logits + (size_t)r * dc->vocab_size,
-                                                 dc->vocab_size);
+        sl->dprop[sl->n_dprop++] = sample_argmax(lg + (size_t)r * dc->vocab_size, dc->vocab_size);
     }
     return 0;
 }
@@ -1901,7 +1916,7 @@ static int mtp_pass(BatchCore *bc, int n, int want) {
  * row (a new or preempted job) starts over at position 0, whose pair is
  * zero streams. */
 static void mtp_process(BatchCore *bc, const Group *gr) {
-    const int wide = bc->w->q4->hc * bc->cfg->dim, cap = bc->opt.max_batch_rows;
+    const int wide = bc->mtp_wide, cap = bc->opt.max_batch_rows;
     int n = 0;
     for (int o = 0, r = 0; o < gr->n_order; r += gr->count[gr->order[o]], o++) {
         Slot *sl = &bc->slots[gr->order[o]];
@@ -1937,7 +1952,7 @@ static void mtp_process(BatchCore *bc, const Group *gr) {
  * block's own streams of the row before give the next. */
 static void mtp_propose(BatchCore *bc, int gi) {
     const Group *gr = &bc->grp[gi];
-    const int wide = bc->w->q4->hc * bc->cfg->dim, cap = bc->opt.max_batch_rows;
+    const int wide = bc->mtp_wide, cap = bc->opt.max_batch_rows;
     int n = 0;
     for (int i = gr->s0; i < gr->s1 && n < cap; i++) {
         Slot *sl = &bc->slots[i];
@@ -2529,7 +2544,14 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
     } else if (gr->rows > 0) {
         bc->sb.row_hidden = gr->row_pool;
         bc->sb.hidden_out = gr->pool_x;
-        bc->sb.hc_res_out = bc->mtp ? bc->mtp_res : NULL;
+        bc->sb.hc_res_out = bc->mtp == MTP_QWEN4 ? bc->mtp_res : NULL;
+        /* A nextn draft pairs with every row's final-normed hidden, which
+         * is also what a pooled (embedding) row wants: copied below. */
+        if (bc->mtp == MTP_NEXTN) {
+            memset(bc->mtp_all, 1, (size_t)gr->rows);
+            bc->sb.row_hidden = bc->mtp_all;
+            bc->sb.hidden_out = bc->mtp_res;
+        }
         const double tf = now_s();
         err = transformer_forward_multi_ex(gr->row_tok, gr->row_pos, gr->row_state, gr->rows,
                                            gr->row_want, bc->cfg, bc->w, &bc->sb, bc->mc,
@@ -2539,6 +2561,11 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
          * the step's time includes the wait for the device). */
         if (err == TN_OK && dev_chunk(bc, NULL) && gr->prompt_step)
             pf_floor_note(bc, -1.0, 0, gr->rows, now_s() - tf);
+        const size_t dim = (size_t)bc->cfg->dim;
+        for (int k = 0, h = 0; bc->mtp == MTP_NEXTN && k < gr->rows; k++)
+            if (gr->row_pool[k])
+                memcpy(gr->pool_x + (size_t)(h++) * dim, bc->mtp_res + (size_t)k * dim,
+                       dim * sizeof(float));
         bc->sb.row_hidden = NULL;
         bc->sb.hidden_out = NULL;
     }
@@ -3431,7 +3458,8 @@ static void free_all(BatchCore *bc) {
     spec_batch_scratch_free(&bc->dsb);
     free(bc->d_tok); free(bc->d_pos); free(bc->d_slot); free(bc->d_who); free(bc->d_state);
     free(bc->d_want); free(bc->d_logits);
-    free(bc->mtp_res); free(bc->mtp_hin); free(bc->mtp_hout);
+    free(bc->mtp_res); free(bc->mtp_hin); free(bc->mtp_hout); free(bc->mtp_all);
+    free(bc->mtp_logits);
     free(bc->pf_logits); free(bc->pf_tok); free(bc->pf_pos);
     for (int g = 0; g < BATCH_CORE_MAX_GROUPS; g++) {
         Group *gr = &bc->grp[g];
@@ -3528,17 +3556,23 @@ static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
         !transformer_spec_rollback(bc->opt.draft_mc) ||
         !transformer_forward_multi_supported(bc->opt.draft_w, bc->opt.draft_mc))
         return TN_ERR_UNSUPPORTED;
-    /* Qwen4's MTP block drafts for its own trunk only: the same streams. */
+    /* An MTP layer drafts for its own trunk only: the same width, and for
+     * Qwen4 the same streams. */
     const Qwen4Weights *mq = bc->opt.draft_w->q4;
-    bc->mtp = mq && mq->mtp_eh;
-    if (bc->mtp && (!bc->w->q4 || bc->w->q4->hc != mq->hc || bc->cfg->dim != dc->dim))
+    bc->mtp = mq && mq->mtp_eh ? MTP_QWEN4 : bc->opt.draft_w->nextn ? MTP_NEXTN : MTP_NONE;
+    if (bc->mtp && (bc->cfg->dim != dc->dim ||
+                    (bc->mtp == MTP_QWEN4 && (!bc->w->q4 || bc->w->q4->hc != mq->hc))))
         return TN_ERR_UNSUPPORTED;
     if (bc->mtp) {
-        const size_t wide = (size_t)mq->hc * (size_t)dc->dim;
+        bc->mtp_wide = (bc->mtp == MTP_QWEN4 ? mq->hc : 1) * dc->dim;
+        const size_t wide = (size_t)bc->mtp_wide;
         bc->mtp_res = (float *)malloc((size_t)rows * wide * sizeof(float));
         bc->mtp_hin = (float *)malloc((size_t)rows * wide * sizeof(float));
         bc->mtp_hout = (float *)malloc((size_t)rows * wide * sizeof(float));
-        if (!bc->mtp_res || !bc->mtp_hin || !bc->mtp_hout) return TN_ERR_OOM;
+        bc->mtp_all = (unsigned char *)malloc((size_t)rows);
+        bc->mtp_logits = (float *)malloc((size_t)rows * (size_t)dc->vocab_size * sizeof(float));
+        if (!bc->mtp_res || !bc->mtp_hin || !bc->mtp_hout || !bc->mtp_all || !bc->mtp_logits)
+            return TN_ERR_OOM;
     }
     bc->d_tok = (int *)malloc((size_t)rows * sizeof(int));
     bc->d_pos = (int *)malloc((size_t)rows * sizeof(int));
@@ -3564,7 +3598,7 @@ static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
         sw_init(&sl->ds->sw, sl->ds->max_seq_len, 0);
         if (prefix_cache_init(&sl->dpc, sl->ds->max_seq_len) != 0) return TN_ERR_OOM;
         if (bc->mtp) {
-            sl->mtp_h = (float *)calloc((size_t)mq->hc * (size_t)dc->dim, sizeof(float));
+            sl->mtp_h = (float *)calloc((size_t)bc->mtp_wide, sizeof(float));
             if (!sl->mtp_h) return TN_ERR_OOM;
             sl->mtp_n = -1;
         }
