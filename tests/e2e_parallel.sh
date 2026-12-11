@@ -594,11 +594,14 @@ fi
 # draft other than the model itself). ---
 if [ -n "$RECURRENT_MODEL" ]; then
     rq() {   # tag: N concurrent requests -> $TMP/r<tag><i>.txt (code, content, logprobs)
-        local pids=''
+        local pids='' msg opts
+        opts='"max_tokens":64,"temperature":0,"logprobs":true'
+        opts="$opts"',"chat_template_kwargs":{"enable_thinking":false}'
         for i in $(seq 1 "$N"); do
+            msg="Repeat this list $((i + 2)) times exactly: alpha, beta, gamma, delta."
             curl -s -o "$TMP/r$1$i.json" -w '%{http_code}' -X POST \
                 "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
-                -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Repeat this list $((i + 2)) times exactly: alpha, beta, gamma, delta.\"}],\"max_tokens\":64,\"temperature\":0,\"logprobs\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}" \
+                -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$msg\"}],$opts}" \
                 > "$TMP/r$1$i.code" &
             pids="$pids $!"
         done
@@ -607,18 +610,23 @@ if [ -n "$RECURRENT_MODEL" ]; then
         for i in $(seq 1 "$N"); do
             python3 -c 'import json, sys
 c = json.load(open(sys.argv[1]))["choices"][0]
-print(sys.argv[2], repr(c["message"].get("content")), [t["logprob"] for t in c["logprobs"]["content"]])' \
-                "$TMP/r$1$i.json" "$(cat "$TMP/r$1$i.code")" > "$TMP/r$1$i.txt" 2>/dev/null || echo bad > "$TMP/r$1$i.txt"
+lp = [t["logprob"] for t in c["logprobs"]["content"]]
+print(sys.argv[2], repr(c["message"].get("content")), lp)' \
+                "$TMP/r$1$i.json" "$(cat "$TMP/r$1$i.code")" > "$TMP/r$1$i.txt" 2>/dev/null ||
+                echo bad > "$TMP/r$1$i.txt"
         done
     }
     same_as_off() {   # tag -> how many of the N replies equal --spec off's
         local k=0
-        for i in $(seq 1 "$N"); do cmp -s "$TMP/r$1$i.txt" "$TMP/roff$i.txt" && k=$((k + 1)); done
+        for i in $(seq 1 "$N"); do
+            cmp -s "$TMP/r$1$i.txt" "$TMP/roff$i.txt" && k=$((k + 1))
+        done
         echo $k
     }
     drafts() {   # "proposed accepted" from /metrics
         curl -s "http://127.0.0.1:$PORT/metrics" |
-            awk '/^davros_spec_proposed_total /{p=$2} /^davros_spec_accepted_total /{a=$2} END{print p+0, a+0}'
+            awk '/^davros_spec_proposed_total /{p=$2}
+                 /^davros_spec_accepted_total /{a=$2} END{print p+0, a+0}'
     }
     start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --spec off || exit 1
     rq off
@@ -627,12 +635,14 @@ print(sys.argv[2], repr(c["message"].get("content")), [t["logprob"] for t in c["
     [ "$ok_off" = "$N" ] || fail "recurrent --spec off: $ok_off of $N replies read"
     for leg in ngram draft; do
         if [ $leg = ngram ]; then
-            start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --spec ngram --spec-tokens 4 || exit 1
-        else
-            start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --draft-model "$RECURRENT_DRAFT" \
+            start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --spec ngram \
                 --spec-tokens 4 || exit 1
+        else
+            start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 \
+                --draft-model "$RECURRENT_DRAFT" --spec-tokens 4 || exit 1
         fi
-        spec=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["spec"])')
+        spec=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json, sys
+print(json.load(sys.stdin)["features"]["parallel"]["spec"])')
         rq $leg
         read -r prop acc <<< "$(drafts)"
         stop_server
@@ -650,11 +660,14 @@ print(sys.argv[2], repr(c["message"].get("content")), [t["logprob"] for t in c["
         fi
         if [ "$spec" = $leg ] && [ "$k" = "$N" ] && [ "$acc" -gt 0 ] && [ $mtp_ok = 1 ] &&
            { [ $want_rej = 0 ] || [ "$prop" -gt "$acc" ]; }; then
-            pass "recurrent model, --spec $leg: $N requests, --spec off's text and logprobs ($prop drafts, $acc kept)"
+            pass "recurrent model, --spec $leg: $N requests, --spec off's text and logprobs\
+ ($prop drafts, $acc kept)"
         else
-            fail "recurrent model, --spec $leg: /v1/config spec '$spec', $k of $N replies equal --spec off's, drafts $prop kept $acc (want some kept and some rejected)"
+            fail "recurrent model, --spec $leg: /v1/config spec '$spec', $k of $N replies\
+ equal --spec off's, drafts $prop kept $acc (want some kept and some rejected)"
             for i in $(seq 1 "$N"); do
-                cmp -s "$TMP/r$leg$i.txt" "$TMP/roff$i.txt" || { head -c 160 "$TMP/roff$i.txt"; echo; head -c 160 "$TMP/r$leg$i.txt"; echo; } >&2
+                cmp -s "$TMP/r$leg$i.txt" "$TMP/roff$i.txt" && continue
+                { head -c 160 "$TMP/roff$i.txt"; echo; head -c 160 "$TMP/r$leg$i.txt"; echo; } >&2
             done
         fi
     done
