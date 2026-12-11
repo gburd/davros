@@ -62,7 +62,13 @@ CXXFLAGS_COMMON = -std=c++17 -Wall -Wextra -Iinclude -D_POSIX_C_SOURCE=200809L $
 # with the library objects; a #ifndef fallback in main.c covers other builds.
 # Passed unquoted; main.c stringifies it (DAVROS_STRINGIFY). This avoids embedding
 # quotes that get mangled through the recursive-make CFLAGS="..." layer.
-DAVROS_VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+# A source tarball (make dist-src) has no .git and carries the version in a
+# VERSION file instead; git never commits one.  --match keeps working tags
+# such as w8-models8-pre-63 out of the name, and a fixed --abbrev keeps the
+# name the same in every clone (git's default length grows with the repo).
+DAVROS_VERSION ?= $(shell cat VERSION 2>/dev/null || \
+                    git describe --tags --match 'v[0-9]*' --abbrev=12 --always --dirty \
+                    2>/dev/null || echo dev)
 DAVROS_VERSION_DEF = -DDAVROS_VERSION=$(DAVROS_VERSION)
 # Phase 38: forks/packagers point update notifications at their own releases
 # (make DAVROS_UPDATE_REPO=owner/name); default is the upstream repo (update_check.c).
@@ -413,7 +419,7 @@ TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
 
-.PHONY: all clean debug release dist test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare fit-proxy-dump
+.PHONY: all clean debug release dist dist-src install test run-tests test-tsan coverage objs demo webui-bundle screenshots npu-roundtrip src-compare fit-proxy-dump
 
 all: $(TARGET) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD)) $(if $(filter 1,$(HIP)),$(HIP_MOD))
 
@@ -486,6 +492,30 @@ dist:
 	    exit 1; }
 	$(MAKE) CFLAGS="$(CFLAGS_DIST)" CXXFLAGS="$(CXXFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" TLS=$(DIST_TLS) \
 	        $(DIST_ISA) KERNEL_COPIES=$(DIST_KERNEL_COPIES) all
+
+# Source tarball of HEAD's committed tree, libxtc included, with a VERSION
+# file: davros-<version>.tar.xz and its .sha256sum in this directory.
+# tools/release/build-all.sh builds it, and every package, from a tag.
+dist-src:
+	sh tools/release/source-tarball.sh HEAD .
+
+# Installs a built ./davros (and build/davros-vulkan.so when it exists) for a
+# distro package: the binary and its module in $(LIBDIR)/davros, where
+# davros looks for modules (the directory of /proc/self/exe), an absolute
+# $(PREFIX)/bin/davros symlink to it, and the license files and docs in
+# $(DOCDIR).  Build first; install compiles nothing.
+PREFIX ?= /usr
+LIBDIR ?= $(PREFIX)/lib
+DOCDIR ?= $(PREFIX)/share/doc/davros
+install:
+	@[ -f $(TARGET) ] || { echo "make install: build ./$(TARGET) first (make dist)" >&2; exit 1; }
+	install -d $(DESTDIR)$(LIBDIR)/davros $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(DOCDIR)
+	install -m755 $(TARGET) $(DESTDIR)$(LIBDIR)/davros/davros
+	if [ -f $(VK_MOD) ]; then install -m755 $(VK_MOD) $(DESTDIR)$(LIBDIR)/davros/davros-vulkan.so; fi
+	ln -sfn $(LIBDIR)/davros/davros $(DESTDIR)$(PREFIX)/bin/davros
+	for f in LICENSE LICENSE-LGPL-3.0.txt NOTICE README.md CHANGELOG.md; do \
+	    install -m644 $$f $(DESTDIR)$(DOCDIR)/$$f || exit 1; done
+	install -m644 $(XTC_SRC)/LICENSE $(DESTDIR)$(DOCDIR)/LICENSE-libxtc
 
 # Build all object files without linking (useful when main.c doesn't exist yet)
 objs: $(OBJS) $(XTC_LIB)

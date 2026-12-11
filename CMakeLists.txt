@@ -52,10 +52,16 @@ option(ENABLE_AVX512 "Enable AVX-512 SIMD kernels"  ${DEFAULT_AVX512})
 option(DAVROS_DIST "Portable x86-64 or AArch64 build (static libstdc++, runtime SIMD dispatch)" OFF)
 
 # Version string baked into the binary (parity with the Makefile). main.c
-# stringifies it; falls back to "dev" when git is unavailable.
-execute_process(COMMAND git describe --tags --always --dirty
-                WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-                OUTPUT_VARIABLE DAVROS_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+# stringifies it; falls back to "dev" when git is unavailable. A source
+# tarball (make dist-src) carries it in a VERSION file instead.
+if(EXISTS ${CMAKE_SOURCE_DIR}/VERSION)
+    file(STRINGS ${CMAKE_SOURCE_DIR}/VERSION DAVROS_VERSION LIMIT_COUNT 1)
+else()
+    execute_process(COMMAND git describe --tags --match v[0-9]* --abbrev=12 --always --dirty
+                    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                    OUTPUT_VARIABLE DAVROS_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+endif()
 if(NOT DAVROS_VERSION)
     set(DAVROS_VERSION "dev")
 endif()
