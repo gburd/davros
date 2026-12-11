@@ -493,7 +493,7 @@ static int child_step(IsoChild *c, const IsoHdr *req, int64_t *out_rows) {
     int n = (int)req->val[0], first = (int)req->val[1], last = (int)req->val[2];
     if (n < 1 || n > c->max_rows[h]) return -1;
     DvStep st = { n, first ? s->tokens : NULL, first ? NULL : s->x, s->pos, s->slot,
-                  req->val[3] ? s->want : NULL };
+                  req->val[3] ? s->want : NULL, NULL };
     child_test_fault((int)req->val[7]);
     child_test_first_step(c);
     int fd = -1;
@@ -1802,6 +1802,7 @@ static const DvBackendOps g_px_ops = {
     NULL, NULL, NULL,   /* no KV by position: disk checkpoints stay off with the isolated GPU */
     NULL,   /* enc_scratch_bytes: no encoder across it either */
     px_step_failed,
+    NULL,   /* end_ids: the wire carries logits only (greedy rows sample on the host) */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

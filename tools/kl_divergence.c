@@ -273,7 +273,7 @@ static int run_chunk(KlDev *k, const int *tok, int n_ctx, int rows, int vocab, f
         const int n = j0 + rows <= n_ctx ? rows : n_ctx - j0;
         int nw = 0;
         for (int j = j0; j < j0 + n; j++) nw += want[j];
-        DvStep st = { n, tok + j0, NULL, pos + j0, slot + j0, want + j0 };
+        DvStep st = { n, tok + j0, NULL, pos + j0, slot + j0, want + j0, NULL };
         int fd = -1;
         if (k->ops->begin(k->p, &st, &fd) != 0 || (fd >= 0 && dv_fence_wait(fd) != 0)) {
             rc = -1;

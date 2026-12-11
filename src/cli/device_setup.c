@@ -349,7 +349,7 @@ static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
         x = (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
         if (!x) return 0;
     }
-    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL };
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
     if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -1534,7 +1534,7 @@ static double probe_prompt_rows(const DvBackendOps *cpu, DvPart *cp, const Confi
         pos[r] = r;
     }
     for (int k = 0; tok && pos && sl && k < 4; k++) {
-        DvStep st = { rows, tok, NULL, pos, sl, NULL };
+        DvStep st = { rows, tok, NULL, pos, sl, NULL, NULL };
         double t0 = secs_now();
         int fd = -1, ok = cpu->begin(cp, &st, &fd) == 0;
         if (ok && fd >= 0) (void)dv_fence_wait(fd);

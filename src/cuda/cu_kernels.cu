@@ -2370,6 +2370,64 @@ extern "C" int cu_gather_rows(void *st, const float *src, float *dst, const int 
     return LAUNCHED();
 }
 
+/* Greedy sampling on the device (row 5-193): block r writes ids[r], the
+ * index sample_argmax (sampling/argmax.c) picks from row r of logits:
+ * the first index of the largest value, a NaN never chosen unless
+ * logits[0] is (every compare is a strict >, seeded with element 0).
+ * Each thread keeps the first maximum of its strided elements; the merge
+ * takes the larger value, and on equal values the lower index, which is
+ * the first maximum overall whatever the thread count. */
+#define ARGMAX_THREADS 256
+__global__ void __launch_bounds__(ARGMAX_THREADS)
+argmax_kernel(const float *__restrict__ logits, int *__restrict__ ids, int n, size_t pitch) {
+    __shared__ float sv[ARGMAX_THREADS];
+    __shared__ int si[ARGMAX_THREADS];
+    const float *l = logits + (size_t)blockIdx.x * pitch;
+    float bv = l[0];
+    int bi = 0;
+    for (int i = (int)threadIdx.x; i < n; i += ARGMAX_THREADS) {
+        float v = l[i];
+        if (v > bv) { bv = v; bi = i; }
+    }
+    sv[threadIdx.x] = bv;
+    si[threadIdx.x] = bi;
+    __syncthreads();
+    for (int s = ARGMAX_THREADS / 2; s > 0; s >>= 1) {
+        if ((int)threadIdx.x < s) {
+            float v = sv[threadIdx.x + s];
+            int i = si[threadIdx.x + s];
+            if (v > sv[threadIdx.x] || (v == sv[threadIdx.x] && i < si[threadIdx.x])) {
+                sv[threadIdx.x] = v;
+                si[threadIdx.x] = i;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) ids[blockIdx.x] = si[0];
+}
+
+extern "C" int cu_argmax(void *st, const float *logits, int *ids, int rows, int n, size_t pitch) {
+    if (rows <= 0 || n <= 0) return 0;
+    argmax_kernel<<<(unsigned)rows, ARGMAX_THREADS, 0, ST(st)>>>(logits, ids, n, pitch);
+    return LAUNCHED();
+}
+
+/* -inf at each of list[0] offsets list[1..] (at most max of them): one
+ * thread an entry, grid-stride, so the count may change between replays
+ * of a captured launch. */
+__global__ void mask_ids_kernel(float *__restrict__ logits, const int *__restrict__ list, int max) {
+    const int k = min(list[0], max);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < k; i += gridDim.x * blockDim.x)
+        logits[list[1 + i]] = -INFINITY;
+}
+
+extern "C" int cu_mask_ids(void *st, float *logits, const int *list, int max) {
+    if (max <= 0) return 0;
+    const unsigned blocks = (unsigned)((max + ARGMAX_THREADS - 1) / ARGMAX_THREADS);
+    mask_ids_kernel<<<blocks < 32 ? blocks : 32, ARGMAX_THREADS, 0, ST(st)>>>(logits, list, max);
+    return LAUNCHED();
+}
+
 /* ── Trellis codes (2026-11-23) ───────────────────────────────────────────
  * LookAtMyQuant's row trellis codes (quant/trellis.h); the design of its
  * CUDA decode kernels (runtime_cuda/inkling/gemv.py and matvec.ptx; MIT,

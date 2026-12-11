@@ -171,6 +171,7 @@ static const DvBackendOps g_ops = {
     vb_kv_io_info, vb_kv_read, vb_kv_write,
     vb_enc_scratch_bytes,
     vb_step_failed,
+    NULL,   /* end_ids: not on Vulkan yet (row 5-193 is CUDA first) */
 };
 
 #if defined(_WIN32)

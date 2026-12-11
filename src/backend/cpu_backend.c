@@ -306,6 +306,7 @@ static const DvBackendOps g_cpu_ops = {
     cpu_kv_io_info, cpu_kv_read, cpu_kv_write,
     NULL,         /* enc_scratch_bytes: no encoder part */
     NULL,         /* step_failed: a failed CPU step fails its begin */
+    NULL,         /* end_ids: the host samples the CPU's logits */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

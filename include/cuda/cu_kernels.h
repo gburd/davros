@@ -250,6 +250,15 @@ int cu_tr_gemm(void *st, const uint32_t *codes, const float *scales, const int *
 
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);
+/* ids[r] = sample_argmax of row r of logits (n values, rows pitch
+ * floats apart), its tie rule included: the first index of the largest
+ * value, a NaN never chosen unless logits[0] is (row 5-193). */
+int cu_argmax(void *st, const float *logits, int *ids, int rows, int n, size_t pitch);
+/* The EOS masks of greedy rows (row 5-193): list[0] entries follow, each
+ * an offset into logits that gets -inf, as gen_session's masks write the
+ * host's row before its argmax. The count is read on the device, so a
+ * graph replays one launch for any list up to max (the grid's span). */
+int cu_mask_ids(void *st, float *logits, const int *list, int max);
 
 /* Encoders (2026-11-25, cuda/cu_encoder.h). LayerNorm of rows of x into
  * out (out may be x; w, b NULL: none). */

@@ -68,6 +68,7 @@
 #include "math/matmul_q4k.h"
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
+#include "sampling/sampling.h"
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
 
@@ -1244,6 +1245,86 @@ static void f16_out_parts(void) {
     cudaFree(h2_d);
     free(x); free(w); free(u); free(a); free(b); free(ha); free(hb);
 }
+
+/* cu_argmax (row 5-193) against sample_argmax, the host's greedy pick, on
+ * rows planted with its tie cases: two equal maxima (the lower index
+ * wins), the maximum in the last slot, a NaN in front (a NaN at 0 is the
+ * answer), NaNs elsewhere (never chosen), every value -inf, +0 beside -0
+ * (equal: the lower index), and random rows; three row widths, one a
+ * vocabulary not a multiple of the block. */
+static void argmax_parts(void) {
+    enum { R = 10 };
+    static const int widths[3] = { 7, 1000, 49153 };
+    for (int wi = 0; wi < 3; wi++) {
+        const int n = widths[wi];
+        const size_t pitch = (size_t)n + 3;
+        float *h = (float *)malloc(R * pitch * sizeof(float));
+        int ids[R], ref[R];
+        unsigned s = 12345u + (unsigned)n;
+        for (size_t i = 0; i < R * pitch; i++) {
+            s = s * 1664525u + 1013904223u;
+            h[i] = (float)(s >> 8) / (float)(1u << 24) - 0.5f;
+        }
+        float *r = h;
+        r[n / 3] = r[(2 * n) / 3] = 9.0f;   /* row 0: two maxima */
+        r = h + pitch;
+        r[n - 1] = 9.0f;                    /* row 1: the last */
+        r = h + 2 * pitch;
+        r[0] = NAN; r[n / 2] = 9.0f;        /* row 2: NaN at 0 wins */
+        r = h + 3 * pitch;
+        for (int i = 1; i < n; i += 2) r[i] = NAN;
+        r[n / 4 * 2] = 9.0f;                /* row 3: NaNs never chosen */
+        r = h + 4 * pitch;
+        for (int i = 0; i < n; i++) r[i] = -INFINITY;   /* row 4: 0 */
+        r = h + 5 * pitch;
+        for (int i = 0; i < n; i++) r[i] = -1.0f;
+        r[n - 1] = 0.0f; r[n / 2] = -0.0f;  /* row 5: -0 before +0, equal */
+        r = h + 6 * pitch;
+        for (int i = 0; i < n; i++) r[i] = 3.0f;        /* row 6: all equal */
+        float *d = (float *)dev_copy(h, R * pitch * sizeof(float));
+        int *id_d = (int *)dev_copy(NULL, sizeof(ids));
+        int ok = d && id_d && cu_argmax(NULL, d, id_d, R, n, pitch) == 0 &&
+                 cudaMemcpy(ids, id_d, sizeof(ids), cudaMemcpyDeviceToHost) == cudaSuccess;
+        int same = 0;
+        for (int k = 0; ok && k < R; k++) {
+            ref[k] = sample_argmax(h + k * pitch, n);
+            same += ids[k] == ref[k];
+        }
+        printf("  cu_argmax, %d logits a row: %d/%d rows the host's pick (row 0 %d, row 2 %d)\n", n,
+               same, R, ok ? ids[0] : -1, ok ? ids[2] : -1);
+        TEST_ASSERT(ok && same == R, "cu_argmax picks sample_argmax's index, ties included");
+        /* The EOS masks (cu_mask_ids then cu_argmax, as record_out runs
+         * them): each row masks its own unmasked pick (the answer must move)
+         * and its index 0 (a NaN there no longer wins), the host writing
+         * -inf at the same entries before sample_argmax. Row 6 (all equal)
+         * then picks index 1, row 0 its second maximum. */
+        int list[1 + 2 * R], moved = 0;
+        list[0] = 2 * R;
+        for (int k = 0; ok && k < R; k++) {
+            list[1 + 2 * k] = k * (int)pitch + ref[k];
+            list[2 + 2 * k] = k * (int)pitch;
+        }
+        for (int k = 1; ok && k <= 2 * R; k++) h[list[k]] = -INFINITY;
+        int *list_d = (int *)dev_copy(list, sizeof(list));
+        ok = ok && list_d && cu_mask_ids(NULL, d, list_d, 4096) == 0 &&
+             cu_argmax(NULL, d, id_d, R, n, pitch) == 0 &&
+             cudaMemcpy(ids, id_d, sizeof(ids), cudaMemcpyDeviceToHost) == cudaSuccess;
+        same = 0;
+        for (int k = 0; ok && k < R; k++) {
+            const int want = sample_argmax(h + k * pitch, n);
+            same += ids[k] == want;
+            moved += want != ref[k];
+        }
+        printf("  masked: %d/%d rows the host's masked pick, %d moved (row 0 %d, row 6 %d)\n", same,
+               R, moved, ok ? ids[0] : -1, ok ? ids[6] : -1);
+        TEST_ASSERT(ok && same == R && moved >= R - 1,
+                    "cu_mask_ids + cu_argmax pick the host's argmax of the masked row");
+        cudaFree(list_d);
+        cudaFree(d);
+        cudaFree(id_d);
+        free(h);
+    }
+}
 #endif
 
 int main(void) {
@@ -1285,6 +1366,7 @@ int main(void) {
     attn_parts(mask);
     rope_parts();
     allreduce_parts();
+    argmax_parts();
     TEST_SUMMARY();
 #endif
 }

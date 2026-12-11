@@ -242,6 +242,8 @@ int gen_session_begin(GenSession *g, const Config *cfg, const TransformerWeights
     return gen_session_start(g, s, g->gp->prefix_cache, g->gp->prompt_store);
 }
 
+static void greedy_mask_new(GenSession *g);
+
 int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeights *w,
                         const MoEConfig *mc, Tokenizer *tok, ThreadPool *tp,
                         const char *prompt, const GenerationParams *gp,
@@ -353,8 +355,47 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     /* Generated-token history for repetition/presence/frequency penalties. */
     if (sampler_penalties_active(g->ss) && g->max_tokens > 0)
         g->gen_history = (int *)malloc((size_t)g->max_tokens * sizeof(int));
-
+    greedy_mask_new(g);
     return 0;
+}
+
+/* The ids sample_logits' EOS masks set to -inf, in its order and with its
+ * range checks, for gen_session_greedy_mask: the EOG ids (ignore_eos, and
+ * below min_tokens), then stop_token_ids (below min_tokens only). A
+ * duplicate id is harmless: it gets -inf twice. Built once, since none of
+ * them changes while the session runs; without it (out of memory) the
+ * session samples on the host (gen_session_greedy_ok). */
+static void greedy_mask_new(GenSession *g) {
+    const Config *cfg = g->cfg;
+    const GenerationParams *gp = g->gp;
+    const Tokenizer *tok = g->tok;
+    if (!gp->ignore_eos && gp->min_tokens <= 0) return;
+    int n = 0, cap = 1 + tok->n_eos + gp->n_stop_token_ids;
+    if (g->chat_stops)
+        for (int vi = 0; vi < cfg->vocab_size && vi < tok->vocab_size; vi++)
+            cap += g->chat_stops[vi];
+    g->mask_ids = (int *)malloc((size_t)cap * sizeof(int));
+    if (!g->mask_ids) return;
+    if (cfg->eos_token_id >= 0 && cfg->eos_token_id < cfg->vocab_size)
+        g->mask_ids[n++] = cfg->eos_token_id;
+    for (int ei = 0; ei < tok->n_eos; ei++)
+        if (tok->eos_list[ei] >= 0 && tok->eos_list[ei] < cfg->vocab_size)
+            g->mask_ids[n++] = tok->eos_list[ei];
+    if (g->chat_stops)
+        for (int vi = 0; vi < cfg->vocab_size && vi < tok->vocab_size; vi++)
+            if (g->chat_stops[vi]) g->mask_ids[n++] = vi;
+    g->mask_eog = n;
+    for (int si = 0; si < gp->n_stop_token_ids; si++)
+        if (gp->stop_token_ids[si] >= 0 && gp->stop_token_ids[si] < cfg->vocab_size)
+            g->mask_ids[n++] = gp->stop_token_ids[si];
+    g->mask_min = n;
+}
+
+int gen_session_greedy_mask(const GenSession *g, const int **ids) {
+    *ids = g->mask_ids;
+    if (!g->mask_ids) return 0;
+    if (g->tokens_generated < g->gp->min_tokens) return g->mask_min;
+    return g->gp->ignore_eos ? g->mask_eog : 0;
 }
 
 /* 1 when the disk store applies to a session on states like s with pcache:
@@ -784,7 +825,106 @@ static void prompt_checkpoint(GenSession *g) {
                             KV_DISK_COLD);
 }
 
-int gen_session_consume(GenSession *g, float *logits) {
+/* A step's sample from its logits: logit_bias, the EOS masks, a grammar
+ * or JSON schema and the sampler chain, as configured; *raw the raw row
+ * when log-probabilities are wanted. Returns 0, or -1 when the session
+ * ended (a grammar with nothing it allows: g->finish says how). */
+static int sample_logits(GenSession *g, float *logits, const float **raw) {
+    const Config *cfg = g->cfg;
+    const GenerationParams *gp = g->gp;
+    Tokenizer *tok = g->tok;
+    if (g->raw_logits) {
+        *raw = logits;
+        if (sampling_writes_logits(g, g->tokens_generated < gp->min_tokens)) {
+            memcpy(g->raw_logits, logits, (size_t)cfg->vocab_size * sizeof(float));
+            *raw = g->raw_logits;
+        }
+        g->step_lse = logprob_logsumexp(*raw, cfg->vocab_size);
+    }
+    for (int bi = 0; bi < gp->n_bias; bi++)
+        if (gp->bias_ids[bi] >= 0 && gp->bias_ids[bi] < cfg->vocab_size)
+            logits[gp->bias_ids[bi]] += gp->bias_vals[bi];
+    /* ignore_eos: never sample an end-of-sequence token (llama.cpp's
+     * --ignore-eos), so runs last exactly max_tokens; min_tokens does the
+     * same for its first tokens, stop_token_ids included. */
+    int below_min = g->tokens_generated < gp->min_tokens;
+    if (gp->ignore_eos || below_min) {
+        if (cfg->eos_token_id >= 0 && cfg->eos_token_id < cfg->vocab_size)
+            logits[cfg->eos_token_id] = -INFINITY;
+        for (int ei = 0; ei < tok->n_eos; ei++)
+            if (tok->eos_list[ei] >= 0 && tok->eos_list[ei] < cfg->vocab_size)
+                logits[tok->eos_list[ei]] = -INFINITY;
+        if (g->chat_stops)
+            for (int vi = 0; vi < cfg->vocab_size && vi < tok->vocab_size; vi++)
+                if (g->chat_stops[vi]) logits[vi] = -INFINITY;
+    }
+    for (int si = 0; below_min && si < gp->n_stop_token_ids; si++)
+        if (gp->stop_token_ids[si] >= 0 && gp->stop_token_ids[si] < cfg->vocab_size)
+            logits[gp->stop_token_ids[si]] = -INFINITY;
+    int forced = g->gbnf ? budget_forced_grammar_token(g) : -1;
+    if (forced >= 0) {
+        g->next = forced;
+    } else if (g->gbnf) {
+        g->next = sample_grammar_chain(logits, cfg->vocab_size, g->gbnf, tok, g->chat_stops,
+                                       g->ss, g->gen_history, g->n_history, g->wm,
+                                       g->prev_token, &g->rng_state);
+        if (g->next < 0) {
+            /* Nothing the grammar allows can be sampled: it is complete
+             * and its end is masked (min_tokens, ignore_eos), or a
+             * grammar limit failed the state. */
+            int complete = gbnf_state_can_end(g->gbnf);
+            if (!complete) {
+                const char *why = gbnf_state_error(g->gbnf);
+                DLOG_ERROR("[grammar] {}", why);
+                if (gp->stats)
+                    snprintf(gp->stats->grammar_error, sizeof(gp->stats->grammar_error), "%s",
+                             why[0] ? why : "no token the grammar allows can be sampled");
+            }
+            g->finish = complete ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
+            g->done = 1;
+            return -1;
+        }
+    } else if (g->json_mode) {
+        g->next = sample_constrained_chain(logits, cfg->vocab_size, &g->json_fsm,
+                                           tok, g->prev_token, g->ss,
+                                           g->gen_history, g->n_history, g->wm,
+                                           &g->rng_state);
+    } else {
+        g->next = sampler_chain_sample(logits, cfg->vocab_size, g->ss,
+                                       g->gen_history, g->n_history, g->wm,
+                                       g->prev_token, &g->rng_state);
+    }
+    reasoning_budget_step(g, !g->gbnf || forced >= 0);
+    return 0;
+}
+
+/* 1 when this step's sample needs nothing but the argmax of the raw
+ * logits once the EOS masks (ignore_eos, below min_tokens) set their ids
+ * to -inf (gen_session_greedy_mask): sampler_chain_sample's greedy path,
+ * with nothing else written into the row first and no log-probabilities
+ * read from it, so a device may take the argmax itself and send only the
+ * id (gen_session_consume_id). */
+int gen_session_greedy_ok(const GenSession *g) {
+    const GenerationParams *gp = g->gp;
+    if (g->done || gp->pool_out || g->raw_logits || g_tn_verbose) return 0;
+    if (g->step < g->n_prompt - 1 || g->kv_pos != g->step) return 0;
+    if ((gp->ignore_eos || g->tokens_generated < gp->min_tokens) && !g->mask_ids) return 0;
+    return gp->n_bias == 0 && !g->json_mode && !g->gbnf && !g->wm &&
+           !sampler_penalties_active(g->ss) && g->ss->temperature < 1e-6f;
+}
+
+static int consume_row(GenSession *g, float *logits, int id);
+
+int gen_session_consume(GenSession *g, float *logits) { return consume_row(g, logits, -1); }
+
+int gen_session_consume_id(GenSession *g, int id) {
+    return consume_row(g, NULL, id >= 0 && id < g->cfg->vocab_size ? id : -1);
+}
+
+/* gen_session_consume with the step's sample given (id >= 0: the device's
+ * argmax of a gen_session_greedy_ok row, logits NULL) or taken here from
+ * logits. */
+static int consume_row(GenSession *g, float *logits, int id) {
     if (g->done) return 0;
     const Config *cfg = g->cfg;
     const GenerationParams *gp = g->gp;
@@ -808,7 +948,7 @@ int gen_session_consume(GenSession *g, float *logits) {
         if (g->step >= n_prompt) { g->finish = GEN_FINISH_STOP; g->done = 1; }
         return 1;
     }
-    if ((!logits && step >= n_prompt - 1) || dist_plan_failed()) {
+    if ((!logits && id < 0 && step >= n_prompt - 1) || dist_plan_failed()) {
         g->finish = GEN_FINISH_ERROR;   /* a remote layer range is unreachable */
         g->done = 1;
         return 0;
@@ -858,68 +998,14 @@ int gen_session_consume(GenSession *g, float *logits) {
     } else {
         /* Full prompt processed, sample from logits */
         int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
-        if (g->raw_logits) {
-            raw = logits;
-            if (sampling_writes_logits(g, g->tokens_generated < gp->min_tokens)) {
-                memcpy(g->raw_logits, logits, (size_t)cfg->vocab_size * sizeof(float));
-                raw = g->raw_logits;
-            }
-            g->step_lse = logprob_logsumexp(raw, cfg->vocab_size);
+        if (id >= 0) {
+            /* The device's argmax (gen_session_greedy_ok held at this step):
+             * what sampler_chain_sample's greedy path returns. */
+            g->next = id;
+            reasoning_budget_step(g, 1);
+        } else if (sample_logits(g, logits, &raw) != 0) {
+            return 0;
         }
-        for (int bi = 0; bi < gp->n_bias; bi++)
-            if (gp->bias_ids[bi] >= 0 && gp->bias_ids[bi] < cfg->vocab_size)
-                logits[gp->bias_ids[bi]] += gp->bias_vals[bi];
-        /* ignore_eos: never sample an end-of-sequence token (llama.cpp's
-         * --ignore-eos), so runs last exactly max_tokens; min_tokens does the
-         * same for its first tokens, stop_token_ids included. */
-        int below_min = g->tokens_generated < gp->min_tokens;
-        if (gp->ignore_eos || below_min) {
-            if (cfg->eos_token_id >= 0 && cfg->eos_token_id < cfg->vocab_size)
-                logits[cfg->eos_token_id] = -INFINITY;
-            for (int ei = 0; ei < tok->n_eos; ei++)
-                if (tok->eos_list[ei] >= 0 && tok->eos_list[ei] < cfg->vocab_size)
-                    logits[tok->eos_list[ei]] = -INFINITY;
-            if (g->chat_stops)
-                for (int vi = 0; vi < cfg->vocab_size && vi < tok->vocab_size; vi++)
-                    if (g->chat_stops[vi]) logits[vi] = -INFINITY;
-        }
-        for (int si = 0; below_min && si < gp->n_stop_token_ids; si++)
-            if (gp->stop_token_ids[si] >= 0 && gp->stop_token_ids[si] < cfg->vocab_size)
-                logits[gp->stop_token_ids[si]] = -INFINITY;
-        int forced = g->gbnf ? budget_forced_grammar_token(g) : -1;
-        if (forced >= 0) {
-            g->next = forced;
-        } else if (g->gbnf) {
-            g->next = sample_grammar_chain(logits, cfg->vocab_size, g->gbnf, tok, g->chat_stops,
-                                           g->ss, g->gen_history, g->n_history, g->wm,
-                                           g->prev_token, &g->rng_state);
-            if (g->next < 0) {
-                /* Nothing the grammar allows can be sampled: it is complete
-                 * and its end is masked (min_tokens, ignore_eos), or a
-                 * grammar limit failed the state. */
-                int complete = gbnf_state_can_end(g->gbnf);
-                if (!complete) {
-                    const char *why = gbnf_state_error(g->gbnf);
-                    DLOG_ERROR("[grammar] {}", why);
-                    if (gp->stats)
-                        snprintf(gp->stats->grammar_error, sizeof(gp->stats->grammar_error), "%s",
-                                 why[0] ? why : "no token the grammar allows can be sampled");
-                }
-                g->finish = complete ? GEN_FINISH_STOP : GEN_FINISH_ERROR;
-                g->done = 1;
-                return 0;
-            }
-        } else if (g->json_mode) {
-            g->next = sample_constrained_chain(logits, cfg->vocab_size, &g->json_fsm,
-                                               tok, g->prev_token, g->ss,
-                                               g->gen_history, g->n_history, g->wm,
-                                               &g->rng_state);
-        } else {
-            g->next = sampler_chain_sample(logits, cfg->vocab_size, g->ss,
-                                           g->gen_history, g->n_history, g->wm,
-                                           g->prev_token, &g->rng_state);
-        }
-        reasoning_budget_step(g, !g->gbnf || forced >= 0);
         if (t_step) {
             tn_step_timing_add(TN_STEP_20_GREEDY_SAMPLING,
                                tn_step_timing_now_ns() - t_step);
@@ -1006,6 +1092,8 @@ void gen_session_end(GenSession *g) {
     free(g->raw_logits);
     free(g->prompt_tokens);
     free(g->chat_stops);
+    free(g->mask_ids);
+    g->mask_ids = NULL;
     free(g->force);
     g->force = NULL;
     gbnf_state_free(g->gbnf);

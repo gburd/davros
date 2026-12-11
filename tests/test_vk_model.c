@@ -2260,7 +2260,7 @@ int main(void) {
             int slot = 0;
             unsigned char want = 1;
             TEST_ASSERT(vk_model_forward(gs, &seq[p], &p, &slot, &want, 1, a) == 0, "synchronous step");
-            DvStep st = { 1, &seq[p], NULL, &p, &slot, &want };
+            DvStep st = { 1, &seq[p], NULL, &p, &slot, &want, NULL };
             DvFence f;
             TEST_ASSERT(dv_part_begin(&ops, (DvPart *)(void *)gw, &st, &f) == 0 && f.fd < 0,
                         "host-wait step begin");
@@ -2286,7 +2286,7 @@ int main(void) {
             int p = 0, slot = 0;
             unsigned char want = 1;
             vk_test_fail_next_wait(vw);
-            DvStep st = { 1, &seq[p], NULL, &p, &slot, &want };
+            DvStep st = { 1, &seq[p], NULL, &p, &slot, &want, NULL };
             DvFence f;
             TEST_ASSERT(dv_part_begin(&ops, (DvPart *)(void *)gw, &st, &f) == 0,
                         "failing step begin");

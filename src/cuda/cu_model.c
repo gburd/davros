@@ -33,6 +33,9 @@
  * steps recur; larger mixed and prefill steps vary and launch directly). */
 #define CU_GRAPH_MAX_ROWS 64
 #define CU_GRAPH_CACHE 48
+/* The most EOS-mask entries a step's greedy rows carry together (DvStep.mask:
+ * 16 KB pinned, its copy a few us); a row past it gets its logits back. */
+#define CU_MASK_MAX 4096
 /* Split-K attention for GEMV-sized steps (up to CU_GEMV_MAX_ROWS rows):
  * every row's positions in chunks of a fixed length per model (at least
  * CU_ATTN_MIN_CHUNK, at most CU_ATTN_MAX_SPLIT chunks for max_seq), one
@@ -529,6 +532,14 @@ struct CuModel {
     char *meta_d, *meta_h;
     size_t meta_bytes;
     float *out_h;             /* pinned: the step's logits (last part) or hidden rows */
+    int *ids_d, *ids_h;       /* the wanted rows' greedy ids (row 5-193): after logits, out_h */
+    int n_greedy;             /* this step: wanted rows whose want is 2 (stage_meta) */
+    unsigned char *greedy;    /* [max_rows] host: wanted row i's want was 2 */
+    /* The step's EOS masks (DvStep.mask of its greedy rows): mask_h[0] the
+     * count, then that many offsets into logits that get -inf; copied in
+     * outside the graph (queue_step), at most CU_MASK_MAX a step. */
+    int *mask_d, *mask_h;
+    int n_mask;
     int gemm_rows, graphs_on;
     int kq_off;               /* DAVROS_CU_KQ=0: no cu_kq_gemm (tests, A/B) */
     CuGraph graph[CU_GRAPH_CACHE];
@@ -536,6 +547,7 @@ struct CuModel {
     unsigned long long graph_replays, graph_captures;
     unsigned long long run_blocks;   /* run blocks sent to cu_attention_rows since create */
     int pending, pending_n;   /* a step in flight; its output rows */
+    int pending_ids;          /* its greedy rows (n_greedy at begin): end_ids has ids */
     int end_failed;           /* the last end's step failed (cu_model_step_failed) */
     const DvHostFfn *host;    /* the MoE split: layers whose FFN the host runs (NULL: none) */
     float *hx_h;              /* pinned: a host layer's rows, read back and written again */
@@ -1415,6 +1427,8 @@ void cu_model_free(CuModel *m) {
     cudaFreeHost(m->tp_err_h);
     cudaFreeHost(m->hx_h);
     cudaFreeHost(m->meta_h);
+    cudaFreeHost(m->mask_h);
+    free(m->greedy);
     cudaFreeHost(m->out_h);
     for (int i = 0; i < CU_GRAPH_CACHE; i++)
         if (m->graph[i].exec) cudaGraphExecDestroy(m->graph[i].exec);
@@ -1540,7 +1554,9 @@ static int alloc_buffers(CuModel *m) {
     if (qd > wide) wide = qd;
     m->xh = dev_take(m, R * wide * 2);
     m->xq = dev_take(m, R * wide + R * (wide / 32) * 4);
-    if (m->head) m->logits = (float *)dev_take(m, R * (size_t)m->cls_vn * 4);
+    if (m->head) m->logits = (float *)dev_take(m, R * (size_t)m->cls_vn * 4 + R * 4);
+    if (m->head) m->ids_d = (int *)(void *)(m->logits + R * (size_t)m->cls_vn);
+    if (m->head) m->mask_d = (int *)dev_take(m, (size_t)(1 + CU_MASK_MAX) * 4);
     if (m->tr_wide > 0) m->xr = (float *)dev_take(m, R * (size_t)m->tr_wide * 4);
     m->attn_chunk = (m->max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (m->attn_chunk < CU_ATTN_MIN_CHUNK) m->attn_chunk = CU_ATTN_MIN_CHUNK;
@@ -1571,12 +1587,18 @@ static int alloc_buffers(CuModel *m) {
     /* Rank 0 of the last part holds every rank's logits (out_all); the
      * other ranks' heads write into it and need no output of their own. */
     size_t out = R * (m->last ? (size_t)m->vocab : dim) * 4;
+    if (m->last) out += R * 4;   /* the greedy ids after the logits (ids_h) */
     if (m->head && !m->last) out = 16;
     if (cudaMallocHost((void **)&m->meta_h, m->meta_bytes) != cudaSuccess) m->meta_h = NULL;
     /* Portable: other devices' ranks copy their logits into rank 0's. */
     if (cudaHostAlloc((void **)&m->out_h, out, cudaHostAllocPortable) != cudaSuccess)
         m->out_h = NULL;
     m->out_all = m->out_h;
+    m->ids_h = m->last && m->out_h ? (int *)(void *)(m->out_h + R * (size_t)m->vocab) : NULL;
+    m->greedy = (unsigned char *)calloc(R, 1);
+    const size_t mask_bytes = (size_t)(1 + CU_MASK_MAX) * 4;
+    if (m->head && cudaMallocHost((void **)&m->mask_h, mask_bytes) != cudaSuccess)
+        m->mask_h = NULL;
     if (m->tp_n > 1) {
         m->tp_part = (float *)dev_take(m, R * dim * 4);
         m->tp_counter = (unsigned *)dev_take(m, 16);
@@ -1592,7 +1614,7 @@ static int alloc_buffers(CuModel *m) {
     return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
            (m->tr_wide == 0 || m->xr) &&
            (!m->head || m->logits) && (m->attn_split == 1 || m->attn_part) &&
-           m->meta_d && m->meta_h &&
+           m->meta_d && m->meta_h && m->greedy && (!m->head || (m->mask_d && m->mask_h)) &&
            m->out_h ? 0 : -1;
 }
 
@@ -1930,7 +1952,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     for (int k = 0; k < 8; k++) PIECE(rows[k] * 4);
     PIECE(R * wide * 2);
     PIECE(R * wide + R * (wide / 32) * 4);
-    if (head) PIECE(R * (size_t)tv.vn * 4);
+    if (head) PIECE(R * (size_t)tv.vn * 4 + R * 4);   /* the logits, then the greedy ids */
+    if (head) PIECE((size_t)(1 + CU_MASK_MAX) * 4);   /* the greedy rows' EOS masks */
     if (tr_wide > 0) PIECE(R * tr_wide * 4);
     size_t chunk = ((size_t)max_seq + CU_ATTN_MAX_SPLIT - 1) / CU_ATTN_MAX_SPLIT;
     if (chunk < CU_ATTN_MIN_CHUNK) chunk = CU_ATTN_MIN_CHUNK;
@@ -2616,6 +2639,16 @@ static void record_out(CuModel *m, int n, int nw) {
      * alike: the GEMV through its switch gives each row the bits of a row
      * alone, and a GEMM of the F16 copy reads twice a Q8_0 head's bytes. */
     mm_by_rows(m, &m->cls, m->xb, m->logits, nw, 0);
+    /* Greedy rows (row 5-193): every wanted row's argmax, a few us, and
+     * only the ids back where no row needs its logits. */
+    if (m->n_greedy > 0) {
+        if (m->n_mask > 0) CHK(cu_mask_ids(st, m->logits, m->mask_d, CU_MASK_MAX));
+        CHK(cu_argmax(st, m->logits, m->ids_d, nw, m->cls_vn, (size_t)m->cls_vn));
+        if (cudaMemcpyAsync(m->ids_h, m->ids_d, (size_t)nw * sizeof(int), cudaMemcpyDeviceToHost,
+                            s) != cudaSuccess)
+            m->failed = 1;
+        if (m->n_greedy == nw) return;
+    }
     /* This rank's vocabulary columns of every wanted row, into rank 0's
      * logits (pitch vocab): the group's end waits for every rank's copy. */
     if (cudaMemcpy2DAsync(m->out_all + m->cls_v0, (size_t)m->vocab * 4, m->logits,
@@ -2665,10 +2698,16 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
     /* The recording's grids and kernels depend on (n, the decode rows:
      * n_gr, the rows that want logits: n_dec, which is nw on the head's
      * part, run blocks, rest rows, chunks), each under 1024 for a step of
-     * at most CU_GRAPH_MAX_ROWS. */
+     * at most CU_GRAPH_MAX_ROWS, and on whether the ids, the logits or
+     * both come back (bits 61 and 62; row 5-193), and on whether the
+     * greedy rows have EOS masks (bit 63: the mask kernel, its count read
+     * on the device). */
+    const uint64_t ids = m->n_greedy > 0, all = m->n_greedy > 0 && m->n_greedy == nw;
+    const uint64_t masked = m->n_mask > 0;
     uint64_t key = ((uint64_t)n << 50) | ((uint64_t)(unsigned)m->n_gr << 40) |
                    ((uint64_t)(unsigned)m->n_dec << 30) | ((uint64_t)(unsigned)m->n_blocks << 20) |
-                   ((uint64_t)(unsigned)m->n_rest << 10) | (uint64_t)(unsigned)m->n_split;
+                   ((uint64_t)(unsigned)m->n_rest << 10) | (uint64_t)(unsigned)m->n_split |
+                   (ids << 61) | (all << 62) | (masked << 63);
     int lru = 0;
     for (int i = 0; i < CU_GRAPH_CACHE; i++) {
         CuGraph *c = &m->graph[i];
@@ -2803,6 +2842,22 @@ static int row_class(const DvStep *st, int r, int merge) {
     return st->slot[r - 1] == st->slot[r] && st->pos[r - 1] == st->pos[r] - 1;
 }
 
+/* Row r's EOS mask (DvStep.mask) into the step's list, as wanted row nw's
+ * offsets into logits: 1 when it fits (or the row has none), 0 when it
+ * does not, and the row then gets its logits instead of an id. */
+static int mask_row(CuModel *m, const DvStep *st, int r, int nw) {
+    const DvMask *mk = st->mask ? &st->mask[r] : NULL;
+    if (!mk || mk->n <= 0) return 1;
+    if (m->n_mask + mk->n > CU_MASK_MAX) return 0;
+    for (int k = 0; k < mk->n; k++) {
+        if (mk->ids[k] < 0 || mk->ids[k] >= m->cls_vn) return 0;
+    }
+    int *at = m->mask_h + 1 + m->n_mask;
+    for (int k = 0; k < mk->n; k++) at[k] = nw * m->cls_vn + mk->ids[k];
+    m->n_mask += mk->n;
+    return 1;
+}
+
 /* The host side of a step for m: the rows, positions, slots and wanted
  * rows into its meta buffer, and the attention plan. The device holds the
  * step's rows in three classes, each in step order: decode rows (wanting
@@ -2844,6 +2899,8 @@ static int stage_meta(CuModel *m, const DvStep *st) {
     /* Each device row's input (an embedding or the previous part's row),
      * position and slot. */
     int nw = 0;
+    m->n_greedy = 0;
+    m->n_mask = 0;
     for (int r = 0; r < n; r++) {
         const int i = at[row_class(st, r, merge)]++;
         float *row = xh + (size_t)i * dim;
@@ -2857,7 +2914,14 @@ static int stage_meta(CuModel *m, const DvStep *st) {
         posb[i] = st->pos[r];
         slotb[i] = st->slot[r];
         if (!m->head) idx[r] = i;
-        else if (!w || w[r]) idx[nw++] = i;
+        else if (!w || w[r]) {
+            /* want 2: the row samples greedily, its argmax on the device
+             * (record_out), where one rank holds the whole vocabulary and
+             * its EOS mask fits (mask_row). */
+            m->greedy[nw] = w && w[r] == 2 && m->tp_n == 1 && mask_row(m, st, r, nw);
+            m->n_greedy += m->greedy[nw];
+            idx[nw++] = i;
+        }
     }
     plan_attn_rows(m, posb, slotb, m->n_dec, n, idx + R);
     m->run_blocks += (unsigned long long)m->n_blocks;
@@ -2877,6 +2941,16 @@ static void queue_step(CuModel *m, int n, int nw) {
     if (cudaEventRecord(d->ev_start[d->cur], d->stream) != cudaSuccess) {
         m->failed = 1;
         return;
+    }
+    /* The greedy rows' EOS masks, ahead of the graph: their count rides in
+     * the list, so one graph serves every count (key bit 63). */
+    if (m->n_mask > 0) {
+        m->mask_h[0] = m->n_mask;
+        if (cudaMemcpyAsync(m->mask_d, m->mask_h, (size_t)(1 + m->n_mask) * 4,
+                            cudaMemcpyHostToDevice, d->stream) != cudaSuccess) {
+            m->failed = 1;
+            return;
+        }
     }
     cudaGraphExec_t g = graph_for(m, n, nw);
     if (g) {
@@ -2925,6 +2999,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     }
     m->pending = 1;
     m->pending_n = m->last ? nw : n;
+    m->pending_ids = m->last ? m->n_greedy : 0;
     (void)arm_wait(m->dev, NULL);   /* not armed: end waits itself */
     return 0;
 }
@@ -2948,6 +3023,15 @@ float *cu_model_end(CuModel *m) {
 }
 
 int cu_model_step_failed(const CuModel *m) { return !m || m->end_failed; }
+
+/* The device's ids where the wanted row's want was 2, -1 elsewhere (the
+ * argmax ran on every wanted row; only those rows' ids stand for them). */
+const int *cu_model_end_ids(const CuModel *m) {
+    if (!m || m->end_failed || !m->last || m->pending_ids == 0) return NULL;
+    for (int i = 0; i < m->pending_n; i++)
+        if (!m->greedy[i]) m->ids_h[i] = -1;
+    return m->ids_h;
+}
 
 /* ── Tensor-parallel groups (2026-11-30, ROADMAP 5.6) ─────────────────── */
 

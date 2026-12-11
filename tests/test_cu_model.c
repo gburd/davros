@@ -34,6 +34,8 @@
  *  9b. a decode row's logits whatever else is in its steps (prompt chunks
  *      of 1 to 64 rows, other decode rows), and a prompt's in one step or
  *      in chunks among decode rows: the same bits (row 5-147);
+ *  9d. greedy rows' ids from the device (want 2): sample_argmax of the
+ *      same rows' logits, the other rows' logits unchanged (row 5-193);
  *  9c. Q8_0, Q4_K and Q6_K projections on the integer GEMVs: the layers
  *      without the classifier keep a 1-row step's kernels up to 16 rows,
  *      and 16-row steps have the bits of 1-row steps (row 5-187);
@@ -129,6 +131,7 @@
 #if defined(DAVROS_HAS_CUDA)
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
+#include "sampling/sampling.h"
 #include "cuda/cu_model.h"
 
 /* ASan's protected shadow gap overlaps the address range the CUDA driver
@@ -371,7 +374,7 @@ static int room_for_copy(const CuModel *gm, const char *what) {
 }
 
 static int fwd(CuModel *g, const int *tk, const int *ps, const int *sl, const unsigned char *wt, int n, float *out) {
-    DvStep s = { n, tk, NULL, ps, sl, wt };
+    DvStep s = { n, tk, NULL, ps, sl, wt, NULL };
     return cu_model_forward(g, &s, out);
 }
 
@@ -419,9 +422,10 @@ static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
     for (int i = 0; i < 16; i++) { ps[i] = i; sl[i] = 0; sl1[i] = 1; }
     wt[15] = 1;
     if (same) {
-        DvStep s1 = { 16, seq, NULL, ps, sl, wt };   /* every part gets the step's want mask */
+        /* every part gets the step's want mask */
+        DvStep s1 = { 16, seq, NULL, ps, sl, wt, NULL };
         TEST_ASSERT(cu_model_forward(a, &s1, hid) == 0, "first part's step");
-        DvStep s2 = { 16, NULL, hid, ps, sl, wt };
+        DvStep s2 = { 16, NULL, hid, ps, sl, wt, NULL };
         TEST_ASSERT(cu_model_forward(b, &s2, l2) == 0, "second part's step");
         TEST_ASSERT(fwd(gm, seq, ps, sl1, wt, 16, l1) == 0, "whole-model step");
         same = memcmp(l1, l2, (size_t)V * sizeof(float)) == 0;
@@ -608,7 +612,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     int ps[8], sl[8];
     unsigned char wt[8];
     for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
-    DvStep s8 = { 8, seq, NULL, ps, sl, wt };
+    DvStep s8 = { 8, seq, NULL, ps, sl, wt, NULL };
     TEST_ASSERT(cu_tp_forward(g, &s8, a) == 0 && fwd(gm, seq, ps, sl, wt, 8, b) == 0,
                 "tensor parallel: prefill");
     double ep = rel_l2(a, b, V);
@@ -629,7 +633,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     for (int p = 8; p < 24; p++) {
         int slot = 1, tk = seq[p];
         unsigned char want = 1;
-        DvStep s1 = { 1, &tk, NULL, &p, &slot, &want };
+        DvStep s1 = { 1, &tk, NULL, &p, &slot, &want, NULL };
         TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && fwd(gm, &tk, &p, &slot, &want, 1, b) == 0,
                     "tensor parallel: decode step");
         double e = max_diff(a, b, V);
@@ -655,7 +659,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     /* Position 23 again: replayed (every rank's graph), then direct. */
     int p = 23, slot = 1, tk = seq[23];
     unsigned char want = 1;
-    DvStep s1 = { 1, &tk, NULL, &p, &slot, &want };
+    DvStep s1 = { 1, &tk, NULL, &p, &slot, &want, NULL };
     unsigned long long rep, cap;
     cu_model_graph_stats(cu_tp_rank(g, n - 1), &rep, &cap);
     TEST_ASSERT(rep >= 10, "tensor parallel: decode steps replay every rank's graph");
@@ -746,7 +750,7 @@ static int single_rows(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *t
         int slot = 0;
         unsigned char want = 1;
         if (p == 0) {
-            DvStep s = { 1, &toks[0], NULL, &p, &slot, &want };
+            DvStep s = { 1, &toks[0], NULL, &p, &slot, &want, NULL };
             DvBackendOps ops;
             memset(&ops, 0, sizeof(ops));
             ops.begin = part7_begin;
@@ -831,7 +835,7 @@ static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, 
     cu_model_wait_stats(gm, &q0, &r0);
     int waited = 1;
     for (int k = 0; k < 8; k++) {
-        DvStep s = { 1, &tk, NULL, &p, &slot, &want };
+        DvStep s = { 1, &tk, NULL, &p, &slot, &want, NULL };
         DvFence f;
         waited &= dv_part_begin(&ops, (DvPart *)(void *)gm, &s, &f) == 0 && f.fn != NULL;
         waited &= dv_fence_wait_any(&f, 60000) == 0;
@@ -958,7 +962,7 @@ static void tp_invariance(CuTp *g, const int *seq, int V, int n) {
             sl[s] = s;
             wt[s] = 1;
         }
-        DvStep st = { S, tk, NULL, ps, sl, wt };
+        DvStep st = { S, tk, NULL, ps, sl, wt, NULL };
         ok &= cu_tp_forward(g, &st, all + (size_t)p * S * V) == 0;
     }
     int exact = 0;
@@ -966,7 +970,7 @@ static void tp_invariance(CuTp *g, const int *seq, int V, int n) {
         for (int p = 0; p < P; p++) {
             int t = seq[(3 * s + p) % 24], pos = p, slot = s;
             unsigned char w1 = 1;
-            DvStep st = { 1, &t, NULL, &pos, &slot, &w1 };
+            DvStep st = { 1, &t, NULL, &pos, &slot, &w1, NULL };
             ok &= cu_tp_forward(g, &st, one) == 0;
             const float *ref = all + ((size_t)p * S + s) * V;
             exact += ok && memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
@@ -1208,6 +1212,76 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
     }
     TEST_ASSERT(same == 3, "a prompt's KV and first logits do not depend on its chunks");
     free(ref); free(out); free(s);
+    cu_model_free(g);
+}
+
+/* Part 9d (row 5-193): greedy rows' ids from the device. Steps of 1, 4
+ * and 8 decode rows, first every row wanting logits (want 1), then the same
+ * step again on fresh slots with want 2 on some rows (every row, and every
+ * other row): cu_model_end_ids gives sample_argmax of the want-1 logits
+ * for each want-2 row and -1 for the rest, whose logits come back as
+ * before; a step without a want-2 row has no ids (NULL). Mode 2: every row
+ * want 2 with an EOS mask (DvStep.mask) of its own unmasked argmax (what an
+ * EOG id the model picks under ignore_eos looks like) and the model's EOS
+ * id: its id must be the host's argmax with those at -inf, a different
+ * token. The tie rule is test_cu_ops' (planted ties against
+ * sample_argmax). */
+static void greedy_ids(CuDev *d, const LoadedModel *M) {
+    enum { S = 8 };
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers,
+                                 2 * S, 8, S, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "greedy ids: upload the model (16 slots)");
+    float *ref = (float *)malloc((size_t)S * V * sizeof(float));
+    if (!g || !ref) { printf("  %s\n", err); free(ref); cu_model_free(g); return; }
+    static const int sizes[3] = { 1, 4, 8 };
+    int ok = 1, checked = 0, moved = 0;
+    for (int si = 0; si < 3; si++) {
+        for (int mode = 0; mode < 3; mode++) {
+            const int n = sizes[si];
+            int tk[S], ps[S], sl[S], mid[S][2];
+            unsigned char w1[S], w2[S];
+            DvMask mk[S];
+            for (int r = 0; r < n; r++) {
+                tk[r] = 1 + (41 * r + 7 * si) % 1000; ps[r] = 0; sl[r] = r;
+                w1[r] = 1;
+                w2[r] = mode != 1 || r % 2 == 0 ? 2 : 1;
+                mk[r].n = 0;
+                mk[r].ids = mid[r];
+            }
+            DvStep st1 = { n, tk, NULL, ps, sl, w1, NULL };
+            ok &= cu_model_forward(g, &st1, ref) == 0;
+            ok &= cu_model_end_ids(g) == NULL;
+            for (int r = 0; mode == 2 && r < n; r++) {
+                mid[r][0] = sample_argmax(ref + (size_t)r * V, V);
+                mid[r][1] = M->config.eos_token_id >= 0 && M->config.eos_token_id < V
+                                ? M->config.eos_token_id : mid[r][0];
+                mk[r].n = 2;
+                for (int k = 0; k < 2; k++) ref[(size_t)r * V + mid[r][k]] = -INFINITY;
+            }
+            for (int r = 0; r < n; r++) sl[r] = S + r;   /* the same rows, fresh slots */
+            int fd = -1;
+            DvStep st2 = { n, tk, NULL, ps, sl, w2, mode == 2 ? mk : NULL };
+            ok &= cu_model_begin(g, &st2, &fd) == 0;
+            if (fd >= 0) close(fd);
+            const float *lg = cu_model_end(g);
+            const int *ids = cu_model_end_ids(g);
+            ok &= lg != NULL && ids != NULL;
+            for (int r = 0; ok && r < n; r++, checked++) {
+                const int want = sample_argmax(ref + (size_t)r * V, V);
+                if (w2[r] == 2) ok &= ids[r] == want;
+                else ok &= ids[r] == -1 && memcmp(lg + (size_t)r * V, ref + (size_t)r * V,
+                                                  (size_t)V * sizeof(float)) == 0;
+                moved += mode == 2 && ids[r] != mid[r][0];
+            }
+        }
+    }
+    printf("  greedy ids: %d rows in steps of 1, 4 and 8, %d masked off their argmax, %s\n",
+           checked, moved, ok ? "each the host's pick (want 2) or its logits" : "MISMATCH");
+    TEST_ASSERT(ok && checked == 39 && moved == 13,
+                "greedy ids: the device's argmax is the host's");
+    free(ref);
     cu_model_free(g);
 }
 
@@ -2202,6 +2276,7 @@ int main(void) {
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
         if (room_for_copy(gm, "integer GEMV invariance")) kq8_invariance(d, &M);
         if (room_for_copy(gm, "mixed steps")) mixed_invariance(d, &M);
+        if (room_for_copy(gm, "greedy ids")) greedy_ids(d, &M);
         if (room_for_copy(gm, "K-quant batch invariance")) kq_invariance(d, &M);
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);

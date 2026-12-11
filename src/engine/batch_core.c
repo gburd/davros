@@ -112,6 +112,8 @@ typedef struct {
     int       *row_slot;                   /* core slot of each row */
     int       *part_slot;                  /* the slot as the route's parts number it */
     unsigned char *row_want;
+    DvMask        *row_mask;      /* a want-2 row's EOS-masked ids (gen_session_greedy_mask) */
+    const int     *ids;           /* this step's greedy ids by wanted row (end_ids), or NULL */
     /* Prompt-only rows (gp->pool_out) whose final-norm hidden state the
      * job's pooling takes, and those states, packed in row order. */
     unsigned char *row_pool;
@@ -252,6 +254,7 @@ struct BatchCore {
      * rows planned and accepted, for /metrics. */
     int    spec_ok;
     atomic_llong spec_proposed, spec_accepted;
+    int          greedy_ids;   /* greedy rows want 2: the last part's end_ids (row 5-193) */
     /* Demote ahead (row 3-62): the next sequence the block cache will
      * evict is copied to the disk store a piece a step, before its blocks
      * are needed (demote_step). put NULL: none under way. */
@@ -1589,6 +1592,7 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
     }
     for (int k = 0; k < gr->count[gr->order[o]]; k++, r++) {
         /* rows is NULL after a failed step (err set: every session ends below). */
+        const int id = gr->row_want[r] && gr->ids && !single ? gr->ids[out] : -1;
         float *lg = !gr->row_want[r] ? NULL
                   : single ? single
                   : rows ? rows + (size_t)(out++) * bc->cfg->vocab_size : NULL;
@@ -1604,7 +1608,8 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
                 break;
             accepted++;
         }
-        gen_session_consume(g, lg);
+        if (id >= 0) gen_session_consume_id(g, id);
+        else gen_session_consume(g, lg);
     }
     if (accepted) atomic_fetch_add_explicit(&bc->spec_accepted, accepted, memory_order_relaxed);
     bc->slots[gr->order[o]].sp_kept = accepted;   /* the slot's own field: no other task writes it */
@@ -1706,6 +1711,7 @@ static void unplan(Group *gr, int v, int *count, int *rows, int *n_order) {
     memmove(gr->row_slot + first, gr->row_slot + first + n, (size_t)tail * sizeof(int));
     memmove(gr->part_slot + first, gr->part_slot + first + n, (size_t)tail * sizeof(int));
     memmove(gr->row_want + first, gr->row_want + first + n, (size_t)tail);
+    memmove(gr->row_mask + first, gr->row_mask + first + n, (size_t)tail * sizeof(DvMask));
     memmove(gr->row_spec + first, gr->row_spec + first + n, (size_t)tail);
     memmove(gr->order + o, gr->order + o + 1, (size_t)(*n_order - o - 1) * sizeof(int));
     (*n_order)--;
@@ -2027,6 +2033,19 @@ static int plan(BatchCore *bc, int gi) {
                 gr->row_slot[rows + k] = pick;
                 gr->part_slot[rows + k] = pick - (bc->routes > 1 ? gr->s0 : 0);
                 gr->row_want[rows + k] = (unsigned char)(k >= n || gen_session_row_wants(g, k));
+                /* A greedy row's id from the device, where the last part
+                 * takes the argmax itself (row 5-193; not with drafts:
+                 * their verify reads every row's logits). greedy_ok reads
+                 * the session's current step, so it holds for a decode
+                 * row (k 0) and not for a prompt's last row, whose first
+                 * sample goes the host path. */
+                gr->row_mask[rows + k].n = 0;
+                if (gr->row_want[rows + k] && d == 0 && bc->greedy_ids &&
+                    gen_session_greedy_ok(g)) {
+                    DvMask *mk = &gr->row_mask[rows + k];
+                    gr->row_want[rows + k] = 2;
+                    mk->n = gen_session_greedy_mask(g, &mk->ids);
+                }
                 gr->row_pool[rows + k] = (unsigned char)(k < n && gen_session_row_pools(g, k));
                 gr->row_spec[rows + k] = (unsigned char)(k >= n);
             }
@@ -2394,10 +2413,12 @@ static void stage_collect(BatchCore *bc, int gi) {
             note_device_lost(bc, p);
         }
         double t1 = g_st.on ? now_s() : 0;
+        gr->ids = out && dv_op_has(ops, end_ids) ? ops->end_ids(bc->opt.part[p]) : NULL;
         consume(bc, gr, err, NULL, out);
+        gr->ids = NULL;
         if (g_st.on) {
             g_st.consume += now_s() - t1;
-            for (int r = 0; r < gr->rows; r++) g_st.sampled += gr->row_want[r];
+            for (int r = 0; r < gr->rows; r++) g_st.sampled += gr->row_want[r] != 0;
         }
         gr->steps++;
         gr->last_rows = gr->rows;
@@ -2433,7 +2454,7 @@ static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage;
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
-                  gr->part_slot, gr->row_want };
+                  gr->part_slot, gr->row_want, gr->row_mask };
     if (dv_part_begin(bc->opt.ops[p], bc->opt.part[p], &st, f) != 0) {
         atomic_store(&bc->holder[p], -1);
         stage_failed(bc, gi, p);
@@ -3208,7 +3229,7 @@ static void free_all(BatchCore *bc) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
         free(gr->part_slot); free(gr->row_want); free(gr->row_spec); free(gr->order); free(gr->count); free(gr->x);
-        free(gr->row_pool); free(gr->pool_x);
+        free(gr->row_pool); free(gr->pool_x); free(gr->row_mask);
         free(gr->row0); free(gr->out0);
     }
     if (bc->mu) xtc_amutex_destroy(bc->mu);
@@ -3271,6 +3292,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->row_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->part_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->row_want = (unsigned char *)malloc((size_t)rows);
+    gr->row_mask = (DvMask *)calloc((size_t)rows, sizeof(DvMask));
     gr->row_pool = (unsigned char *)calloc((size_t)rows, 1);
     gr->pool_x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
     gr->row_spec = (unsigned char *)calloc((size_t)rows, 1);
@@ -3284,8 +3306,8 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     scale_set(&gr->scale, 1.0);
     spec_policy_init(&gr->spec);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
-           gr->row_want && gr->row_pool && gr->pool_x && gr->row_spec && gr->order && gr->count &&
-           gr->row0 && gr->out0 &&
+           gr->row_want && gr->row_mask && gr->row_pool && gr->pool_x && gr->row_spec &&
+           gr->order && gr->count && gr->row0 && gr->out0 &&
            (gr->p1 - gr->p0 <= 1 || gr->x);
 }
 
@@ -3347,6 +3369,13 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->opt = *opt;
     bc->routes = opt->routes > 1 ? opt->routes : 1;
     bc->n_groups = bc->routes > 1 ? bc->routes : opt->groups > 1 ? opt->groups : 1;
+    /* Greedy rows' ids from the device (row 5-193): one group, its last
+     * part a module that returns them (DV_ABI_END_IDS); else every wanted
+     * row's logits come back, and a module of an older ABI never sees a
+     * want of 2. DAVROS_GREEDY_IDS=0 turns it off (A/B). */
+    const char *gi = getenv("DAVROS_GREEDY_IDS");
+    bc->greedy_ids = bc->n_groups == 1 && opt->n_parts > 0 && !(gi && gi[0] == '0') &&
+                     dv_op_has(opt->ops[opt->n_parts - 1], end_ids);
     trace = getenv("DAVROS_STEP_TRACE");
     g_st.on = trace && trace[0] == '1' && bc->n_groups == 1;
     /* One group whose parts all run on one device thread (or the CPU

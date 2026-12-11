@@ -4,6 +4,50 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-10. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: greedy rows take their argmax on the CUDA device (wip/w9-cudainv, row 5-193)
+
+- What: backend ABI 24 (DV_ABI_END_IDS) appends the `end_ids` op and DvStep.mask; DvStep.want 2
+  asks a part for a row's greedy token id instead of its logits. The batch core sends 2 for a
+  decode row whose session passes gen_session_greedy_ok() (temperature 0; no logprobs,
+  logit_bias, penalties, grammar, JSON schema, watermark or pooled output), when the engine has
+  one group, the last part has end_ids and the step carries no drafts; DAVROS_GREEDY_IDS=0 turns
+  it off. Under ignore_eos, or below min_tokens, the row's DvStep.mask lists the ids the host's EOS
+  masks set to -inf (eos_token_id, the EOG list, the chat-mode stops, and below min_tokens
+  stop_token_ids), built once per session (gen_session_greedy_mask()). The CUDA head writes -inf at
+  those ids (cu_mask_ids(), up to 4096 entries a step, copied in ahead of the graph, its count read
+  on the device) and runs cu_argmax over every wanted row (the host's sample_argmax tie rule: the
+  lowest index of the largest value, a NaN never chosen unless at index 0), copies the ids back,
+  and skips the logits copy when every wanted row is greedy (graph key bits 61 to 63). A row whose
+  mask does not fit gets its logits. end_ids is NULL in the CPU, isolate, Vulkan and OpenVINO
+  tables and under tensor parallel, so those keep the host's sampler. gen_session's sampling moved
+  into sample_logits() so consume and consume_id share the rest of the step.
+- Why: row 5-193. Host sampling of a greedy row copies and scans the whole vocabulary (49k F32
+  for SmolLM2) for one id. The mask rides in the step because it is not one per-model set: the
+  chat-mode stops depend on the request's template and tools, and stop_token_ids on the request.
+  Measured from the GGUFs (chat mode): 8 to 21 ids for SmolLM2, Qwen3, Qwen3.5, Phi-4-mini and
+  Gemma 4; 253 for Llama 3.2; 6248 for Gemma 3 1B (its rows past 4096 take the host path);
+  /v1/completions 1 to 3. Sending ids and logits for the host to check (a "want 3") lost: it keeps
+  the logits copy (3 MB a step at c16) that the mask list (bytes) avoids.
+- Verified: test_cu_ops argmax_parts (planted ties, NaNs, -inf, -0/+0, and each row's pick and
+  index 0 masked) and test_cu_model part 9d (a want-2 step's ids equal sample_argmax of the same
+  step's logits; with a mask holding each row's own argmax and the EOS id, the masked argmax) on
+  the RTX 3070 Ti Laptop (floki, sm_86): test_cu_ops 650/650, test_cu_model 674/674 (Q8_0) and
+  475/475 (F16); a tie plant (the higher index wins) and a mask plant (cu_mask_ids writes
+  nothing) each fail their checks, and the restore passes. test_engine greedy_ids_test and
+  greedy_eos_test with a fake end_ids op (arnold: want-2 rows 0 with DAVROS_GREEDY_IDS=0, 5 with
+  the op; same text; an id+1 plant changes the text; logit_bias and logprobs rows keep want 1;
+  under ignore_eos, and under min_tokens with a stop id, an EOS logit raised above the rest is
+  masked to the host's text, and without the mask the text changes). TPOT A/B on floki against
+  master c6bebec7d (an A/A arm
+  beside it), 6 interleaved rounds, SmolLM2-1.7B Q8_0, 256 in, 128 out, 16 requests a level:
+  ignore_eos true (bench_serve's default) c1 -1.6%, c4 +0.2%, c16 -2.8% [-3.6, -0.9] (A/A -0.6%
+  [-1.1, +0.4]); ignore_eos false c1 -0.4%, c4 -1.3%, c16 -2.3% [-4.3, +0.5] (A/A 0.0%); host
+  sampling (step trace) 79 to 14 us a step (true), 70 to 13 (false). The CUDA leg passed. CPU
+  matrix on arnold (gcc, clang), its 1200 s timeouts rerun on floki, and the rebased tree's builds,
+  test_backend_split, test_engine, golden and clang check-dst on floki: see the commit message.
+  The rebase found two positional DvStep initializers master added past the tested base
+  (test_backend_split.c, tools/kl_divergence.c) without the mask field.
+
 ### 2026-12-10: a chat template that fails to render answers with its own error (wip/w9-tools4)
 
 - What: chat_template_apply_err() and render_structured() hand the template's message back;

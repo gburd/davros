@@ -176,7 +176,7 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
     static const int tk[9] = { 1, 504, 3458, 314, 260, 3575, 1, 9690, 314 };
     static const int ps[9] = { 0, 1, 2, 3, 4, 5, 0, 1, 2 }, sl[9] = { 0, 0, 0, 0, 0, 0, 1, 1, 1 };
     static const unsigned char wt[9] = { 0, 0, 0, 0, 0, 1, 0, 0, 1 };
-    DvStep s = { 9, tk, NULL, ps, sl, wt };
+    DvStep s = { 9, tk, NULL, ps, sl, wt, NULL };
     float *l = run(pl, &s);
     if (!l) return t;
     memcpy(t.prefill, l, (size_t)2 * V * sizeof(float));
@@ -184,7 +184,7 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
     int tok[2] = { argmax(fp, V), argmax(fp + V, V) };
     for (int i = 0; i < DECODE; i++) {
         int pos[2] = { 6 + i, 3 + i }, slot[2] = { 0, 1 };
-        DvStep d = { both ? 2 : 1, tok, NULL, pos, slot, NULL };
+        DvStep d = { both ? 2 : 1, tok, NULL, pos, slot, NULL, NULL };
         l = run(pl, &d);
         if (!l) return t;
         memcpy(t.decode + (size_t)i * V, l, (size_t)V * sizeof(float));
@@ -690,7 +690,7 @@ static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *w
     }
     static const int tk[6] = { 1, 504, 3458, 314, 260, 3575 }, ps[6] = { 0, 1, 2, 3, 4, 5 };
     static const int s0[6] = { 0 };
-    DvStep pre = { 6, tk, NULL, ps, s0, NULL };
+    DvStep pre = { 6, tk, NULL, ps, s0, NULL, NULL };
     int ok = run(&a, &pre) != NULL;
     for (int i = 0; i < a.n && ok; i++) {
         DvKvIo io;
@@ -722,7 +722,8 @@ static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *w
     }
     TEST_ASSERT(ok, "kv_io: a range inside the prompt moves those positions and no others");
     int tok = 9690, pa = 6, sa = 0, sb = 1;
-    DvStep da = { 1, &tok, NULL, &pa, &sa, NULL }, db = { 1, &tok, NULL, &pa, &sb, NULL };
+    DvStep da = { 1, &tok, NULL, &pa, &sa, NULL, NULL };
+    DvStep db = { 1, &tok, NULL, &pa, &sb, NULL, NULL };
     float *la = ok ? run(&a, &da) : NULL, *ka = la ? malloc((size_t)V * sizeof(float)) : NULL;
     if (ka) memcpy(ka, la, (size_t)V * sizeof(float));
     float *lb = ka ? run(&b, &db) : NULL;
@@ -784,7 +785,7 @@ static void test_kv_io_layout(void) {
     TEST_ASSERT(ok && memcmp(doc, back, (size_t)P * io.bytes_per_pos) == 0,
                 "kv_io layout: the CPU part reads back the documented order it was written");
     int tok = 9690, pa = P, sl = 1;
-    DvStep st = { 1, &tok, NULL, &pa, &sl, NULL };
+    DvStep st = { 1, &tok, NULL, &pa, &sl, NULL, NULL };
     float *want = ok ? transformer_forward(tok, P, &M.config, &M.weights, &rs, NULL, TP) : NULL;
     float *host = want ? (float *)malloc((size_t)M.config.vocab_size * sizeof(float)) : NULL;
     if (host) memcpy(host, want, (size_t)M.config.vocab_size * sizeof(float));
@@ -851,14 +852,14 @@ static double bench(const Placement *pl, int rows) {
     for (int r = 0; r < rows; r++) { tk[r] = 504 + r; sl[r] = r; ps[r] = 0; }
     for (int p = 0; p < 4; p++) {
         for (int r = 0; r < rows; r++) ps[r] = p;
-        DvStep s = { rows, tk, NULL, ps, sl, NULL };
+        DvStep s = { rows, tk, NULL, ps, sl, NULL, NULL };
         if (!run(pl, &s)) return 0;
     }
     int steps = 0;
     double t0 = now_s();
     while (now_s() - t0 < 3.0 && 4 + steps < SEQ) {
         for (int r = 0; r < rows; r++) ps[r] = 4 + steps;
-        DvStep s = { rows, tk, NULL, ps, sl, NULL };
+        DvStep s = { rows, tk, NULL, ps, sl, NULL, NULL };
         if (!run(pl, &s)) return 0;
         steps++;
     }

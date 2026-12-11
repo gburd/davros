@@ -84,7 +84,12 @@
 /* The ABI that added DvHost.device_cache_bytes (row 5-50, --device-cache-mb):
  * a module in a host of an older ABI keeps its own default cap. */
 #define DV_ABI_DEVICE_CACHE 23
-#define DV_BACKEND_ABI DV_ABI_DEVICE_CACHE
+/* The ABI that added end_ids and DvStep.mask (row 5-193, greedy sampling on
+ * the device): a host sends DvStep.want 2 only to a module whose table has
+ * end_ids, so a module of an older ABI never sees a 2 (nor reads a mask)
+ * and returns every wanted row's logits. */
+#define DV_ABI_END_IDS 24
+#define DV_BACKEND_ABI DV_ABI_END_IDS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -276,6 +281,15 @@ typedef struct {
     int attention;
 } DvPartSpec;
 
+/* The token ids a greedy row's sample may not take (ignore_eos, or below
+ * min_tokens: its end-of-generation ids), each in [0, vocab): its argmax is
+ * the largest of the other entries, as if these held -inf (they do on the
+ * host: gen_session's EOS masks). A session's list, valid while it runs. */
+typedef struct {
+    int        n;
+    const int *ids;
+} DvMask;
+
 /* One step's rows. Exactly one of tokens (l0 == 0) and x (l0 > 0) is set. */
 typedef struct {
     int                  n;       /* rows, 1..max_rows */
@@ -285,7 +299,16 @@ typedef struct {
     const int           *slot;    /* [n] KV slot of each row */
     const unsigned char *want;    /* [n] rows whose logits are wanted (NULL: every
                                    * row): the last part returns them, every part
-                                   * may choose kernels by them */
+                                   * may choose kernels by them. 2: the row samples
+                                   * greedily, and the last part may return its
+                                   * token id instead (end_ids; never sent to a
+                                   * module without it) */
+    const DvMask        *mask;    /* [n] or NULL: each want-2 row's ids its sample
+                                   * may not take (n 0: none); the argmax then
+                                   * skips them. A module that cannot (too many)
+                                   * gives the row -1 from end_ids. Read only for
+                                   * a want-2 row, which an older host never
+                                   * sends. ABI DV_ABI_END_IDS */
 } DvStep;
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
@@ -511,6 +534,15 @@ typedef struct DvBackendOps {
      * i915 cancels a request past its 20 s timeout), 0 when it ran. ABI
      * DV_ABI_STEP_STATUS; NULL: never asked, such a step counts as run. */
     int (*step_failed)(DvPart *p);
+    /* After end, on the last part: one int per wanted row, in end's order,
+     * the row's greedy token id where its want was 2 and the part took the
+     * argmax itself (sampling/argmax.c's pick, its tie rule included, over
+     * the row with its DvStep.mask ids at -inf), else -1, and end then holds
+     * that row's logits in its place as before. A row with an id has
+     * nothing in end's buffer worth reading. NULL: no ids this step (every
+     * wanted row's logits are in end's). Valid until the next begin. ABI
+     * DV_ABI_END_IDS; NULL op: the host sends no 2. */
+    const int *(*end_ids)(DvPart *p);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

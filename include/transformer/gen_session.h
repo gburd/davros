@@ -50,6 +50,11 @@ typedef struct {
     FSMState json_fsm;
     struct GbnfState *gbnf;        /* gp->grammar's state for this generation, or NULL */
     unsigned char *chat_stops;     /* this generation's chat-mode turn ends */
+    /* The ids the EOS masks write -inf to (sample_logits): mask_ids[0..mask_eog)
+     * under ignore_eos, [0..mask_min) below min_tokens (stop_token_ids
+     * too); NULL when neither applies (gen_session_greedy_mask). */
+    int *mask_ids;
+    int mask_eog, mask_min;
 
     int *prompt_tokens;
     int n_prompt;
@@ -156,6 +161,21 @@ int gen_session_needs_logits(const GenSession *g);
  * callback. logits may be NULL while !gen_session_needs_logits(). Returns 1
  * to continue, 0 when finished. */
 int gen_session_consume(GenSession *g, float *logits);
+/* 1 when the session's next sample is the argmax of this step's raw
+ * logits once its EOS masks (ignore_eos, min_tokens) set their ids to -inf:
+ * greedy, and nothing else that writes or reads the row (logprobs,
+ * logit_bias, penalties, a grammar or schema, a watermark), so
+ * gen_session_consume_id with a device's argmax over the row without
+ * gen_session_greedy_mask's ids gives what gen_session_consume would
+ * (row 5-193). */
+int gen_session_greedy_ok(const GenSession *g);
+/* The ids this step's sample may not take (*ids, the count returned; 0:
+ * none), for a gen_session_greedy_ok row: the ids its EOS masks set to
+ * -inf. Valid while the session runs. */
+int gen_session_greedy_mask(const GenSession *g, const int **ids);
+/* gen_session_consume for a gen_session_greedy_ok row whose argmax the
+ * device took: id the sampled token (out of range: the row failed). */
+int gen_session_consume_id(GenSession *g, int id);
 
 /* 1 when row k of the next gen_session_input_rows run needs logits. */
 int gen_session_row_wants(const GenSession *g, int k);

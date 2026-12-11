@@ -69,7 +69,7 @@ static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx, int max_s
     } else {
         for (int s = 0; s < ns; s++) {
             for (int i = 0; i < ctx; i++) { tk[i] = 1 + (i * 37 + s) % 1000; ps[i] = i; sl[i] = s; }
-            DvStep st = { ctx, tk, NULL, ps, sl, wt };
+            DvStep st = { ctx, tk, NULL, ps, sl, wt, NULL };
             TEST_ASSERT(cu_model_forward(g, &st, NULL) == 0, "context prefill");
         }
         for (int s = 0; s < ns; s++) { tk[s] = 7 + s; ps[s] = ctx; sl[s] = s; wt[s] = 1; }
@@ -79,7 +79,7 @@ static void bench(CuDev *d, LoadedModel *M, int n, int slots, int ctx, int max_s
         }
         n = ns + chunk;
     }
-    DvStep st = { n, tk, NULL, ps, sl, wt };
+    DvStep st = { n, tk, NULL, ps, sl, wt, NULL };
     double t[ROUNDS], gt[ROUNDS];
     TEST_ASSERT(cu_model_forward(g, &st, lg) == 0, "warm-up step");
     const char *dump = getenv("DAVROS_CU_BENCH_DUMP");

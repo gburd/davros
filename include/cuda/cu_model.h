@@ -150,6 +150,10 @@ float *cu_model_end(CuModel *m);
 /* After cu_model_end: 1 when that step failed, which a NULL end of a step
  * without logits rows cannot show (DvBackendOps.step_failed). */
 int cu_model_step_failed(const CuModel *m);
+/* After cu_model_end: the wanted rows' greedy ids (DvBackendOps.end_ids):
+ * each row's sample_argmax where its want was 2, else -1; NULL when the
+ * step had no such row. */
+const int *cu_model_end_ids(const CuModel *m);
 /* After a failed step: 1 when m's device (any rank's, for a group) holds a
  * sticky error, which leaves its context unusable for the process
  * (cudaErrorIllegalAddress, cudaErrorLaunchFailure, ...): the error is

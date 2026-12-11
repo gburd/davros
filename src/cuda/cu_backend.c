@@ -165,6 +165,13 @@ static int cb_step_failed(DvPart *dp) {
     return p->tp ? cu_tp_step_failed(p->tp) : cu_model_step_failed(p->m);
 }
 
+/* A tensor-parallel group returns logits only (each rank holds a slice of
+ * the vocabulary, so no rank has a row's argmax). */
+static const int *cb_end_ids(DvPart *dp) {
+    CbPart *p = part(dp);
+    return p->tp ? NULL : cu_model_end_ids(p->m);
+}
+
 /* One attention kernel, grouped by KV head (K and V read once per group). */
 static int cb_set_attention(DvPart *p, DvAttention kind) {
     (void)p;
@@ -233,6 +240,7 @@ static const DvBackendOps g_ops = {
     cb_kv_io_info, cb_kv_read, cb_kv_write,
     cb_enc_scratch_bytes,
     cb_step_failed,
+    cb_end_ids,
 };
 
 #if defined(_WIN32)

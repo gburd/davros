@@ -45,6 +45,7 @@
 #include "engine/engine.h"
 #include "kv_cache/kvstore.h"
 #include "runtime/xtc_rt.h"
+#include "sampling/sampling.h"
 #include "cli/model_load.h"
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
@@ -997,6 +998,182 @@ static int cut_run(DvPart *part[2], PrefixCache *pc, int rows, char *out, size_t
     return st.prompt_tokens;
 }
 
+/* Greedy ids from the last part (row 5-193): a CPU part whose end_ids
+ * returns, for each wanted row whose want was 2, the argmax of the logits
+ * end returned (what a GPU module computes on the device), so a greedy
+ * request's text is the same as without the op; with g_ids_plant set it
+ * returns argmax + 1 instead, and the text must change (the session took
+ * the id, not the logits). A request with a logit_bias must never be sent
+ * a want of 2 (its sample writes the row), nor a request asking for
+ * logprobs. With g_ids_eos set (1: ignore_eos, 2: min_tokens 3 with a
+ * stop_token_ids entry) the part's end raises every wanted row's EOS logit
+ * (and that stop id's, higher) above the rest, so each row's unmasked
+ * argmax is a masked id; end_ids applies the step's DvStep.mask as a
+ * device does (g_ids_plant 2: it does not). */
+static DvBackendOps g_ids_ops;
+static int g_ids_plant, g_ids_seen2, g_ids_n, g_ids_eos, g_ids_eog_won;
+static int g_ids_stop[1];
+static unsigned char g_ids_want[256];
+static DvMask g_ids_mask[256];
+static int g_ids_buf[256];
+static float *g_ids_lg;   /* the CPU part's logits from the last end */
+
+static int ids_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    g_ids_n = 0;
+    for (int r = 0; r < s->n; r++)
+        if (!s->want || s->want[r]) {
+            g_ids_want[g_ids_n] = s->want ? s->want[r] : 1;
+            g_ids_seen2 += g_ids_want[g_ids_n] == 2;
+            g_ids_mask[g_ids_n].n = 0;
+            if (s->mask && g_ids_want[g_ids_n] == 2) g_ids_mask[g_ids_n] = s->mask[r];
+            g_ids_n++;
+        }
+    return dv_backend_cpu()->begin(p, s, fence_fd);
+}
+
+static float *ids_end(DvPart *p) {
+    const int V = M.config.vocab_size, eos = M.config.eos_token_id;
+    g_ids_lg = dv_backend_cpu()->end(p);
+    for (int i = 0; g_ids_lg && g_ids_eos && i < g_ids_n; i++) {
+        g_ids_lg[(size_t)i * V + eos] = 1e4f;
+        if (g_ids_eos == 2) g_ids_lg[(size_t)i * V + g_ids_stop[0]] = 2e4f;
+    }
+    return g_ids_lg;
+}
+
+static const int *ids_end_ids(DvPart *p) {
+    (void)p;
+    const float *lg = g_ids_lg;
+    const int V = M.config.vocab_size;
+    float *row = lg ? (float *)malloc((size_t)V * sizeof(float)) : NULL;
+    if (!row) return NULL;
+    for (int i = 0; i < g_ids_n; i++) {
+        memcpy(row, lg + (size_t)i * V, (size_t)V * sizeof(float));
+        for (int k = 0; g_ids_plant != 2 && k < g_ids_mask[i].n; k++)
+            row[g_ids_mask[i].ids[k]] = -INFINITY;
+        int id = sample_argmax(row, V);
+        g_ids_eog_won += g_ids_want[i] == 2 && id != sample_argmax(lg + (size_t)i * V, V);
+        g_ids_buf[i] = g_ids_want[i] == 2 ? (g_ids_plant == 1 ? (id + 1) % V : id) : -1;
+    }
+    free(row);
+    return g_ids_buf;
+}
+
+/* One job of PROMPTS[0] on a two-part core whose last part has end_ids;
+ * its text into out (cap bytes, *len of them). bias: a logit_bias entry. */
+static void ids_run(DvPart *part[2], PrefixCache *pc, int bias, int lp, char *out, size_t cap,
+                    size_t *len) {
+    g_ids_ops = *dv_backend_cpu();
+    g_ids_ops.begin = ids_begin;
+    g_ids_ops.end = ids_end;
+    g_ids_ops.end_ids = ids_end_ids;
+    g_ids_ops.size = sizeof(DvBackendOps);
+    const DvBackendOps *ops[2] = { dv_backend_cpu(), &g_ids_ops };
+    static const int device[2] = { 0, 1 };
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 1; o.max_batch_rows = 64; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 1;
+    BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T,
+                                      TP, &o);
+    TEST_ASSERT(bc != NULL, "greedy ids: a two-part core");
+    *len = 0;
+    if (!bc) { prefix_cache_free(pc); return; }
+    static BatchCoreJob job;
+    static GenerationParams gp;
+    static atomic_int ab;
+    static int bias_id[1];
+    static float bias_val[1];
+    core_job(&job, &gp, &ab, 0);
+    gp.max_tokens = 6;
+    if (g_ids_eos == 1) gp.ignore_eos = 1;
+    if (g_ids_eos == 2) {
+        gp.min_tokens = 3;
+        g_ids_stop[0] = (M.config.eos_token_id + 1) % M.config.vocab_size;
+        gp.stop_token_ids = g_ids_stop;
+        gp.n_stop_token_ids = 1;
+    }
+    if (bias) {
+        bias_id[0] = 0; bias_val[0] = -1.0f;   /* writes the row: the host must sample it */
+        gp.bias_ids = bias_id; gp.bias_vals = bias_val; gp.n_bias = 1;
+    }
+    static GenerationStats st;
+    memset(&st, 0, sizeof(st));
+    if (lp) { gp.compute_logprobs = 1; gp.stats = &st; }
+    g_ids_seen2 = 0;
+    batch_core_add(bc, &job);
+    (void)drive(bc, -1, 400);
+    TEST_ASSERT(batch_core_take_done(bc) == &job, "greedy ids: the job finished");
+    *len = job.out && job.out_len <= cap ? job.out_len : 0;
+    if (*len) memcpy(out, job.out, *len);
+    free(job.out);
+    batch_core_destroy(bc);
+    prefix_cache_free(pc);
+}
+
+static void greedy_ids_test(DvPart *part[2], PrefixCache *pc) {
+    char ref[512], got[512];
+    size_t nr = 0, ng = 0;
+    setenv("DAVROS_GREEDY_IDS", "0", 1);
+    ids_run(part, pc, 0, 0, ref, sizeof(ref), &nr);
+    const int off2 = g_ids_seen2;
+    unsetenv("DAVROS_GREEDY_IDS");
+    ids_run(part, pc, 0, 0, got, sizeof(got), &ng);
+    const int on2 = g_ids_seen2;
+    printf("  greedy ids: want-2 rows %d with the op off, %d on\n", off2, on2);
+    TEST_ASSERT(off2 == 0 && on2 > 0,
+                "greedy ids: greedy rows want 2 only where the last part has end_ids");
+    TEST_ASSERT(nr > 0 && nr == ng && memcmp(ref, got, nr) == 0,
+                "greedy ids: the device's ids give the logits' text");
+    g_ids_plant = 1;
+    ids_run(part, pc, 0, 0, got, sizeof(got), &ng);
+    g_ids_plant = 0;
+    TEST_ASSERT(!(nr == ng && memcmp(ref, got, nr) == 0),
+                "greedy ids: the session samples the id it gets");
+    ids_run(part, pc, 1, 0, got, sizeof(got), &ng);
+    TEST_ASSERT(g_ids_seen2 == 0, "greedy ids: a request with logit_bias gets its logits");
+    ids_run(part, pc, 0, 1, got, sizeof(got), &ng);
+    TEST_ASSERT(g_ids_seen2 == 0, "greedy ids: a request asking for logprobs gets its logits");
+}
+
+/* ignore_eos, and min_tokens 3 with a stop_token_ids entry (row 5-193):
+ * every wanted row's unmasked argmax is a masked id (ids_end), and the
+ * session's EOS masks, sent as DvStep.mask, must give the device's pick
+ * the host's masked argmax: the same text as the host's sampler, and a
+ * different one when end_ids skips the mask. Under min_tokens the mask
+ * holds for the first 3 tokens only, after which both paths pick the stop
+ * id and end there. */
+static void greedy_eos_test(DvPart *part[2], PrefixCache *pc) {
+    char ref[512], got[512];
+    size_t nr = 0, ng = 0;
+    if (M.config.eos_token_id < 0 || M.config.eos_token_id >= M.config.vocab_size) {
+        printf("  (no EOS id) greedy ids under EOS masks skipped\n");
+        return;
+    }
+    for (int mode = 1; mode <= 2; mode++) {
+        const char *what = mode == 1 ? "ignore_eos" : "min_tokens 3, a stop id";
+        g_ids_eos = mode;
+        setenv("DAVROS_GREEDY_IDS", "0", 1);
+        ids_run(part, pc, 0, 0, ref, sizeof(ref), &nr);
+        unsetenv("DAVROS_GREEDY_IDS");
+        g_ids_eog_won = 0;
+        ids_run(part, pc, 0, 0, got, sizeof(got), &ng);
+        printf("  greedy ids, %s: want-2 rows %d, %d masked off their argmax; %zu/%zu bytes\n",
+               what, g_ids_seen2, g_ids_eog_won, nr, ng);
+        TEST_ASSERT(g_ids_seen2 > 0 && g_ids_eog_won > 0,
+                    "greedy ids, EOS masks: masked rows on the device pass over the masked ids");
+        TEST_ASSERT(nr > 0 && nr == ng && memcmp(ref, got, nr) == 0,
+                    "greedy ids, EOS masks: the device's masked argmax gives the host's text");
+        g_ids_plant = 2;
+        ids_run(part, pc, 0, 0, got, sizeof(got), &ng);
+        g_ids_plant = 0;
+        TEST_ASSERT(!(nr == ng && memcmp(ref, got, nr) == 0),
+                    "greedy ids, EOS masks: without the mask the EOS id changes the text");
+    }
+    g_ids_eos = 0;
+}
+
 static void last_row_test(DvPart *part[2], PrefixCache *pc) {
     char ref[512], cut[512];
     size_t nr = 0, nc = 0;
@@ -1591,6 +1768,8 @@ static void pipeline_phase(PrefixCache *pc) {
     if (part[0] && part[1]) reset_in_flight_test(part, pc);
     if (part[0] && part[1]) chunk_fail_test(part, pc);
     if (part[0] && part[1]) last_row_test(part, pc);
+    if (part[0] && part[1]) greedy_ids_test(part, pc);
+    if (part[0] && part[1]) greedy_eos_test(part, pc);
     if (part[0] && part[1]) rebalance_test(part, pc);
     if (part[0] && part[1]) kvio_reset_test(part, pc);
     for (int i = 1; i >= 0; i--) {
