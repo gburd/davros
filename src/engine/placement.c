@@ -164,7 +164,11 @@ static PlacementCost line_min(const PlacementFit *r, int n, int dev, int k) {
 /* Challenger a against mode b: the gain on the best round's rates (tps)
  * and the median absolute deviation of the per-round gains t[mode][round]
  * about their median. */
-static PlacementCmp compare(const double tps[3], double t[3][64], int n, int a, int b, double margin) {
+/* Pointer parameters, not array ones: gcc 11 checks these array bounds
+ * against the wrong argument (-Wstringop-overflow, t's 1536 bytes against
+ * tps's 24) at the calls in placement_pick_stable(). */
+static PlacementCmp compare(const double *tps, double (*t)[64], int n, int a, int b,
+                           double margin) {
     double g[64], dev[64];
     for (int r = 0; r < n; r++) g[r] = t[b][r] > 0 ? t[a][r] / t[b][r] - 1.0 : 0.0;
     double med = placement_median(g, n);

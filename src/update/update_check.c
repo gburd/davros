@@ -29,6 +29,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
+/* glibc 2.34 to 2.36 (Ubuntu 22.04's 2.35) declare this only under
+ * _GNU_SOURCE, and _GNU_SOURCE turns on glibc's C23 _Generic forms of
+ * strchr and strstr, which -std=c99 -Wpedantic rejects: declare it here. */
+#if defined(__GLIBC__) && __GLIBC__ == 2 && __GLIBC_MINOR__ >= 34 && __GLIBC_MINOR__ < 37
+extern int posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t *, int);
+#endif
 #endif
 
 /* Upstream repository; packagers/forks override at build time
