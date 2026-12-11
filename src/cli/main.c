@@ -554,6 +554,102 @@ static int repl_mode(CliApp *app, void *arg) {
     return dist_plan_failed() ? 1 : 0;
 }
 
+/* The loaded model as main() holds it, for the helpers that place it on a
+ * --device (place_devices). */
+typedef struct {
+    Config *p;
+    TransformerWeights *w;
+    MoEConfig *mc;
+    ThreadPool *tp;
+    RunState *s;
+    const Config *loaded_cfg;          /* p as the GGUF loader returned it */
+    const char *simd_forced;
+    SrcKind src_kind;
+    const GGUFHeader *gguf_hdr;
+    GGUFWeightStore *gguf_store;
+    SrcModel *src;
+    const MappedFile *mf;
+    uint64_t kv_weights_id;
+} MainModel;
+
+/* The engine's settings from the command line, as --server and the CLI's
+ * --device run both start it (api_engine_setup reads them): its queue,
+ * slots and steps, drafts, prompt cache and disk KV, and the request
+ * defaults. a->parallel_batch becomes the effective --max-batched-tokens;
+ * *batch_given says whether the user set it. */
+static void engine_config(ApiContext *c, CliArgs *a, uint64_t kv_weights_id, int *batch_given) {
+    ServerConfig *sc = &c->server_config;
+    /* Generation flags become the defaults every request (and the web UI,
+     * via GET /v1/config) starts from. */
+    args_fill_gen_params(a, &sc->gen_defaults);
+    sc->prompt_cache = a->prompt_cache ? 1 : 0;
+    sc->queue_size = a->queue_size;
+    sc->max_queued_tokens = a->max_queued_tokens;
+    sc->queue_timeout_s = a->queue_timeout_s;
+    sc->parallel = a->parallel;
+    *batch_given = a->parallel_batch > 0;
+    a->parallel_batch = args_batch_tokens(a);
+    sc->parallel_batch = a->parallel_batch;
+    sc->max_seqs = a->max_seqs;
+    sc->prefill_budget = args_prefill_budget(a);
+    sc->admission = a->admission;
+    sc->spec_ngram = a->spec_ngram;
+    sc->spec_tokens = a->spec_length;
+    sc->draft_threads = a->draft_threads;
+    c->n_engines = a->engines;
+    c->engine_threads = a->engine_threads;
+    sc->kv_events = a->kv_events;
+    sc->step_timeout_s = a->step_timeout_s;
+    sc->isolate_engine = a->isolate_engine;
+    sc->prompt_cache_mb = a->prompt_cache_mb;
+    sc->prompt_cache_min_tokens = a->prompt_cache_min_tokens;
+    sc->prompt_cache_admit_second = a->prompt_cache_admit_second;
+    sc->kv_disk_dir = a->kv_disk_dir;
+    sc->kv_disk_mb = a->kv_disk_mb;
+    sc->kv_disk_weights_id = kv_weights_id;
+}
+
+/* --device: places the model's layers on the device (and the CPU, with
+ * --gpu-layers), one KV region per --parallel request on each, then gives
+ * the layers left on the CPU the Q8_0 16-row form. 0, or 1 when
+ * device_setup failed (it said why). */
+static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, int batch_given) {
+    int slots = a->parallel > 1 ? a->parallel : 1;
+    /* The model's content identity keys --placement auto's cached
+     * decision (the --kv-disk-dir id, computed here when that flag did not
+     * need it). */
+    uint64_t model_id = mm->kv_weights_id ? mm->kv_weights_id
+                      : mm->src ? src_model_id(mm->src)
+                                : kv_disk_file_id(mm->mf->data, mm->mf->size, 4096);
+    DeviceSetupOptions dso = { a->device, a->gpu_layers, a->gpu_attention, a->model_path, slots,
+                               a->parallel_batch > slots ? a->parallel_batch : slots,
+                               batch_given, a->placement, a->placement_reprobe,
+                               model_id, mm->tp->num_threads,
+                               a->gpu_layer_list, a->gpu_layer_n, a->gpu_layers_str,
+                               a->isolate_engine, mm->loaded_cfg, mm->simd_forced,
+                               a->tensor_parallel, a->cpu_moe,
+                               a->override_tensor, a->n_override_tensor,
+                               mm->src_kind == SRC_KIND_GGUF ? mm->gguf_hdr : NULL,
+                               a->moe_cache_mib };
+    if (device_setup(c, mm->p, mm->w, mm->mc, mm->tp, mm->s->max_seq_len, &dso) != 0) return 1;
+    device_note_kv_types(c, mm->p, mm->mc);
+    /* The layers left on the CPU get the Q8_0 16-row form now. The parts
+     * share the model's weight arrays (weights_layer_view), so the
+     * repacked slots are what their steps read; a device part copied its
+     * bytes at upload. Each part's range runs from its first layer to the
+     * next part's, except in data mode, where every part runs the whole
+     * model (http_server.c's metrics). */
+    const int data = c->placement && strcmp(c->placement, "data") == 0;
+    for (int k = 0; k < c->n_parts; k++) {
+        if (c->part_ops[k] != dv_backend_cpu()) continue;
+        const int l0 = data ? 0 : c->part_l0[k];
+        const int l1 = data || k + 1 == c->n_parts ? mm->p->n_layers : c->part_l0[k + 1];
+        (void)weights_gguf_r16_realize(mm->gguf_store, l0, l1);
+    }
+    if (c->n_parts == 0) (void)weights_gguf_r16_realize(mm->gguf_store, 0, mm->p->n_layers);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     tn_isa_require();   /* also a constructor where the compiler has them */
     /* --isolate-engine's device process is this binary re-exec'd by
@@ -1558,6 +1654,8 @@ int main(int argc, char **argv) {
         /* Phase 21: Start OpenAI-compatible API server */
         ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
+        const MainModel mm = { &p, &w, &mc, tp, s, &loaded_cfg, simd_forced, src_kind, &gguf_hdr,
+                               gguf_store, src, &mf, kv_weights_id };
         if (server_loras(&api_ctx, &args, &p, &mc) != 0) return 1;
         /* Startup --lora on these is refused above (nemo_no); refuse the
          * run-time loads --lora-dir would allow as well. */
@@ -1592,9 +1690,8 @@ int main(int argc, char **argv) {
         api_ctx.server_config.debug_endpoints = args.debug_endpoints;
         api_ctx.server_config.trace_requests = args.trace_requests;
         api_ctx.server_config.web_ui = args.web_ui_mode;
-        /* Generation flags become the server-side defaults every request
-         * (and the web UI, via GET /v1/config) starts from. */
-        args_fill_gen_params(&args, &api_ctx.server_config.gen_defaults);
+        int batch_given = 0;
+        engine_config(&api_ctx, &args, kv_weights_id, &batch_given);
         api_ctx.server_config.steer = args.steer;
         for (int i = 0; args.steer && i < args.n_cvec; i++) {
             api_ctx.server_config.steer_paths[i] = args.cvec_path[i];
@@ -1643,41 +1740,22 @@ int main(int argc, char **argv) {
         }
         if (args.ui_title) api_ctx.server_config.ui_title = strdup(args.ui_title);
         api_ctx.server_config.ui_logo = args.ui_logo;
-        api_ctx.server_config.prompt_cache = args.prompt_cache ? 1 : 0;
         api_ctx.server_config.chat_format = args.chat_format;
         api_ctx.server_config.allow_request_template = args.no_request_template ? 0 : 1;
         api_ctx.server_config.allow_config_write = args.no_config_write ? 0 : 1;
         api_ctx.server_config.chat_template_source =
             !t.chat_template ? "none" : (chat_template_from_file ? "file" : "gguf");
         api_ctx.server_config.best_of = args.best_of;
-        api_ctx.server_config.queue_size = args.queue_size;
-        api_ctx.server_config.max_queued_tokens = args.max_queued_tokens;
-        api_ctx.server_config.queue_timeout_s = args.queue_timeout_s;
-        api_ctx.server_config.parallel = args.parallel;
-        int batch_given = args.parallel_batch > 0;
-        args.parallel_batch = args_batch_tokens(&args);
-        api_ctx.server_config.parallel_batch = args.parallel_batch;
-        api_ctx.server_config.max_seqs = args.max_seqs;
-        api_ctx.server_config.prefill_budget = args_prefill_budget(&args);
-        api_ctx.server_config.admission = args.admission;
-        api_ctx.server_config.spec_ngram = args.spec_ngram;
-        api_ctx.server_config.spec_tokens = args.spec_length;
-        api_ctx.server_config.draft_threads = args.draft_threads;
         if (draft_active) {
             api_ctx.draft_cfg = &draft_model.config;
             api_ctx.draft_w = &draft_model.weights;
             api_ctx.draft_mc = &draft_model.moe_config;
             api_ctx.draft_name = args.draft_model_path;
         }
-        api_ctx.n_engines = args.engines;
-        api_ctx.engine_threads = args.engine_threads;
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;
         api_ctx.server_config.max_connections = args.max_connections;
         api_ctx.server_config.keepalive_timeout_s = args.keepalive_timeout_s;
         api_ctx.server_config.keepalive_requests = args.keepalive_requests;
-        api_ctx.server_config.kv_events = args.kv_events;
-        api_ctx.server_config.step_timeout_s = args.step_timeout_s;
-        api_ctx.server_config.isolate_engine = args.isolate_engine;
         api_ctx.server_config.encoder_max_tokens = args.encoder_max_tokens;
         api_ctx.server_config.best_of_max = args.best_of_max;
         api_ctx.server_config.max_n = args.max_n;
@@ -1685,12 +1763,6 @@ int main(int argc, char **argv) {
         api_ctx.server_config.reasoning_budget = args.reasoning_budget;
         api_ctx.server_config.grammar_memory_mb = args.grammar_memory_mb;
         gbnf_memory_limit_set((size_t)args.grammar_memory_mb << 20);
-        api_ctx.server_config.prompt_cache_mb = args.prompt_cache_mb;
-        api_ctx.server_config.prompt_cache_min_tokens = args.prompt_cache_min_tokens;
-        api_ctx.server_config.prompt_cache_admit_second = args.prompt_cache_admit_second;
-        api_ctx.server_config.kv_disk_dir = args.kv_disk_dir;
-        api_ctx.server_config.kv_disk_mb = args.kv_disk_mb;
-        api_ctx.server_config.kv_disk_weights_id = kv_weights_id;
         api_ctx.server_config.max_tokens_limit =
             (args.max_tokens_limit > 0 && args.max_tokens_limit < p.seq_len)
                 ? args.max_tokens_limit : p.seq_len;
@@ -1709,41 +1781,9 @@ int main(int argc, char **argv) {
         /* --device vulkan: place the model's layers on the device (and the
          * CPU, with --gpu-layers) and give the server's batch core one KV
          * region per --parallel request on each. */
-        if (args.device && strcmp(args.device, "cpu") != 0) {
-            int slots = args.parallel > 1 ? args.parallel : 1;
-            /* The model's content identity keys --placement auto's
-             * cached decision (the --kv-disk-dir id, computed here when
-             * that flag did not need it). */
-            uint64_t model_id = kv_weights_id ? kv_weights_id
-                              : src ? src_model_id(src) : kv_disk_file_id(mf.data, mf.size, 4096);
-            DeviceSetupOptions dso = { args.device, args.gpu_layers, args.gpu_attention, args.model_path, slots,
-                                       args.parallel_batch > slots ? args.parallel_batch : slots,
-                                       batch_given, args.placement, args.placement_reprobe,
-                                       model_id, tp->num_threads,
-                                       args.gpu_layer_list, args.gpu_layer_n, args.gpu_layers_str,
-                                       args.isolate_engine, &loaded_cfg, simd_forced,
-                                       args.tensor_parallel, args.cpu_moe,
-                                       args.override_tensor, args.n_override_tensor,
-                                       src_kind == SRC_KIND_GGUF ? &gguf_hdr : NULL,
-                                       args.moe_cache_mib };
-            if (device_setup(&api_ctx, &p, &w, &mc, tp, s->max_seq_len, &dso) != 0) return 1;
-            device_note_kv_types(&api_ctx, &p, &mc);
-            /* The layers left on the CPU get the Q8_0 16-row form now. The
-             * parts share the model's weight arrays (weights_layer_view), so
-             * the repacked slots are what their steps read; a device part
-             * copied its bytes at upload. Each part's range runs from its
-             * first layer to the next part's, except in data mode, where
-             * every part runs the whole model (http_server.c's metrics). */
-            const int data = api_ctx.placement && strcmp(api_ctx.placement, "data") == 0;
-            for (int k = 0; k < api_ctx.n_parts; k++) {
-                if (api_ctx.part_ops[k] != dv_backend_cpu()) continue;
-                const int l0 = data ? 0 : api_ctx.part_l0[k];
-                const int l1 = data || k + 1 == api_ctx.n_parts ? p.n_layers
-                                                                : api_ctx.part_l0[k + 1];
-                (void)weights_gguf_r16_realize(gguf_store, l0, l1);
-            }
-            if (api_ctx.n_parts == 0) (void)weights_gguf_r16_realize(gguf_store, 0, p.n_layers);
-        }
+        if (args.device && strcmp(args.device, "cpu") != 0 &&
+            place_devices(&api_ctx, &args, &mm, batch_given) != 0)
+            return 1;
         /* After the primary's parts: a served model on a device sizes its
          * own against what the device has free once the primary has its. */
         if (server_models(&api_ctx, &args) != 0) return 1;
