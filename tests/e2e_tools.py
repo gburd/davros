@@ -298,6 +298,24 @@ def tool_checks():
     except openai.BadRequestError as e:
         check("nope" in str(e), "named tool not in tools: 400 naming it", str(e))
 
+    # tool_choice auto (rows 3-108, 3-110): a schema the call grammar cannot
+    # take (an unsupported keyword) leaves auto's calls unconstrained, unless
+    # the tool asks for strict, which is then refused naming the keyword.
+    loose = {"type": "function", "function": dict(WEATHER["function"], parameters={
+        "type": "object", "properties": {"location": {"type": "string", "pattern": "^[A-Z]"}}})}
+    r = client.chat.completions.create(model="m", messages=ASK, tools=[loose], tool_choice="auto",
+                                       max_tokens=8, temperature=0, seed=SEED, extra_body=NO_THINK)
+    check(r.choices[0].finish_reason in ("stop", "length", "tool_calls"),
+          "auto, a schema the grammar cannot take: answered unconstrained", repr(r.choices[0]))
+    strict = {"type": "function", "function": dict(loose["function"], strict=True)}
+    try:
+        client.chat.completions.create(model="m", messages=ASK, tools=[strict], tool_choice="auto",
+                                       max_tokens=8, temperature=0, seed=SEED)
+        check(False, "auto, strict with a schema the grammar cannot take: refused", "got 200")
+    except openai.BadRequestError as e:
+        check("pattern" in str(e), "auto, strict with a schema the grammar cannot take: 400 naming it",
+              str(e))
+
 
 def has_tag(text):
     return any(t in (text or "") for t in TAGS)

@@ -92,6 +92,7 @@
  */
 
 #include "tokenizer/tokenizer.h"
+#include "sampling/gbnf_lazy.h"
 #include <stddef.h>
 
 #define TOOL_MAX_TOOLS    128
@@ -174,6 +175,24 @@ char *tools_cohere_legacy(const char *tools_json);
  * <|channel>thought...<channel|>) may come first. NULL with the reason in err. */
 char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int parallel, int think,
                    char *err, size_t err_size);
+
+/* GBNF for tool_choice auto (row 3-108): a call from its marker
+ * (tool_grammar_trigger) to its end, which the sampler applies only once
+ * the reply writes the marker (sampling/gbnf_lazy.h). One call per
+ * marker, or with `parallel` every call of a section where one marker
+ * opens them all (Mistral's [TOOL_CALLS], DeepSeek's and Kimi's
+ * sections). Harmony's starts at the recipient " to=functions.". NULL
+ * with the reason in err. */
+char *tool_grammar_lazy(ToolFormat f, const char *tools_json, int parallel, char *err,
+                        size_t err_size);
+
+/* What arms tool_grammar_lazy()'s grammar for format f, with the
+ * template's reasoning block (tmpl may be NULL). */
+GbnfTrigger tool_grammar_trigger(ToolFormat f, const char *tmpl);
+
+/* 1 when a normalised tool sets function.strict true (OpenAI: its
+ * arguments must follow its schema). */
+int tools_strict(const char *tools_json);
 
 typedef struct {
     char *id;

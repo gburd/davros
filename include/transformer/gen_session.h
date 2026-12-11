@@ -49,6 +49,10 @@ typedef struct {
     StopMatcher stop;
     FSMState json_fsm;
     struct GbnfState *gbnf;        /* gp->grammar's state for this generation, or NULL */
+    /* gp->grammar_trigger set: the lazy grammar's watcher, and gbnf only
+     * while a call is open (NULL in free text). */
+    GbnfLazy lazy;
+    int lazy_on;
     unsigned char *chat_stops;     /* this generation's chat-mode turn ends */
     /* The ids the EOS masks write -inf to (sample_logits): mask_ids[0..mask_eog)
      * under ignore_eos, [0..mask_min) below min_tokens (stop_token_ids

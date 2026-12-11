@@ -1847,14 +1847,41 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
     return 0;
 }
 
-/* tool_choice "required" or a named function: the reply must be a call
- * (or several, with parallel_tool_calls) in the template's format. */
+/* tool_choice auto (row 3-108): the lazy grammar of the template's format
+ * and its trigger. A schema the grammar cannot take (an unsupported
+ * keyword) leaves the calls unconstrained, said once in the log, unless a
+ * tool sets strict: then the request is refused, as OpenAI refuses a
+ * strict schema it cannot enforce (row 3-110). Returns 0, or -1 with err. */
+static int chat_job_lazy_grammar(ChatJob *cj, const char *tmpl, char *err, size_t err_size) {
+    const ToolFormat f = (ToolFormat)cj->tool_fmt;
+    char *text = tool_grammar_lazy(f, cj->tools_json, cj->req.parallel_tool_calls, err, err_size);
+    cj->grammar = text ? grammar_ref_from_gbnf(text, err, err_size) : NULL;
+    if (!cj->grammar) {
+        if (tools_strict(cj->tools_json)) return -1;
+        static atomic_int warned;
+        if (!atomic_exchange(&warned, 1))
+            DLOG_WARN("[tools] tool calls under tool_choice auto are not constrained: {}", err);
+        err[0] = '\0';
+        return 0;
+    }
+    cj->job.gp.grammar = cj->grammar->grammar;
+    cj->job.gp.grammar_trigger = tool_grammar_trigger(f, tmpl);
+    return 0;
+}
+
+/* The request's tool-call grammar: for tool_choice "required" or a named
+ * function the reply must be a call (or several, with
+ * parallel_tool_calls) in the template's format; for auto (row 3-108) a
+ * call is constrained from its marker on (tool_grammar_lazy). Under auto
+ * a schema the grammar cannot take leaves the calls unconstrained, as
+ * before, unless a tool asks for strict (row 3-110). */
 static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
     ChatRequest *req = &cj->req;
-    if (!cj->tool_fmt || (req->tool_choice != TOOL_CHOICE_REQUIRED && req->tool_choice != TOOL_CHOICE_NAMED))
-        return 0;
-    const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
+    if (!cj->tool_fmt) return 0;
     const char *tmpl = cj->job.gp.chat_template ? cj->job.gp.chat_template : cj->mv.tok->chat_template;
+    if (req->tool_choice != TOOL_CHOICE_REQUIRED && req->tool_choice != TOOL_CHOICE_NAMED)
+        return chat_job_lazy_grammar(cj, tmpl, err, err_size);
+    const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
     int think = tmpl && (strstr(tmpl, "<think>") || strstr(tmpl, "<|channel>thought") ||
                          strstr(tmpl, "<|START_THINKING|>"));
     char *text = tool_grammar((ToolFormat)cj->tool_fmt, cj->tools_json, only,
@@ -3460,6 +3487,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             ci->grammar = grammar_ref_retain(cj->grammar);
             ci->job.gp.grammar = cj->grammar->grammar;
             ci->job.gp.grammar_think = cj->job.gp.grammar_think;
+            ci->job.gp.grammar_trigger = cj->job.gp.grammar_trigger;
         }
     }
     free_body(c);

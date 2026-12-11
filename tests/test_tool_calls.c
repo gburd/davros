@@ -8,8 +8,13 @@
 #include "api/grammar_ref.h"
 #include "api/json_value.h"
 #include "sampling/gbnf.h"
+#include "sampling/gbnf_lazy.h"
+#include "sampling/sampling.h"
+#include "transformer/gen_session.h"
 #include "test_harness.h"
 
+#include <xtc.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -965,6 +970,321 @@ static void test_grammars(void) {
     free(bad);
 }
 
+/* Feeds a whole reply `step` bytes at a time through the lazy grammar's
+ * watcher, as gen_session does with tokens. Armed, the bytes go to the
+ * state one at a time up to the call's end, as the mask admits only text
+ * the grammar takes. Returns the times the grammar armed, -1 when an armed
+ * state refused a byte, -2 when the reply ended inside a call. */
+static int lazy_run(ToolFormat f, const char *tmpl, const char *reply, size_t step, int in_skip) {
+    char err[256];
+    char *text = tool_grammar_lazy(f, TOOLS, 1, err, sizeof(err));
+    GrammarRef *r = text ? grammar_ref_from_gbnf(text, err, sizeof(err)) : NULL;
+    if (!r) { printf("    %s: %s\n", tool_format_name(f), err); return -3; }
+    GbnfTrigger trig = tool_grammar_trigger(f, tmpl);
+    GbnfLazy lz;
+    gbnf_lazy_init(&lz, &trig, in_skip);
+    GbnfState *st = NULL;
+    int arms = 0;
+    for (size_t i = 0, n = strlen(reply); i < n && arms >= 0;) {
+        gbnf_lazy_poll(&lz, &st);
+        if (st) {
+            if (gbnf_state_accept(st, reply + i, 1) != 0) arms = -1;
+            i++;
+            continue;
+        }
+        size_t k = n - i < step ? n - i : step;
+        int rc = gbnf_lazy_feed(&lz, r->grammar, &st, reply + i, k, err, sizeof(err));
+        if (rc < 0) arms = -1;
+        else arms += st != NULL;
+        i += k;
+    }
+    gbnf_lazy_poll(&lz, &st);
+    if (st && arms >= 0) arms = -2;
+    gbnf_state_free(st);
+    grammar_ref_release(r);
+    return arms;
+}
+
+/* tool_choice auto (row 3-108): each format's call is constrained from
+ * its marker to its end and the text around it is free; split over any
+ * pieces the result is the same. */
+static void test_lazy_grammars(void) {
+    static const struct { ToolFormat f; const char *reply; int arms; } cases[] = {
+        { TOOL_FMT_HERMES, "Let me look. <tool_call>\n{\"name\": \"get_time\", \"arguments\": "
+          "{\"tz\": \"CET\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", "
+          "\"arguments\": {\"location\": \"Paris\"}}\n</tool_call> Done.", 2 },
+        { TOOL_FMT_LLAMA3, "{\"name\": \"get_time\", \"parameters\": {\"tz\": \"CET\"}}", 1 },
+        { TOOL_FMT_LLAMA3, "The {\"name\": x} form is JSON.", 0 },
+        { TOOL_FMT_MISTRAL, "Sure.[TOOL_CALLS][{\"name\": \"get_time\", \"arguments\": {\"tz\": "
+          "\"CET\"}}, {\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}]", 1 },
+        { TOOL_FMT_MISTRAL_ARGS, "[TOOL_CALLS]get_time[ARGS]{\"tz\": \"CET\"}", 1 },
+        { TOOL_FMT_GEMMA4, "Checking.<|tool_call>call:get_time{tz:<|\"|>CET<|\"|>}"
+          "<tool_call|>", 1 },
+        { TOOL_FMT_QWEN_XML, "<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n"
+          "</function>\n</tool_call> ok", 1 },
+        /* Qwen3-Coder's call without <tool_call> (row 3-119) stays free text
+         * for the stream to take, and its dangling </tool_call> does not
+         * stop the next call from arming. */
+        { TOOL_FMT_QWEN_XML, "I'll check.\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n"
+          "</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n"
+          "</parameter>\n</function>\n</tool_call>", 1 },
+        { TOOL_FMT_QWEN_XML, "I'll list them.\n<function=get_time>\n<parameter=tz>\nCET\n"
+          "</parameter>\n</function>\n</tool_call>", 0 },
+        { TOOL_FMT_GLM, "<tool_call>get_time<arg_key>tz</arg_key><arg_value>CET</arg_value>"
+          "</tool_call>", 1 },
+        { TOOL_FMT_DEEPSEEK, "Hm.<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_time<｜tool▁sep｜>"
+          "{\"tz\": \"CET\"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>", 1 },
+        { TOOL_FMT_DEEPSEEK, "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>get_time"
+          "\n```json\n{\"tz\": \"CET\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>", 1 },
+        { TOOL_FMT_KIMI, "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_time:0"
+          "<|tool_call_argument_begin|>{\"tz\": \"CET\"}<|tool_call_end|>"
+          "<|tool_calls_section_end|>", 1 },
+        { TOOL_FMT_HARMONY, "<|channel|>analysis<|message|>Call to=functions.x here.<|end|>"
+          "<|start|>assistant to=functions.get_time<|channel|>commentary json<|message|>"
+          "{\"tz\": \"CET\"}", 1 },
+        { TOOL_FMT_HARMONY, "<|channel|>commentary to=functions.get_time <|constrain|>json"
+          "<|message|>"
+          "{\"tz\": \"CET\"}", 1 },
+        { TOOL_FMT_HARMONY, "<|channel|>final<|message|>It is 21 C.", 0 },
+    };
+    static const struct { ToolFormat f; const char *reply; int arms; } more[] = {
+        { TOOL_FMT_COMMAND_R, "I will check.\nAction:\n```json\n[{\"tool_name\": \"get_time\", "
+          "\"parameters\": {\"tz\": \"CET\"}}, {\"tool_name\": \"directly-answer\", "
+          "\"parameters\": {}}]\n```", 1 },
+        { TOOL_FMT_COMMAND_R, "Action: none needed, it is sunny.", 0 },
+        { TOOL_FMT_COMMAND_R7B, "<|START_THINKING|>The time.<|END_THINKING|><|START_ACTION|>["
+          "{\"tool_call_id\": \"0\", \"tool_name\": \"get_time\", \"parameters\": "
+          "{\"tz\": \"CET\"}}]<|END_ACTION|>", 1 },
+        { TOOL_FMT_GRANITE, "Sure. <|tool_call|>[{\"name\": \"get_time\", \"arguments\": "
+          "{\"tz\": \"CET\"}}, {\"name\": \"get_weather\", \"arguments\": {\"location\": "
+          "\"Paris\"}}]", 1 },
+        { TOOL_FMT_PHI4, "<|tool_call|>[{\"name\": \"get_time\", \"arguments\": {\"tz\": "
+          "\"CET\"}}]<|/tool_call|>", 1 },
+        { TOOL_FMT_LFM2, "Checking. <|tool_call_start|>[get_time(tz='CET'), "
+          "get_weather(location=\"Paris\")]<|tool_call_end|> Done.", 1 },
+        { TOOL_FMT_LLAMA4, " [get_time(tz=\"CET\")]", 1 },
+        { TOOL_FMT_LLAMA4, "<|python_start|>[get_time(tz=\"CET\")]<|python_end|>", 1 },
+        { TOOL_FMT_LLAMA4, "[1, 2] are numbers.", 0 },
+        { TOOL_FMT_LLAMA4, "It is sunny [see get_time()].", 0 },
+        { TOOL_FMT_MINIMAX, "Let me see.<minimax:tool_call>\n<invoke name=\"get_time\">\n"
+          "<parameter name=\"tz\">CET</parameter>\n</invoke>\n</minimax:tool_call>", 1 },
+        { TOOL_FMT_GIGACHAT, "I will check.<|message_sep|>\n\nfunction call<|role_sep|>\n"
+          "{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}", 1 },
+        { TOOL_FMT_GIGACHAT31, "I will check.<|function_call|>{\"name\": \"get_time\", "
+          "\"arguments\": {\"tz\": \"CET\"}}", 1 },
+        { TOOL_FMT_DSML, "Checking.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"get_time\">\n"
+          "<｜DSML｜parameter name=\"tz\" string=\"true\">CET</｜DSML｜parameter>\n"
+          "</｜DSML｜invoke>\n</｜DSML｜function_calls>", 1 },
+        { TOOL_FMT_DSML4, "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_time\">\n"
+          "<｜DSML｜parameter name=\"tz\" string=\"true\">CET</｜DSML｜parameter>\n"
+          "</｜DSML｜invoke>\n</｜DSML｜tool_calls>", 1 },
+    };
+    static const size_t steps[] = { 1, 3, 7 };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int ok = 1;
+        for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++)
+            ok &= lazy_run(cases[i].f, NULL, cases[i].reply, steps[s], 0) == cases[i].arms;
+        TEST_ASSERT(ok, tool_format_name(cases[i].f));
+    }
+    for (size_t i = 0; i < sizeof(more) / sizeof(more[0]); i++) {
+        const char *tmpl = more[i].f == TOOL_FMT_COMMAND_R7B ? "<|START_THINKING|>" : NULL;
+        int ok = 1;
+        for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++)
+            ok &= lazy_run(more[i].f, tmpl, more[i].reply, steps[s], 0) == more[i].arms;
+        TEST_ASSERT(ok, tool_format_name(more[i].f));
+    }
+    /* A call written in the reasoning block is not armed; one after it is. */
+    static const char *THINK = "<think>maybe <tool_call> here</think>\n<tool_call>\n{\"name\": "
+                               "\"get_time\", \"arguments\": {\"tz\": \"CET\"}}\n</tool_call>";
+    TEST_ASSERT(lazy_run(TOOL_FMT_HERMES, "<think>", THINK, 1, 0) == 1 &&
+                lazy_run(TOOL_FMT_HERMES, "<think>", strstr(THINK, "maybe"), 2, 1) == 1,
+                "hermes: not inside the reasoning block");
+    /* Once the marker is written the call is constrained; text past it
+     * that cannot start a call, in the same piece, leaves it free text. */
+    TEST_ASSERT(lazy_run(TOOL_FMT_HERMES, NULL, "I write <tool_call> tags in docs.", 1, 0) == -1 &&
+                lazy_run(TOOL_FMT_HERMES, NULL, "I write <tool_call> tags in docs.", 64, 0) == 0,
+                "hermes: a marker not followed by a call");
+    /* The watcher's cost per token of free text, against a decode step of
+     * milliseconds: 4-byte pieces of a long text reply. */
+    GbnfTrigger trig = tool_grammar_trigger(TOOL_FMT_HERMES, "<think>");
+    GbnfLazy lz;
+    gbnf_lazy_init(&lz, &trig, 0);
+    GbnfState *st = NULL;
+    const int pieces = 1000000;
+    int64_t t0 = xtc_clock_mono();
+    for (int i = 0; i < pieces; i++) (void)gbnf_lazy_feed(&lz, NULL, &st, "the ", 4, NULL, 0);
+    double ns = (double)(xtc_clock_mono() - t0) / pieces;
+    printf("    watcher: %.1f ns per 4-byte token of free text\n", ns);
+    TEST_ASSERT(st == NULL, "watcher: free text never arms");
+}
+
+/* A scripted model for gen_session: a small vocabulary, and logits that
+ * rank the tokens of `want` first (each step's next token of it, by
+ * text), the tokens of `fallback` second and every other token last.
+ * The P-12 reply (w9-agent trial, 2026-12-10): Qwen2.5-1.5B under
+ * tool_choice auto copied its template's doubled braces into the call. */
+static const char *const SCRIPT_VOCAB[] = {
+    "<tool_call>", "</tool_call>", "\n", "{{", "{", "}}}}", "}}", "}", "\"name\"", ": ",
+    "\"get_time\"", ", ", "\"arguments\"", "\"tz\"", "\"CET\"", "It is ", "21 C.", "<eos>",
+};
+#define SCRIPT_N ((int)(sizeof(SCRIPT_VOCAB) / sizeof(SCRIPT_VOCAB[0])))
+
+typedef struct {
+    const char *want, *fallback;
+    size_t at_want, at_fallback;   /* bytes of each written so far */
+    char out[512];
+    size_t len;
+} Script;
+
+static int script_emit(const char *piece, void *ud) {
+    Script *s = (Script *)ud;
+    size_t n = strlen(piece);
+    if (s->len + n < sizeof(s->out)) { memcpy(s->out + s->len, piece, n); s->len += n; }
+    s->out[s->len] = '\0';
+    return 0;
+}
+
+/* The rank a script gives token id at this step: 2 when it continues
+ * `want`, 1 when it continues `fallback`, 0 otherwise (EOS ends both). */
+static float script_logit(const Script *s, int id) {
+    const char *p = SCRIPT_VOCAB[id];
+    size_t n = strlen(p);
+    if (id == SCRIPT_N - 1) return s->want[s->at_want] ? 0.0f : 2.0f;
+    if (strncmp(s->want + s->at_want, p, n) == 0) return 2.0f + (float)n / 100.0f;
+    if (strncmp(s->fallback + s->at_fallback, p, n) == 0) return 1.0f + (float)n / 100.0f;
+    return 0.0f;
+}
+
+/* Runs one reply through gen_session with the lazy grammar on (lazy) or
+ * no grammar, greedy, and returns what it wrote in s->out. With ids, each
+ * step gen_session_greedy_ok() allows takes the argmax as a device would
+ * and hands only the id to gen_session_consume_id(), as the batch core
+ * does (row 5-193); returns the steps that went that way. */
+static int script_run(Script *s, Tokenizer *t, int lazy, int ids) {
+    char err[256];
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.vocab_size = SCRIPT_N;
+    cfg.seq_len = 256;
+    cfg.dim = cfg.n_heads = cfg.n_kv_heads = 1;
+    cfg.eos_token_id = SCRIPT_N - 1;
+    RunState rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.max_seq_len = cfg.seq_len;
+    GenerationParams gp;
+    gen_params_default(&gp);
+    gp.max_tokens = 64;
+    gp.sampler.temperature = 0.0f;
+    gp.seed = 1;
+    gp.raw_prompt = true;
+    static const int prompt[] = { 15 };
+    gp.prompt_ids = prompt;
+    gp.n_prompt_ids = 1;
+    GrammarRef *r = NULL;
+    if (lazy) {
+        char *text = tool_grammar_lazy(TOOL_FMT_HERMES, TOOLS, 1, err, sizeof(err));
+        r = grammar_ref_from_gbnf(text, err, sizeof(err));
+        TEST_ASSERT(r != NULL, "lazy grammar compiles");
+        if (!r) return 0;
+        gp.grammar = r->grammar;
+        gp.grammar_trigger = tool_grammar_trigger(TOOL_FMT_HERMES, NULL);
+    }
+    s->len = 0;
+    s->out[0] = '\0';
+    s->at_want = s->at_fallback = 0;
+    GenSession g;
+    float lg[SCRIPT_N];
+    int n_ids = 0;
+    if (gen_session_begin(&g, &cfg, NULL, &rs, NULL, t, NULL, "", &gp, script_emit, s) == 0) {
+        int tok, pos;
+        while (gen_session_input(&g, &tok, &pos)) {
+            /* The script follows what the reply wrote: the scores are
+             * for the text after it, along each script as far as it
+             * still agrees. */
+            size_t w = strncmp(s->want, s->out, s->len) == 0 ? s->len : strlen(s->want);
+            size_t f = strncmp(s->fallback, s->out, s->len) == 0 ? s->len : strlen(s->fallback);
+            s->at_want = w < strlen(s->want) ? w : strlen(s->want);
+            s->at_fallback = f < strlen(s->fallback) ? f : strlen(s->fallback);
+            for (int i = 0; i < SCRIPT_N; i++) lg[i] = script_logit(s, i);
+            if (ids && gen_session_greedy_ok(&g)) {
+                n_ids++;
+                gen_session_consume_id(&g, sample_argmax(lg, SCRIPT_N));
+            } else {
+                gen_session_consume(&g, lg);
+            }
+        }
+    }
+    gen_session_end(&g);
+    grammar_ref_release(r);
+    return n_ids;
+}
+
+static void test_lazy_session(void) {
+    Tokenizer t;
+    memset(&t, 0, sizeof(t));
+    t.vocab = (char **)calloc(SCRIPT_N, sizeof(char *));
+    for (int i = 0; i < SCRIPT_N; i++) t.vocab[i] = strdup(SCRIPT_VOCAB[i]);
+    t.vocab_size = SCRIPT_N;
+    t.bos_token_id = -1;
+    t.eos_token_id = SCRIPT_N - 1;
+    t.eos_list[0] = SCRIPT_N - 1;
+    t.n_eos = 1;
+    t.vocab_type = TN_VOCAB_BPE;
+    Script s;
+    memset(&s, 0, sizeof(s));
+    s.want = "<tool_call>\n{{\"name\": \"get_time\", \"arguments\": {{\"tz\": \"CET\"}}}}\n"
+             "</tool_call>";
+    s.fallback = "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"CET\"}}\n"
+                 "</tool_call>";
+    script_run(&s, &t, 0, 0);
+    TEST_ASSERT(strcmp(s.out, s.want) == 0,
+                "no grammar: the doubled braces as the model wrote them");
+    script_run(&s, &t, 1, 0);
+    ToolStream ts;
+    tool_stream_init(&ts, TOOL_FMT_HERMES, 7);
+    tool_stream_feed(&ts, s.out, s.len);
+    tool_stream_finish(&ts);
+    char *content = tool_stream_take_content(&ts);
+    TEST_ASSERT(ts.n_calls == 1 && strcmp(ts.calls[0].name, "get_time") == 0 &&
+                strcmp(ts.calls[0].arguments, "{\"tz\":\"CET\"}") == 0 && !content,
+                "auto: the doubled-brace call comes out as a parsed call");
+    if (ts.n_calls != 1) printf("    wrote: %s\n", s.out);
+    free(content);
+    tool_stream_free(&ts);
+    /* A reply with no call: the same bytes with the grammar on and off. */
+    s.want = "It is 21 C.";
+    s.fallback = "";
+    char off[sizeof(s.out)];
+    script_run(&s, &t, 0, 0);
+    memcpy(off, s.out, sizeof(off));
+    script_run(&s, &t, 1, 0);
+    TEST_ASSERT(strcmp(off, s.out) == 0 && strcmp(off, "It is 21 C.") == 0,
+                "auto: a text reply is unchanged by the lazy grammar");
+    /* With the device's argmax (row 5-193): the text before the call and
+     * the marker's token go the id path, the watcher arms on that token,
+     * and every step the grammar is armed for samples on the host under
+     * it, so the reply is the host-only reply byte for byte. */
+    s.want = "It is 21 C.\n<tool_call>\n{{\"name\": \"get_time\", \"arguments\": "
+             "{{\"tz\": \"CET\"}}}}\n</tool_call>";
+    s.fallback = "It is 21 C.\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": "
+                 "{\"tz\": \"CET\"}}\n</tool_call>";
+    script_run(&s, &t, 1, 0);
+    memcpy(off, s.out, sizeof(off));
+    int n_ids = script_run(&s, &t, 1, 1);
+    tool_stream_init(&ts, TOOL_FMT_HERMES, 7);
+    tool_stream_feed(&ts, s.out, s.len);
+    tool_stream_finish(&ts);
+    content = tool_stream_take_content(&ts);
+    TEST_ASSERT(n_ids >= 4 && strcmp(off, s.out) == 0 && ts.n_calls == 1 &&
+                strcmp(ts.calls[0].arguments, "{\"tz\":\"CET\"}") == 0 && content &&
+                strncmp(content, "It is 21 C.", 11) == 0,
+                "auto, device argmax: the text takes ids, the armed call the grammar");
+    if (ts.n_calls != 1) printf("    ids %d, wrote: %s\n", n_ids, s.out);
+    free(content);
+    tool_stream_free(&ts);
+    tokenizer_free(&t);
+}
+
 static void test_detect(void) {
     TEST_ASSERT(tool_format_detect("...<tool_call>\\n...", NULL) == TOOL_FMT_HERMES, "detect hermes");
     TEST_ASSERT(tool_format_detect("<|start_header_id|>{{ '\"parameters\": ' }}", NULL) == TOOL_FMT_LLAMA3,
@@ -1057,6 +1377,8 @@ int main(void) {
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);
+    RUN_TEST(test_lazy_grammars);
+    RUN_TEST(test_lazy_session);
     RUN_TEST(test_detect);
     TEST_SUMMARY();
 }

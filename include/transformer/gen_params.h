@@ -13,6 +13,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include "sampling/sampler_chain.h"
+#include "sampling/gbnf_lazy.h"
 #include "sampling/watermark.h"
 #include "kv_cache/prefix_cache.h"
 #include "kv_cache/prompt_store.h"
@@ -61,6 +62,10 @@ typedef struct {
     /* The grammar is tool_grammar()'s with an optional reasoning block
      * first: when the prompt opened <think>, the grammar starts past it. */
     bool            grammar_think;
+    /* trigger.word set: the grammar is lazy (tool_grammar_lazy(), row
+     * 3-108): it applies from each place the reply writes the word until
+     * it may end (sampling/gbnf_lazy.h), and the reply is free elsewhere. */
+    GbnfTrigger     grammar_trigger;
     bool            ignore_eos;    /* --ignore-eos / "ignore_eos": EOS logits masked, so
                                       generation runs to max_tokens (benchmarks) */
     bool            raw_prompt;    /* --raw-prompt: feed the prompt verbatim (BOS + text),

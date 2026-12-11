@@ -820,8 +820,22 @@ static int literal_rule(SchemaGbnf *sg, const char *name, const char *lit) {
     return rc;
 }
 
-char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int parallel, int think,
-                   char *err, size_t err_size) {
+enum { GT_PARALLEL = 1, GT_THINK = 2, GT_LAZY = 4 };
+
+/* tool_grammar()'s text; GT_LAZY: tool_grammar_lazy()'s. */
+static char *grammar_text(ToolFormat f, const char *tools_json, const char *only, int flags,
+                          char *err, size_t err_size) {
+    const int lazy = (flags & GT_LAZY) != 0;
+    /* Lazy: one call per arming (the watcher arms again at the next call's
+     * marker), except where one marker opens a section or list of all the
+     * calls. */
+    const int section = f == TOOL_FMT_MISTRAL || f == TOOL_FMT_DEEPSEEK || f == TOOL_FMT_KIMI ||
+                        f == TOOL_FMT_COMMAND_R || f == TOOL_FMT_COMMAND_R7B ||
+                        f == TOOL_FMT_GRANITE || f == TOOL_FMT_PHI4 || f == TOOL_FMT_LFM2 ||
+                        f == TOOL_FMT_LLAMA4 || f == TOOL_FMT_MINIMAX || f == TOOL_FMT_DSML ||
+                        f == TOOL_FMT_DSML4;
+    const int parallel = (flags & GT_PARALLEL) && (!lazy || section);
+    const int think = (flags & GT_THINK) != 0;
     JsonValue *t = json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0);
     SchemaGbnf *sg = t ? schema_gbnf_new() : NULL;
     char *text = NULL;
@@ -888,15 +902,25 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
         case TOOL_FMT_HARMONY:
             /* The recipient in the role header (the form the template writes
              * back) or in the channel header, then the JSON arguments
-             * (gpt-oss.cpp:110-121). */
+             * (gpt-oss.cpp:110-121). Lazy: from the recipient on, the header
+             * before it written freely. */
+            if (lazy) {
+                jb_raw(&body, "\" to=functions.\" "); jb_raw(&body, plain);
+                jb_raw(&body, " hm-channel? hm-constrain \"<|message|>\" "); jb_raw(&body, args);
+                break;
+            }
             jb_raw(&body, "(\" to=functions.\" "); jb_raw(&body, plain);
             jb_raw(&body, " hm-channel | hm-channel \" to=functions.\" "); jb_raw(&body, plain);
             jb_raw(&body, ") hm-constrain \"<|message|>\" "); jb_raw(&body, args);
             break;
         case TOOL_FMT_DEEPSEEK:
-            /* V3.1's form, which V3 and R1's parsers also read (ds_one). */
-            jb_raw(&body, "ds-call "); jb_raw(&body, plain);
-            jb_raw(&body, " ds-sep "); jb_raw(&body, args); jb_raw(&body, " ds-call-end");
+            /* V3.1's form, or V3 and R1's (function, the name, the arguments
+             * fenced as JSON), as ds_one reads them: under auto the grammar
+             * arms at the section and must not push V3 or R1 off their own. */
+            jb_raw(&body, "ds-call (\"function\" ds-sep "); jb_raw(&body, plain);
+            jb_raw(&body, " \"\\n```json\\n\" "); jb_raw(&body, args);
+            jb_raw(&body, " \"\\n```\" | "); jb_raw(&body, plain);
+            jb_raw(&body, " ds-sep "); jb_raw(&body, args); jb_raw(&body, ") ds-call-end");
             break;
         case TOOL_FMT_KIMI:
             jb_raw(&body, "kimi-call \"functions.\" "); jb_raw(&body, plain);
@@ -991,6 +1015,13 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
         if (n_alt++) jb_raw(&alts, " | ");
         jb_raw(&alts, rn);
     }
+    /* Command-R's template offers a directly-answer tool for "no tool
+     * needed" (the stream drops that call): under auto the model may still
+     * write it, so the lazy grammar takes it too. */
+    if (lazy && f == TOOL_FMT_COMMAND_R && n_alt > 0 && !tools_have(tools_json, "directly-answer"))
+        jb_raw(&alts, " | \"{\" space \"\\\"tool_name\\\"\" space \":\" space "
+                      "\"\\\"directly-answer\\\"\" space \",\" space \"\\\"parameters\\\"\" space "
+                      "\":\" space \"{\" space \"}\" space \"}\"");
     if (n_alt == 0) {
         if (only) set_err(err, err_size, "no tool called %s", only);
         else set_err(err, err_size, "no tools");
@@ -1137,7 +1168,7 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
          * is the reply's last, as <|call|> ends the reply (gpt-oss.cpp:136-139),
          * so `parallel` cannot apply. The first header is in the prompt, so
          * the reply starts with its channel or recipient. */
-        root = "hm-before tool-call";
+        root = lazy ? "tool-call" : "hm-before tool-call";
         if (schema_gbnf_rule(sg, "hm-channel", "\"<|channel|>\" (\"commentary\" | \"analysis\")") ||
             schema_gbnf_rule(sg, "hm-constrain", "(\" \" \"<|constrain|>\"? [A-Za-z0-9_-]+)?") ||
             schema_gbnf_rule(sg, "hm-message", "(\"<|channel|>commentary\" (\" to=assistant\")?)? "
@@ -1182,6 +1213,17 @@ done:
     schema_gbnf_free(sg);
     json_value_free(t);
     return text;
+}
+
+char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int parallel, int think,
+                   char *err, size_t err_size) {
+    int flags = (parallel ? GT_PARALLEL : 0) | (think ? GT_THINK : 0);
+    return grammar_text(f, tools_json, only, flags, err, err_size);
+}
+
+char *tool_grammar_lazy(ToolFormat f, const char *tools_json, int parallel, char *err,
+                        size_t err_size) {
+    return grammar_text(f, tools_json, NULL, GT_LAZY | (parallel ? GT_PARALLEL : 0), err, err_size);
 }
 
 /* ── Response side: splitting the reply ─────────────────────────────────── */
@@ -2808,4 +2850,81 @@ char *tool_calls_json(const ToolCall *calls, int from, int to, int with_index) {
     }
     jb_raw(&jb, "]");
     return jb_finish(&jb);
+}
+
+/* The marker each format's call starts with, the start of its lazy
+ * grammar. Most formats open a call (or the section of calls) with a
+ * marker of their own; three do not, and get these:
+ *   Llama 3: a bare JSON call, which its parser reads only as the whole
+ *     reply (llama3_try): `{"name"` at the reply's start. llama.cpp's
+ *     pattern \{\s*"name"\s*: anywhere is looser than what davros parses.
+ *     A <|python_tag|> call stays free: its built-in tools are Python calls
+ *     the grammar does not write.
+ *   Llama 4: a bare pythonic list, also read only as the whole reply
+ *     (llama4_try): `[`, a name and `(` at the reply's start, after an
+ *     optional <|python_start|>. `[` alone would constrain a reply such as
+ *     "[1, 2] are numbers.", which is content.
+ *   Command-R: `Action:` is plain text, and a reply "Action: none needed"
+ *     is content (command_r_try): the trigger is the template's whole
+ *     opening, "Action:\n```json" (its tool_use template writes exactly
+ *     that), so a sentence with the word never arms. */
+GbnfTrigger tool_grammar_trigger(ToolFormat f, const char *tmpl) {
+    GbnfTrigger t = { NULL, NULL, NULL, 0, 0, NULL, 0 };
+    switch (f) {
+    case TOOL_FMT_LLAMA3: t.word = "{\"name\""; t.at_start = 1; break;
+    case TOOL_FMT_LLAMA4:
+        t.word = "[";
+        t.at_start = 1;
+        t.lead = L4_PY_OPEN;
+        t.arm_at = '(';
+        break;
+    case TOOL_FMT_MISTRAL:
+    case TOOL_FMT_MISTRAL_ARGS: t.word = MS_TAG; break;
+    case TOOL_FMT_GEMMA4: t.word = G4_OPEN; break;
+    case TOOL_FMT_HARMONY:
+        /* A recipient counts in a header, never in a message's body. */
+        t.word = " to=functions.";
+        t.skip_open = HM_MESSAGE;
+        t.skip_close = HM_END;
+        t.skip_anywhere = 1;
+        return t;
+    case TOOL_FMT_DEEPSEEK: t.word = DS_CALLS; break;
+    case TOOL_FMT_KIMI: t.word = KIMI_SECTION; break;
+    case TOOL_FMT_COMMAND_R: t.word = "Action:\n```json"; break;
+    case TOOL_FMT_COMMAND_R7B: t.word = C7_ACTION; break;
+    case TOOL_FMT_GRANITE:
+    case TOOL_FMT_PHI4: t.word = GR_TAG; break;
+    case TOOL_FMT_LFM2: t.word = LF_OPEN; break;
+    case TOOL_FMT_MINIMAX: t.word = MM_XML.open; break;
+    case TOOL_FMT_DSML: t.word = DS32_XML.open; break;
+    case TOOL_FMT_DSML4: t.word = DS4_XML.open; break;
+    case TOOL_FMT_GIGACHAT: t.word = GC3_CALL; break;
+    case TOOL_FMT_GIGACHAT31: t.word = GC31_CALL; break;
+    case TOOL_FMT_HERMES:
+    case TOOL_FMT_QWEN_XML:
+    case TOOL_FMT_GLM:
+    default: t.word = HERMES_OPEN; break;
+    }
+    if (tmpl && strstr(tmpl, "<|channel>thought")) {
+        t.skip_open = "<|channel>thought";
+        t.skip_close = "<channel|>";
+    } else if (tmpl && strstr(tmpl, "<|START_THINKING|>")) {
+        t.skip_open = "<|START_THINKING|>";
+        t.skip_close = "<|END_THINKING|>";
+    } else if (tmpl && strstr(tmpl, "<think>")) {
+        t.skip_open = "<think>";
+        t.skip_close = "</think>";
+    }
+    return t;
+}
+
+int tools_strict(const char *tools_json) {
+    JsonValue *t = json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0);
+    int strict = 0;
+    for (int i = 0; t && t->type == JV_ARR && i < t->n; i++) {
+        const JsonValue *s = json_value_get(json_value_get(&t->v[i], "function"), "strict");
+        strict |= s && s->type == JV_BOOL && s->b;
+    }
+    json_value_free(t);
+    return strict;
 }

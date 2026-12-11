@@ -488,6 +488,7 @@ set(SAMPLING_SOURCES
     src/sampling/grammar_json.c
     src/sampling/fsm.c
     src/sampling/gbnf.c
+    src/sampling/gbnf_lazy.c
     src/sampling/gbnf_parse.c
     src/sampling/regex_gbnf.c
     src/sampling/constrained_sample.c

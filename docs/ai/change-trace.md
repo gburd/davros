@@ -19,6 +19,24 @@
 - Verified: see the commit message.
 - Affected: src/sampling/gbnf.c.
 
+### 2026-12-11: tool-call grammar under tool_choice auto (wip/w9-lazy, rows 3-108, 3-110)
+
+- What: a lazy grammar (sampling/gbnf_lazy.{h,c}): the reply samples freely while a watcher
+  looks for the format's call marker in its text; at the marker a GbnfState of
+  tool_grammar_lazy()'s grammar starts, fed the text from the marker, and constrains the call
+  until it may end, then the reply is free again. Triggers per format in tool_grammar_trigger():
+  each format's own marker; harmony's ` to=functions.` outside message bodies; Llama 3's
+  `{"name"` and Llama 4's `[name(` at the reply's start only (their parsers read a call only as
+  the whole reply); Command-R's whole `Action:\n```json` opening. `<|python_tag|>` calls stay
+  free. A reasoning block at the reply's start never arms it. tools[].function.strict (3-110)
+  folds in: a schema the grammar cannot take leaves auto unconstrained unless a tool is strict
+  (then 400). The DeepSeek call grammar also takes the V3/R1 fenced form.
+- Why: the w9-agent trial (P-12): Qwen2.5-1.5B under auto wrote `{{"name": ...}}}}` and davros
+  returned it as content (0/2 calls; llama-server, lazy, 2/2).
+- Verified: test_tool_calls (lazy grammar per format, the doubled-brace reply through
+  gen_session) with plants; e2e on arnold (every e2e_tools leg, the trial's request, the agent
+  set); text replies byte-identical to master; decode A/B on floki (report-draft.md).
+
 ### 2026-12-12: the CLI's --prompt with a GPU --device runs on the CPU when no layer is placed (wip/w9-cliauto, row 5-226)
 
 - What: cli_device_up() in src/cli/main.c returns 2 when device_setup() left no device part

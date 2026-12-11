@@ -279,7 +279,15 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     /* Phase 20: grammar-constrained decoding state (only touched when
      * json_mode is set). Fresh per call -- constrains this one generation. */
     if (g->json_mode) fsm_init(&g->json_fsm);
-    if (gp->grammar) {
+    if (gp->grammar && gp->grammar_trigger.word) {
+        /* Lazy (row 3-108): no state until the reply writes the word. The
+         * trie exists before the first token: building it decodes every
+         * token, which would overwrite the piece the watcher is given
+         * (tokenizer_decode's buffer). The server built it already. */
+        g->json_mode = 0;
+        g->lazy_on = 1;
+        (void)tokenizer_vocab_trie(tok);
+    } else if (gp->grammar) {
         char gerr[sizeof(((GenerationStats *)0)->grammar_error)];
         g->json_mode = 0;
         g->gbnf = gbnf_state_new(gp->grammar, gerr, sizeof(gerr));
@@ -325,6 +333,7 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
         (void)gbnf_state_accept(g->gbnf, "<think>", 7);
         (void)gbnf_state_prefetch(g->gbnf, tokenizer_vocab_trie(tok));
     }
+    if (g->lazy_on) gbnf_lazy_init(&g->lazy, &gp->grammar_trigger, open != 0);
     /* shortcut: --reasoning-budget writes "</think>", so a Gemma 4 channel
      * block gets no budget; give the session the template's tags when one
      * is wanted there. */
@@ -825,6 +834,27 @@ static void prompt_checkpoint(GenSession *g) {
                             KV_DISK_COLD);
 }
 
+/* Lazy grammar (row 3-108): a token sampled in free text, given to the
+ * watcher, which arms the grammar where the reply writes the call's
+ * marker. Returns 0, or -1 when the state could not be made or failed a
+ * limit (the session then ends with an error, as a grammar limit does). A
+ * call whose text past the marker the grammar refuses stays free text. */
+static int lazy_watch(GenSession *g, const char *piece) {
+    char why[sizeof(((GenerationStats *)0)->grammar_error)];
+    int rc = gbnf_lazy_feed(&g->lazy, g->gp->grammar, &g->gbnf, piece, strlen(piece), why,
+                            sizeof(why));
+    if (rc >= 0) {
+        if (g->gbnf) (void)gbnf_state_prefetch(g->gbnf, tokenizer_vocab_trie(g->tok));
+        return 0;
+    }
+    DLOG_ERROR("[grammar] {}", why);
+    GenerationStats *st = g->gp->stats;
+    if (st) snprintf(st->grammar_error, sizeof(st->grammar_error), "%s", why);
+    g->finish = GEN_FINISH_ERROR;
+    g->done = 1;
+    return -1;
+}
+
 /* A step's sample from its logits: logit_bias, the EOS masks, a grammar
  * or JSON schema and the sampler chain, as configured; *raw the raw row
  * when log-probabilities are wanted. Returns 0, or -1 when the session
@@ -998,6 +1028,8 @@ static int consume_row(GenSession *g, float *logits, int id) {
     } else {
         /* Full prompt processed, sample from logits */
         int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+        /* A call that closed frees the reply. */
+        if (g->lazy_on) gbnf_lazy_poll(&g->lazy, &g->gbnf);
         if (id >= 0) {
             /* The device's argmax (gen_session_greedy_ok held at this step):
              * what sampler_chain_sample's greedy path returns. */
@@ -1055,6 +1087,7 @@ static int consume_row(GenSession *g, float *logits, int id) {
         if (tagged && gp->token_logprobs && raw)
             stop_requested = emit_logprob_record(g, g->next, raw, g->step_lse);
         const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
+        if (g->lazy_on && !g->gbnf && piece && lazy_watch(g, piece) != 0) return 0;
         if (piece && !stop_requested) stop_requested = tn_utf8_hold_emit(&g->utf8, piece, 0, session_text, g);
         if (g->gen_history && g->n_history < g->max_tokens) g->gen_history[g->n_history++] = g->next;
         if (raw) g->sum_logprob += (double)raw[g->next] - g->step_lse;

@@ -355,7 +355,12 @@ feature. One request carries one constraint: two (say `guided_regex` and `respon
 `json_object`) are a `400`.
 `response_format: {"type": "json_schema", ...}` and `tools` with `tool_choice` `required` or
 a named function constrain the reply with a grammar (see `CHANGELOG.md` for the schema
-subset). The grammar's token mask runs on the device thread, between the batch's forward
+subset). Under `tool_choice` `auto` the grammar applies only to a call: from the moment the
+reply writes its format's opening marker (`<tool_call>` for Qwen and Hermes, `[TOOL_CALLS]`,
+harmony's ` to=functions.` in a header, a reply that starts with `{"name"` for Llama 3) until
+the call closes; the text around it is sampled as without tools. A tool schema the grammar
+cannot take leaves `auto` unconstrained, unless the tool sets `strict: true` (then `400`).
+The grammar's token mask runs on the device thread, between the batch's forward
 passes, so a request with long bounded strings (e.g., `maxLength: 1000`, where every position
 in the string is a new grammar state) slows every request in its batch: with Llama-3.2-1B and
 `--parallel 4` on EC2 c7i.8xlarge, a plain request next to three requests with a schema of 64
