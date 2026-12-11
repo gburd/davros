@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-11: GPT-OSS-20B against llama.cpp at one config on an 8 GB GPU (wip/w9-gpufam, item 3)
+
+- What: docs/reports/gpt-oss-20b-floki-llama-2026-12-11.md. No code change.
+- Why: the head's comparison rule (identical config first). On floki's RTX 3070 Ti with the
+  experts of layers 0-15 on the CPU in both engines, davros CUDA serves 0.26-0.29x llama.cpp
+  v1.1.1 CUDA and 0.35-0.38x its Vulkan build at c1, c4 and c16 (six rounds, slower in all).
+  The report places the gap in the CUDA split's CPU side and records two findings: davros
+  Vulkan refuses GPT-OSS beside the split (expert biases), and the CUDA split's fit counts the
+  probe part's cuBLAS copies as fixed bytes, cutting the context at --n-cpu-moe 14.
+- Affected: docs/reports/.
+
 ### 2026-12-11: moe_mm skips other experts' entry columns by subgroup (wip/w9-gpufam-skip, row 5-205)
 
 - What: in moe_mm.comp the threads of a pair of entry columns are consecutive (tx = lid / 16),
