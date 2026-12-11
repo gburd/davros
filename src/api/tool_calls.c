@@ -2575,9 +2575,14 @@ static int cohere_list(ToolStream *ts, const JsonValue *v) {
  * string of the list leaves it incomplete, so it waits for the next one. */
 static int command_r_try(ToolStream *ts, int final) {
     const char *p = ts->buf + strlen(CR_ACTION), *e = ts->buf + ts->len;
+    /* A call's text runs to the next "Action:" at most, so a later call
+     * that arrived in the same piece cannot change how this one reads (as
+     * mistral_try). */
+    const char *next = strstr(p, CR_ACTION);
+    if (next) e = next;
     skip_ws(&p, e);
     size_t rest = (size_t)(e - p), fl = strlen(CR_FENCE);
-    if (rest < fl && memcmp(p, CR_FENCE, rest) == 0 && !final) return 0;
+    if (rest < fl && memcmp(p, CR_FENCE, rest) == 0 && !final && !next) return 0;
     if (rest < fl || memcmp(p, CR_FENCE, fl) != 0) {
         put_content(ts, ts->buf, strlen(CR_ACTION));
         buf_drop(ts, strlen(CR_ACTION));
@@ -2585,16 +2590,20 @@ static int command_r_try(ToolStream *ts, int final) {
         return 1;
     }
     const char *body = p + fl, *end = NULL;
-    if (!final && !find_in(body, e, "```")) return 0;
+    if (!final && !next && !find_in(body, e, "```")) return 0;
     JsonValue *v = json_value_parse(body, (size_t)(e - body), &end, NULL, 0);
-    if (!v && !final) return 0;
+    if (!v && !final && !next) return 0;
     int closed = v && eat(&end, e, "```");
-    if (v && !closed && !final && (size_t)(e - end) < 3 &&
+    if (v && !closed && !final && !next && (size_t)(e - end) < 3 &&
         memcmp(end, "```", (size_t)(e - end)) == 0) {
         json_value_free(v);
         return 0;
     }
-    size_t used = closed ? (size_t)(end - ts->buf) : ts->len;
+    size_t used = closed ? (size_t)(end - ts->buf) : (size_t)(e - ts->buf);
+    /* Not a call, and no next marker in yet: a tail that may be the next
+     * marker's first bytes stays held, or that call would go out as
+     * content with them. */
+    if (!closed && !next && !final) used -= partial_tail(ts->buf, used, CR_ACTION);
     if (!closed || !cohere_list(ts, v)) put_content(ts, ts->buf, used);
     json_value_free(v);
     buf_drop(ts, used);
