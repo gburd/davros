@@ -473,8 +473,17 @@ DIST_ISA = DISPATCH_DEFS=-DTN_FORCE_DISPATCH_DOTPROD
 else
 DIST_ISA = _HAS_AVXVNNI=1 _HAS_AVX512VNNI=1 DISPATCH_DEFS=-DTN_FORCE_DISPATCH_ALL
 endif
+# The C++ chat-template engine (tokenizer/chat_template.cpp) puts libstdc++ in
+# the binary, so the static link needs libstdc++.a, which Fedora and RHEL ship
+# apart from g++: probe the link before compiling anything (row 4-46).
 dist:
 	$(call ensure_variant,dist)
+	@printf 'int main() { return 0; }\n' | $(CXX) -x c++ - $(filter -static%,$(LDFLAGS_DIST)) \
+	    -o build/.dist-link-check 2>/dev/null || { \
+	    echo "make dist: $(CXX) cannot link $(filter -static%,$(LDFLAGS_DIST))." >&2; \
+	    echo "Install libstdc++.a: libstdc++-static on Fedora and RHEL; Debian and Ubuntu" >&2; \
+	    echo "(libstdc++-<N>-dev), Alpine (libstdc++-dev) and Arch (gcc) ship it with g++." >&2; \
+	    exit 1; }
 	$(MAKE) CFLAGS="$(CFLAGS_DIST)" CXXFLAGS="$(CXXFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" TLS=$(DIST_TLS) \
 	        $(DIST_ISA) KERNEL_COPIES=$(DIST_KERNEL_COPIES) all
 
