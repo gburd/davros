@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-10: the KV true room counts the read set's granules, the pass scratch and the reclaim reserve (wip/w9-cpufix, row 5-177)
+
+- What: one function, true_room() in kv_strategy.c, behind select_kv_strategy_w() and
+  kv_strategy_budget_tokens(): free less the mapped read set, less the largest forward
+  pass's scratch (spec_batch_scratch_bytes at KVStrategyOptions.pass_rows: --parallel-batch,
+  or generate_prefill_rows() if larger), less kv_reclaim_reserve() (the zones' high watermarks
+  from /proc/zoneinfo, less the boost in force that their "high" lines include, times 1 +
+  vm.watermark_boost_factor / 10000). The loader counts the read
+  set as the mapped_file_granule() units (2 MiB on Linux, by file offset) its whole tensors
+  touch, each once. The cap is still min(master's cap, true room): it can only lower a cap.
+- Why: with the hint fixes above, master's cap on the 30.8 GiB c7i (4127-4168 tokens) still
+  paged 1 run of 7: the 3905 MiB read set is held in 2 MiB folios (4255 MiB resident, 4400 MiB
+  granule union), and the reserve (213 MiB) and scratch sit beside it. --ctx-size 4000 and
+  3850 were clean 3 of 3 each.
+- Open: row 5-177 is not closed. 5 runs at this change's earlier form were clean, but it
+  counted the zones' boost twice; with the boost counted once those inputs give master's cap
+  in 4 of the 5, so the c7i run must be repeated (banjo).
+- Unchanged: FreeBSD, illumos, macOS, Windows (no true room; kv_reclaim_reserve() is 0).
+  Hosts where the weights fit keep master's cap to the token (60% of free binds first).
+- Tests: test_kv_cache test_strategy_true_room_terms (fixed inputs: a 30 GB c7i cut, a
+  c7i.8xlarge-sized and an arnold-sized room at master's cap), test_reclaim_reserve_parse
+  (arnold's boosted zoneinfo: the boost comes off once); test_gguf_loader_checks
+  x8_kv_count_child (byte granule: the 5-161 counts; 2 MiB: shared granules once).
+
 ### 2026-12-10: populated mappings stay in the LRU, released tensors leave the cache (wip/w9-cpufix, row 5-177)
 
 - What: mapped_file_open() puts POSIX_MADV_RANDOM only on a lazy mapping (populate off:
