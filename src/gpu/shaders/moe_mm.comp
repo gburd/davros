@@ -42,7 +42,8 @@ void main() {
     int ts = I32Buf(p.tl).v[p.t0 + gl_WorkGroupID.y];
     if (ts < 0) return;
     uint i0 = uint(ts);
-    uint tx = lid / 16u, ty = lid % 16u;          // outputs: entries i0 + tx*2.., weights j0 + ty*4..
+    // outputs: entries i0 + tx*2.., weights j0 + ty*4..
+    uint tx = lid / 16u, ty = lid % 16u;
     I32Buf EID = I32Buf(p.eid), XR = I32Buf(p.xr), ER = I32Buf(p.er);
     if (lid < BN) Es[lid] = i0 + lid < p.rows ? EID.v[i0 + lid] : -1;
     barrier();
