@@ -167,8 +167,8 @@ static int wait_job(CliApp *app, CliJob *cj, xtc_pid_t eng, CliPieceFn on_piece,
 }
 
 /* Admits cj (its kind and work set) and waits for it: cli_job_run's contract. */
-static int run_job(CliApp *app, CliJob *cj, const GenerationParams *gp, CliPieceFn on_piece, void *ud,
-                   GenerationStats *stats);
+static int run_job(CliApp *app, CliJob *cj, const GenerationParams *gp, CliPieceFn on_piece,
+                   void *ud, GenerationStats *stats);
 
 int cli_job_run(CliApp *app, CliJobFn fn, void *fn_arg, const GenerationParams *gp,
                 CliPieceFn on_piece, void *ud, GenerationStats *stats) {
@@ -195,8 +195,8 @@ int cli_prompt_run(CliApp *app, const char *prompt, const GenerationParams *gp, 
     return run_job(app, cj, gp, on_piece, ud, stats);
 }
 
-static int run_job(CliApp *app, CliJob *cj, const GenerationParams *gp, CliPieceFn on_piece, void *ud,
-                   GenerationStats *stats) {
+static int run_job(CliApp *app, CliJob *cj, const GenerationParams *gp, CliPieceFn on_piece,
+                   void *ud, GenerationStats *stats) {
     cj->job.requester = xtc_self();
     snprintf(cj->job.public_id, sizeof(cj->job.public_id), "cli-%lu", ++app->jobs);
     if (gp) cj->job.gp = *gp;

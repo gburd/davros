@@ -503,8 +503,9 @@ static int one_shot_mode(CliApp *app, void *arg) {
     args_fill_gen_params(o->args, &gp);
     /* --device: the prompt goes through the engine's batch core, as a
      * server request does (row 5-11); its text ends as one_shot_job's. */
-    const int rc = cli_app_dev(app) ? cli_prompt_run(app, o->args->prompt, &gp, stdout_piece, NULL, &st)
-                                    : cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st);
+    const int rc = cli_app_dev(app)
+                       ? cli_prompt_run(app, o->args->prompt, &gp, stdout_piece, NULL, &st)
+                       : cli_job_run(app, one_shot_job, o, &gp, stdout_piece, NULL, &st);
     if (rc == 0 && cli_app_dev(app)) stdout_piece("\n", NULL);
     if (rc != 0) {
         fprintf(stderr, "Error: the engine did not run the generation\n");
@@ -1846,8 +1847,8 @@ int main(int argc, char **argv) {
     } else if (args.prompt) {
         OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
                        prm.loaded ? &prm : NULL, dist_active, { &args, &p, &w, s, &mc, &t, tp } };
-        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL, NULL,
-                           NULL };
+        CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update,
+                           update_notice ? &update_info : NULL, NULL, NULL };
         /* --device names a GPU: the prompt runs on the server's engine (row 5-11).
          * Its placement report goes with the banner, before the blank line
          * that starts the text. */
