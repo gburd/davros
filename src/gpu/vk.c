@@ -20,6 +20,17 @@
 #include <fcntl.h>
 #include <linux/sync_file.h>
 #include <sys/ioctl.h>
+
+/* Reads a sync_file's status.  musl declares ioctl(int, int, ...), where
+ * glibc takes an unsigned long, so the request goes through the libc's own
+ * type: SYNC_IOC_FILE_INFO (0xc0383e04) overflows an int otherwise. */
+static int vk_sync_file_info(int fd, struct sync_file_info *info) {
+#if defined(__GLIBC__)
+    return ioctl(fd, SYNC_IOC_FILE_INFO, info);
+#else
+    return ioctl(fd, (int)SYNC_IOC_FILE_INFO, info);
+#endif
+}
 #endif
 
 #define VK_PROF_MAX 4096
@@ -1002,7 +1013,7 @@ static int sync_status_failed(VkCtx *c) {
     if (fd < 0) return 0;   /* already signalled without error: no sync_file to read */
     struct sync_file_info info;
     memset(&info, 0, sizeof(info));
-    int failed = ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 || info.status < 0;
+    int failed = vk_sync_file_info(fd, &info) != 0 || info.status < 0;
     close(fd);
     return failed;
 #else
@@ -1158,7 +1169,7 @@ static int fence_failed(VkCtx *c) {
     if (c->fence_dup >= 0) {
         struct sync_file_info info;
         memset(&info, 0, sizeof(info));
-        failed |= ioctl(c->fence_dup, SYNC_IOC_FILE_INFO, &info) != 0 || info.status < 0;
+        failed |= vk_sync_file_info(c->fence_dup, &info) != 0 || info.status < 0;
         close(c->fence_dup);
         c->fence_dup = -1;
     }
