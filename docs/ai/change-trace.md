@@ -78,6 +78,27 @@
   The rebase found two positional DvStep initializers master added past the tested base
   (test_backend_split.c, tools/kl_divergence.c) without the mask field.
 
+### 2026-12-10: a Vulkan step's earlier submit fails when the kernel cancelled it (wip/w9-vkfix, row 5-143)
+
+- What: vk.c's sync_status_failed() runs after every synchronous wait that saw the fence signal
+  (vk_submit_wait, vk_wait_spin): on a context with SYNC_FD export it exports the fence as a
+  sync_file and reads its status (SYNC_IOC_FILE_INFO), as fence_failed() does for a step's last
+  submit; an error fails the wait. DAVROS_TEST_VK_SEG_FAIL_FILE fails the first such wait
+  (tests). e2e_gpu_step_fail.sh runs TinyMixtral with --cpu-moe (a step in several submits, the
+  host's experts between them) with the hook armed: 500, and 200 before and after.
+- Why: row 5-143. The review's reproduction (no --kv-disk-dir) already fails correctly since
+  5-159 (w8-vk8's r143-sf: 12 of 12 rounds 500). Reading Mesa 26.3.1's ANV (i915
+  anv_device.c:338-357): a VkFence reports VK_ERROR_DEVICE_LOST only after a reset (the
+  context's reset stats), so a submit that i915's request watchdog cancelled without a reset
+  waits VK_SUCCESS; only its sync_file's status shows it. davros read that status for a step's
+  last submit only, so a step cut into submits (forward_split with a host FFN, forward_groups,
+  forward_streamed) went on after a cancelled earlier one and returned logits. The export resets
+  the fence (copy transference), which submit() does before the next submit anyway. CUDA by
+  reading: cu_model_end fails on cudaEventSynchronize's error, so no CUDA path returns logits
+  after a failed launch. Not covered: vk_xfer_wait's timeline semaphore (the streamed experts'
+  copies), proposed as a row.
+- Affected: src/gpu/vk.c, tests/e2e_gpu_step_fail.sh.
+
 ### 2026-12-10: a chat template that fails to render answers with its own error (wip/w9-tools4)
 
 - What: chat_template_apply_err() and render_structured() hand the template's message back;

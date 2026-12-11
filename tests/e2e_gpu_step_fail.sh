@@ -23,7 +23,12 @@
 #     GPU reset leaves it; row 5-132): the request gets a retryable 503,
 #     the log says to restart or use --isolate-engine, and the server exits
 #     70; under --isolate-engine the request gets the 503 and, once a new
-#     device process is up, the next request a 200 naming Paris.
+#     device process is up, the next request a 200 naming Paris;
+#   - a step in several submits (a MoE model, E2E_STEP_FAIL_MOE, default
+#     models/tinymixtral.gguf when it exists, with --cpu-moe: the host runs
+#     the experts between them) whose earlier submit the kernel cancelled
+#     (row 5-143; DAVROS_TEST_VK_SEG_FAIL_FILE fails the first such wait):
+#     500, never a 200, and the next request 200.
 # Skips (exit 0) without a Vulkan module or device, and where a failing
 # request's steps all finish before their fence is exported (arnold's
 # llvmpipe): no step is collected, so the hook never fires.
@@ -38,6 +43,7 @@ PORT="${E2E_PORT:-8099}"
 TMP=$(mktemp -d)
 FAILF="$TMP/fail-next-step"
 LOSTF="$TMP/lose-the-device"
+SEGF="$TMP/fail-next-segment"
 n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
@@ -56,9 +62,11 @@ fi
 
 start_server() {  # start_server <log> [flags...]: the hooks' files in $TMP
     local log=$1; shift
-    DAVROS_TEST_VK_FAIL_FILE="$FAILF" DAVROS_TEST_VK_LOST_FILE="$LOSTF" timeout 900 "$BIN" \
-        --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
-        --device "vulkan${DEV:+:$DEV}" --gpu-layers all --placement single "$@" > "$log" 2>&1 &
+    DAVROS_TEST_VK_FAIL_FILE="$FAILF" DAVROS_TEST_VK_LOST_FILE="$LOSTF" \
+    DAVROS_TEST_VK_SEG_FAIL_FILE="$SEGF" timeout 900 "$BIN" \
+        --model "${SF_MODEL:-$MODEL}" --port "$PORT" --server --web-ui off --metrics \
+        --no-update-check --device "vulkan${DEV:+:$DEV}" --gpu-layers all --placement single \
+        "$@" > "$log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -m 5 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -169,6 +177,39 @@ for iso in "" --isolate-engine; do
     fi
     stop_server
 done
+
+# A step in several submits whose earlier submit failed (row 5-143): with
+# --cpu-moe the host runs a MoE model's experts between the step's submits,
+# and each submit but the last is waited for in the module. A Vulkan fence
+# reports only a lost device, so a submit that i915's request watchdog
+# cancelled waited as done; the step went on and answered 200 from work
+# that never ran. The hook fails the first such wait, as the cancelled
+# submit's sync_file now does.
+MOE=${E2E_STEP_FAIL_MOE:-models/tinymixtral.gguf}
+if [ -f "$MOE" ]; then
+    SF_MODEL=$MOE start_server "$TMP/seg.log" --cpu-moe
+    ask "$TMP/seg-before" false
+    touch "$SEGF"
+    ask "$TMP/seg" false "$LONG, case 6."
+    code=$(cat "$TMP/seg.code")
+    if [ -e "$SEGF" ]; then
+        fail "a failed earlier submit: no wait of an earlier submit ran (hook unused)"
+    elif [ "$code" = 500 ] && grep -q 'Generation failed on the server' "$TMP/seg.out"; then
+        pass "a failed earlier submit of a step: 500 'Generation failed on the server' (not a 200)"
+    else
+        fail "a failed earlier submit of a step: [$code] $(head -c 200 "$TMP/seg.out")"
+    fi
+    ask "$TMP/seg-after" false
+    if [ "$(cat "$TMP/seg-before.code")" = 200 ] && [ "$(cat "$TMP/seg-after.code")" = 200 ]; then
+        pass "--cpu-moe: requests before and after the failed submit 200"
+    else
+        fail "--cpu-moe: before [$(cat "$TMP/seg-before.code")]," \
+            "after [$(cat "$TMP/seg-after.code")]"
+    fi
+    stop_server
+else
+    echo "  (skipped: no MoE model at $MOE for the failed earlier submit)"
+fi
 
 # A lost device (row 5-132): the hook also marks the device lost, as a GPU
 # reset does. In this process nothing can bring it back: the request gets a

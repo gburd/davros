@@ -95,6 +95,11 @@ struct VkCtx {
      * fails, as a step whose fence signalled with an error does. */
     char            *test_fail_file;
     char            *test_lost_file;  /* DAVROS_TEST_VK_LOST_FILE: the same, and the device lost */
+    /* DAVROS_TEST_VK_SEG_FAIL_FILE (tests/e2e_gpu_step_fail.sh), NULL: none.
+     * The first wait of a step's earlier submit (vk_submit_wait,
+     * vk_wait_spin) that finds this file removes it and fails, as a submit
+     * the kernel cancelled does. */
+    char            *test_seg_fail_file;
     int              lost;          /* vk_device_lost found the device lost (sticky) */
     /* Without SYNC_FD export (NVIDIA's datacenter driver on an L4 offers
      * OPAQUE_FD only, which is not pollable; 2026-11-20) the host waits on
@@ -577,6 +582,11 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         c->test_lost_file = (char *)malloc(strlen(tl) + 1);
         if (c->test_lost_file) strcpy(c->test_lost_file, tl);
     }
+    const char *ts = getenv("DAVROS_TEST_VK_SEG_FAIL_FILE");
+    if (ts && ts[0]) {
+        c->test_seg_fail_file = (char *)malloc(strlen(ts) + 1);
+        if (c->test_seg_fail_file) strcpy(c->test_seg_fail_file, ts);
+    }
     const char *cc = getenv("DAVROS_VK_CMD_CACHE");
     c->cache_off = cc && cc[0] == '0';
     for (int i = 0; i < VK_CMD_CACHE; i++) vkAllocateCommandBuffers(c->dev, &cai, &c->cache[i].cmd);
@@ -615,6 +625,7 @@ void vk_close(VkCtx *c) {
     free(c->bar_skip);
     free(c->test_fail_file);
     free(c->test_lost_file);
+    free(c->test_seg_fail_file);
     if (c->dev) vkDeviceWaitIdle(c->dev);
     if (c->staging) vk_buf_free(c, c->staging);
     if (c->fence) vkDestroyFence(c->dev, c->fence, NULL);
@@ -970,9 +981,39 @@ static void collect_profile(VkCtx *c) {
     }
 }
 
+/* After a synchronous wait saw the fence signal (VK_SUCCESS): 1 when the
+ * kernel signalled it with an error, as for a step's last submit
+ * (fence_failed). A Vulkan fence reports only a lost device (ANV: the
+ * context's reset stats), so a submit that i915's request watchdog
+ * cancelled, with no reset, waits VK_SUCCESS though its work never ran
+ * (row 5-143, arnold's UHD 630). Its sync_file carries the error: export
+ * one and read its status. The export resets the fence (copy
+ * transference), which submit() does before the next submit anyway. 0
+ * where the fence cannot be exported (no SYNC_FD: an NVIDIA datacenter
+ * driver, Windows), where a wait is all there is. */
+static int sync_status_failed(VkCtx *c) {
+    if (c->test_seg_fail_file && unlink(c->test_seg_fail_file) == 0) return 1;
+#if defined(__linux__)
+    if (!c->fence_fd_ok) return 0;
+    VkFenceGetFdInfoKHR gi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, NULL, c->fence,
+                               VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
+    int fd = -1;
+    if (c->get_fence_fd(c->dev, &gi, &fd) != VK_SUCCESS) return 1;
+    if (fd < 0) return 0;   /* already signalled without error: no sync_file to read */
+    struct sync_file_info info;
+    memset(&info, 0, sizeof(info));
+    int failed = ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 || info.status < 0;
+    close(fd);
+    return failed;
+#else
+    return 0;
+#endif
+}
+
 int vk_submit_wait(VkCtx *c) {
     if (submit(c) != 0) return -1;
     VkResult r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    if (r == VK_SUCCESS && sync_status_failed(c)) r = VK_ERROR_UNKNOWN;
     if (r == VK_SUCCESS) collect_profile(c);
     return r == VK_SUCCESS ? 0 : -1;
 }
@@ -1051,6 +1092,7 @@ int vk_wait_spin(VkCtx *c, long long spin_ns) {
         r = vkGetFenceStatus(c->dev, c->fence);
     if (r == VK_NOT_READY)
         r = vkWaitForFences(c->dev, 1, &c->fence, VK_TRUE, 60ull * 1000 * 1000 * 1000);
+    if (r == VK_SUCCESS && sync_status_failed(c)) r = VK_ERROR_UNKNOWN;
     if (r == VK_SUCCESS) collect_profile(c);
     return r == VK_SUCCESS ? 0 : -1;
 }
