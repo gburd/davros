@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-11: Qwen3-Coder calls without the opening <tool_call> (wip/w9-qcoder, row 3-119)
+
+- What: tool_template_bare_calls() (TOOL_FMT_QWEN_XML under a template without "<think>",
+  llama.cpp's qwen3-coder.cpp:13,21 test) sets ToolStream.bare_calls (http_server.c). Then
+  scan_qwen_bare() starts a call at "<tool_call>" or the full "<function=N>" of an offered tool,
+  whichever comes first, holding back a partial prefix of either; qwen_bare_try() reads the call
+  with QX_XML's xml_call() up to "</function>" and takes a "</tool_call>" after it if written.
+- Why: Qwen3-Coder-30B-A3B often writes prose and then the call without <tool_call>; davros
+  returned it as content with finish_reason stop and pi stopped after one turn (reported on thor).
+  llama.cpp takes the bare opener for Qwen3-Coder only (qwen3-coder.cpp:177-181).
+- Verified: test_tool_calls (prose then a bare call, with and without </tool_call>, every split;
+  "#include <functional>", an unoffered name and a malformed bare call stay content; no bare
+  calls without bare_calls; only Qwen3-Coder.jinja of the Qwen XML templates takes them). The
+  user's request on thor's CPU (Qwen3-Coder-30B-A3B Q4_K_M, temperature 0): master 31013ec91
+  answers stop with the call in content, the fix answers tool_calls bash {"command":"ls *.h"},
+  streamed and not.
+
 ### 2026-12-11: GPT-OSS-20B against llama.cpp at one config on an 8 GB GPU (wip/w9-gpufam, item 3)
 
 - What: docs/reports/gpt-oss-20b-floki-llama-2026-12-11.md. No code change.

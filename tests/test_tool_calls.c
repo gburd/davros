@@ -15,12 +15,16 @@
 
 typedef struct { const char *name, *args; } Want;
 
+/* check_split()'s ToolStream.bare_calls (Qwen3-Coder's template). */
+static int stream_bare_calls;
+
 /* Feeds text whole (step 0) or `step` bytes at a time; returns the
  * content seen and checks the calls. tools: tool_stream_set_tools(). */
 static void check_split(ToolFormat f, const char *tools, const char *text, size_t step,
                         const char *want_content, const Want *want, int n_want, const char *label) {
     ToolStream ts;
     tool_stream_init(&ts, f, 7);
+    ts.bare_calls = stream_bare_calls;
     TEST_ASSERT(tool_stream_set_tools(&ts, tools) == 0, label);
     size_t n = strlen(text);
     char content[4096] = "";
@@ -218,6 +222,39 @@ static void test_qwen_xml(void) {
     check_all_steps(TOOL_FMT_QWEN_XML, "Use <function=x> in C++ <tool",
                     "Use <function=x> in C++ <tool",
                     NULL, 0, "qwen-xml: plain text with the markers' prefixes");
+    /* Qwen3-Coder sometimes writes some text and then a call without
+     * <tool_call> (the reply a user saw on thor): the full <function=N> of an
+     * offered tool starts a call, and a </tool_call> after it goes with it.
+     * "<function" alone and an unoffered name stay content, and so does all
+     * of it without bare_calls (a template that thinks: Qwen3.5, Qwen4). */
+    static const char QB_TOOLS[] =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":"
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}}}]";
+    static const char BARE[] = "I'll list them.\n<function=bash>\n<parameter=command>\nls *.h\n"
+                               "</parameter>\n</function>";
+    static const char NOT_CALLS[] = "#include <functional>\n<function=notatool>\n"
+                                    "<parameter=x>\n1\n</parameter>\n</function>\n";
+    static const Want B[] = { { "bash", "{\"command\":\"ls *.h\"}" } };
+    char text[256];
+    snprintf(text, sizeof(text), "%s\n</tool_call>", BARE);
+    stream_bare_calls = 1;
+    check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS, text, "I'll list them.\n", B, 1,
+                      "qwen-xml: a call without <tool_call>");
+    check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS, BARE, "I'll list them.\n", B, 1,
+                      "qwen-xml: a call without <tool_call> or </tool_call>");
+    check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS, NOT_CALLS, NOT_CALLS, NULL, 0,
+                      "qwen-xml: <function and an unoffered name stay content");
+    check_all_steps(TOOL_FMT_QWEN_XML, BARE, BARE, NULL, 0,
+                    "qwen-xml: no bare calls without tools");
+    check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS, "<function=bash>\n<parameter=command>\nls\n"
+                      "</function>\n", "<function=bash>\n<parameter=command>\nls\n</function>\n",
+                      NULL, 0, "qwen-xml: a malformed call without <tool_call> stays content");
+    check_tools_steps(TOOL_FMT_QWEN_XML, QX_TOOLS, "<tool_call>\n<function=get_time>\n"
+                      "<parameter=tz>\nCET\n</parameter>\n</function>\n</tool_call>", "",
+                      Q2 + 1, 1, "qwen-xml: <tool_call> where bare calls are taken");
+    stream_bare_calls = 0;
+    check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS, text, text, NULL, 0,
+                      "qwen-xml: no bare calls where the template thinks");
 }
 
 /* Harmony splits three ways: one run of a reply, fed `step` bytes at a time,
@@ -993,6 +1030,9 @@ static void test_detect(void) {
         if (f) fclose(f);
         t[n] = '\0';
         TEST_ASSERT(n > 0 && tool_format_detect(t, NULL) == fam[i].f, fam[i].file);
+        /* Only Qwen3-Coder's template (it never thinks) takes a bare call. */
+        int coder = strstr(fam[i].file, "Qwen3-Coder") != NULL;
+        TEST_ASSERT(tool_template_bare_calls(fam[i].f, t) == coder, fam[i].file);
     }
 }
 

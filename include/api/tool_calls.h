@@ -24,7 +24,8 @@
  *                          <tool_call>\n<function=N>\n<parameter=K>\nV\n
  *                          </parameter>\n</function>\n</tool_call>, one per call;
  *                          V is text, typed by the tool's parameter schema
- *                          (tool_stream_set_tools)
+ *                          (tool_stream_set_tools); Qwen3-Coder sometimes
+ *                          leaves out <tool_call> (tool_template_bare_calls)
  *   TOOL_FMT_HARMONY       GPT-OSS (harmony): messages
  *                          [<|start|>assistant]<|channel|>C<|message|>BODY<|end|>,
  *                          the reply's first header already in the prompt;
@@ -126,6 +127,11 @@ ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
 /* 1 when the template names the `tools` variable (it can show the model
  * the tools it is offered). */
 int tool_template_reads_tools(const char *chat_template);
+/* 1 when a call of format f under this template may also start at the full
+ * "<function=N>" opener of an offered tool N, without "<tool_call>" before it:
+ * TOOL_FMT_QWEN_XML under a template that never writes <think> (Qwen3-Coder's;
+ * llama.cpp's common/parsers/qwen3-coder.cpp decides it the same way). */
+int tool_template_bare_calls(ToolFormat f, const char *chat_template);
 const char *tool_format_name(ToolFormat f);
 
 /* Checks a request's "tools" (legacy: "functions", a list of function
@@ -198,6 +204,7 @@ typedef struct {
      * instead of into content (reasoning_format deepseek). */
     int        keep_reasoning;
     int        calls_off;      /* _HARMONY, _COMMAND_R7B with no tools offered: calls are content */
+    int        bare_calls;     /* _QWEN_XML: tool_template_bare_calls() */
     int        hm_body;        /* in a message's body: its side (tool_calls.c), or 0 */
     char      *reason;
     size_t     rlen, rcap;

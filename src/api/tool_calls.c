@@ -112,6 +112,10 @@ int tool_template_reads_tools(const char *tmpl) {
     return 0;
 }
 
+int tool_template_bare_calls(ToolFormat f, const char *tmpl) {
+    return f == TOOL_FMT_QWEN_XML && tmpl && !strstr(tmpl, "<think>");
+}
+
 const char *tool_format_name(ToolFormat f) {
     switch (f) {
     case TOOL_FMT_LLAMA3:       return "llama3";
@@ -2060,7 +2064,35 @@ static int xml_section_try(ToolStream *ts, int final, const XmlCallFmt *f) {
     return 1;
 }
 
+/* Qwen3-Coder's call without <tool_call> (bare_calls): buf starts at
+ * "<function=N>" (scan_qwen_bare). The call runs to the first "</function>",
+ * and a "</tool_call>" after it (whitespace between) goes with the call when
+ * the model writes one; llama.cpp's qwen3-coder.cpp:177-181 takes the same
+ * form. A call that does not read goes back as content. Returns 1 when
+ * the text was taken off buf, 0 when more is needed.
+ * shortcut: a value holding "</function>" ends the call there, so it reads as
+ * content; try each later "</function>" if a model is seen writing one. */
+static int qwen_bare_try(ToolStream *ts, int final) {
+    const char *fc = strstr(ts->buf, QX_XML.func_close);
+    if (!fc && !final) return 0;
+    const char *e = fc ? fc + strlen(QX_XML.func_close) : ts->buf + ts->len;
+    const char *t = e, *end = ts->buf + ts->len;
+    skip_ws(&t, end);
+    size_t rest = (size_t)(end - t), cl = strlen(QX_XML.close);
+    int closed = rest >= cl && memcmp(t, QX_XML.close, cl) == 0;
+    /* Whitespace, or the start of "</tool_call>", may still become the close. */
+    if (!closed && !final && rest < cl && memcmp(t, QX_XML.close, rest) == 0) return 0;
+    const char *p = ts->buf;
+    int ok = fc && xml_call(ts, &QX_XML, &p, e);
+    size_t used = (size_t)((ok && closed ? t + cl : e) - ts->buf);
+    if (!ok) put_content(ts, ts->buf, used);
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
 static int qwen_xml_try(ToolStream *ts, int final) {
+    if (strncmp(ts->buf, QX_XML.open, strlen(QX_XML.open)) != 0) return qwen_bare_try(ts, final);
     return xml_section_try(ts, final, &QX_XML);
 }
 
@@ -2574,6 +2606,32 @@ static void scan_text(ToolStream *ts, const char *marker) {
     buf_drop(ts, ts->len - hold);
 }
 
+/* Qwen3-Coder (bare_calls): content until "<tool_call>" or the full
+ * "<function=N>" of an offered tool N, whichever comes first. "<function"
+ * alone stays content: normal text writes it (#include <functional>). */
+static void scan_qwen_bare(ToolStream *ts) {
+    const char *m = strstr(ts->buf, HERMES_OPEN);
+    size_t hold = partial_tail(ts->buf, ts->len, HERMES_OPEN);
+    for (int i = 0; ts->tools && ts->tools->type == JV_ARR && i < ts->tools->n; i++) {
+        const JsonValue *n = json_value_get(json_value_get(&ts->tools->v[i], "function"), "name");
+        if (!n || n->type != JV_STR || n->len > TOOL_MAX_NAME) continue;
+        char op[TOOL_MAX_NAME + 16];
+        snprintf(op, sizeof(op), "%s%.*s%s", QX_XML.func, (int)n->len, n->s, QX_XML.func_end);
+        const char *f = strstr(ts->buf, op);
+        if (f && (!m || f < m)) m = f;
+        size_t h = partial_tail(ts->buf, ts->len, op);
+        if (h > hold) hold = h;
+    }
+    if (m) {
+        put_content(ts, ts->buf, (size_t)(m - ts->buf));
+        buf_drop(ts, (size_t)(m - ts->buf));
+        ts->mode = TS_CALL;
+        return;
+    }
+    put_content(ts, ts->buf, ts->len - hold);
+    buf_drop(ts, ts->len - hold);
+}
+
 /* Llama 3: a reply that starts (after whitespace) with '{', '[' or the
  * python tag may be a call and is held to the end; anything else is
  * content from the first byte. */
@@ -2623,6 +2681,7 @@ static void step(ToolStream *ts, int final) {
             else if (ts->fmt == TOOL_FMT_GIGACHAT || ts->fmt == TOOL_FMT_GIGACHAT31)
                 scan_gigachat(ts);
             else if (ts->fmt == TOOL_FMT_COMMAND_R7B) scan_command_r7b(ts);
+            else if (ts->fmt == TOOL_FMT_QWEN_XML && ts->bare_calls) scan_qwen_bare(ts);
             else scan_text(ts, ts->fmt == TOOL_FMT_HERMES || ts->fmt == TOOL_FMT_QWEN_XML ||
                                        ts->fmt == TOOL_FMT_GLM
                                    ? HERMES_OPEN

@@ -3542,6 +3542,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
                          rng_seed_from_string(cj->job.public_id) + (unsigned long long)i);
         o->ch[i].ts->keep_reasoning = rfmt == REASONING_FORMAT_DEEPSEEK;
         o->ch[i].ts->calls_off = !cj->tool_fmt;
+        o->ch[i].ts->bare_calls = tool_template_bare_calls((ToolFormat)tool_fmt, tmpl);
         if (tool_stream_set_tools(o->ch[i].ts, cj->tools_json) != 0) {
             send_error_ex(c, 500, "OOM", extra_headers);
             return;
