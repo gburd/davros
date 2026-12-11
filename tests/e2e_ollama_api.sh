@@ -46,7 +46,9 @@ start() {
         --no-update-check "$@" > "$l" 2>&1 &
     PIDS="$PIDS $!"
     for _ in $(seq 1 240); do
-        if curl -s --max-time 5 -o /dev/null "http://127.0.0.1:$p/health" 2>/dev/null; then return 0; fi
+        if curl -s --max-time 5 -o /dev/null "http://127.0.0.1:$p/health" 2>/dev/null; then
+            return 0
+        fi
         sleep 0.5
     done
     echo "  [FAIL] server for $m never became ready on port $p"
@@ -72,7 +74,11 @@ rc=$?
 if [ $rc -ne 0 ]; then
     echo "--- server log (last 20 lines) ---"
     tail -20 "$LOG"
-    [ -n "$TOOLS_MODEL" ] && { echo "--- tool model's server log (last 20 lines) ---"; tail -20 "$LOG2"; }
-    [ -n "$EMBED_BASE" ] && { echo "--- embedding model's server log (last 20 lines) ---"; tail -20 "$LOG3"; }
+    if [ -n "$TOOLS_MODEL" ]; then
+        echo "--- tool model's server log (last 20 lines) ---"; tail -20 "$LOG2"
+    fi
+    if [ -n "$EMBED_BASE" ]; then
+        echo "--- embedding model's server log (last 20 lines) ---"; tail -20 "$LOG3"
+    fi
 fi
 exit $rc
