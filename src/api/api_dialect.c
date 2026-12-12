@@ -416,7 +416,8 @@ static char *messages_chat(const char *body, int count, int *stream, const char 
     return out;
 }
 
-char *dialect_messages_to_chat(const char *body, int *stream, const char **param, char *err, size_t err_size) {
+char *dialect_messages_to_chat(const char *body, int *stream, const char **param, char *err,
+                               size_t err_size) {
     return messages_chat(body, 0, stream, param, err, err_size);
 }
 
