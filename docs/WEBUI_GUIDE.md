@@ -500,7 +500,9 @@ started request is paused and recomputed later (`davros_preemptions_total` in `/
 what the running requests may still grow to, so none is ever paused, at the cost of starting
 fewer at once (the default, `estimate`, starts one once its prompt fits). Mamba and Nemotron-H
 models and `--device` parts keep a whole context per request and always reserve;
-`--admission estimate` is refused for them. Qwen3.5 pages its full-attention layers but reuses
+`--admission estimate` is refused for them. When a device's memory holds fewer positions a
+request than the host's context, the server starts with the shorter context and warns on stderr
+(a longer prompt is then refused); with `--ctx-size` given it refuses to start instead. Qwen3.5 pages its full-attention layers but reuses
 no cached blocks (its recurrent state cannot be rewound), and a preempted Qwen3.5 request is
 recomputed from its first token. `/v1/config` reports the mode under
 `features.parallel.admission`.

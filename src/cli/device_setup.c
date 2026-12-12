@@ -194,6 +194,24 @@ int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
     return lo * DEVICE_CTX_STEP;
 }
 
+/* Row 5-224: a cut used to be one stdout line, and every longer prompt
+ * then failed at the request (GPT-OSS-20B at --n-cpu-moe 14 on an 8 GB
+ * card: 256 positions, 0 of 16 requests of 260 tokens served). */
+int device_ctx_cut(const DeviceSetupOptions *o, const char *who, int ctx_len, int max_seq) {
+    if (ctx_len >= max_seq) return 0;
+    if (o->ctx_given) {
+        fprintf(stderr, "Error: --ctx-size %d: the %s holds %d positions a request for "
+                "%d request%s; use a smaller --ctx-size or --parallel%s\n", max_seq, who, ctx_len,
+                o->slots, o->slots == 1 ? "" : "s",
+                o->cpu_moe != CPU_MOE_UNSET ? ", or a larger --n-cpu-moe" : "");
+        return -1;
+    }
+    fprintf(stderr, "Warning: the %s cuts the context per request from %d to %d "
+            "positions; a longer prompt is refused (with --ctx-size given, the start is)\n", who,
+            max_seq, ctx_len);
+    return 0;
+}
+
 /* The context per slot that keeps the CPU part's KV (layers [0, cpu_layers)
  * at --kv-type) within the budget start_parallel gives the all-CPU batch
  * core: --kv-ram-fraction of free RAM (of free disk with --kv-offload), and
@@ -813,6 +831,12 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
         cpu->close(cd);
         return -1;
     }
+    if (o->ctx_given && fit < ctx_len) {
+        fprintf(stderr, "Warning: [placement] auto: the CPU's copy's KV holds %d positions a "
+                "request, under --ctx-size %d; the GPU alone\n", fit, ctx_len);
+        cpu->close(cd);
+        return -1;
+    }
     DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc, NULL, DV_ATTN_HEAD };
     if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) return -1;
     if (fit < ctx_len) {
@@ -820,6 +844,7 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
         if (ctx->server_config.max_tokens_limit > fit) ctx->server_config.max_tokens_limit = fit;
         printf("[CPU] context per request %d tokens (KV budget %.2f GB for %d request%s)\n", fit,
                budget / 1e9, o->slots, o->slots == 1 ? "" : "s");
+        (void)device_ctx_cut(o, "CPU's KV budget", fit, ctx_len);   /* a warning: no --ctx-size */
     }
     /* [GPU, CPU] -> [CPU, GPU]. */
     const DvBackendOps *ops = ctx->part_ops[0];
@@ -1153,6 +1178,11 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         if (ctx_len < max_seq)
             printf("[GPU] context per request %d tokens (device memory free %.1f GB for %d request%s)\n",
                    ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
+        if (device_ctx_cut(o, "GPU's memory", ctx_len, max_seq) != 0) {
+            if (cd) cpu->close(cd);
+            ops->close(gd);
+            return -1;
+        }
     }
     int cpu_layers = data ? n_layers : n_layers - gl;
     if (cd && !pp.auto_fit) {
@@ -1183,6 +1213,11 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
             ctx_len = fit;
             printf("[CPU] context per request %d tokens (KV budget %.2f GB for %d request%s)\n",
                    ctx_len, budget / 1e9, o->slots, o->slots == 1 ? "" : "s");
+            if (device_ctx_cut(o, "CPU part's KV budget", ctx_len, max_seq) != 0) {
+                cpu->close(cd);
+                ops->close(gd);
+                return -1;
+            }
         }
     }
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
@@ -1718,8 +1753,12 @@ static double expert_dev_bytes(const Config *cfg, const TransformerWeights *w, c
  * its step buffers: the classifier, attention, the logits and attention
  * scratch for `rows` rows (GQA's partials with `attention` DV_ATTN_GQA on
  * a module that reads it), the stream buffers (sized by the largest
- * layer's experts, which is at least what the real part's are). 0 when the
- * part cannot be made (reason in err). */
+ * layer's experts, which is at least what the real part's are). What the
+ * part holds above the backend's own count (part_fixed_bytes, which leaves
+ * out the copies a part makes only from memory left over) comes off: the
+ * probe, with no experts on the device, gets 1.41 GB of CUDA's F16 copies
+ * for GPT-OSS-20B on an 8 GB card where the real part gets 0.26 GB (row
+ * 5-224). 0 when the part cannot be made (reason in err). */
 static double moe_split_fixed(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                               const TransformerWeights *w, const MoEConfig *mc, ThreadPool *tp,
                               int rows, int attention, char *err, size_t err_cap) {
@@ -1739,10 +1778,13 @@ static double moe_split_fixed(const DvBackendOps *ops, DvDevice *gd, const Confi
         double mem = (double)ops->part_memory(p);
         double delta = free0 > free1 ? (double)(free0 - free1) : 0;
         if (dv_device_host_memory(ops, gd) || delta <= 0 || delta > 2 * mem) delta = mem;
-        fixed = delta - 256.0 * (double)ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
+        const double kv = 256.0 * (double)ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
+        const double count = dv_op_has(ops, part_fixed_bytes) && !dv_device_host_memory(ops, gd)
+                                 ? (double)ops->part_fixed_bytes(gd, cfg, w, &spec) : 0;
+        fixed = placement_moe_split_own(delta, mem, kv, count);
         printf("[moe-split] the part's own bytes at %d rows a step: %.2f GB (device free before "
-               "%.2f GB, after %.2f; part_memory %.2f)\n", rows, fixed / 1e9, (double)free0 / 1e9,
-               (double)free1 / 1e9, mem / 1e9);
+               "%.2f GB, after %.2f; part_memory %.2f; the backend's count %.2f)\n", rows,
+               fixed / 1e9, (double)free0 / 1e9, (double)free1 / 1e9, mem / 1e9, count / 1e9);
         ops->part_free(p);
     }
     host_ffn_free(&h);
@@ -2036,18 +2078,22 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         double weights = fixed;
         for (int l = 0; l < n; l++)
             if (!ctx->moe_split.layers[l]) weights += expert_dev_bytes(cfg, w, mc, l);
+        /* --ctx-size given: the whole of it or no fit (auto then moves
+         * more layers' experts to the host). */
+        const int least = o->ctx_given ? max_seq : 256;
         ctx_len = placement_fit_positions((double)dev * MOE_SPLIT_ROOM, weights, (double)per_pos,
-                                          o->slots, max_seq, 256);
+                                          o->slots, max_seq, least);
         if (ctx_len > 0) {
             DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn,
                               dv_spec_attention(ops, attention) };
             p = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
         } else {
             snprintf(err, sizeof(err), "the model less the experts of %d layer%s, with its step "
-                     "buffers (%.2f GB), and the KV of %d request%s of 256 positions need more "
+                     "buffers (%.2f GB), and the KV of %d request%s of %d positions need more "
                      "than the %.2f GB the device has free",
                      ctx->moe_split_n, ctx->moe_split_n == 1 ? "" : "s", weights / 1e9, o->slots,
-                     o->slots == 1 ? "" : "s", (double)dev * MOE_SPLIT_ROOM / 1e9);
+                     o->slots == 1 ? "" : "s", least < max_seq ? least : max_seq,
+                     (double)dev * MOE_SPLIT_ROOM / 1e9);
         }
         if (p) break;
         host_ffn_free(&ctx->moe_split);
@@ -2115,6 +2161,10 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
     if (ctx_len < max_seq)
         printf("[GPU] context per request %d tokens (device memory free %.1f GB for %d "
                "request%s)\n", ctx_len, (double)dev / 1e9, o->slots, o->slots == 1 ? "" : "s");
+    if (device_ctx_cut(o, "GPU's memory", ctx_len, max_seq) != 0) {
+        device_teardown(ctx);
+        return -1;
+    }
     return 0;
 }
 

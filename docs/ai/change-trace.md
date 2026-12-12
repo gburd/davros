@@ -1,8 +1,19 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-12: the MoE split's CUDA fit counts the copies the part gets (wip/w9-cudamoe)
+
+- What: placement_moe_split_own() takes the probe part's backend count plus the runtime's
+  bytes where the device lost more than that; a context cut below the host's warns on stderr,
+  and refuses the start with --ctx-size given (device_ctx_cut()).
+- Why: row 5-224. The probe's elastic cuBLAS F16 copies (1.41 GB on GPT-OSS-20B at 7.89 GB free)
+  counted as fixed: --n-cpu-moe 14 cut every request to 256 positions, silently.
+- Verified: floki probe at N=16/14/12; test_placement; e2e_gpu_split.
+- Affected: src/cli/device_setup.c, src/cli/device_multi.c, src/engine/placement.c,
+  include/engine/placement.h, include/cli/device_setup.h, src/cli/main.c, src/cli/args.c.
 
 ### 2026-12-12: Qwen3-Coder's call without <tool_call> arms the lazy grammar (wip/w9-qcoder2)
 

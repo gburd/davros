@@ -226,6 +226,15 @@ int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes
     return need > room ? n : cpu;
 }
 
+double placement_moe_split_own(double fell, double held, double kv, double count) {
+    const double own = fell - kv;
+    /* Every byte the part holds is in the drop (CUDA; a discrete Vulkan
+     * part holds its logits readback in host RAM, outside it). */
+    if (count <= 0 || fell < held) return own;
+    const double counted = count + (fell - held);
+    return counted < own ? counted : own;
+}
+
 int placement_split_rows(int stream_from, int slots) {
     int r = stream_from > 0 ? 2 * stream_from : PLACEMENT_SPLIT_ROWS_MIN;
     if (r < PLACEMENT_SPLIT_ROWS_MIN) r = PLACEMENT_SPLIT_ROWS_MIN;

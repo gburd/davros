@@ -903,6 +903,16 @@ static void test_moe_cpu_layers(void) {
     double room = 0.85 * 8.07e9, kv = 16.0 * 1024 * 98304;
     TEST_ASSERT_EQ(placement_moe_cpu_layers(room, 1.0e9, lb, 48, kv, 0), 37,
                    "no scratch: 11 layers on the GPU");
+    /* 5-224: GPT-OSS-20B's CUDA probe (7.89 GB free): 3.17 GB own bytes
+     * measured, 1.41 GB of them F16 copies the real part does not get. */
+    TEST_ASSERT(fabs(placement_moe_split_own(3.21e9, 3.20e9, 0.04e9, 1.76e9) - 1.77e9) < 1,
+                "a count: the probe's elastic copies do not count, the runtime's 10 MB do");
+    TEST_ASSERT(fabs(placement_moe_split_own(3.21e9, 3.20e9, 0.04e9, 0) - 3.17e9) < 1,
+                "no count: the measured drop less the KV");
+    TEST_ASSERT(fabs(placement_moe_split_own(1.5e9, 1.5e9, 0.04e9, 1.6e9) - 1.46e9) < 1,
+                "a count above the drop: the drop");
+    TEST_ASSERT(fabs(placement_moe_split_own(1.0e9, 1.4e9, 0.04e9, 0.9e9) - 0.96e9) < 1,
+                "a part holding bytes outside the drop (Vulkan's readback): the drop");
     TEST_ASSERT_EQ(placement_moe_cpu_layers(room, 1.0e9, lb, 48, kv, 1.33e9 + 2 * 393e6), 43,
                    "scratch and stream buffers: 5 layers on the GPU");
     TEST_ASSERT_EQ(placement_moe_cpu_layers(1e9, 2e9, lb, 48, 0, 0), 48,

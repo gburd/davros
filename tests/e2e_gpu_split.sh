@@ -15,6 +15,8 @@
 #     budget is one host context (512 positions, kv_strategy's floor), so
 #     two slots get 256 positions each (the [CPU] line, /v1/config
 #     context_length), and four (128 each, under the 256 floor) are refused;
+#     the two-slot cut warns on stderr, and with --ctx-size 512 given it
+#     refuses to start (row 5-224);
 #   - the layer pipeline (--parallel 8 --placement layers: the CPU part of
 #     one group beside the GPU part of the other): 8 concurrent greedy
 #     requests give the same replies as with --placement single (the parts
@@ -194,7 +196,8 @@ case "$(ask)" in
 esac
 stop_server
 if [ "$ctx" = 256 ] && [ "$paris" = 1 ] &&
-   grep -q '^\[CPU\] context per request 256 tokens' "$TMP/server.log"; then
+   grep -q '^\[CPU\] context per request 256 tokens' "$TMP/server.log" &&
+   grep -q '^Warning: the CPU part.s KV budget cuts the context per request' "$TMP/server.log"; then
     pass "CPU part's KV within --kv-ram-fraction: $(grep '^\[CPU\]' "$TMP/server.log")"
 else
     fail "CPU part's KV budget: context_length $ctx, Paris $paris, $(grep -E '^\[(CPU|GPU)\]' "$TMP/server.log")"
@@ -206,6 +209,16 @@ if [ "$rc" = 1 ] && grep -q 'CPU layers for 4 requests does not fit' "$TMP/refus
     pass "a CPU part whose KV cannot fit is refused"
 else
     fail "CPU part over budget: rc=$rc $(tail -3 "$TMP/refused.log")"
+fi
+# Row 5-224: the same cut below an explicit --ctx-size refuses the start.
+timeout 120 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check "${TINY[@]}" \
+    --parallel 2 --ctx-size 512 > "$TMP/refused.log" 2>&1
+rc=$?
+if [ "$rc" = 1 ] && grep -q '^Error: --ctx-size 512: the CPU part.s KV budget holds 256' \
+       "$TMP/refused.log"; then
+    pass "a cut below an explicit --ctx-size is refused"
+else
+    fail "--ctx-size 512 cut: rc=$rc $(tail -3 "$TMP/refused.log")"
 fi
 
 # The 8-request checks compare replies across servers whose steps group

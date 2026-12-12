@@ -304,6 +304,17 @@ int placement_fit_ctx(const PlacementDevFit *d, int n, int slots, int want, int 
 int placement_moe_cpu_layers(double room, double rest, const double *layer_bytes, int n,
                              double kv_bytes, double extra);
 
+/* The MoE split's own bytes from its probe part (every layer's experts on
+ * the host; row 5-224): fell, the drop in the device's free bytes over its
+ * creation, less kv, its KV. count > 0 is the backend's count of the part
+ * without its KV (part_fixed_bytes), which leaves out the copies a part
+ * makes only from memory left over (CUDA's F16 copies for cuBLAS): the
+ * probe gets far more of those than the real part, whose experts take the
+ * room first, so then the result is at most count plus what fell past the
+ * part's own bytes (held, part_memory: the runtime's), when the drop holds
+ * every byte the part holds (fell >= held). */
+double placement_moe_split_own(double fell, double held, double kv, double count);
+
 /* The rows a MoE split's step takes when --parallel-batch is not given:
  * twice the row count from which its prompt steps stream their experts to
  * the GPU (stream_from; 0: they do not), so a prompt chunk is past the

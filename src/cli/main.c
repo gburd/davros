@@ -636,7 +636,7 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
                                a->tensor_parallel, a->cpu_moe,
                                a->override_tensor, a->n_override_tensor,
                                mm->src_kind == SRC_KIND_GGUF ? mm->gguf_hdr : NULL,
-                               a->moe_cache_mib };
+                               a->moe_cache_mib, a->ctx_size > 0 };
     if (device_setup(c, mm->p, mm->w, mm->mc, mm->tp, mm->s->max_seq_len, &dso) != 0) return 1;
     device_note_kv_types(c, mm->p, mm->mc);
     /* The layers left on the CPU get the Q8_0 16-row form now. The parts

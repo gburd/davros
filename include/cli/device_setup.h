@@ -47,6 +47,7 @@ typedef struct {
     int                n_override_tensor;
     const GGUFHeader  *gguf_hdr;
     long               moe_cache_mib;   /* --moe-cache-mib (MOE_CACHE_AUTO: auto) */
+    int                ctx_given;       /* --ctx-size was given: a part may not cut it */
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */
@@ -135,6 +136,14 @@ size_t device_part_room(const DvBackendOps *ops, DvDevice *d, size_t room);
 int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                     const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
                     size_t room, int slots);
+
+/* A part's context per request (ctx_len) below the one the host allocated
+ * (max_seq), after the caller printed the part's line: with --ctx-size
+ * given (o->ctx_given) an Error on stderr and -1, as a prompt longer than
+ * ctx_len would be refused; else a Warning on stderr and 0. who names
+ * what holds it ("GPU's memory", "CPU part's KV budget"). Shared by
+ * device_setup and device_setup_multi. */
+int device_ctx_cut(const DeviceSetupOptions *o, const char *who, int ctx_len, int max_seq);
 
 /* --isolate-engine: starts the device process with module `name` ("vulkan",
  * "cuda", "hip"; "cpu-isolated" for tests) and returns its proxy ops, or

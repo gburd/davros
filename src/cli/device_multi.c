@@ -677,6 +677,10 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     if (ctx_len < max_seq)
         printf("[placement] context per request %d tokens (the devices' memory for %d request%s)\n", ctx_len,
                o->slots, o->slots == 1 ? "" : "s");
+    if (device_ctx_cut(o, "devices' memory", ctx_len, max_seq) != 0) {
+        close_all(d, nd);
+        return -1;
+    }
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
     MultiDev first = d[0];   /* make_parts may close devices it gives no layers */

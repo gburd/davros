@@ -138,7 +138,8 @@ void print_usage(const char *prog_name) {
     printf("                      invalid JSON syntax, not just prompted to try)\n");
 
     printf("  --ctx-size <int>    Context length to allocate (default: auto from free RAM;\n");
-    printf("                      capped at the model's own context and the RAM budget)\n");
+    printf("                      capped at the model's own context and the RAM budget;\n");
+    printf("                      with --device, a start whose devices hold less is refused)\n");
     printf("  --kv-ram-fraction <f> Share of free RAM the KV cache may use (default 0.60)\n");
     printf("  --device <d>        Where the model runs: cpu (default), vulkan (the first\n");
     printf("                      discrete GPU, else integrated), vulkan:N (device N; see\n");
