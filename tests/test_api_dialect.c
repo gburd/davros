@@ -36,7 +36,8 @@ static void test_responses_request(void) {
         "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"sunny\"}],"
         "\"instructions\":\"You are davros.\",\"max_output_tokens\":7,\"stream\":true,"
         "\"tools\":[{\"type\":\"function\",\"name\":\"w\",\"parameters\":{\"type\":\"object\"},"
-        "\"strict\":true}],\"tool_choice\":\"required\",\"text\":{\"format\":{\"type\":\"json_object\"}},"
+        "\"strict\":true}],\"tool_choice\":\"required\","
+        "\"text\":{\"format\":{\"type\":\"json_object\"}},"
         "\"chat_template_kwargs\":{\"enable_thinking\":false},\"top_k\":5,\"speculative\":true,\"min_tokens\":1}",
         NULL, &stream, &store, prev, sizeof(prev), &param, err, sizeof(err));
     JsonValue *c = parse(chat);

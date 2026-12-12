@@ -250,9 +250,10 @@ static void test_qwen_xml(void) {
     /* A value may hold "</function>" (code that writes the tag): the call ends
      * at the first "</function>" after which it reads (row 3-122). */
     static const Want BF[] = { { "bash", "{\"command\":\"echo '</function>'\"}" } };
-    check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS, "Tag it.\n<function=bash>\n<parameter=command>\n"
-                      "echo '</function>'\n</parameter>\n</function>\n</tool_call>", "Tag it.\n", BF, 1,
-                      "qwen-xml: a bare call whose value holds </function>");
+    check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS,
+                      "Tag it.\n<function=bash>\n<parameter=command>\necho '</function>'\n"
+                      "</parameter>\n</function>\n</tool_call>",
+                      "Tag it.\n", BF, 1, "qwen-xml: a bare call whose value holds </function>");
     check_tools_steps(TOOL_FMT_QWEN_XML, QB_TOOLS, NOT_CALLS, NOT_CALLS, NULL, 0,
                       "qwen-xml: <function and an unoffered name stay content");
     check_all_steps(TOOL_FMT_QWEN_XML, BARE, BARE, NULL, 0,

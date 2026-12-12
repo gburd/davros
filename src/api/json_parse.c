@@ -455,7 +455,8 @@ void chat_request_free(ChatRequest *req) {
     /* A parse that failed inside a message leaves that message's buffers in
      * the slot after the last counted one (parse_messages sets each slot's
      * pointers before it fills them, and init zeroes the rest). */
-    const int n_slots = req->num_messages < CHAT_MAX_MESSAGES ? req->num_messages + 1 : req->num_messages;
+    const int n_slots = req->num_messages < CHAT_MAX_MESSAGES ? req->num_messages + 1
+                                                              : req->num_messages;
     for (int i = 0; i < n_slots; i++) {
         free(req->messages[i].content);
         req->messages[i].content = NULL;
