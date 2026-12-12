@@ -129,8 +129,9 @@ template; davros replaces it at load with the model card's.
   tokens held, a prompt prefix shared by several requests is computed once, and when the pool
   runs out the newest request is preempted and recomputed later (`--max-batched-tokens` and
   `--max-seqs` bound a step)
-- Sampling controls, JSON mode (`--json`), speculative decoding (`--draft-model`; in the server also `--spec auto|ngram`, the same text
-  either way), best-of-N
+- Sampling controls, JSON mode (`--json`), speculative decoding (`--draft-model`, which also takes
+  a Qwen4 MTP file or a DeepSeek-V3/GLM model's own nextn layer; in the server also
+  `--spec auto|ngram`, the same text either way), best-of-N
   (`--best-of`) and tree search (`--mcts`)
 - LoRA adapters (`--lora`), image input (`--vision`), RAG memory (`--memory-db`, dense llama-family
   models only), a tool-use agent
@@ -151,7 +152,7 @@ template; davros replaces it at load with the model card's.
 - A Vulkan GPU backend for the server and the CLI's `--prompt` (`--device vulkan`, built with
   `make VULKAN=1`): dense models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run
   whole on the GPU; Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K are converted to Q8_0 at
-  upload), Qwen3, and
+  upload), Qwen3, Gemma 3, GPT-OSS (whole on the GPU only, not beside the MoE split), and
   routed-expert MoE (Mixtral, Qwen3-MoE); a MoE model larger than the GPU runs its attention on
   the GPU and its routed experts on the CPU (`--cpu-moe`, `--n-cpu-moe N`, or by itself under
   `--placement auto`), with prompt steps streaming the experts to the GPU; `--list-devices` shows
@@ -169,15 +170,16 @@ template; davros replaces it at load with the model card's.
 - A CUDA backend (`--device cuda`, built with `make CUDA=1 CUDA_ARCH=sm_NN`, or
   `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
   12 toolkit since CUDA 13 builds 7.5 and later), also a module
-  (`davros-cuda.so`): the same dense models as Vulkan, cuBLAS for batched steps, and `--cpu-moe`
-  (CUDA runs no experts itself)
+  (`davros-cuda.so`): the same models as Vulkan, cuBLAS for batched steps, and `--cpu-moe`
 - `--isolate-engine` (Linux, macOS, the BSDs) runs the GPU module in a child process that the
   server restarts after a driver crash or a hung step
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 - Tool calling (`tools`, `tool_choice`) in Hermes JSON (Qwen2.5/3), Qwen XML (Qwen3.5/3.6,
-  Qwen3-Coder, Qwen4), Llama 3, Mistral, Gemma 4, GPT-OSS (harmony), DeepSeek V3/R1/V3.1, Kimi-K2
-  and GLM-4.5/4.6/4.7 chat formats, and
+  Qwen3-Coder, Qwen4), Llama 3, Llama 4 and LFM2 pythonic, Mistral, Gemma 4, GPT-OSS (harmony),
+  DeepSeek V3/R1/V3.1 and V3.2/V4, Kimi-K2, GLM-4.5/4.6/4.7, Command-R and Command-R7B, Granite 3,
+  MiniMax-M2, GigaChat3 and Phi-4-mini chat formats (a call is constrained to its format under
+  `tool_choice` `auto` too, from its marker on), and
   `response_format` `json_schema` (output constrained by a grammar built from the schema);
   `--grammar-memory-mb` bounds the memory all requests' grammars use
 - Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long
@@ -203,7 +205,8 @@ template; davros replaces it at load with the model card's.
 - Encoders run on the GPU too: `--device vulkan|cuda` with an embedding, rerank or decision model
 - `POST /v1/embeddings` for embedding models (bge, nomic-embed, Qwen3-Embedding), at most 2048
   inputs and 65536 tokens per request; `--embed` prints a text's vector
-- OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages`; a stored
+- OpenAI `/v1/responses` (with `previous_response_id`) and Anthropic `/v1/messages` (and
+  `/v1/messages/count_tokens`); a stored
   response is read back only by its random id and with the API key that stored it
   (`GET /v1/responses/{id}`); a tool call the model made is replayed byte for byte on the next
   turn, so the prefix cache hits
@@ -233,6 +236,7 @@ Every flag: `davros --help`. Every web UI control and API route: [docs/WEBUI_GUI
 ```bash
 make release   # optimised build for this CPU
 make test      # all tests, under AddressSanitizer and UBSan
+make fuzz CC=clang   # libFuzzer harnesses for the input parsers (tests/fuzz/README.md)
 make dist      # portable x86-64 binary, as shipped in releases
 make release VULKAN=1   # with the Vulkan backend (needs glslc and the Vulkan loader)
 ```
