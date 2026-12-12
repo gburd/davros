@@ -160,6 +160,11 @@ static int map_tools(JsonBuf *jb, const JsonValue *tools, int anthropic, const c
         const JsonValue *desc = json_value_get(t, "description");
         if (desc && desc->type == JV_STR) { jb_raw(jb, ","); jb_key(jb, "description"); jb_str(jb, desc->s); }
         jb_raw(jb, ","); jb_key(jb, "parameters"); jb_raw(jb, ps);
+        /* Responses' strict (row 3-110's tools_strict reads it in the chat form). */
+        const JsonValue *strict = anthropic ? NULL : json_value_get(t, "strict");
+        if (strict && strict->type == JV_BOOL) {
+            jb_raw(jb, ","); jb_key(jb, "strict"); jb_raw(jb, strict->b ? "true" : "false");
+        }
         jb_raw(jb, "}}");
         free(ps);
     }

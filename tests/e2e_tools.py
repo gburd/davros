@@ -315,6 +315,15 @@ def tool_checks():
     except openai.BadRequestError as e:
         check("pattern" in str(e), "auto, strict with a schema the grammar cannot take: 400 naming it",
               str(e))
+    # The Responses API's flat tool carries strict too (row 3-124).
+    flat = dict(strict["function"], type="function")
+    try:
+        client.responses.create(model="m", input=ASK[-1]["content"], tools=[flat], tool_choice="auto",
+                                max_output_tokens=8, temperature=0)
+        check(False, "responses, strict with a schema the grammar cannot take: refused", "got 200")
+    except openai.BadRequestError as e:
+        check("pattern" in str(e), "responses, strict with a schema the grammar cannot take: 400 naming it",
+              str(e))
 
 
 def has_tag(text):

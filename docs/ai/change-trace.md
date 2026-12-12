@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: the Responses API carries a tool's strict (wip/w9-apifix, row 3-124)
+
+- What: api_dialect.c's map_tools copies a flat Responses tool's `strict` into the chat tool's
+  `function`, where tools_strict() (row 3-110) reads it.
+- Why: it was dropped, so a strict tool whose schema the grammar cannot take ran unconstrained
+  under /v1/responses instead of being refused.
+- Verified: test_api_dialect and an e2e_tools responses case, each failing without the copy.
+- Affected: src/api/api_dialect.c.
+
 ### 2026-12-12: a Qwen3-Coder bare call whose value holds "</function>" (wip/w9-apifix, row 3-122)
 
 - What: qwen_bare_try (api/tool_calls.c) tries each "</function>" in turn, up to 8, and

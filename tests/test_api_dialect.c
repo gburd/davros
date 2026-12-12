@@ -6,6 +6,7 @@
 #include "api/api_dialect.h"
 #include "api/auth.h"
 #include "api/json_value.h"
+#include "api/tool_calls.h"
 #include "test_harness.h"
 
 #include <stdio.h>
@@ -34,8 +35,8 @@ static void test_responses_request(void) {
         "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"w\",\"arguments\":\"{}\"},"
         "{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"sunny\"}],"
         "\"instructions\":\"You are davros.\",\"max_output_tokens\":7,\"stream\":true,"
-        "\"tools\":[{\"type\":\"function\",\"name\":\"w\",\"parameters\":{\"type\":\"object\"}}],"
-        "\"tool_choice\":\"required\",\"text\":{\"format\":{\"type\":\"json_object\"}},"
+        "\"tools\":[{\"type\":\"function\",\"name\":\"w\",\"parameters\":{\"type\":\"object\"},"
+        "\"strict\":true}],\"tool_choice\":\"required\",\"text\":{\"format\":{\"type\":\"json_object\"}},"
         "\"chat_template_kwargs\":{\"enable_thinking\":false},\"top_k\":5,\"speculative\":true,\"min_tokens\":1}",
         NULL, &stream, &store, prev, sizeof(prev), &param, err, sizeof(err));
     JsonValue *c = parse(chat);
@@ -55,6 +56,9 @@ static void test_responses_request(void) {
     const JsonValue *tools = json_value_get(c, "tools");
     TEST_ASSERT(tools && tools->n == 1 && json_value_is_str(json_value_get(json_value_get(&tools->v[0], "function"),
                                                                             "name"), "w"), "flat tool -> chat tool");
+    char *ct = json_value_dump(tools);
+    TEST_ASSERT(ct && tools_strict(ct), "a flat tool's strict -> the chat tool's (row 3-124)");
+    free(ct);
     TEST_ASSERT(json_value_is_str(json_value_get(c, "tool_choice"), "required"), "tool_choice passes");
     TEST_ASSERT(json_value_is_str(json_value_get(json_value_get(c, "response_format"), "type"), "json_object"),
                 "text.format -> response_format");
