@@ -132,12 +132,12 @@ int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src);
  * without a copy (the largest quantized projection: what is left when no
  * copy fits), each in whole 2 MiB granules, and a granule for each KV
  * allocation's rounding. Never below cu_model_device_bytes less
- * kv_bytes_per_pos's KV. host (NULL: none) is cu_model_create_split's
- * host->layers: those layers' FFN weights are not counted. 0 for a bad
- * range. */
+ * kv_bytes_per_pos's KV. host (NULL: none) is cu_model_create_split's:
+ * its layers' FFN weights are not counted, and where the part would
+ * stream their prompt steps (row 5-223), the set's device buffer and the
+ * experts' scratch are. 0 for a bad range. */
 size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                            int l0, int l1, int max_seq, int max_rows,
-                            const unsigned char *host);
+                            int l0, int l1, int max_seq, int max_rows, const DvHostFfn *host);
 
 /* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it,
  * offers the host its wait (DvHost.wait_offload) and returns *fence_fd -1;

@@ -94,6 +94,14 @@
  *      single rows near the CPU's, S-row steps (same_kernel_rows) the bits
  *      of 1-row ones, and a 24-row prompt step (the experts on tensor cores,
  *      cu_moe_gemm) within GEMM_MAX_REL of one-row steps.
+ *  20. with a MoE model the device runs (row 5-223): the MoE split's part
+ *      with every MoE layer's FFN on the host and its prompt steps
+ *      streamed from 16 rows (DvHostFfn.stream_rows): its count plus the
+ *      KV covers it (the set's buffer and the experts' scratch), a 24-row
+ *      prompt step calls the host for none of its layers and gives the
+ *      bits of the same step on part 18's all-device part (the same
+ *      kernels on the same expert layout), and a 1-row step calls the
+ *      host once per host layer.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -1848,7 +1856,7 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         host_ffn_free(&h);
         return;
     }
-    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, 24, h.layers);
+    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, 24, &h.ffn);
     printf("  MoE split, the FFN of %d of %d layers on the host: %.1f MB counted\n", nh, L,
            (double)want / 1e6);
     TEST_ASSERT(want > 0, "the MoE split's part is counted without its host layers' FFN weights");
@@ -1959,6 +1967,68 @@ static void moe_same_rows(CuDev *d, const LoadedModel *M) {
     cu_model_free(p);
 }
 
+/* Part 20 (row 5-223): the MoE split's streamed prompt steps against the
+ * all-device part (part 18's), 24-row prompt steps of one slot. */
+static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
+    enum { PR = 24 };
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    const int L = c->n_layers, V = c->vocab_size;
+    HostFfn h;
+    if (host_ffn_init(&h, c, &M->weights, mc, tp, 32, L) != 0) return;
+    h.stream_rows = 16;
+    const int nh = host_ffn_count(&h);
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "", err[256] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
+    size_t want = cu_model_fixed_bytes(c, &M->weights, mc, 0, L, 320, 32, &h.ffn);
+    const size_t f0 = free_now();
+    CuModel *s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 320, 32, &h.ffn, err,
+                                       sizeof(err));
+    const size_t f1 = free_now();
+    CuModel *a = cu_model_create(d, c, &M->weights, mc, 0, L, 2, 320, 32, err, sizeof(err));
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    float *ls = (float *)malloc((size_t)V * sizeof(float));
+    float *la = (float *)malloc((size_t)V * sizeof(float));
+    TEST_ASSERT(s && a && ls && la, "the streamed split's part and the all-device part");
+    TEST_ASSERT(h.stream_rows == 16, "the split's part streams from the 16 rows asked");
+    if (s && a && ls && la) {
+        want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
+        check_part_bytes("streamed MoE split", want, cu_model_device_bytes(s),
+                         f0 > f1 ? f0 - f1 : 0, cu_model_arena_unused(s));
+        int pt[PR], pp[PR], psl[PR];
+        unsigned char pw[PR] = { 0 };
+        for (int i = 0; i < PR; i++) { pt[i] = 1 + (53 * i) % 1000; pp[i] = i; psl[i] = 0; }
+        pw[PR - 1] = 1;
+        unsigned long long calls0 = h.calls;
+        TEST_ASSERT(fwd(s, pt, pp, psl, pw, PR, ls) == 0, "a streamed 24-row prompt step");
+        const unsigned long long streamed_calls = h.calls - calls0;
+        TEST_ASSERT(fwd(a, pt, pp, psl, pw, PR, la) == 0, "the all-device 24-row prompt step");
+        const int same = memcmp(ls, la, (size_t)V * sizeof(float)) == 0;
+        const double e = rel_l2(ls, la, V);
+        int t1 = pt[0], p1 = PR, s1 = 1;
+        unsigned char w1 = 1;
+        calls0 = h.calls;
+        TEST_ASSERT(fwd(s, &t1, &p1, &s1, &w1, 1, ls) == 0, "a 1-row step of the split");
+        printf("  MoE split streamed from 16 rows: a 24-row prompt step called the host %llu "
+               "times, its logits %s the all-device part's (relative L2 %.2e); a 1-row step "
+               "called it %llu times\n", streamed_calls, same ? "the bits of" : "differ from",
+               e, h.calls - calls0);
+        TEST_ASSERT(streamed_calls == 0, "a streamed step runs every host layer on the device");
+        TEST_ASSERT(same, "a streamed step: the all-device part's bits");
+        TEST_ASSERT(h.calls - calls0 == (unsigned long long)nh,
+                    "a step under 16 rows hands each host layer to the host");
+    } else {
+        printf("  %s\n", err);
+    }
+    free(ls); free(la);
+    cu_model_free(s);
+    cu_model_free(a);
+    host_ffn_free(&h);
+}
+
 /* Part 18: a MoE model on the device alone, its routed experts on the
  * expert kernels (row 5-18): cu_model_fixed_bytes plus the KV covers the
  * part as in part 12 (without copies); 8 single rows of slot 0 against the
@@ -2065,6 +2135,7 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     free(gl); free(one);
     cu_model_free(p);
     moe_same_rows(d, M);
+    moe_streamed(d, M, tp);
 }
 
 /* cu_model_supported refuses every Config and weight feature the kernels do

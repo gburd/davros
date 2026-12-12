@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: the CUDA MoE split streams its prompt steps' host experts to the GPU (wip/w9-cudamoe)
+
+- What: cu_model.c's split part copies a host layer's router, experts and GPT-OSS biases
+  (st_layout) into a device buffer for each prompt step of st_rows rows or more and runs that
+  layer's FFN on the device's expert kernels (record_streamed, record_st_ffn); the host fills
+  the next layer's pinned staging buffer (st_fill, on DvHostFfn.par) while the GPU runs the
+  copy and FFN before it. st_probe measures the crossover at create as vk_model.c's
+  stream_probe. part_layout and cu_model_fixed_bytes count the set's buffer and the expert
+  scratch; cu_model_fixed_bytes takes the DvHostFfn.
+- Why: row 5-223. The CUDA split ran every prompt row's host experts on the CPU: 6.2 s to the
+  first token of a 260-token prompt on GPT-OSS-20B at --n-cpu-moe 16 (llama.cpp 0.65 s).
+- Verified: floki A/B (6 rounds + A/A): c1 2.55x, c4 3.25x, TTFT 6189 -> 858 ms;
+  test_cu_model part 20.
+- Affected: src/cuda/cu_model.c, src/cuda/cu_backend.c, include/cuda/cu_model.h,
+  tests/test_cu_model.c.
+
 ### 2026-12-12: the MoE split's CUDA fit counts the copies the part gets (wip/w9-cudamoe)
 
 - What: placement_moe_split_own() takes the probe part's backend count plus the runtime's

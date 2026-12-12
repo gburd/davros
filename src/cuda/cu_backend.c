@@ -141,7 +141,7 @@ static size_t cb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const Tr
     (void)d;
     return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq,
                                        spec->max_rows,
-                                       spec->host_ffn ? spec->host_ffn->layers : NULL)
+                                       spec->host_ffn)
                 : 0;
 }
 

@@ -477,6 +477,17 @@ typedef struct {
     float *rb, *b1, *b3, *b2;
 } CuExperts;
 
+/* A host layer's router and experts as the streamed prompt steps copy
+ * them (CuModel.st_*): byte offsets into one buffer, each 256-aligned, in
+ * upload_moe's layout (gate, up and down of every expert at strides s13
+ * and s2; the GPT-OSS biases where the model has them, else NO_PIECE). */
+#define NO_PIECE ((size_t)-1)
+typedef struct {
+    size_t router, rb, e1, e3, e2, b1, b3, b2, bytes;
+    size_t s13, s2;
+    int    t13, t2;
+} CuStLay;
+
 typedef struct {
     CuW       wq, wk, wv, wo, w1, w2, w3;
     float    *rms_att, *rms_ffn, *bq, *bk, *bv, *qn, *kn;
@@ -557,6 +568,18 @@ struct CuModel {
     int end_failed;           /* the last end's step failed (cu_model_step_failed) */
     const DvHostFfn *host;    /* the MoE split: layers whose FFN the host runs (NULL: none) */
     float *hx_h;              /* pinned: a host layer's rows, read back and written again */
+    /* The MoE split's streamed prompt steps (DvHostFfn.stream_rows; row
+     * 5-223): from st_rows rows (0: never) a host layer's router and
+     * experts are copied to st_dev for the step and its FFN runs there.
+     * The host fills st_host[b] while the GPU works; st_ev[b] marks the
+     * copy out of it done. st_lay[i]: part layer i's set (bytes 0: not a
+     * host layer). */
+    int st_rows;
+    CuStLay *st_lay;
+    void *st_dev;
+    unsigned char *st_host[2];
+    cudaEvent_t st_ev[2];
+    size_t st_bytes;
     int failed;               /* a launch failed while queueing the step */
     /* Device memory the part holds: each allocation (the arena, kc, vc,
      * wtmp, each F16 copy) at its cost in whole granules (alloc_cost). */
@@ -1139,15 +1162,18 @@ static size_t tp_slice_bytes(int t, int n, int d, int cols, int dj, int c0, int 
 
 /* A weight of loader type t (not trellis), d rows of n, in the device
  * layout of shader type wt, on the host: *h a buffer to free (NULL when
- * src is that layout already); returns what to copy, NULL on failure. */
-static const void *plain_host(const void *src, int t, int wt, int n, int d, unsigned char **hp) {
+ * src is that layout already); returns what to copy, NULL on failure.
+ * into (NULL: none) takes the layout instead, plain_bytes(wt, n, d) of
+ * it, and is returned (*h NULL). */
+static const void *plain_host(const void *src, int t, int wt, int n, int d, unsigned char **hp,
+                              unsigned char *into) {
     size_t e = (size_t)n * (size_t)d;
     unsigned char *h = NULL;
     size_t bytes = plain_bytes(wt, n, d);
     *hp = NULL;
     if (wt == CU_WT_F16) {
         if (t == WEIGHT_TYPE_BF16) {
-            h = (unsigned char *)malloc(bytes);
+            h = into ? into : (unsigned char *)malloc(bytes);
             if (!h) return NULL;
             dv_bf16_to_f16((uint16_t *)(void *)h, (const uint16_t *)src, e);
         }
@@ -1155,7 +1181,7 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
         /* GGUF blocks [scale f16, (Q5_0: qh u32,) 16 nibble bytes] split into
          * nibbles, (Q5_0: qh,) then scales. */
         const size_t nb = (size_t)n / 32, bb = wt == CU_WT_Q4_0 ? 18 : 22;
-        h = (unsigned char *)malloc(bytes);
+        h = into ? into : (unsigned char *)malloc(bytes);
         if (!h) return NULL;
         unsigned char *qh = h + e / 2, *sc = wt == CU_WT_Q4_0 ? qh : qh + (size_t)d * nb * 4;
         for (size_t i = 0; i < (size_t)d * nb; i++) {
@@ -1176,7 +1202,7 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
             if (!conv) return NULL;
             dv_q8_0_unpack_r16(conv, (const unsigned char *)src, n, d);
         }
-        h = (unsigned char *)malloc(bytes);
+        h = into ? into : (unsigned char *)malloc(bytes);
         if (!h) { free(conv); return NULL; }
         const unsigned char *s = conv ? conv : (const unsigned char *)src;
         for (size_t j = 0; j < (size_t)d; j++)
@@ -1188,7 +1214,7 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
         free(conv);
     } else if (wt == CU_WT_Q4K) {
         if (t == WEIGHT_TYPE_Q4K_X8) {
-            h = (unsigned char *)malloc(bytes);
+            h = into ? into : (unsigned char *)malloc(bytes);
             if (!h) return NULL;
             dv_q4k_unpack_x8(h, (const unsigned char *)src, n, d);
         }
@@ -1196,7 +1222,7 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
         /* GGUF's 17-byte blocks [E8M0 e, 16 code bytes] split into codes,
          * then exponents (16-byte aligned code loads). */
         const size_t nb = e / 32;
-        h = (unsigned char *)malloc(bytes);
+        h = into ? into : (unsigned char *)malloc(bytes);
         if (!h) return NULL;
         for (size_t i = 0; i < nb; i++) {
             const unsigned char *blk = (const unsigned char *)src + i * 17;
@@ -1205,7 +1231,7 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
         }
     } else if (wt == CU_WT_Q6K) {
         size_t nb = e / 256;
-        h = (unsigned char *)malloc(bytes);
+        h = into ? into : (unsigned char *)malloc(bytes);
         if (!h) return NULL;
         for (size_t i = 0; i < nb; i++) {
             const unsigned char *b = (const unsigned char *)src + i * 210;
@@ -1218,6 +1244,10 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
             memcpy(tl + 16, &f, 4);
         }
     }
+    if (into) {   /* the caller's buffer: src itself when already in the layout */
+        if (!h) memcpy(into, src, bytes);
+        return into;
+    }
     *hp = h;
     return h ? (const void *)h : src;
 }
@@ -1227,7 +1257,7 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
 static void *upload_plain(CuModel *m, const void *src, int t, int wt, int n, int d, size_t *total) {
     size_t bytes = plain_bytes(wt, n, d);
     unsigned char *h;
-    const void *from = plain_host(src, t, wt, n, d, &h);
+    const void *from = plain_host(src, t, wt, n, d, &h, NULL);
     if (!from) return NULL;
     void *p = NULL;
     if (m) {
@@ -1264,7 +1294,7 @@ static void *upload_experts(CuModel *m, tn_i8 *const *ex, int gt, int ne, int n,
     if (!dst) return NULL;
     for (int e = 0; e < ne; e++) {
         unsigned char *h;
-        const void *from = plain_host(ex[e], t, wt, n, d, &h);
+        const void *from = plain_host(ex[e], t, wt, n, d, &h, NULL);
         int ok = from && cudaMemcpy(dst + (size_t)e * one, from, one, cudaMemcpyHostToDevice) ==
                              cudaSuccess;
         free(h);
@@ -1463,8 +1493,13 @@ void cu_model_free(CuModel *m) {
     free(m->L);
     free_w(&m->cls);
     free(m->lt);
-    void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v };
+    void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v, m->st_dev };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
+    for (int b = 0; b < 2; b++) {
+        cudaFreeHost(m->st_host[b]);
+        if (m->st_ev[b]) cudaEventDestroy(m->st_ev[b]);
+    }
+    free(m->st_lay);
     cudaFreeHost(m->tp_err_h);
     cudaFreeHost(m->hx_h);
     cudaFreeHost(m->meta_h);
@@ -1531,6 +1566,62 @@ static int upload_moe(CuModel *m, CuExperts *x, int l) {
         if (!*dst[i]) return -1;
     }
     return 0;
+}
+
+/* Layer l's router and experts as a streamed prompt step copies them
+ * (CuStLay); bytes 0 when an expert type has no device layout. */
+static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                         int l) {
+    CuStLay y;
+    memset(&y, 0, sizeof(y));
+    y.t13 = expert_type(w->expert_w13_quant_per_layer[l]);
+    y.t2 = expert_type(w->expert_w2_quant_per_layer[l]);
+    if (y.t13 < 0 || y.t2 < 0) return y;
+    const size_t ne = (size_t)mc->num_experts, eh = (size_t)mc->expert_hidden_dim;
+    const size_t dim = (size_t)cfg->dim;
+    y.s13 = plain_bytes(y.t13, (int)dim, (int)eh);
+    y.s2 = plain_bytes(y.t2, (int)eh, (int)dim);
+    size_t off = 0;
+#define ST_PIECE(field, b) do { (field) = off; off += ((b) + 255) / 256 * 256; } while (0)
+    ST_PIECE(y.router, ne * dim * 4);
+    ST_PIECE(y.e1, ne * y.s13);
+    ST_PIECE(y.e3, ne * y.s13);
+    ST_PIECE(y.e2, ne * y.s2);
+    y.rb = y.b1 = y.b3 = y.b2 = NO_PIECE;
+    if (w->moe_gate_b && w->moe_gate_b[l]) ST_PIECE(y.rb, ne * 4);
+    if (w->moe_b1 && w->moe_b1[l]) ST_PIECE(y.b1, ne * eh * 4);
+    if (w->moe_b3 && w->moe_b3[l]) ST_PIECE(y.b3, ne * eh * 4);
+    if (w->moe_b2 && w->moe_b2[l]) ST_PIECE(y.b2, ne * dim * 4);
+#undef ST_PIECE
+    y.bytes = off;
+    return y;
+}
+
+/* Whether a part with the MoE split's host FFN streams its prompt steps:
+ * the host asks (stream_rows not 0) and can fill buffers (par), the part
+ * is one rank, and the device's expert kernels run every layer's experts
+ * (moe_unsupported with no host layers), each host layer's in a device
+ * layout. */
+static int st_wanted(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                     int l0, int l1, const DvHostFfn *host, int tp_n) {
+    if (!host || !host->stream_rows || *host->stream_rows == 0 || !host->par || tp_n > 1 ||
+        !mc || !mc->is_moe || moe_unsupported(cfg, w, mc, NULL))
+        return 0;
+    for (int l = l0; l < l1; l++)
+        if (host->layers[l] && st_layout(cfg, w, mc, l).bytes == 0) return 0;
+    return 1;
+}
+
+/* The largest host layer's set of layers [l0, l1). */
+static size_t st_biggest(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                         int l0, int l1, const unsigned char *host) {
+    size_t big = 0;
+    for (int l = l0; l < l1; l++) {
+        if (!host[l]) continue;
+        const size_t b = st_layout(cfg, w, mc, l).bytes;
+        if (b > big) big = b;
+    }
+    return big;
 }
 
 /* Uploads layer l of the model into y. Returns 0 or -1. */
@@ -1713,7 +1804,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
                              size_t err_cap);
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int max_seq, int max_rows, int rank, int n,
-                          const unsigned char *host, size_t *tmp);
+                          const unsigned char *host, int stream, size_t *tmp);
+static int st_setup(CuModel *m, const MoEConfig *mc);
 
 /* The dims of a head RoPE rotates: Phi-3's rope_dim, else the whole head. */
 static int rope_rot(const Config *cfg, int hd) {
@@ -1786,14 +1878,17 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     CuModel *m = (CuModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
     m->dev = d; m->cfg = cfg; m->w = w; m->host = host;
-    /* No expert kernels here: the split's prompt steps run the experts on the host. */
-    if (host && host->stream_rows) *host->stream_rows = 0;
+    /* The split's prompt steps stream the host layers' experts to the
+     * device where its expert kernels run them (st_setup sets what the
+     * host's stream_rows becomes); else they run on the host. */
+    const int stream = st_wanted(cfg, w, mc, l0, l1, host, tp ? tp->n : 1);
+    if (host && host->stream_rows && !stream) *host->stream_rows = 0;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->vocab = cfg->vocab_size;
     m->full_qd = m->hd * m->nq; m->full_hidden = m->hidden;
     for (int l = l0; l < l1; l++)
-        if (!(host && host->layers[l]) && device_moe(mc, NULL, l)) {
+        if ((stream || !(host && host->layers[l])) && device_moe(mc, NULL, l)) {
             m->ne = mc->num_experts; m->top_k = mc->num_experts_per_tok;
             m->ehid = mc->expert_hidden_dim;
             m->moe_gating = mc->expert_gating_func == MOE_GATING_SIGMOID ? 1
@@ -1834,7 +1929,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (!m->L) FAIL("out of memory");
     size_t tmp_max = 0;   /* wtmp: make_f16_copies sizes it from the copies it made */
     m->arena_cap = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, m->tp_rank, m->tp_n,
-                               host ? host->layers : NULL, &tmp_max);
+                               host ? host->layers : NULL, stream, &tmp_max);
     if (m->arena_cap == 0) FAIL("a projection weight this module cannot size");
     if (cudaMalloc((void **)&m->arena, m->arena_cap) != cudaSuccess) {
         m->arena = NULL;
@@ -1865,6 +1960,9 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     }
     m->weight_bytes = m->arena_used;
     if (!m->freq || alloc_buffers(m) != 0) FAIL("out of device memory (KV cache or scratch)");
+    /* Before the copies, which take half of what is left: the set's
+     * buffer is counted in the part's fixed bytes (part_layout). */
+    if (stream) *host->stream_rows = st_setup(m, mc);
     make_f16_copies(m);
 #if !defined(DAVROS_HIP)
     lt_plans(m);
@@ -1954,7 +2052,7 @@ static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpS
  * range or a weight it cannot size. */
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int max_seq, int max_rows, int rank, int n,
-                          const unsigned char *host, size_t *tmp) {
+                          const unsigned char *host, int stream, size_t *tmp) {
     *tmp = 0;
     if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1 ||
         n < 1 || rank < 0 || rank >= n)
@@ -2042,8 +2140,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     if (split > 1)
         PIECE((R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)sh.nq * split * (hd + 2) * 4);
     int moe_dev = 0;
-    for (int l = l0; l < l1; l++) moe_dev += !(host && host[l]) && device_moe(mc, NULL, l);
-    if (moe_dev) {   /* alloc_buffers' routed-expert scratch */
+    for (int l = l0; l < l1; l++) moe_dev += (stream || !(host && host[l])) && device_moe(mc, NULL, l);
+    if (moe_dev) {   /* alloc_buffers' routed-expert scratch (a streamed host layer's too) */
         const size_t E = R * (size_t)mc->num_experts_per_tok, ne = (size_t)mc->num_experts;
         const size_t eh = (size_t)mc->expert_hidden_dim;
         PIECE(R * ne * 4);
@@ -2068,12 +2166,16 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
  * and V, and with an 8-bit cache their scales. */
 static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int max_seq, int max_rows, int rank, int n,
-                          const unsigned char *host) {
+                          const DvHostFfn *host) {
     size_t tmp = 0;
-    const size_t arena = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, host, &tmp);
+    const int stream = st_wanted(cfg, w, mc, l0, l1, host, n);
+    const unsigned char *hl = host ? host->layers : NULL;
+    const size_t arena = part_layout(cfg, w, mc, l0, l1, max_seq, max_rows, rank, n, hl, stream,
+                                     &tmp);
     if (arena == 0) return 0;
     const int kv_allocs = cu_kv_q8(head_width(cfg, mc)) ? 4 : 2;
-    return alloc_cost(arena) + alloc_cost(tmp) + (size_t)kv_allocs * CU_ALLOC_GRAIN;
+    const size_t st = stream ? alloc_cost(st_biggest(cfg, w, mc, l0, l1, hl)) : 0;
+    return alloc_cost(arena) + alloc_cost(tmp) + (size_t)kv_allocs * CU_ALLOC_GRAIN + st;
 }
 
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -2086,8 +2188,7 @@ size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const M
  * largest (no copy at all, which is what a part sized to the last byte
  * gets), as the device takes them. */
 size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                            int l0, int l1, int max_seq, int max_rows,
-                            const unsigned char *host) {
+                            int l0, int l1, int max_seq, int max_rows, const DvHostFfn *host) {
     return fixed_bytes(cfg, w, mc, l0, l1, max_seq, max_rows, 0, 1, host);
 }
 
@@ -2808,6 +2909,242 @@ static void record_seg(CuModel *m, int n, int nw, int from, int *stop) {
     record_out(m, n, nw);
 }
 
+/* The first host layer at or after part layer i, or -1. */
+static int st_next(const CuModel *m, int i) {
+    for (; i < m->n_layers; i++)
+        if (m->host->layers[m->l0 + i]) return i;
+    return -1;
+}
+
+/* The fill of one staging buffer: item e < ne is expert e (gate, up and
+ * down in the GEMV's layout), item ne the router and the biases. */
+typedef struct {
+    const CuModel *m;
+    int            l;          /* the model's layer */
+    const CuStLay *y;
+    unsigned char *dst;
+    atomic_int     bad;        /* an expert's layout failed (out of memory) */
+} CuStFill;
+
+static void st_fill_task(void *arg, int i0, int i1) {
+    CuStFill *f = (CuStFill *)arg;
+    const CuModel *m = f->m;
+    const TransformerWeights *w = m->w;
+    const CuStLay *y = f->y;
+    const int l = f->l;
+    const int t13 = expert_loader_type(w->expert_w13_quant_per_layer[l]);
+    const int t2 = expert_loader_type(w->expert_w2_quant_per_layer[l]);
+    const size_t ne = (size_t)m->ne, eh = (size_t)m->ehid, dim = (size_t)m->dim;
+    for (int e = i0; e < i1; e++) {
+        if (e == m->ne) {
+            memcpy(f->dst + y->router, w->moe_gate_w[l], ne * dim * 4);
+            if (y->rb != NO_PIECE) memcpy(f->dst + y->rb, w->moe_gate_b[l], ne * 4);
+            if (y->b1 != NO_PIECE) memcpy(f->dst + y->b1, w->moe_b1[l], ne * eh * 4);
+            if (y->b3 != NO_PIECE) memcpy(f->dst + y->b3, w->moe_b3[l], ne * eh * 4);
+            if (y->b2 != NO_PIECE) memcpy(f->dst + y->b2, w->moe_b2[l], ne * dim * 4);
+            continue;
+        }
+        unsigned char *h;
+        const size_t o13 = (size_t)e * y->s13, o2 = (size_t)e * y->s2;
+        if (!plain_host(w->moe_w1[l][e], t13, y->t13, m->dim, m->ehid, &h, f->dst + y->e1 + o13) ||
+            !plain_host(w->moe_w3[l][e], t13, y->t13, m->dim, m->ehid, &h, f->dst + y->e3 + o13) ||
+            !plain_host(w->moe_w2[l][e], t2, y->t2, m->ehid, m->dim, &h, f->dst + y->e2 + o2))
+            atomic_store(&f->bad, 1);
+    }
+}
+
+/* Part layer i's set into st_host[b], on the host's threads. 0 or -1. */
+static int st_fill(CuModel *m, int i, int b) {
+    CuStFill f;
+    f.m = m;
+    f.l = m->l0 + i;
+    f.y = &m->st_lay[i];
+    f.dst = m->st_host[b];
+    atomic_init(&f.bad, 0);
+    m->host->par(m->host->ud, st_fill_task, &f, m->ne + 1);
+    return atomic_load(&f.bad) ? -1 : 0;
+}
+
+/* Queues the copy of part layer i's set from st_host[b] into st_dev, and
+ * st_ev[b] after it: the host may fill st_host[b] again once it passed. */
+static void st_copy(CuModel *m, int i, int b) {
+    cudaStream_t s = m->dev->stream;
+    if (cudaMemcpyAsync(m->st_dev, m->st_host[b], m->st_lay[i].bytes, cudaMemcpyHostToDevice,
+                        s) != cudaSuccess ||
+        cudaEventRecord(m->st_ev[b], s) != cudaSuccess)
+        m->failed = 1;
+}
+
+/* Part layer i's FFN for n rows of m->x from the set in st_dev: its norm
+ * and the device's routed experts on it (record_ffn's MoE path). */
+static void record_st_ffn(CuModel *m, int i, int n) {
+    const CuStLay *y = &m->st_lay[i];
+    char *b = (char *)m->st_dev;
+    CuExperts ex;
+    memset(&ex, 0, sizeof(ex));
+    ex.router = (float *)(void *)(b + y->router);
+    ex.e1 = b + y->e1;
+    ex.e3 = b + y->e3;
+    ex.e2 = b + y->e2;
+    ex.t13 = y->t13;
+    ex.t2 = y->t2;
+    ex.s13 = y->s13;
+    ex.s2 = y->s2;
+    if (y->rb != NO_PIECE) ex.rb = (float *)(void *)(b + y->rb);
+    if (y->b1 != NO_PIECE) ex.b1 = (float *)(void *)(b + y->b1);
+    if (y->b3 != NO_PIECE) ex.b3 = (float *)(void *)(b + y->b3);
+    if (y->b2 != NO_PIECE) ex.b2 = (float *)(void *)(b + y->b2);
+    CHK(cu_rmsnorm((void *)m->dev->stream, m->x, m->L[i].rms_ffn, m->xb, m->dim, n,
+                   m->cfg->rms_norm_eps));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    record_moe(m, &ex, n);
+}
+
+/* A streamed step (n >= st_rows): every layer on the device, each host
+ * layer's FFN from its set copied in for the step. The first host layer's
+ * set is filled once the layers before it are queued; each later one
+ * while the GPU runs the copy and the FFN of the one before (and the
+ * layers up to its own attention), into the staging buffer whose copy two
+ * host layers back has passed (st_ev). The copies run on the step's
+ * stream, in turn with its kernels, so a copy into st_dev follows the FFN
+ * that read the set before it. */
+static void record_streamed(CuModel *m, int n, int nw) {
+    int b = 0, used[2] = { 0, 0 }, h = st_next(m, 0), from = 0;
+    record_in(m, n);
+    if (h >= 0) {
+        for (int j = 0; j < h; j++) record_layer(m, j, n);
+        record_attn(m, h, n);
+        if (st_fill(m, h, 0) != 0) m->failed = 1;
+    }
+    while (h >= 0 && !m->failed) {
+        st_copy(m, h, b);
+        used[b] = 1;
+        record_st_ffn(m, h, n);
+        from = h + 1;
+        const int nx = st_next(m, h + 1);
+        if (nx < 0) break;
+        for (int j = h + 1; j < nx; j++) record_layer(m, j, n);
+        record_attn(m, nx, n);
+        if ((used[1 - b] && cudaEventSynchronize(m->st_ev[1 - b]) != cudaSuccess) ||
+            st_fill(m, nx, 1 - b) != 0)
+            m->failed = 1;
+        b = 1 - b;
+        h = nx;
+    }
+    if (m->failed) return;
+    for (int j = from; j < m->n_layers; j++) record_layer(m, j, n);
+    record_out(m, n, nw);
+}
+
+/* Seconds of wall time, monotonic. */
+static double st_now(void) { return (double)mono_ns() / 1e9; }
+
+/* Where streaming starts to pay (the host's *stream_rows was -1), as
+ * vk_model.c's stream_probe: the first host layer's FFN at 8, 16, 32, ...
+ * rows up to max_rows on the host (tc) against its set's fill (tf) and
+ * its copy and FFN on the device (tg). A streamed step fills a layer
+ * while the device copies and runs the one before, so a streamed layer
+ * costs max(tf, tg). Returns the smallest row count from which that is
+ * below the host's time at every count measured, or 0 (never). The
+ * doubling stops once the host takes over ST_PROBE_STOP_S at a count
+ * where streaming already won. */
+#define ST_PROBE_STOP_S 0.5
+static int st_probe(CuModel *m) {
+    const int i = st_next(m, 0), dim = m->dim;
+    enum { PROBE_N = 16 };
+    int rows[PROBE_N], np = 0, from = 0;
+    double tc[PROBE_N], tf[PROBE_N], tg[PROBE_N];
+    float *x = (float *)malloc((size_t)m->max_rows * dim * 4);
+    float *xc = (float *)malloc((size_t)m->max_rows * dim * 4);
+    cudaEvent_t e0 = NULL, e1 = NULL;
+    cudaStream_t s = m->dev->stream;
+    int ok = i >= 0 && x && xc && cudaEventCreate(&e0) == cudaSuccess &&
+             cudaEventCreate(&e1) == cudaSuccess;
+    uint32_t st = 0x9e3779b9u;   /* seeded rows in [-1, 1): each routes to its own experts */
+    for (size_t k = 0; ok && k < (size_t)m->max_rows * dim; k++) {
+        st = st * 1664525u + 1013904223u;
+        x[k] = (float)(st >> 8) / (float)(1u << 23) - 1.0f;
+    }
+    m->n_gr = 0;   /* every row a prompt row, as in a prompt chunk */
+    for (int n = 8; ok && np < PROBE_N; n *= 2) {
+        const int r = n < m->max_rows ? n : m->max_rows;
+        memcpy(xc, x, (size_t)r * dim * 4);
+        double t0 = st_now();
+        ok = m->host->run(m->host->ud, m->l0 + i, xc, r) == 0;
+        tc[np] = st_now() - t0;
+        t0 = st_now();
+        ok = ok && st_fill(m, i, 0) == 0;
+        tf[np] = st_now() - t0;
+        float ms = 0;
+        m->failed = 0;
+        ok = ok && cudaMemcpyAsync(m->x, x, (size_t)r * dim * 4, cudaMemcpyHostToDevice, s) ==
+                       cudaSuccess && cudaEventRecord(e0, s) == cudaSuccess;
+        if (ok) {
+            st_copy(m, i, 0);
+            record_st_ffn(m, i, r);
+        }
+        ok = ok && !m->failed && cudaEventRecord(e1, s) == cudaSuccess &&
+             cudaEventSynchronize(e1) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
+        tg[np] = (double)ms / 1e3;
+        rows[np++] = r;
+        const int won = tc[np - 1] > (tf[np - 1] > tg[np - 1] ? tf[np - 1] : tg[np - 1]);
+        if (r == m->max_rows || (won && tc[np - 1] > ST_PROBE_STOP_S)) break;
+    }
+    if (ok && np > 0) {
+        char line[768];
+        int len = snprintf(line, sizeof(line), "[moe-split] a prompt step's expert layer, ms on "
+                           "the CPU / streamed to the GPU:");
+        for (int k = 0; k < np; k++) {
+            const double ts = tf[k] > tg[k] ? tf[k] : tg[k];
+            if (len > 0 && (size_t)len < sizeof(line))
+                len += snprintf(line + len, sizeof(line) - (size_t)len,
+                                " %d rows %.1f/%.1f (fill %.1f, GPU %.1f)", rows[k], tc[k] * 1e3,
+                                ts * 1e3, tf[k] * 1e3, tg[k] * 1e3);
+            if (ts < tc[k]) { if (!from) from = rows[k]; }
+            else from = 0;
+        }
+        printf("%s; streaming from %d rows%s\n", line, from, from ? "" : " (never)");
+    }
+    if (e0) cudaEventDestroy(e0);
+    if (e1) cudaEventDestroy(e1);
+    free(x);
+    free(xc);
+    m->failed = 0;
+    return ok ? from : 0;
+}
+
+/* Streaming for a part whose host asked for it (st_wanted): the host
+ * layers' layouts, two pinned staging buffers and the device buffer, each
+ * the largest host layer's set, and the experts' scratch (alloc_buffers,
+ * with m->ne set). Returns what *stream_rows becomes: 0 when the buffers
+ * do not fit (said), else the host's row count, or the probe's where it
+ * asked for one (-1). */
+static int st_setup(CuModel *m, const MoEConfig *mc) {
+    m->st_lay = (CuStLay *)calloc((size_t)m->n_layers, sizeof(CuStLay));
+    if (!m->st_lay) return 0;
+    for (int i = 0; i < m->n_layers; i++)
+        if (m->host->layers[m->l0 + i]) {
+            m->st_lay[i] = st_layout(m->cfg, m->w, mc, m->l0 + i);
+            if (m->st_lay[i].bytes > m->st_bytes) m->st_bytes = m->st_lay[i].bytes;
+        }
+    int ok = m->st_bytes > 0;
+    for (int b = 0; ok && b < 2; b++)
+        ok = cudaMallocHost((void **)&m->st_host[b], m->st_bytes) == cudaSuccess &&
+             cudaEventCreateWithFlags(&m->st_ev[b], cudaEventDisableTiming) == cudaSuccess;
+    if (ok) m->st_dev = dev_alloc(m, m->st_bytes);
+    if (!ok || !m->st_dev) {
+        (void)cudaGetLastError();
+        fprintf(stderr, "[moe-split] no room for the streamed prompt steps' buffers (%.0f MB on "
+                "the device, %.0f MB of pinned host RAM): prompts run the experts on the CPU\n",
+                (double)m->st_bytes / 1e6, 2.0 * (double)m->st_bytes / 1e6);
+        return 0;
+    }
+    const int asked = *m->host->stream_rows;
+    m->st_rows = asked < 0 ? st_probe(m) : asked;
+    return m->st_rows;
+}
+
 /* The graph for (n, nw) and the step's attention plan, captured on first use; NULL when the step should
  * launch directly (graphs off, a large step, or a capture failure). */
 static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
@@ -2945,6 +3282,8 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
             lim = CU_MOE_GEMM_ROWS - 1;
     }
     if (m->attn_split > 1 && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS) lim = CU_GEMV_MAX_ROWS;
+    /* A streamed step runs the host layers' experts on the device. */
+    if (m->st_rows > 0 && rows < m->st_rows && lim >= m->st_rows) lim = m->st_rows - 1;
     return lim > rows ? lim : rows;
 }
 
@@ -3090,6 +3429,8 @@ static void queue_step(CuModel *m, int n, int nw) {
     cudaGraphExec_t g = graph_for(m, n, nw);
     if (g) {
         if (cudaGraphLaunch(g, d->stream) != cudaSuccess) m->failed = 1;
+    } else if (m->host && m->st_rows > 0 && n >= m->st_rows) {
+        record_streamed(m, n, nw);
     } else if (m->host) {
         /* The MoE split: each host layer's rows come back, the host adds
          * its FFN, and the next segment takes them (on this thread). */
