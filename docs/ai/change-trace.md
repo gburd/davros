@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: a chat body that fails inside a message no longer leaks its content (wip/w9-apifix, row 1-41)
+
+- What: chat_request_free() also frees the slot after the last counted message, and
+  parse_messages frees a message's content before a repeated "content" replaces it.
+- Why: parse_messages counts a message only at its closing '}', so a parse error after a
+  message's "content" (or its content parts) returned with that copy in an uncounted slot; and
+  a second "content" overwrote the first copy. The 1-41 fuzz_json campaign found both.
+- Verified: tests/fuzz/corpus/json/crash-message-leak-on-parse-error and
+  crash-message-content-twice, each of which LSan reports without its half of the fix.
+- Affected: src/api/json_parse.c.
+
 ### 2026-12-12: fuzz_json reaches the Ollama translations (wip/w9-apifix, row 1-41)
 
 - What: tests/fuzz/fuzz_json.c's parse_dialects() runs dialect_ollama_to_chat() as /api/chat
