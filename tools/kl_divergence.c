@@ -19,17 +19,21 @@
  *
  * Usage:
  *   build/tools/kl_divergence <model> [--device cpu|cuda|...] [--threads T]
- *       [--ctx 512] [--chunks 40] [--rows R]
+ *       [--ctx 512] [--chunks 40] [--rows R] [--n-cpu-moe N]
  *       (--text <file> --save <base>)   write a base from this run's logits
  *     | (--base <base> [--kl-out <f>])  score this run against a base; --kl-out
  *                                       writes each scored row's KL (f32), for
  *                                       tools/kl_bootstrap.py
+ * --n-cpu-moe N: the MoE split, as the server's: the routed experts of the
+ * first N layers on the host (engine/host_ffn), the rest of the part on
+ * the device; the device's streamed prompt steps measure where they start.
  * A module is found in $DAVROS_BACKEND_PATH (absolute directories), e.g.
  * DAVROS_BACKEND_PATH=$PWD/build for a CUDA=1 build.  (make build/tools/kl_divergence)
  */
 #include "backend/backend.h"
 #include "backend/cpu_backend.h"
 #include "cli/model_load.h"
+#include "engine/host_ffn.h"
 #include "core/text_file.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
@@ -47,7 +51,7 @@
 
 typedef struct {
     const char *model, *device, *text, *save, *base, *kl_out;
-    int threads, n_ctx, chunks, rows;
+    int threads, n_ctx, chunks, rows, cpu_moe;
 } KlArgs;
 
 /* The sums llama-perplexity's kl_divergence_result keeps, and every
@@ -62,6 +66,7 @@ typedef struct {
     const DvBackendOps *ops;
     DvDevice *d;
     DvPart *p;
+    HostFfn h;     /* --n-cpu-moe: the host's experts (h.layers NULL: no split) */
 } KlDev;
 
 static int parse_args(int argc, char **argv, KlArgs *a) {
@@ -79,6 +84,7 @@ static int parse_args(int argc, char **argv, KlArgs *a) {
         else if (!strcmp(k, "--ctx")) a->n_ctx = atoi(v);
         else if (!strcmp(k, "--chunks")) a->chunks = atoi(v);
         else if (!strcmp(k, "--rows")) a->rows = atoi(v);
+        else if (!strcmp(k, "--n-cpu-moe")) a->cpu_moe = atoi(v);
         else if (!strcmp(k, "--text")) a->text = v;
         else if (!strcmp(k, "--save")) a->save = v;
         else if (!strcmp(k, "--base")) a->base = v;
@@ -225,16 +231,25 @@ static int text_tokens(const char *path, Tokenizer *t, int bos, int **out) {
 /* One part with every layer of M on the device, one slot of n_ctx
  * positions, steps of up to rows rows. Returns 0, or -1 with a message. */
 static int dev_open(KlDev *k, const char *name, LoadedModel *M, int n_ctx, int rows,
-                    ThreadPool *tp) {
+                    int cpu_moe, ThreadPool *tp) {
     char err[512] = "";
     memset(k, 0, sizeof(*k));
     if (!strcmp(name, "cpu")) cpu_backend_set_pool(tp);
     k->ops = dv_backend_load(name, err, sizeof(err));
     if (k->ops) k->d = k->ops->open(-1, err, sizeof(err));
+    if (k->d && cpu_moe > 0 &&
+        host_ffn_init(&k->h, &M->config, &M->weights, &M->moe_config, tp, rows, cpu_moe) != 0)
+        snprintf(err, sizeof(err), "--n-cpu-moe %d: the host cannot run this model's experts",
+                 cpu_moe);
     const char *why =
-        k->d ? k->ops->supported(k->d, &M->config, &M->weights, &M->moe_config) : NULL;
+        !k->d || (cpu_moe > 0 && !k->h.layers) ? NULL
+        : cpu_moe > 0 ? (dv_op_has(k->ops, host_ffn_supported)
+                             ? k->ops->host_ffn_supported(k->d, &M->config, &M->weights,
+                                                          &M->moe_config)
+                             : "the module has no MoE split")
+                      : k->ops->supported(k->d, &M->config, &M->weights, &M->moe_config);
     if (why) snprintf(err, sizeof(err), "%s", why);
-    if (k->d && !why) {
+    if (k->d && !why && (cpu_moe <= 0 || k->h.layers)) {
         DvPartSpec spec;
         memset(&spec, 0, sizeof(spec));
         spec.l0 = 0;
@@ -243,6 +258,7 @@ static int dev_open(KlDev *k, const char *name, LoadedModel *M, int n_ctx, int r
         spec.max_seq = n_ctx;
         spec.max_rows = rows;
         spec.mc = &M->moe_config;
+        spec.host_ffn = cpu_moe > 0 ? &k->h.ffn : NULL;
         k->p = k->ops->part_create(k->d, &M->config, &M->weights, &spec, err, sizeof(err));
     }
     if (k->p) return 0;
@@ -253,6 +269,7 @@ static int dev_open(KlDev *k, const char *name, LoadedModel *M, int n_ctx, int r
 static void dev_close(KlDev *k) {
     if (k->p) k->ops->part_free(k->p);
     if (k->d) k->ops->close(k->d);
+    if (k->h.layers) host_ffn_free(&k->h);
 }
 
 /* One chunk (tok, n_ctx tokens, BOS already in place) through the part in
@@ -405,7 +422,8 @@ int main(int argc, char **argv) {
     KlArgs a;
     if (parse_args(argc, argv, &a) != 0) {
         fprintf(stderr, "usage: %s <model> [--device D] [--threads T] [--ctx N] [--chunks C] "
-                "[--rows R] (--text <file> --save <base> | --base <base> [--kl-out <f>])\n",
+                "[--rows R] [--n-cpu-moe N] (--text <file> --save <base> | --base <base> "
+                "[--kl-out <f>])\n",
                 argv[0]);
         return 2;
     }
@@ -432,7 +450,7 @@ int main(int argc, char **argv) {
     else
         base = load_tokens(&a, &t, &M.config, bos, save, &tok, &n_chunk);
     KlDev k;
-    if (tok && dev_open(&k, a.device, &M, a.n_ctx, a.rows, tp) == 0) {
+    if (tok && dev_open(&k, a.device, &M, a.n_ctx, a.rows, a.cpu_moe, tp) == 0) {
         printf("kl_divergence: %s on %s, %d chunk(s) of %d, steps of %d rows, BOS %d\n", a.model,
                a.device, n_chunk, a.n_ctx, a.rows, bos);
         rc = run_all(&k, &a, tok, n_chunk, M.config.vocab_size, bos, base, save, kl_out);
