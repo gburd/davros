@@ -977,7 +977,8 @@ static void test_grammars(void) {
  * state refused a byte, -2 when the reply ended inside a call. */
 static int lazy_run(ToolFormat f, const char *tmpl, const char *reply, size_t step, int in_skip) {
     char err[256];
-    char *text = tool_grammar_lazy(f, TOOLS, 1, err, sizeof(err));
+    char *text = tool_grammar_lazy(f, TOOLS, 1, tool_template_bare_calls(f, tmpl), err,
+                                   sizeof(err));
     GrammarRef *r = text ? grammar_ref_from_gbnf(text, err, sizeof(err)) : NULL;
     if (!r) { printf("    %s: %s\n", tool_format_name(f), err); return -3; }
     GbnfTrigger trig = tool_grammar_trigger(f, tmpl);
@@ -1005,6 +1006,73 @@ static int lazy_run(ToolFormat f, const char *tmpl, const char *reply, size_t st
     return arms;
 }
 
+/* Qwen3-Coder's template (bare_calls, row 3-119): the full <function=N>
+ * of an offered tool arms the grammar as <tool_call> does, and the call
+ * may end with or without </tool_call>. */
+static void test_lazy_bare(void) {
+    static const char *CODER = "<|im_start|>{{ tools }}";   /* no <think>: bare_calls */
+    static const char *QWEN35 = "<|im_start|>{{ tools }}<think>";
+    static const char CALL[] = "I'll check.\n<function=get_time>\n<parameter=tz>\nCET\n"
+                               "</parameter>\n</function>";
+    static const size_t steps[] = { 1, 3, 7 };
+    char closed[256], two[512];
+    snprintf(closed, sizeof(closed), "%s\n</tool_call> ok", CALL);
+    snprintf(two, sizeof(two), "%s\n<tool_call>\n<function=get_weather>\n<parameter=location>\n"
+             "Paris\n</parameter>\n</function>\n</tool_call>", closed);
+    int ok = 1;
+    for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+        ok &= lazy_run(TOOL_FMT_QWEN_XML, CODER, CALL, steps[s], 0) == 1;
+        ok &= lazy_run(TOOL_FMT_QWEN_XML, CODER, closed, steps[s], 0) == 1;
+        ok &= lazy_run(TOOL_FMT_QWEN_XML, CODER, two, steps[s], 0) == 2;
+        ok &= lazy_run(TOOL_FMT_QWEN_XML, QWEN35, CALL, steps[s], 0) == 0;
+    }
+    TEST_ASSERT(ok, "qwen-xml bare: <function=N> arms, with or without </tool_call>");
+    /* "<function" alone and an unoffered name never arm. */
+    ok = 1;
+    for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++)
+        ok &= lazy_run(TOOL_FMT_QWEN_XML, CODER, "#include <functional>\n<function=notatool>\n"
+                       "<parameter=x>\n1\n</parameter>\n</function>\n", steps[s], 0) == 0;
+    TEST_ASSERT(ok, "qwen-xml bare: <functional> and an unoffered name do not arm");
+    /* bare_calls changes Qwen XML's grammar only. */
+    char e2[256];
+    ok = 1;
+    for (int f = TOOL_FMT_HERMES; f <= TOOL_FMT_PHI4; f++) {
+        if (f == TOOL_FMT_QWEN_XML) continue;
+        char *a = tool_grammar_lazy((ToolFormat)f, TOOLS, 1, 0, e2, sizeof(e2));
+        char *b = tool_grammar_lazy((ToolFormat)f, TOOLS, 1, 1, e2, sizeof(e2));
+        ok &= (!a && !b) || (a && b && strcmp(a, b) == 0);
+        free(a);
+        free(b);
+    }
+    TEST_ASSERT(ok, "lazy grammars: bare_calls changes no other format's");
+    GbnfTrigger t35 = tool_grammar_trigger(TOOL_FMT_QWEN_XML, QWEN35);
+    TEST_ASSERT(t35.alt == NULL && strcmp(t35.word, "<tool_call>") == 0,
+                "qwen-xml: a thinking template keeps the one <tool_call> word");
+    /* Split in two pieces at every byte of the opener: the watcher holds
+     * the partial tail and arms on the piece that completes it. */
+    char err[256];
+    char *text = tool_grammar_lazy(TOOL_FMT_QWEN_XML, TOOLS, 1, 1, err, sizeof(err));
+    GrammarRef *r = text ? grammar_ref_from_gbnf(text, err, sizeof(err)) : NULL;
+    TEST_ASSERT(r != NULL, "qwen-xml bare: the lazy grammar compiles");
+    if (!r) return;
+    GbnfTrigger trig = tool_grammar_trigger(TOOL_FMT_QWEN_XML, CODER);
+    const size_t open_end = (size_t)(strstr(CALL, ">\n") + 1 - CALL);
+    ok = 1;
+    for (size_t k = 1; k < open_end; k++) {
+        GbnfLazy lz;
+        gbnf_lazy_init(&lz, &trig, 0);
+        GbnfState *st = NULL;
+        (void)gbnf_lazy_feed(&lz, r->grammar, &st, CALL, k, err, sizeof(err));
+        ok &= st == NULL;
+        (void)gbnf_lazy_feed(&lz, r->grammar, &st, CALL + k, open_end - k, err, sizeof(err));
+        ok &= st != NULL && gbnf_state_accept(st, CALL + open_end, strlen(CALL + open_end)) == 0 &&
+              gbnf_state_can_end(st);
+        gbnf_state_free(st);
+    }
+    TEST_ASSERT(ok, "qwen-xml bare: an opener split at every byte arms");
+    grammar_ref_release(r);
+}
+
 /* tool_choice auto (row 3-108): each format's call is constrained from
  * its marker to its end and the text around it is free; split over any
  * pieces the result is the same. */
@@ -1022,9 +1090,9 @@ static void test_lazy_grammars(void) {
           "<tool_call|>", 1 },
         { TOOL_FMT_QWEN_XML, "<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n"
           "</function>\n</tool_call> ok", 1 },
-        /* Qwen3-Coder's call without <tool_call> (row 3-119) stays free text
-         * for the stream to take, and its dangling </tool_call> does not
-         * stop the next call from arming. */
+        /* A call without <tool_call> arms nothing where the template does
+         * not take one (no bare_calls: Qwen3.5, Qwen4), and its dangling
+         * </tool_call> does not stop the next call from arming. */
         { TOOL_FMT_QWEN_XML, "I'll check.\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n"
           "</function>\n</tool_call>\n<tool_call>\n<function=get_time>\n<parameter=tz>\nCET\n"
           "</parameter>\n</function>\n</tool_call>", 1 },
@@ -1093,6 +1161,7 @@ static void test_lazy_grammars(void) {
             ok &= lazy_run(more[i].f, tmpl, more[i].reply, steps[s], 0) == more[i].arms;
         TEST_ASSERT(ok, tool_format_name(more[i].f));
     }
+    test_lazy_bare();
     /* A call written in the reasoning block is not armed; one after it is. */
     static const char *THINK = "<think>maybe <tool_call> here</think>\n<tool_call>\n{\"name\": "
                                "\"get_time\", \"arguments\": {\"tz\": \"CET\"}}\n</tool_call>";
@@ -1125,11 +1194,15 @@ static void test_lazy_grammars(void) {
  * tool_choice auto copied its template's doubled braces into the call. */
 static const char *const SCRIPT_VOCAB[] = {
     "<tool_call>", "</tool_call>", "\n", "{{", "{", "}}}}", "}}", "}", "\"name\"", ": ",
-    "\"get_time\"", ", ", "\"arguments\"", "\"tz\"", "\"CET\"", "It is ", "21 C.", "<eos>",
+    "\"get_time\"", ", ", "\"arguments\"", "\"tz\"", "\"CET\"", "It is ", "21 C.",
+    "<function=", "get_time", ">", "<parameter=", "zone", "tz", "CET", "</parameter>",
+    "</function>", "<eos>",
 };
 #define SCRIPT_N ((int)(sizeof(SCRIPT_VOCAB) / sizeof(SCRIPT_VOCAB[0])))
 
 typedef struct {
+    ToolFormat fmt;                /* the lazy grammar's format; 0: Hermes */
+    const char *tmpl;              /* its chat template (bare_calls), or NULL */
     const char *want, *fallback;
     size_t at_want, at_fallback;   /* bytes of each written so far */
     char out[512];
@@ -1182,12 +1255,14 @@ static int script_run(Script *s, Tokenizer *t, int lazy, int ids) {
     gp.n_prompt_ids = 1;
     GrammarRef *r = NULL;
     if (lazy) {
-        char *text = tool_grammar_lazy(TOOL_FMT_HERMES, TOOLS, 1, err, sizeof(err));
+        const ToolFormat f = s->fmt ? s->fmt : TOOL_FMT_HERMES;
+        char *text = tool_grammar_lazy(f, TOOLS, 1, tool_template_bare_calls(f, s->tmpl), err,
+                                       sizeof(err));
         r = grammar_ref_from_gbnf(text, err, sizeof(err));
         TEST_ASSERT(r != NULL, "lazy grammar compiles");
         if (!r) return 0;
         gp.grammar = r->grammar;
-        gp.grammar_trigger = tool_grammar_trigger(TOOL_FMT_HERMES, NULL);
+        gp.grammar_trigger = tool_grammar_trigger(f, s->tmpl);
     }
     s->len = 0;
     s->out[0] = '\0';
@@ -1279,6 +1354,30 @@ static void test_lazy_session(void) {
                 strcmp(ts.calls[0].arguments, "{\"tz\":\"CET\"}") == 0 && content &&
                 strncmp(content, "It is 21 C.", 11) == 0,
                 "auto, device argmax: the text takes ids, the armed call the grammar");
+    if (ts.n_calls != 1) printf("    ids %d, wrote: %s\n", n_ids, s.out);
+    free(content);
+    tool_stream_free(&ts);
+    /* The same with Qwen3-Coder's call without <tool_call> (row 3-119): the
+     * step that takes the opener's ">" arms the grammar, which turns the
+     * model's unoffered parameter into the schema's. */
+    s.fmt = TOOL_FMT_QWEN_XML;
+    s.tmpl = "<|im_start|>{{ tools }}";
+    s.want = "It is 21 C.\n<function=get_time>\n<parameter=zone>\nCET\n</parameter>\n</function>";
+    s.fallback = "It is 21 C.\n<function=get_time>\n<parameter=tz>\nCET\n</parameter>\n"
+                 "</function>";
+    script_run(&s, &t, 1, 0);
+    memcpy(off, s.out, sizeof(off));
+    n_ids = script_run(&s, &t, 1, 1);
+    tool_stream_init(&ts, TOOL_FMT_QWEN_XML, 7);
+    ts.bare_calls = 1;
+    TEST_ASSERT(tool_stream_set_tools(&ts, TOOLS) == 0, "qwen-xml bare: tools set");
+    tool_stream_feed(&ts, s.out, s.len);
+    tool_stream_finish(&ts);
+    content = tool_stream_take_content(&ts);
+    TEST_ASSERT(n_ids >= 4 && strcmp(off, s.out) == 0 && ts.n_calls == 1 &&
+                strcmp(ts.calls[0].arguments, "{\"tz\":\"CET\"}") == 0 && content &&
+                strncmp(content, "It is 21 C.", 11) == 0,
+                "auto, device argmax: a bare <function=N> call takes the grammar");
     if (ts.n_calls != 1) printf("    ids %d, wrote: %s\n", n_ids, s.out);
     free(content);
     tool_stream_free(&ts);

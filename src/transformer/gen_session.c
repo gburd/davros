@@ -841,9 +841,11 @@ static void prompt_checkpoint(GenSession *g) {
  * call whose text past the marker the grammar refuses stays free text. */
 static int lazy_watch(GenSession *g, const char *piece) {
     char why[sizeof(((GenerationStats *)0)->grammar_error)];
+    const int was = g->gbnf != NULL;
     int rc = gbnf_lazy_feed(&g->lazy, g->gp->grammar, &g->gbnf, piece, strlen(piece), why,
                             sizeof(why));
     if (rc >= 0) {
+        if (!was && g->gbnf) DLOG_DEBUG("[grammar] lazy grammar armed at token {}", g->step);
         if (g->gbnf) (void)gbnf_state_prefetch(g->gbnf, tokenizer_vocab_trie(g->tok));
         return 0;
     }

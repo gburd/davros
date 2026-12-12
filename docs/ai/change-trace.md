@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: Qwen3-Coder's call without <tool_call> arms the lazy grammar (wip/w9-qcoder2)
+
+- What: under Qwen3-Coder's template (tool_template_bare_calls()), the lazy grammar's trigger
+  takes a second word, "<function=", which arms once a name and ">" follow it; the grammar's
+  Qwen XML root also starts at "<function=" name, ending at "</function>". GbnfTrigger gains
+  `alt` (a literal; arm_at ends its name), so no per-request strings are owned.
+- Why: row 3-119 parsed the bare call but it ran unconstrained under tool_choice auto, as
+  3-108's trigger was only "<tool_call>". An unoffered name arms and the grammar refuses it, so
+  that text stays free (gbnf_lazy_feed returns 1), as "<function=notatool>" must.
+- Verified: see the commit message.
+- Affected: include/sampling/gbnf_lazy.h, src/sampling/gbnf_lazy.c, src/api/tool_calls.c,
+  include/api/tool_calls.h, src/api/http_server.c, tests/test_tool_calls.c.
+
 ### 2026-12-12: a stale grammar prefetch job no longer frees the state while another walks it (wip/w9-lazy2)
 
 - What: prefetch_run() in sampling/gbnf.c sets `walking` only when it takes the pending mask;

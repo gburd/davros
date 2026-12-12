@@ -1853,7 +1853,8 @@ static int chat_job_tools(ChatJob *cj, const char **why) {
  * strict schema it cannot enforce (row 3-110). Returns 0, or -1 with err. */
 static int chat_job_lazy_grammar(ChatJob *cj, const char *tmpl, char *err, size_t err_size) {
     const ToolFormat f = (ToolFormat)cj->tool_fmt;
-    char *text = tool_grammar_lazy(f, cj->tools_json, cj->req.parallel_tool_calls, err, err_size);
+    char *text = tool_grammar_lazy(f, cj->tools_json, cj->req.parallel_tool_calls,
+                                   tool_template_bare_calls(f, tmpl), err, err_size);
     cj->grammar = text ? grammar_ref_from_gbnf(text, err, err_size) : NULL;
     if (!cj->grammar) {
         if (tools_strict(cj->tools_json)) return -1;

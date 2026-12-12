@@ -821,7 +821,7 @@ static int literal_rule(SchemaGbnf *sg, const char *name, const char *lit) {
     return rc;
 }
 
-enum { GT_PARALLEL = 1, GT_THINK = 2, GT_LAZY = 4 };
+enum { GT_PARALLEL = 1, GT_THINK = 2, GT_LAZY = 4, GT_BARE = 8 };
 
 /* tool_grammar()'s text; GT_LAZY: tool_grammar_lazy()'s. */
 static char *grammar_text(ToolFormat f, const char *tools_json, const char *only, int flags,
@@ -837,6 +837,7 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
                         f == TOOL_FMT_DSML4;
     const int parallel = (flags & GT_PARALLEL) && (!lazy || section);
     const int think = (flags & GT_THINK) != 0;
+    const int bare = (flags & GT_BARE) != 0;
     JsonValue *t = json_value_parse(tools_json, strlen(tools_json), NULL, NULL, 0);
     SchemaGbnf *sg = t ? schema_gbnf_new() : NULL;
     char *text = NULL;
@@ -887,7 +888,7 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
             jb_raw(&body, " \"<tool_call|>\"");
             break;
         case TOOL_FMT_QWEN_XML:
-            jb_raw(&body, "\"<tool_call>\\n<function=\" ");
+            jb_raw(&body, bare ? "\"<function=\" " : "\"<tool_call>\\n<function=\" ");
             jb_raw(&body, plain);
             jb_raw(&body, " \">\\n\"");
             if (qwen_xml_args(sg, &body, params, i, &QX_FORM) != 0) {
@@ -898,7 +899,7 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
                         schema_gbnf_error(sg)[0] ? schema_gbnf_error(sg) : "too many parameters");
                 goto done;
             }
-            jb_raw(&body, " \"</function>\\n</tool_call>\"");
+            jb_raw(&body, bare ? " \"</function>\"" : " \"</function>\\n</tool_call>\"");
             break;
         case TOOL_FMT_HARMONY:
             /* The recipient in the role header (the form the template writes
@@ -1085,6 +1086,10 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
     case TOOL_FMT_QWEN_XML:
         /* Calls one per line (Qwen3.5's template) or back to back (Qwen4's). */
         root = parallel ? "tool-call (\"\\n\"? tool-call)*" : "tool-call";
+        /* Qwen3-Coder (row 3-119): a call may also start at its <function=
+         * line. It ends at </function>, where the watcher disarms, so the
+         * </tool_call> it may write after that is free text. */
+        if (bare) root = "\"<tool_call>\\n\" tool-call \"\\n</tool_call>\" | tool-call";
         if (excluding_rules(sg, "qx-text", QX_PARAM_CLOSE) != 0) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
@@ -1222,9 +1227,10 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
     return grammar_text(f, tools_json, only, flags, err, err_size);
 }
 
-char *tool_grammar_lazy(ToolFormat f, const char *tools_json, int parallel, char *err,
-                        size_t err_size) {
-    return grammar_text(f, tools_json, NULL, GT_LAZY | (parallel ? GT_PARALLEL : 0), err, err_size);
+char *tool_grammar_lazy(ToolFormat f, const char *tools_json, int parallel, int bare_calls,
+                        char *err, size_t err_size) {
+    int flags = GT_LAZY | (parallel ? GT_PARALLEL : 0) | (bare_calls ? GT_BARE : 0);
+    return grammar_text(f, tools_json, NULL, flags, err, err_size);
 }
 
 /* ── Response side: splitting the reply ─────────────────────────────────── */
@@ -2897,7 +2903,7 @@ char *tool_calls_json(const ToolCall *calls, int from, int to, int with_index) {
  *     opening, "Action:\n```json" (its tool_use template writes exactly
  *     that), so a sentence with the word never arms. */
 GbnfTrigger tool_grammar_trigger(ToolFormat f, const char *tmpl) {
-    GbnfTrigger t = { NULL, NULL, NULL, 0, 0, NULL, 0 };
+    GbnfTrigger t = { NULL, NULL, NULL, 0, 0, NULL, 0, NULL };
     switch (f) {
     case TOOL_FMT_LLAMA3: t.word = "{\"name\""; t.at_start = 1; break;
     case TOOL_FMT_LLAMA4:
@@ -2932,6 +2938,10 @@ GbnfTrigger tool_grammar_trigger(ToolFormat f, const char *tmpl) {
     case TOOL_FMT_QWEN_XML:
     case TOOL_FMT_GLM:
     default: t.word = HERMES_OPEN; break;
+    }
+    if (tool_template_bare_calls(f, tmpl)) {
+        t.alt = QX_XML.func;
+        t.arm_at = '>';
     }
     if (tmpl && strstr(tmpl, "<|channel>thought")) {
         t.skip_open = "<|channel>thought";

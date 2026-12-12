@@ -63,6 +63,15 @@ static int is_name(char c) {
            c == '_' || c == '.' || c == '-';
 }
 
+/* b[0..k) is a word: TAG_FULL when a run of name characters and end
+ * follow it, TAG_PART while they may still, else TAG_NONE. */
+static int name_then(const char *b, size_t len, size_t k, char end) {
+    size_t n = k;
+    while (n < len && is_name(b[n])) n++;
+    if (n == len) return n - k < GBNF_LAZY_SPAN ? TAG_PART : TAG_NONE;
+    return n > k && b[n] == end ? TAG_FULL : TAG_NONE;
+}
+
 /* at_start, from b (len bytes, whitespace skipped): the lead, then the
  * word, then with arm_at a name and that byte. TAG_FULL when b starts the
  * call, TAG_PART while it may still, else TAG_NONE. *skip: the bytes of a
@@ -77,10 +86,20 @@ static int start_match(GbnfLazy *lz, const char *b, size_t len, size_t *skip) {
     }
     int pre = tag_prefix(b, len, t->word);
     if (pre != TAG_FULL || !t->arm_at) return pre;
-    size_t k = strlen(t->word), n = k;
-    while (n < len && is_name(b[n])) n++;
-    if (n == len) return n - k < GBNF_LAZY_SPAN ? TAG_PART : TAG_NONE;
-    return n > k && b[n] == t->arm_at ? TAG_FULL : TAG_NONE;
+    return name_then(b, len, strlen(t->word), t->arm_at);
+}
+
+/* The first alt in b that a name and arm_at follow (*pre TAG_FULL) or
+ * may still (TAG_PART), or NULL. */
+static const char *find_alt(const GbnfTrigger *t, const char *b, size_t len, int *pre) {
+    if (!t->alt) return NULL;
+    size_t k = strlen(t->alt);
+    for (const char *s = find(b, len, t->alt); s;) {
+        *pre = name_then(s, len - (size_t)(s - b), k, t->arm_at);
+        if (*pre != TAG_NONE) return s;
+        s = find(s + 1, len - (size_t)(s + 1 - b), t->alt);
+    }
+    return NULL;
 }
 
 /* At the reply's start (mode LZ_START), from buf + *p: the leading span
@@ -121,21 +140,29 @@ static int scan_start(GbnfLazy *lz, size_t *p, size_t *at, int *wait) {
     return 0;
 }
 
-/* Free text from buf + *p: the word (returns 1 with *at at it), or with
- * skip_anywhere a span opening first. */
+/* Free text from buf + *p: the word or alt (returns 1 with *at at it),
+ * or with skip_anywhere a span opening first. */
 static int scan_text(GbnfLazy *lz, size_t *p, size_t *at, int *wait) {
     const GbnfTrigger *t = lz->trig;
     const char *b = lz->buf + *p;
     size_t len = lz->len - *p;
     const char *w = find(b, len, t->word);
+    int alt_pre = TAG_NONE;
+    const char *a = find_alt(t, b, len, &alt_pre);
+    if (a && w && w < a) a = NULL;
+    if (a) w = NULL;
+    const char *first = w ? w : a;
     const char *o = t->skip_anywhere ? find(b, len, t->skip_open) : NULL;
-    if (o && (!w || o < w)) {
+    if (o && (!first || o < first)) {
         *p += (size_t)(o - b) + strlen(t->skip_open);
         lz->mode = LZ_SKIP;
         return 0;
     }
-    if (w) { *at = *p + (size_t)(w - b); return 1; }
+    if (w || alt_pre == TAG_FULL) { *at = *p + (size_t)(first - b); return 1; }
+    if (a) { *p += (size_t)(a - b); *wait = 1; return 0; }   /* its name is still coming */
     size_t keep = partial_tail(b, len, t->word);
+    size_t keep_a = partial_tail(b, len, t->alt);
+    if (keep_a > keep) keep = keep_a;
     size_t keep_o = t->skip_anywhere ? partial_tail(b, len, t->skip_open) : 0;
     *p += len - (keep > keep_o ? keep : keep_o);
     *wait = 1;

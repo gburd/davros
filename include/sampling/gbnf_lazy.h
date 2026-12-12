@@ -39,7 +39,11 @@ typedef struct {
                                   the grammar's (Llama 4's <|python_start|>) */
     char        arm_at;        /* at_start: arm only once the word, a run of name
                                   characters [A-Za-z0-9_.-] and this byte are written
-                                  (Llama 4's "[" name "("); 0 = at the word */
+                                  (Llama 4's "[" name "("); 0 = at the word. Also
+                                  ends alt's name */
+    const char *alt;           /* not at_start: a second word, which arms once a name
+                                  and arm_at follow it (Qwen3-Coder's "<function=" name
+                                  ">"); the grammar refuses a name it does not offer */
 } GbnfTrigger;
 
 #define GBNF_LAZY_HOLD 64      /* bytes of text held to see a tag split over tokens */

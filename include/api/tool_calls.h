@@ -181,10 +181,12 @@ char *tool_grammar(ToolFormat f, const char *tools_json, const char *only, int p
  * the reply writes the marker (sampling/gbnf_lazy.h). One call per
  * marker, or with `parallel` every call of a section where one marker
  * opens them all (Mistral's [TOOL_CALLS], DeepSeek's and Kimi's
- * sections). Harmony's starts at the recipient " to=functions.". NULL
- * with the reason in err. */
-char *tool_grammar_lazy(ToolFormat f, const char *tools_json, int parallel, char *err,
-                        size_t err_size);
+ * sections). Harmony's starts at the recipient " to=functions.".
+ * bare_calls (tool_template_bare_calls()): a Qwen3-Coder call may also
+ * start at "<function=" with its "</tool_call>" optional, which its
+ * trigger's alt arms. NULL with the reason in err. */
+char *tool_grammar_lazy(ToolFormat f, const char *tools_json, int parallel, int bare_calls,
+                        char *err, size_t err_size);
 
 /* What arms tool_grammar_lazy()'s grammar for format f, with the
  * template's reasoning block (tmpl may be NULL). */
