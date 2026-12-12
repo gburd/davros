@@ -6,7 +6,9 @@
 #   - the CLI's text is the server's: the same model, device, prompt and --max-tokens at
 #     temperature 0 give the same text with --raw-prompt as /v1/completions (BOS + text) for two
 #     continuation prompts, and without it as /v1/chat/completions' one user turn;
-#   - what the CLI does not run on a device yet is refused with a reason (the REPL, --best-of).
+#   - what the CLI does not run on a device yet is refused with a reason (the REPL, --best-of);
+#   - a placement that leaves no layer on the device (--gpu-layers 0, auto's pick of the CPU
+#     alone) runs the prompt on the CPU CLI, with exit 0 and the CPU's text (row 5-226).
 # The server stays up while the CLI runs, so the device holds the model twice: use a small model
 # (SmolLM2-135M).
 # Usage: tests/e2e_cli_device.sh <model.gguf> [device: vulkan (default), vulkan:N, cuda]
@@ -43,12 +45,14 @@ fi
 FLAGS=(--device "$DEV" --placement single --no-update-check --temperature 0)
 
 # The CLI's reply to prompt $1 with $2 tokens (further flags after): what stdout holds after the
-# first blank line, which ends the startup banner (as golden_regression.sh reads it).
+# first blank line, which ends the startup banner (as golden_regression.sh reads it). The whole
+# stdout lands in $TMP/cli.out; the status is davros's.
 cli() {
     local q=$1 n=$2
     shift 2
     timeout 600 "$BIN" --model "$MODEL" "${FLAGS[@]}" --prompt "$q" --max-tokens "$n" "$@" \
-        2> "$TMP/cli.err" | awk 'started{print} NF==0 && !started{started=1}'
+        2> "$TMP/cli.err" | tee "$TMP/cli.out" | awk 'started{print} NF==0 && !started{started=1}'
+    return "${PIPESTATUS[0]}"
 }
 
 # 1. Golden Paris.
@@ -129,6 +133,39 @@ elif grep -q -- "the interactive REPL with --server only" "$TMP/refuse.err"; the
 else
     fail "REPL refusal: $(head -1 "$TMP/refuse.err")"
 fi
+
+# 4. A placement that leaves no layer on the device (row 5-226): the CPU CLI runs the prompt, as
+# the placement chose, under the default --placement auto. Each reply is the CPU's own.
+FLAGS=(--no-update-check --temperature 0)
+ref=$(cli "What is the capital of France?" 16)
+FLAGS=(--device "$DEV" --no-update-check --temperature 0)
+mkdir -p "$TMP/cache"
+export DAVROS_CACHE_DIR="$TMP/cache"
+out=$(cli "What is the capital of France?" 16 --gpu-layers 0); rc=$?
+if [ "$rc" = 0 ] && grep -q "Paris" <<< "$out" && [ "$out" = "$ref" ]; then
+    pass "--gpu-layers 0 with --device $DEV: the CPU's reply, Paris"
+else
+    fail "--gpu-layers 0: rc $rc, '$(tr '\n' ' ' <<< "$out" | cut -c1-60)';\
+ $(tail -1 "$TMP/cli.err")"
+fi
+# auto's pick of the CPU alone: the first start probes and caches its decision, whatever it is;
+# the test rewrites the entry's pick (its 4th field) to 1, the CPU alone (engine/placement.h).
+DAVROS_PLACEMENT_BUDGET_S=600 cli "hi" 1 > /dev/null
+entry=$(find "$TMP/cache/placement" -type f 2> /dev/null | head -1)
+if [ -z "$entry" ]; then
+    fail "auto cached no decision: $(grep -m1 '^\[placement\]' "$TMP/cli.out")"
+else
+    awk '{ $4 = 1; print }' "$entry" > "$TMP/entry" && mv "$TMP/entry" "$entry"
+    out=$(cli "What is the capital of France?" 16); rc=$?
+    if [ "$rc" = 0 ] && grep -q '^\[placement\] auto: choice: the CPU alone' "$TMP/cli.out" &&
+       grep -q "Paris" <<< "$out" && [ "$out" = "$ref" ]; then
+        pass "auto picking the CPU alone over $DEV: reported, the CPU's reply, Paris"
+    else
+        fail "auto, the CPU alone: rc $rc, $(grep -m1 'auto: choice' "$TMP/cli.out");\
+ '$(tr '\n' ' ' <<< "$out" | cut -c1-60)'; $(tail -1 "$TMP/cli.err")"
+    fi
+fi
+unset DAVROS_CACHE_DIR
 
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" = 0 ]

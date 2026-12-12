@@ -660,7 +660,10 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
  * one slot and no listener, whose batch core then runs the --prompt or each
  * REPL turn (cli_prompt_run), so the CLI's text comes from the server's
  * step path. 0 with c set up (the caller tears it down after cli_app_run:
- * cli_device_down), 1 when the device or the engine did not start (said). */
+ * cli_device_down), 1 when the device or the engine did not start (said),
+ * 2 when the placement left no layer on a device (--gpu-layers 0, or auto
+ * picked the CPU alone: its report said so), with c torn down: the CPU
+ * CLI runs the prompt, as auto chose. */
 static int cli_device_up(ApiContext *c, CliArgs *a, const MainModel *mm, Tokenizer *t) {
     api_context_init(c, mm->p, mm->w, mm->s, mm->mc, t, mm->tp);
     a->parallel = 1;
@@ -672,6 +675,13 @@ static int cli_device_up(ApiContext *c, CliArgs *a, const MainModel *mm, Tokeniz
     if (place_devices(c, a, mm, batch_given) != 0) {
         metrics_fini(&c->metrics);
         return 1;
+    }
+    /* With --parallel 1 and no part the engine makes no batch core, and
+     * cli_prompt_run has nothing to run on (row 5-226). */
+    if (c->n_parts == 0 && !c->prefill_part) {
+        device_teardown(c);
+        metrics_fini(&c->metrics);
+        return 2;
     }
     if (api_engine_setup(c) != TN_OK) {
         fprintf(stderr, "Error: the --device %s engine did not start\n", a->device);
@@ -1861,8 +1871,9 @@ int main(int argc, char **argv) {
         const int on_dev = args.device && strcmp(args.device, "cpu") != 0;
         const MainModel mm = { &p, &w, &mc, tp, s, &loaded_cfg, simd_forced, src_kind, &gguf_hdr,
                                gguf_store, src, &mf, kv_weights_id };
-        if (on_dev && rt_err == 0 && cli_device_up(&dev_ctx, &args, &mm, &t) != 0) rt_err = 1;
-        if (on_dev && rt_err == 0) cm.dev = &dev_ctx;
+        const int up = on_dev && rt_err == 0 ? cli_device_up(&dev_ctx, &args, &mm, &t) : 2;
+        if (up == 1) rt_err = 1;
+        if (up == 0) cm.dev = &dev_ctx;
         printf("\n");
         exit_code = rt_err == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         if (cm.dev) cli_device_down(&dev_ctx);

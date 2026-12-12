@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: the CLI's --prompt with a GPU --device runs on the CPU when no layer is placed (wip/w9-cliauto, row 5-226)
+
+- What: cli_device_up() in src/cli/main.c returns 2 when device_setup() left no device part
+  and no prefill part (--gpu-layers 0, or --placement auto picking the CPU alone), after
+  tearing its context down; main() then leaves CliAppModel.dev NULL and the prompt runs on
+  the CPU CLI's own path (cli_job_run).
+- Why: with --parallel 1 and no part, start_parallel() makes no batch core, so
+  cli_prompt_run() refused and the CLI exited 1 with "the engine did not run the generation"
+  (row 5-11 brought it in; auto picks the CPU alone on a UHD 630 for SmolLM2-1.7B, and on
+  llvmpipe for any model).
+- Tests: tests/e2e_cli_device.sh case 4 (--gpu-layers 0, and auto's CPU-alone pick from a
+  placement cache entry the test rewrites): exit 0, Paris, the CPU CLI's text.
+
 ### 2026-12-11: Qwen3-Coder calls without the opening <tool_call> (wip/w9-qcoder, row 3-119)
 
 - What: tool_template_bare_calls() (TOOL_FMT_QWEN_XML under a template without "<think>",
