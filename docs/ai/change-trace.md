@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: fuzz_json reaches the Ollama translations (wip/w9-apifix, row 1-41)
+
+- What: tests/fuzz/fuzz_json.c's parse_dialects() runs dialect_ollama_to_chat() as /api/chat
+  and /api/generate, and ollama_embed_to_openai(); make_corpus.py adds Ollama seeds.
+- Why: the Ollama routes take no API key, and no harness reached their body parsers
+  (w9-fuzz P7).
+- Verified: the replay of the json corpus; the 1 h clang campaign (see the commit).
+- Affected: tests/fuzz/fuzz_json.c, make_corpus.py, corpus/json, README.md.
+
 ### 2026-12-12: the GBNF work bound is 2M stack operations a call (wip/w9-apifix, row 3-118)
 
 - What: GBNF_MAX_WORK (include/sampling/gbnf.h) drops from 20M to 2M.

@@ -1,0 +1,1 @@
+{"model":"m","messages":[{"role":"assistant","content":"","tool_calls":[{"function":{"name":"w","arguments":{"city":"Paris"}}}]},{"role":"tool","content":"sunny"}],"tools":[{"type":"function","function":{"name":"w","parameters":{}}}],"think":false,"format":{"type":"object"}}

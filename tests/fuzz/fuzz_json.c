@@ -12,12 +12,15 @@
  *   - the top-level field readers (api/json_fields.h) /v1/completions and
  *     the small endpoints use;
  *   - the /v1/messages and /v1/responses translations to a chat body
- *     (api/api_dialect.h), and the chat parser on what they return.
+ *     (api/api_dialect.h), Ollama's /api/chat, /api/generate and
+ *     /api/embed translations (row 1-41: the Ollama routes take no API
+ *     key), and the chat parser on what they return.
  */
 #include "api/api_dialect.h"
 #include "api/chat_request.h"
 #include "api/json_fields.h"
 #include "api/json_value.h"
+#include "api/ollama_api.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -82,6 +85,14 @@ static void parse_dialects(const char *body) {
     chat = dialect_responses_to_chat(body, "[{\"role\":\"user\",\"content\":\"hi\"}]", &stream,
                                      &store, prev, sizeof(prev), &param, err, sizeof(err));
     if (chat) { parse_chat(chat); free(chat); }
+    for (int generate = 0; generate < 2; generate++) {
+        OllamaReq oq;
+        chat = dialect_ollama_to_chat(body, generate, &oq, &param, err, sizeof(err));
+        if (chat) { parse_chat(chat); free(chat); }
+    }
+    char model[128];
+    chat = ollama_embed_to_openai(body, model, sizeof(model), &param, err, sizeof(err));
+    free(chat);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

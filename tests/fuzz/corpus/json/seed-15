@@ -1,0 +1,1 @@
+{"model":"m","messages":[{"role":"user","content":"hi"}],"options":{"temperature":0,"seed":42,"num_predict":24,"num_ctx":2048}}

@@ -308,6 +308,23 @@ def json_seeds():
         b'{"a":1,"a":2,"b":{"c":1,"c":[2]}}',
         b'{"tokens":[1,2,-3],"value":12.5e3,"temperature":"x"}',
     ]
+    # Ollama's /api/chat, /api/generate and /api/embed bodies (row 1-41): the
+    # e2e test's and the dialect test's.
+    seeds += [
+        b'{"model":"m","messages":[{"role":"user","content":"hi"}],'
+        b'"options":{"temperature":0,"seed":42,"num_predict":24,"num_ctx":2048}}',
+        b'{"model":"m","prompt":"The capital of France is","raw":true,"stream":false,'
+        b'"options":{"temperature":0,"num_predict":4}}',
+        b'{"model":"m","stream":false,"format":"json","options":{"temperature":0,'
+        b'"num_predict":64},"messages":[{"role":"user","content":"Give a JSON object"}]}',
+        b'{"model":"m","prompt":"hi","images":["aGk="],"suffix":"x","keep_alive":"5m"}',
+        b'{"model":"m","messages":[{"role":"assistant","content":"","tool_calls":[{"function"'
+        b':{"name":"w","arguments":{"city":"Paris"}}}]},{"role":"tool","content":"sunny"}],'
+        b'"tools":[{"type":"function","function":{"name":"w","parameters":{}}}],"think":false,'
+        b'"format":{"type":"object"}}',
+        b'{"model":"m","input":["a","b"],"dimensions":8,"truncate":true}',
+    ]
+    seeds += c_strings("tests/test_api_dialect.c", "dialect_ollama_to_chat")
     return seeds
 
 

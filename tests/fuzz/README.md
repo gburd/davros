@@ -18,7 +18,7 @@ runs, not in a copy of it. Every harness builds two ways:
 |---|---|---|
 | gguf | `load_gguf_model()`, `tokenizer_load_from_gguf()`, `gguf_read_header()` | a model file; the replay also cuts the seeds short through their heads and data |
 | http | `http_head_length()`, `http_parse()` (api/http_request.h), as `read_request()` frames a connection | byte 0 picks the read sizes; the rest is what a client sends |
-| json | `chat_request_parse()`, `json_value_parse()`, the json_fields readers, the /v1/messages and /v1/responses translations | a request body |
+| json | `chat_request_parse()`, `json_value_parse()`, the json_fields readers, the /v1/messages, /v1/responses and Ollama (/api/chat, /api/generate, /api/embed) translations | a request body |
 | template | `chat_template_apply_at()`, `chat_template_render()` | a request's `chat_template` text |
 | messages | `tools_normalize()`, `tool_messages_json()`, `tool_grammar()`, `chat_template_render()` on 18 real templates | byte 0 picks the template; the rest is a chat body |
 | gbnf | `grammar_ref_from_gbnf()` and a constrained walk | grammar text, NUL, walk bytes |

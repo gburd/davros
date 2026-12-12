@@ -1,0 +1,1 @@
+{"model":"m","stream":false,"format":"json","options":{"temperature":0,"num_predict":64},"messages":[{"role":"user","content":"Give a JSON object"}]}
