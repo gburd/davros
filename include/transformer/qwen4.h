@@ -29,12 +29,12 @@
  * normed gated value adds on top. The conv keeps a short per-sequence
  * history, as the Gated DeltaNet's conv does.
  *
- * The attention indexer (QSA) picks, per query, the indexer.top_k /
- * compress_ratio best blocks of compress_ratio cells plus the incomplete
- * tail. While the visible cells fit that budget every complete block is
- * picked, and the attention equals dense causal attention, so davros caps
- * the context at indexer.top_k (2048) and runs the dense attention. The
- * MTP block ships in a separate file and is not read.
+ * The attention indexer (QSA, transformer/qwen4_qsa.h) picks, per query,
+ * the indexer.top_k / compress_ratio best blocks of compress_ratio cells
+ * plus the incomplete tail. While the visible cells fit that budget every
+ * complete block is picked, and the attention is the dense causal one,
+ * which then runs unchanged. The MTP block ships in a separate file and is
+ * not read.
  *
  * Speculative decoding undoes rejected draft rows through the state's
  * rollback record: qwen35_rollback_settle for the layers, and
@@ -96,6 +96,9 @@ typedef struct Qwen4Weights {
     tn_i8 *mtp_eh;
     int mtp_eh_type;
     const float *mtp_enorm, *mtp_hnorm;   /* [dim], [hc * dim] */
+    /* The sparse attention's indexer per layer (qwen4_qsa.h); a layer
+     * without one (k_proj NULL) attends densely. NULL: no layer has one. */
+    struct Qwen4Indexer *qsa;      /* [n_layers] */
 } Qwen4Weights;
 
 void qwen4_weights_free(Qwen4Weights *q);

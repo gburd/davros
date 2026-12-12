@@ -55,4 +55,9 @@ TernaryError qwen35_attention_forward_rows(RunState *const *states, const int *p
  * to be written over. A no-op for a state with no record armed. */
 void qwen35_rollback_settle(RunState *s, const Config *cfg, const MoEConfig *mc, int keep);
 
+/* NEOX (rotate-half) rotary of v's first rope_dim values at pos, freq the
+ * rope_dim / 2 frequencies (RunState.q35_rope_freq); the full-attention
+ * layers' and Qwen4's indexer's rotation. */
+void rope_apply_neox_partial(float *v, const float *freq, int rope_dim, int pos);
+
 #endif /* TN_QWEN35_ATTENTION_H */

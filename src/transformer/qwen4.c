@@ -23,6 +23,7 @@ void qwen4_weights_free(Qwen4Weights *q) {
     if (!q) return;
     free(q->attn);
     free(q->ffn);
+    free(q->qsa);
     free(q);
 }
 

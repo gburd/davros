@@ -4,6 +4,7 @@
 #include "core/platform.h"
 #include "core/config.h"
 #include "speculative/spec_scratch.h"
+#include "transformer/qwen4_qsa.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -306,7 +307,8 @@ static tn_i64 kv_bytes_per_token(const Config *cfg, const MoEConfig *mc, int kv_
   if (mc && mc->has_linear_attn) {
     tn_i64 n_full = 0;
     for (int l = 0; l < cfg->n_layers; l++) n_full += q35_layer_is_full_attn(mc, l);
-    return n_full * (tn_i64)cfg->n_kv_heads * (tn_i64)head_dim * 4 * 2;
+    return n_full * (tn_i64)cfg->n_kv_heads * (tn_i64)head_dim * 4 * 2 +
+           (tn_i64)qwen4_qsa_bytes_per_pos(cfg, mc);
   }
   /* Gemma 4's layers from kv_layers on read an earlier layer's cache. The
    * wide-head cache (has_qk_norm, F32) keeps each layer's own KV heads at

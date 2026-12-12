@@ -64,6 +64,11 @@ typedef struct {
     int  ssm_inner_size;         /* linear-attention total value width (num_v_heads * head_v_dim) */
     int  ssm_state_size;         /* linear-attention per-head K/V dim (e.g. 128) */
     int  ssm_time_step_rank;     /* linear-attention V head count (== num decay/gate heads) */
+    /* Qwen4's sparse attention (QSA, transformer/qwen4.h): every
+     * full-attention layer's indexer has qsa_heads query heads of qsa_dim,
+     * pools blocks of qsa_ratio cells and attends to qsa_top_k cells.
+     * qsa_ratio 0: no indexer (dense attention). */
+    int  qsa_heads, qsa_dim, qsa_top_k, qsa_ratio;
 
     /* Qwen3-MoE fields. has_qk_norm == 0 for ALL other models → this code
      * path is never reached, same convention as has_mla/has_linear_attn

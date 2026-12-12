@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: Qwen4's sparse attention indexer (row 5-203, wip/w9-qwen4idx)
+
+- What: transformer/qwen4_qsa.c runs the indexer of each Qwen4 full-attention layer: a raw key
+  per position, a pooled key (mean of 4 raw keys, k_norm, rotated at the block's first cell) per
+  complete block, the per-query block scores (sum of rectified head dot products) and the top
+  indexer.top_k / ratio blocks plus the incomplete tail. q35_full_rows attends over the picked
+  cells; while every complete block fits the budget the dense loop runs unchanged.
+- Why: the loader capped Qwen4 at 2048 tokens, where dense and sparse attention agree.
+- Where the state lives: RunState.q4_qsa, per position (raw) and per block (pooled), in the
+  slot's state, not in the batch core's KV pool. Qwen4 is recurrent, so it has no prefix reuse,
+  prompt store, disk checkpoints or device parts that would need to carry the keys (no DvKvIo
+  or format change). Positional storage means rejected draft rows leave nothing to undo: a row
+  rewrites its own position and the row that completes a block pools it.
+- Ties between equal block scores go to the earlier block (llama.cpp's top_k leaves them
+  unordered).
+- Tests: test_gguf_loader_checks test_qwen4_sparse_attention_pick (a scalar reference, a
+  rewrite of positions as a rejected draft does, a zero query's ties) and
+  test_qwen4_sparse_matches_dense_below_budget (bit-identical logits below the budget).
 ### 2026-12-12: served models get their trained context, sized from free RAM (wip/w9-servedctx, row 3-125)
 
 - What: served_model_load() sizes the context in a LoadCtxFn (load_gguf_model_ctx(), called

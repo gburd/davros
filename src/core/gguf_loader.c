@@ -22,6 +22,7 @@
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/qwen4.h"
+#include "transformer/qwen4_qsa.h"
 #include "transformer/encoder.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
@@ -1757,6 +1758,50 @@ static TernaryError qwen35_shape_check(const GGUFHeader *hdr, const MoEConfig *m
     return TN_ERR_UNSUPPORTED;
 }
 
+/* Qwen4's sparse attention (transformer/qwen4_qsa.h): the indexer's
+ * shape and its one block size, as llama.cpp qwen4exp.cpp's
+ * load_arch_hparams checks it. No attention.compress_ratios, or all 0:
+ * no indexer. */
+static TernaryError qwen4_qsa_config(const GGUFHeader *hdr, MoEConfig *mc, int n_layers) {
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    const uint64_t n = gguf_meta_array_count(hdr, MK("attention.compress_ratios"));
+    GGUFValType et;
+    const void *cr = n ? gguf_meta_array_data(hdr, k, &et) : NULL;
+    if (cr && (n < (uint64_t)n_layers || (et != GGUF_VAL_INT32 && et != GGUF_VAL_UINT32))) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: attention.compress_ratios must hold an "
+                        "integer for each of the %d layers\n", n_layers);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    int ratio = 0;
+    for (int l = 0; cr && l < n_layers; l++) {
+        const int r = ((const int32_t *)cr)[l];
+        if (r == 0) continue;
+        if (r < 2 || (ratio && r != ratio) || !q35_layer_is_full_attn(mc, l)) {
+            fprintf(stderr, "[gguf_loader] qwen4exp: compress ratio %d at layer %d: the "
+                            "full-attention layers must share one ratio above 1\n", r, l);
+            return TN_ERR_UNSUPPORTED;
+        }
+        ratio = r;
+    }
+    if (ratio == 0) return TN_OK;
+    mc->qsa_heads = (int)gguf_meta_u32(hdr, MK("attention.indexer.head_count"), 0);
+    mc->qsa_dim   = (int)gguf_meta_u32(hdr, MK("attention.indexer.key_length"), 0);
+    mc->qsa_top_k = (int)gguf_meta_u32(hdr, MK("attention.indexer.top_k"), 0);
+#undef MK
+    if (mc->qsa_heads < 1 || mc->qsa_heads > Q35_MAX_HEADS || mc->qsa_dim < 2 ||
+        mc->qsa_dim > Q35_MAX_HEAD_DIM || mc->qsa_dim % 2 || mc->attn_rope_dim > mc->qsa_dim ||
+        mc->qsa_top_k < ratio || mc->qsa_top_k % ratio || mc->qsa_top_k > (1 << 24)) {
+        fprintf(stderr, "[gguf_loader] qwen4exp: indexer head_count %d, key_length %d (even, "
+                        "at least the rotary width %d, at most %d), top_k %d (a multiple of "
+                        "the compress ratio %d) are not supported\n", mc->qsa_heads,
+                mc->qsa_dim, mc->attn_rope_dim, Q35_MAX_HEAD_DIM, mc->qsa_top_k, ratio);
+        return TN_ERR_UNSUPPORTED;
+    }
+    mc->qsa_ratio = ratio;
+    return TN_OK;
+}
+
 /* MoE and MLA widths the forward pass assumes (2026-11-10; unchecked before,
  * so crafted metadata overflowed buffers): per-expert scores and picks live
  * in MOE_MAX_EXPERTS arrays (moe_router.c, moe_ffn.c); routed and shared
@@ -2182,6 +2227,13 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
             fprintf(stderr, "[gguf_loader] qwen3next: ssm.time_step_rank %d is not a multiple of "
                             "ssm.group_count %d\n", mc->ssm_time_step_rank, mc->ssm_group_count);
             return TN_ERR_INVALID_CONFIG;
+        }
+        if (strcmp(hdr->arch, "qwen4exp") == 0) {
+            snprintf(k, sizeof(k), "%s.block_count", hdr->arch);
+            const int nl = (int)gguf_meta_u32(hdr, k, 0);
+            snprintf(k, sizeof(k), "%s.nextn_predict_layers", hdr->arch);
+            TernaryError qe = qwen4_qsa_config(hdr, mc, nl - (int)gguf_meta_u32(hdr, k, 0));
+            if (qe != TN_OK) return qe;
         }
         if (strcmp(hdr->arch, "qwen35") != 0) return qwen35moe_config(mc, hdr);
         return TN_OK;
@@ -3421,6 +3473,33 @@ static TernaryError q4_ple(Qwen4Weights *q, const Config *cfg, const MoEConfig *
 
 /* w->q4: the hc constants, every layer's two mixers, the head's mixer and
  * the n-gram embedding. */
+/* The sparse attention's indexer of every layer with a compress ratio
+ * (transformer/qwen4_qsa.h). */
+static TernaryError q4_indexer(Qwen4Weights *q, const Config *cfg, const MoEConfig *mc,
+                               const GGUFHeader *hdr, GGUFWeightStore *store) {
+    char nb[128];
+    q->qsa = (Qwen4Indexer *)calloc((size_t)cfg->n_layers, sizeof(*q->qsa));
+    if (!q->qsa) return TN_ERR_OOM;
+    const int d = mc->qsa_dim;
+    for (int l = 0; l < cfg->n_layers; l++) {
+        if (!q35_layer_is_full_attn(mc, l)) continue;
+        Qwen4Indexer *ix = &q->qsa[l];
+        snprintf(nb, sizeof(nb), "blk.%d.indexer.q_proj.weight", l);
+        TernaryError e = q35_proj(hdr, store, nb, mc->qsa_heads * d, cfg->dim, &ix->q_proj,
+                                  &ix->q_type);
+        if (e != TN_OK) return e;
+        snprintf(nb, sizeof(nb), "blk.%d.indexer.k_proj.weight", l);
+        if ((e = q35_proj(hdr, store, nb, d, cfg->dim, &ix->k_proj, &ix->k_type)) != TN_OK)
+            return e;
+        snprintf(nb, sizeof(nb), "blk.%d.indexer.q_norm.weight", l);
+        ix->q_norm = norm_to_f32(hdr, nb, (size_t)d, store);
+        snprintf(nb, sizeof(nb), "blk.%d.indexer.k_norm.weight", l);
+        ix->k_norm = norm_to_f32(hdr, nb, (size_t)d, store);
+        if (!ix->q_norm || !ix->k_norm) return TN_ERR_INVALID_WEIGHTS;
+    }
+    return TN_OK;
+}
+
 static TernaryError weights_from_gguf_qwen4(TransformerWeights *w, const Config *cfg,
                                             const MoEConfig *mc, const GGUFHeader *hdr,
                                             GGUFWeightStore *store) {
@@ -3461,6 +3540,7 @@ static TernaryError weights_from_gguf_qwen4(TransformerWeights *w, const Config 
         q->mtp_hnorm = norm_to_f32(hdr, "blk.0.nextn.hnorm.weight", (size_t)hc * cfg->dim, store);
         if (!q->mtp_enorm || !q->mtp_hnorm) return TN_ERR_INVALID_WEIGHTS;
     }
+    if (mc->qsa_ratio > 0 && (e = q4_indexer(q, cfg, mc, hdr, store)) != TN_OK) return e;
     return q4_ple(q, cfg, mc, hdr, store);
 }
 

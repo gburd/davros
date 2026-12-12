@@ -31,6 +31,7 @@
 
 #include "transformer/qwen35_attention.h"
 #include "transformer/qwen4.h"
+#include "transformer/qwen4_qsa.h"
 #include "transformer/attn_tiled.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "memory/aligned_alloc.h"
@@ -54,7 +55,7 @@
  * through unchanged (partial_rotary_factor < 1). No YaRN: this model ships
  * no rope.scaling.* metadata (native 262144 context, no extension needed).
  */
-static void rope_apply_neox_partial(float *v, const float *freq, int rope_dim, int pos) {
+void rope_apply_neox_partial(float *v, const float *freq, int rope_dim, int pos) {
     int half = rope_dim / 2;
     for (int i = 0; i < half; i++) {
         float theta = (float)pos * freq[i];
@@ -122,10 +123,21 @@ static void q35_full_store(RunState *s, const MoEConfig *mc, int layer, const fl
     sw_advance(&s->sw);
 }
 
+/* Step 6: sigmoid output gate (per-element, matches build_layer_attn). */
+static void q35_gate_head(float *out_h, const float *gate_h, int head_dim) {
+    for (int d = 0; d < head_dim; d++) {
+        float g = 1.0f / (1.0f + expf(-gate_h[d]));
+        out_h[d] *= g;
+    }
+}
+
 /* Head h of one token at pos against s's cache (scores, softmax, weighted
- * sum, sigmoid output gate) into out_h; s->att's row h is its scratch. */
+ * sum, sigmoid output gate) into out_h; s->att's row h is its scratch.
+ * n_sel > 0: only the cells sel[0..n_sel) (ascending, Qwen4's sparse
+ * attention), else every visible one. */
 static void q35_full_head(RunState *s, const MoEConfig *mc, int layer, int h, int kv_mul,
-                          int n_kv_h, int head_dim, const float *q_full, float *out_h, int pos) {
+                          int n_kv_h, int head_dim, const float *q_full, float *out_h, int pos,
+                          const int *sel, int n_sel) {
     const int max_seq = s->max_seq_len;
     const int valid_ctx = sw_valid_count(&s->sw, pos);
     const float inv_sqrt_hd = 1.0f / sqrtf((float)head_dim);
@@ -134,6 +146,22 @@ static void q35_full_head(RunState *s, const MoEConfig *mc, int layer, int h, in
     const int kh = h / kv_mul;
     float *att = s->att + (size_t)h * max_seq;
 
+    if (n_sel > 0) {
+        for (int t = 0; t < n_sel; t++) {
+            const int p = sw_map_position(&s->sw, sel[t]);
+            att[t] = tn_vec_dot(q_h, q35_k_row(s, mc, layer, kh, p, n_kv_h, head_dim), head_dim) *
+                     inv_sqrt_hd;
+        }
+        tn_softmax(att, n_sel);
+        memset(out_h, 0, (size_t)head_dim * sizeof(float));
+        for (int t = 0; t < n_sel; t++) {
+            const int p = sw_map_position(&s->sw, sel[t]);
+            tn_vec_saxpy(out_h, att[t], q35_v_row(s, mc, layer, kh, p, n_kv_h, head_dim),
+                         head_dim);
+        }
+        q35_gate_head(out_h, gate_h, head_dim);
+        return;
+    }
     for (int t = 0; t < valid_ctx; t++) {
         int hist     = (pos >= valid_ctx) ? (pos - valid_ctx + 1 + t) : t;
         int mapped_t = sw_map_position(&s->sw, hist);
@@ -149,11 +177,7 @@ static void q35_full_head(RunState *s, const MoEConfig *mc, int layer, int h, in
         tn_vec_saxpy(out_h, att[t], q35_v_row(s, mc, layer, kh, mapped_t, n_kv_h, head_dim),
                      head_dim);
     }
-    /* Step 6: sigmoid output gate (per-element, matches build_layer_attn) */
-    for (int d = 0; d < head_dim; d++) {
-        float g = 1.0f / (1.0f + expf(-gate_h[d]));
-        out_h[d] *= g;
-    }
+    q35_gate_head(out_h, gate_h, head_dim);
 }
 
 static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
@@ -209,7 +233,7 @@ static void q35_full_attn_forward(RunState *s, const TransformerWeights *w,
     t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
     for (int h = 0; h < n_head; h++)
         q35_full_head(s, mc, layer, h, kv_mul, n_kv_h, head_dim, q_full,
-                      attn_concat + (size_t)h * head_dim, pos);
+                      attn_concat + (size_t)h * head_dim, pos, NULL, 0);
     if (t_step)
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
 
@@ -555,6 +579,7 @@ static void q35_block_out(SpecBatchScratch *sb, const TransformerWeights *w, int
 /* [rows][...] scratch of one rows call, grown on the dispatching thread. */
 static TN_THREAD_LOCAL TnThreadBuf s_q35_rows_buf;
 static TN_THREAD_LOCAL TnThreadBuf s_q35_rbj_buf;   /* [rows] q35_rb_row of each */
+static TN_THREAD_LOCAL TnThreadBuf s_q35_nsel_buf;  /* [rows] qwen4_qsa_rows' counts */
 
 typedef struct {
     RunState *const *states;
@@ -567,6 +592,8 @@ typedef struct {
     const int *rbj;      /* [n] each row's armed index (q35_rb_row), -1: none */
     const float *q_all, *qkv_all, *g_all, *beta_all;
     float *conv_all, *core_all, *out_all;
+    const int *sel, *n_sel;   /* Qwen4's picked cells per row (qwen4_qsa_rows), or NULL */
+    int sel_stride;
 } Q35RowsArgs;
 
 /* Full attention, heads [start, end) of every row, rows in order: a head
@@ -580,7 +607,8 @@ static void q35_rows_heads_task(void *arg, int thread_id, int start, int end) {
             q35_full_head(a->states[k], a->mc, a->layer, h, a->kv_mul, a->n_kv_h, a->head_dim,
                           a->q_all + (size_t)k * a->q_width,
                           a->out_all + (size_t)k * a->out_width + (size_t)h * a->head_dim,
-                          a->pos_arr[k]);
+                          a->pos_arr[k], a->sel ? a->sel + (size_t)k * a->sel_stride : NULL,
+                          a->n_sel ? a->n_sel[k] : 0);
 }
 
 /* Linear attention, channels [start, end) of every row's conv, rows in
@@ -633,9 +661,10 @@ static size_t q35_row_floats(const Config *cfg, const MoEConfig *mc) {
     return full > lin ? full : lin;
 }
 
-static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatchScratch *sb,
-                          const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
-                          int layer, int n, float *buf, ThreadPool *tp) {
+static TernaryError q35_full_rows(RunState *const *states, const int *pos_arr,
+                                  SpecBatchScratch *sb, const TransformerWeights *w,
+                                  const Config *cfg, const MoEConfig *mc, int layer, int n,
+                                  float *buf, ThreadPool *tp) {
     const int dim = cfg->dim, n_head = cfg->n_heads, n_kv_h = cfg->n_kv_heads;
     const int head_dim = mc->attn_head_dim;
     const int q_width = 2 * n_head * head_dim, kv_width = n_kv_h * head_dim;
@@ -663,14 +692,27 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
                        pos_arr[k]);
     }
 
-    /* Step 5: the heads over the pool once the rows read enough positions. */
+    /* Step 5: Qwen4's indexer picks each row's cells (none: dense). */
     Q35RowsArgs a;
     memset(&a, 0, sizeof(a));
+    const Qwen4Indexer *ix = w->q4 && w->q4->qsa ? &w->q4->qsa[layer] : NULL;
+    if (ix && ix->k_proj) {
+        int *n_sel = (int *)tn_thread_buf(&s_q35_nsel_buf, (size_t)n * sizeof(int));
+        if (!n_sel) return TN_ERR_OOM;
+        TernaryError e = qwen4_qsa_rows(states, pos_arr, n, sb->xb, ix, cfg, mc, layer, &a.sel,
+                                        n_sel, tp);
+        if (e != TN_OK) return e;
+        a.n_sel = n_sel;
+        a.sel_stride = mc->qsa_top_k + mc->qsa_ratio - 1;
+    }
+
+    /* Step 6: the heads over the pool once the rows read enough positions. */
     a.states = states; a.pos_arr = pos_arr; a.w = w; a.mc = mc; a.layer = layer; a.n = n;
     a.head_dim = head_dim; a.kv_mul = n_head / n_kv_h; a.n_kv_h = n_kv_h; a.q_width = q_width;
     a.out_width = out_width; a.q_all = q_all; a.out_all = out_all;
     int work = 0;
-    for (int k = 0; k < n; k++) work += sw_valid_count(&states[k]->sw, pos_arr[k]);
+    for (int k = 0; k < n; k++)
+        work += a.n_sel && a.n_sel[k] ? a.n_sel[k] : sw_valid_count(&states[k]->sw, pos_arr[k]);
     const int min_ctx = attn_parallel_min_ctx_get();
     if (tp && n_head > 1 && min_ctx > 0 && work >= min_ctx)
         threadpool_dispatch(tp, q35_rows_heads_task, &a, n_head);
@@ -681,6 +723,7 @@ static void q35_full_rows(RunState *const *states, const int *pos_arr, SpecBatch
     tn_dense_matmul_dispatch_batch(sb->xb2, out_all, w->wo[layer], w->wo_type[layer], out_width,
                                    dim, n, tp);
     q35_block_out(sb, w, dim, n);
+    return TN_OK;
 }
 
 static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBatchScratch *sb,
@@ -765,13 +808,14 @@ TernaryError qwen35_attention_forward_rows(RunState *const *states, const int *p
     if (!buf || !rbj) return TN_ERR_OOM;
     for (int k = 0; k < n_tokens; k++) rbj[k] = q35_rb_row(states[k], pos_arr[k]);
     int64_t t_step = tn_step_timing_enabled() ? tn_step_timing_now_ns() : 0;
+    TernaryError e = TN_OK;
     if (q35_layer_is_full_attn(mc, layer))
-        q35_full_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, tp);
+        e = q35_full_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, tp);
     else
         q35_linear_rows(states, pos_arr, sb, w, cfg, mc, layer, n_tokens, buf, rbj, tp);
     /* One bracket per call: the rows' steps interleave per row. */
     if (t_step) tn_step_timing_add(TN_STEP_11_ATTN_SCORE, tn_step_timing_now_ns() - t_step);
-    return TN_OK;
+    return e;
 }
 
 void qwen35_attention_forward(RunState *s, const TransformerWeights *w,

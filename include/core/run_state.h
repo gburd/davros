@@ -214,6 +214,10 @@ typedef struct {
   RunStateBuf g3n_alt;       /* Gemma 3n: the rows' AltUp streams past the first (gemma3n.h) */
   RunStateBuf q4_hist;       /* Qwen4: the n-gram embedding's conv history (qwen4.h) */
   int q4_prev[8];            /* Qwen4: the tokens before, newest first, -1 before the start */
+  /* Qwen4's sparse attention (qwen4_qsa.h): per full-attention layer the
+   * indexer's raw key of every position, then the pooled key of every
+   * block (q35_run_state_alloc; NULL without an indexer). */
+  float *q4_qsa;
 } RunState;
 
 /* Row index of (layer, kv_head, physical position pos) in s's generic KV

@@ -19,6 +19,7 @@
 #include "core/platform.h"   /* tn_i64 */
 #include "math/rope.h"
 #include "memory/aligned_alloc.h"
+#include "transformer/qwen4_qsa.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -103,7 +104,7 @@ TernaryError q35_run_state_alloc_ex(RunState *s, const Config *cfg, const MoECon
         const tn_i64 FIXED_BUDGET_BYTES = test_bytes && *test_bytes ? atoll(test_bytes)
                                                                     : 600000000LL;
         tn_i64 per_pos_bytes = (tn_i64)n_kv_h * (tn_i64)head_dim * 2 * (tn_i64)sizeof(float)
-                             * (tn_i64)n_full_layers;
+                             * (tn_i64)n_full_layers + (tn_i64)qwen4_qsa_bytes_per_pos(cfg, mc);
         if (per_pos_bytes > 0) {
             tn_i64 safe_max = FIXED_BUDGET_BYTES / per_pos_bytes;
             if (safe_max < 256) safe_max = 256; /* never below a minimal usable context */
@@ -152,6 +153,13 @@ TernaryError q35_run_state_alloc_ex(RunState *s, const Config *cfg, const MoECon
             rs[l] = (float *)tn_aligned_calloc(recur_elems, sizeof(float), 64);
             if (!cs[l] || !rs[l]) { q35_run_state_free(s, cfg, mc); return TN_ERR_OOM; }
         }
+    }
+
+    /* Qwen4's indexer keys (qwen4_qsa.h), per position like the K/V. */
+    const size_t qsa = qwen4_qsa_floats(cfg, mc, max_seq_len);
+    if (qsa) {
+        s->q4_qsa = (float *)tn_aligned_calloc(qsa, sizeof(float), 64);
+        if (!s->q4_qsa) { q35_run_state_free(s, cfg, mc); return TN_ERR_OOM; }
     }
 
     /* One token's scratch for qwen35_attention.c. */
@@ -213,6 +221,8 @@ void q35_run_state_free(RunState *s, const Config *cfg, const MoEConfig *mc) {
         tn_aligned_free(s->q35_rope_freq);
         s->q35_rope_freq = NULL;
     }
+    tn_aligned_free(s->q4_qsa);
+    s->q4_qsa = NULL;
     s->q35_head_dim = 0;
     float **scratch[] = { &s->q35_q, &s->q35_k, &s->q35_v, &s->q35_attn_out, &s->q35_qkv,
                           &s->q35_conv_out, &s->q35_z, &s->q35_core_out, &s->q35_beta,

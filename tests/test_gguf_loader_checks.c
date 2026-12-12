@@ -19,6 +19,7 @@
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/qwen4.h"
+#include "transformer/qwen4_qsa.h"
 #include "transformer/nextn.h"
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
@@ -3070,6 +3071,8 @@ static void q35_batched_at_the_cap(LoadedModel *M, const int *ids) {
  * below are that formula's, worked in Python). */
 static void meta_arch_i32_array(GGUFHeader *h, const char *suffix, const int32_t *v, int n);
 enum { Q4HC = 4, Q4LR = 4, Q4NG = 3, Q4PG = 2, Q4NH = (Q4NG - 1) * Q4PG, Q4RD = 8, Q4PV = 7 };
+/* The fixture's indexer: heads, key width, budget (cells), block size. */
+enum { QSAH = 2, QSAD = 16, QSAK = 4, QSAR = 2 };
 
 static void meta_arch_u64_array(GGUFHeader *h, const char *suffix, const uint64_t *v, int n) {
     uint64_t *buf = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
@@ -3142,7 +3145,21 @@ static GGUFHeader *build_qwen4(int live) {
         }
     meta_arch_u32(h, "hyper_connection.count", Q4HC);
     meta_arch_u32(h, "hyper_connection.low_rank", Q4LR);
-    meta_arch_u32(h, "attention.indexer.top_k", 8);
+    /* The sparse attention's indexer at the full-attention layer 3, with a
+     * budget of two blocks of two cells: it picks from position 5 on. */
+    const int32_t ratios[QL] = { 0, 0, 0, QSAR };
+    meta_arch_i32_array(h, "attention.compress_ratios", ratios, QL);
+    meta_arch_u32(h, "attention.indexer.head_count", QSAH);
+    meta_arch_u32(h, "attention.indexer.key_length", QSAD);
+    meta_arch_u32(h, "attention.indexer.top_k", QSAK);
+    tensor_f32(h, "blk.3.indexer.q_proj.weight", QD, QSAH * QSAD);
+    q4_fill(h, "blk.3.indexer.q_proj.weight", 20.0f, 0.0f);
+    tensor_f32(h, "blk.3.indexer.k_proj.weight", QD, QSAD);
+    q4_fill(h, "blk.3.indexer.k_proj.weight", 20.0f, 0.0f);
+    tensor_f32(h, "blk.3.indexer.q_norm.weight", QSAD, 0);
+    q4_fill(h, "blk.3.indexer.q_norm.weight", 0.0f, 1.0f);
+    tensor_f32(h, "blk.3.indexer.k_norm.weight", QSAD, 0);
+    q4_fill(h, "blk.3.indexer.k_norm.weight", 0.0f, 1.0f);
     const int32_t ple_layer = 1;
     meta_arch_i32_array(h, "ple.layers", &ple_layer, 1);
     meta_arch_u32(h, "ple.ngram_size", Q4NG);
@@ -3189,24 +3206,24 @@ static GGUFHeader *build_qwen4(int live) {
     return h;
 }
 
-/* Logits after each of tokens[0..n) one at a time (rows 0) or as one
- * batched call (rows 1, every row's logits), positions 0..n-1, twice from
- * position 0 when twice. 0 when it did not run. */
+/* Logits after each of tokens[0..n) (n <= 16) one at a time (rows 0) or
+ * as one batched call (rows 1, every row's logits), positions 0..n-1,
+ * twice from position 0 when twice. 0 when it did not run. */
 static int q4_logits(Loaded *L, const int *tokens, int n, int rows, int twice, float *out) {
     RunState s;
     SpecBatchScratch sb;
     memset(&sb, 0, sizeof(sb));
     int ok = 0;
-    L->cfg.seq_len = 8;
-    if (run_state_alloc_ex(&s, &L->cfg, 8, true) == TN_OK &&
-        q35_run_state_alloc(&s, &L->cfg, &L->mc, 8) == TN_OK &&
+    L->cfg.seq_len = 16;
+    if (run_state_alloc_ex(&s, &L->cfg, 16, true) == TN_OK &&
+        q35_run_state_alloc(&s, &L->cfg, &L->mc, 16) == TN_OK &&
         spec_batch_scratch_alloc(&sb, &L->cfg, n) == TN_OK) {
         ok = 1;
         for (int pass = 0; pass <= twice && ok; pass++) {
-            sw_init(&s.sw, 8, 0);
+            sw_init(&s.sw, 16, 0);
             if (rows) {
-                int pos[8];
-                RunState *st[8];
+                int pos[16];
+                RunState *st[16];
                 for (int k = 0; k < n; k++) { pos[k] = k; st[k] = &s; }
                 ok = transformer_forward_multi_ex(tokens, pos, st, n, NULL, &L->cfg, &L->w, &sb,
                                                   &L->mc, NULL, out) == TN_OK;
@@ -3290,6 +3307,134 @@ static float q4_rollback_diff(Loaded *L) {
     return worst;
 }
 
+/* Qwen4's sparse attention (transformer/qwen4_qsa.h) against a scalar
+ * reference written from llama.cpp's build_qsa_sel and set_input_kpool: a
+ * block's pooled key is the mean of its raw keys, normed and rotated at its
+ * first cell; a query scores each complete block by its rectified head
+ * dot products and keeps the QSAK / QSAR best (ties to the earlier block)
+ * plus the incomplete tail. Raw keys go in at 13 positions and every
+ * position's pick must be the reference's; then positions 6-9 are written
+ * again with other keys, as a rejected draft's rows are, and the picks must
+ * follow the new keys. A zero query ties every block: the earliest win. */
+static void ref_rope_neox(float *v, int hd, int pos, float theta);
+
+static int ref_qsa_pick(const float *raw, const float *q, int pos, int *sel) {
+    const int nv = (pos + 1) / QSAR, n_top = QSAK / QSAR;
+    float score[16], one[QSAD];
+    for (int i = 0; i < QSAD; i++) one[i] = 1.0f;
+    if (nv <= n_top) return 0;
+    for (int b = 0; b < nv; b++) {
+        float pk[QSAD] = { 0 };
+        for (int m = 0; m < QSAR; m++)
+            for (int i = 0; i < QSAD; i++) pk[i] += raw[(b * QSAR + m) * QSAD + i];
+        for (int i = 0; i < QSAD; i++) pk[i] /= (float)QSAR;
+        ref_rmsnorm(pk, pk, one, QSAD);
+        ref_rope_neox(pk, QSAD, b * QSAR, 10000.0f);
+        score[b] = 0.0f;
+        for (int h = 0; h < QSAH; h++) {
+            float d = 0.0f;
+            for (int i = 0; i < QSAD; i++) d += q[h * QSAD + i] * pk[i];
+            score[b] += fmaxf(d, 0.0f) / sqrtf((float)QSAD);
+        }
+    }
+    int taken[16] = { 0 }, n = 0;
+    for (int t = 0; t < n_top; t++) {
+        int best = -1;
+        for (int b = 0; b < nv; b++)
+            if (!taken[b] && (best < 0 || score[b] > score[best])) best = b;
+        taken[best] = 1;
+    }
+    for (int b = 0; b < nv; b++)
+        for (int m = 0; taken[b] && m < QSAR; m++) sel[n++] = b * QSAR + m;
+    for (int c = nv * QSAR; c <= pos; c++) sel[n++] = c;
+    return n;
+}
+
+static void test_qwen4_sparse_attention_pick(void) {
+    enum { P = 13 };
+    Config cfg;
+    MoEConfig mc;
+    RunState s;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&mc, 0, sizeof(mc));
+    memset(&s, 0, sizeof(s));
+    cfg.n_layers = QL;
+    mc.has_linear_attn = 1;
+    mc.full_attention_interval = 4;
+    mc.attn_rope_dim = QSAD;
+    mc.qsa_heads = QSAH; mc.qsa_dim = QSAD; mc.qsa_top_k = QSAK; mc.qsa_ratio = QSAR;
+    s.max_seq_len = 16;
+    float freq[QSAD / 2], ones[QSAD], raw[P * QSAD], q[QSAH * QSAD], scratch[32];
+    rope_precompute_freqs(freq, QSAD, 10000.0f);
+    for (int i = 0; i < QSAD; i++) ones[i] = 1.0f;
+    s.q35_rope_freq = freq;
+    s.q4_qsa = (float *)calloc(qwen4_qsa_floats(&cfg, &mc, 16), sizeof(float));
+    Qwen4Indexer ix;
+    memset(&ix, 0, sizeof(ix));
+    ix.k_norm = ones;
+    for (int i = 0; i < P * QSAD; i++) raw[i] = q35_value("qsa_raw", 0, (size_t)i);
+    for (int i = 0; i < QSAH * QSAD; i++) q[i] = q35_value("qsa_q", 0, (size_t)i);
+    int bad = 0, sparse = 0;
+    for (int round = 0; round < 3; round++) {
+        /* Round 1 rewrites positions 6-9; round 2 asks with a zero query. */
+        if (round == 1)
+            for (int i = 6 * QSAD; i < 10 * QSAD; i++) raw[i] = q35_value("qsa_redo", 0, (size_t)i);
+        if (round == 2) memset(q, 0, sizeof(q));
+        for (int p = round == 1 ? 6 : 0; round < 2 && p < (round ? 10 : P); p++)
+            qwen4_qsa_store(&s, &mc, &ix, 3, raw + p * QSAD, p, 1e-5f);
+        for (int p = 0; p < P; p++) {
+            int got[QSAK + QSAR], want[QSAK + QSAR];
+            const int ng = qwen4_qsa_pick(&s, &mc, 3, q, p, scratch, got);
+            const int nw = ref_qsa_pick(raw, q, p, want);
+            sparse += ng > 0;
+            bad += ng != nw || memcmp(got, want, (size_t)nw * sizeof(int)) != 0;
+            if (round == 2 && p == 6) bad += ng != 5 || got[0] != 0 || got[3] != 3 || got[4] != 6;
+        }
+    }
+    char msg[160];
+    snprintf(msg, sizeof(msg), "sparse attention picks = the reference at 3 x 13 positions "
+             "(%d differ, %d sparse)", bad, sparse);
+    TEST_ASSERT(bad == 0 && sparse == 3 * (P - 5), msg);
+    free(s.q4_qsa);
+}
+
+/* The indexer leaves the logits of positions below its budget bit for bit
+ * those of the same file without an indexer (dense attention; the fixture
+ * picks from position 5, nv = 3 blocks of 2 over a budget of 2), and moves
+ * them from there on; rows and one row at a time agree past the budget. */
+static void test_qwen4_sparse_matches_dense_below_budget(void) {
+    enum { N = 9 };
+    static const int toks[N] = { 1, 2, 3, 4, 0, 5, 2, 1, 3 };
+    float lg[2][N * V], rows[N * V];
+    int ok = 1;
+    for (int with = 0; with < 2; with++) {
+        GGUFHeader *h = build_qwen4(1);
+        if (!with) {
+            char k[96];
+            snprintf(k, sizeof(k), "%s.attention.compress_ratios", h->arch);
+            GGUFMeta *m = (GGUFMeta *)gguf_meta_find(h, k);
+            memset((void *)(uintptr_t)m->val.array.data, 0, QL * sizeof(int32_t));
+        }
+        Loaded L;
+        ok &= load(h, &L) == TN_OK && (L.mc.qsa_ratio == (with ? QSAR : 0));
+        ok = ok && q4_logits(&L, toks, N, 0, 0, lg[with]) &&
+             (!with || q4_logits(&L, toks, N, 1, 0, rows));
+        unload(&L, h);
+    }
+    const size_t below = 5 * V * sizeof(float);
+    float mx = 0.0f, dpast = 0.0f, drows = 0.0f;
+    if (ok) {
+        dpast = q4_max_diff(lg[1] + 5 * V, lg[0] + 5 * V, (N - 5) * V, &mx);
+        drows = q4_max_diff(rows, lg[1], N * V, &mx);
+    }
+    char msg[200];
+    snprintf(msg, sizeof(msg), "qwen4exp with an indexer: positions 0-4 bit-identical to dense, "
+             "5-8 moved by %.3g, rows vs one row %.3g of %.3g", (double)dpast, (double)drows,
+             (double)mx);
+    TEST_ASSERT(ok && memcmp(lg[0], lg[1], below) == 0 && dpast > 1e-4f * mx &&
+                    drows <= 1e-5f * mx, msg);
+}
+
 /* Qwen4's MTP sidecar (gguf_qwen4_mtp_view): a live qwen4exp fixture made
  * into the sidecar's shape (block_count QL + 1, nextn_predict_layers 1,
  * the full-attention layer QL - 1's tensors as blk.QL.*, the head mixer as
@@ -3327,6 +3472,14 @@ static void test_qwen4_mtp_sidecar(void) {
     TEST_ASSERT(bc != NULL, "the fixture has a block_count");
     if (bc) bc->val.u32 = QL + 1;
     meta_arch_u32(h, "nextn_predict_layers", 1);
+    /* The sidecar's compress_ratios hold its one layer's (the real file's
+     * [4]): the trunk's last entry. */
+    snprintf(n, sizeof(n), "%s.attention.compress_ratios", h->arch);
+    GGUFMeta *cr = (GGUFMeta *)gguf_meta_find(h, n);
+    if (cr) {
+        cr->val.array.data = (const int32_t *)cr->val.array.data + (QL - 1);
+        cr->val.array.count = 1;
+    }
     snprintf(n, sizeof(n), "blk.%d.nextn.eh_proj.weight", QL);
     tensor_f32(h, n, 2 * QD, QD);
     q4_fill(h, n, 20.0f, 0.0f);
@@ -3340,10 +3493,11 @@ static void test_qwen4_mtp_sidecar(void) {
     Loaded L;
     const TernaryError le = load(h, &L);
     char msg[200];
-    snprintf(msg, sizeof(msg), "the MTP block loads: one full-attention layer, eh_proj and its "
-             "norms, nothing left unused (%d)", weights_gguf_last_unused_count());
+    snprintf(msg, sizeof(msg), "the MTP block loads: one full-attention layer with its indexer, "
+             "eh_proj and its norms, nothing left unused (%d)", weights_gguf_last_unused_count());
     TEST_ASSERT(le == TN_OK && L.cfg.n_layers == 1 && L.w.q4 && L.w.q4->ple_layer < 0 &&
                     L.w.q4->mtp_eh && L.w.q4->mtp_enorm && L.w.q4->mtp_hnorm &&
+                    L.mc.qsa_ratio == QSAR && L.w.q4->qsa && L.w.q4->qsa[0].k_proj &&
                     q35_layer_is_full_attn(&L.mc, 0) && weights_gguf_last_unused_count() == 0,
                 msg);
     if (le == TN_OK) {
@@ -3401,7 +3555,7 @@ static void test_qwen4_hyper_connections_and_ngrams(void) {
         snprintf(msg, sizeof(msg), "qwen4exp (%s) loads: hc, the n-gram embedding at layer 1, a "
                  "context capped at the indexer budget (%d), unused: the 9 renamed norms only",
                  live == 1 ? "live" : "degenerate", L.cfg.seq_len);
-        TEST_ASSERT(le == TN_OK && L.w.q4 && L.w.q4->ple_layer == 1 && L.cfg.seq_len == 8 &&
+        TEST_ASSERT(le == TN_OK && L.w.q4 && L.w.q4->ple_layer == 1 && L.cfg.seq_len == QSAK &&
                         !L.w.rms_final_weight && weights_gguf_last_unused_count() == 2 * QL + 1,
                     msg);
         if (le != TN_OK) { unload(&L, h); continue; }
@@ -8634,6 +8788,8 @@ int main(void) {
     RUN_TEST(test_qwen3next_matches_qwen35moe);
     RUN_TEST(test_qwen4_hyper_connections_and_ngrams);
     RUN_TEST(test_qwen4_mtp_sidecar);
+    RUN_TEST(test_qwen4_sparse_attention_pick);
+    RUN_TEST(test_qwen4_sparse_matches_dense_below_budget);
     RUN_TEST(test_deepseek_nextn_view);
     RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
