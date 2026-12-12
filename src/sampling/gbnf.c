@@ -627,7 +627,9 @@ static int prefetch_run(void *arg) {
     pthread_mutex_lock(&pf->mu);
     int mine = pf->pending;
     pf->pending = 0;
-    pf->walking = mine;
+    /* A job whose mask was claimed (or taken by a later job) leaves
+     * walking alone: another job may own the state. */
+    if (mine) pf->walking = 1;
     pthread_mutex_unlock(&pf->mu);
     if (mine) {
         memset(pf->mask, 0, (size_t)vocab_trie_n_tokens(pf->vt));

@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-11. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: a stale grammar prefetch job no longer frees the state while another walks it (wip/w9-lazy2)
+
+- What: prefetch_run() in sampling/gbnf.c sets `walking` only when it takes the pending mask;
+  a job that finds nothing pending leaves the flag alone.
+- Why: it wrote `walking = pending`. With two pool threads, two jobs of one state can run at
+  once, and in either order one clears `walking` under the other's walk: a stale job (its mask
+  claimed) finding nothing pending while the newer job walks, or a stale job taking the newer
+  job's pending mask and the newer job then finding nothing pending. The next gbnf_state_* call
+  then changed the state under that walk. Found by the 3-108 x 5-193 case in test_tool_calls (a
+  lazy grammar armed after free text): TSan reported intern_out() racing with itself, and ASan
+  leaked a state's per-state tables. test_gbnf pins the pool to one thread, which never runs
+  two jobs at once, so its prefetch test could not see it.
+- Verified: see the commit message.
+- Affected: src/sampling/gbnf.c.
+
 ### 2026-12-12: the CLI's --prompt with a GPU --device runs on the CPU when no layer is placed (wip/w9-cliauto, row 5-226)
 
 - What: cli_device_up() in src/cli/main.c returns 2 when device_setup() left no device part
