@@ -184,7 +184,7 @@ int main(int argc, char **argv) {
 #endif
     printf("SIMD: %s\n", tn_simd_init());
     if (davros_rt_init() != 0) return 1;
-    KVStrategyOptions kv_opt = { 0, 0.0f, kv_type, NULL };
+    KVStrategyOptions kv_opt = { 0, 0.0f, kv_type, NULL, 0 };
     kv_strategy_set_options(&kv_opt);
     ThreadPool *tp = threadpool_create(threads);
     LoadedModel m;

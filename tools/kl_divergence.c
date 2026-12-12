@@ -411,7 +411,7 @@ int main(int argc, char **argv) {
     }
     tn_simd_init();
     if (davros_rt_init() != 0) return 1;
-    KVStrategyOptions kv_opt = { 0, 0.0f, KV_TYPE_F32, NULL };
+    KVStrategyOptions kv_opt = { 0, 0.0f, KV_TYPE_F32, NULL, 0 };
     kv_strategy_set_options(&kv_opt);
     ThreadPool *tp = threadpool_create(a.threads);
     static LoadedModel M;
