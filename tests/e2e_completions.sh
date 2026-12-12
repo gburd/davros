@@ -20,10 +20,10 @@
 #     one), a prompt answered after an
 #     unrelated request gets the text it got before it (2026-11-30: the
 #     linear-attention layers' recurrent state carried over between
-#     requests); and with its attention KV capped at 512 positions
-#     (DAVROS_TEST_Q35_KV_BYTES), /v1/models reports that context, a longer
-#     prompt gets 400 and a long generation ends `length` there (2026-12-02:
-#     the context stayed 2048 and such a prompt overflowed the KV cache).
+#     requests); and with --ctx-size 512, /v1/models reports that context,
+#     a longer prompt gets 400 and a long generation ends `length` there
+#     (2026-12-02: the context stayed above the attention KV's ceiling and
+#     such a prompt overflowed the KV cache).
 # Usage: tests/e2e_completions.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_completions.sh <model.gguf>}"
@@ -145,9 +145,8 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 
 Q35="${DAVROS_QWEN35_MODEL:-}"
 if [ -n "$Q35" ] && [ -f "$Q35" ]; then
-    # 512 positions of Qwen3.5-0.8B's attention KV (6 layers, 2 KV heads of 256).
-    DAVROS_TEST_Q35_KV_BYTES=12582912 $BIN --model "$Q35" --port "$PORT" --server --web-ui off \
-        --ctx-size 2048 --no-update-check > "$TMP/server3.log" 2>&1 &
+    $BIN --model "$Q35" --port "$PORT" --server --web-ui off \
+        --ctx-size 512 --no-update-check > "$TMP/server3.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 1200); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break

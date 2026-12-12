@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: no fixed 600 MB ceiling on the Qwen3.5 family's attention KV (wip/w9-qwen4idx)
+
+- What: q35_run_state_alloc() allocates the context it is given; the loaders no longer lower
+  cfg->seq_len to a smaller state. --ctx-size and select_kv_strategy() decide the context.
+- Why: the ceiling guarded against the sizer's old head width and MemAvailable's self-count,
+  both fixed (ae83c0a77, true_room 5-161/5-177 B); it held Qwen4-35B-A3B to ~12.6k tokens.
+- Tests: test_qwen35_context_is_the_state sets 300 positions through the sizer and loads a
+  2.4M-position context past the old ceiling (fails with the ceiling planted back);
+  DAVROS_TEST_Q35_KV_BYTES is gone; e2e_completions' Qwen3.5 leg uses --ctx-size 512.
+
 ### 2026-12-12: Qwen4's sparse attention indexer (row 5-203, wip/w9-qwen4idx)
 
 - What: transformer/qwen4_qsa.c runs the indexer of each Qwen4 full-attention layer: a raw key

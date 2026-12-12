@@ -3611,31 +3611,29 @@ static void test_qwen4_hyper_connections_and_ngrams(void) {
 }
 
 
-/* Qwen3.5's attention KV has a fixed ceiling (q35_run_state_alloc; the test
- * hook DAVROS_TEST_Q35_KV_BYTES sets it to 300 positions of this shape),
- * so its state may hold fewer positions than the context the model was
- * loaded with. The loaded model's context is what the state holds: a
- * prompt longer than it is refused, a generation ends `length` at its
- * end. (2026-12-02 review: the context stayed 4096, a 400-token prompt
- * wrote past the KV cache, ASan heap-buffer-overflow in q35_full_store.) */
+/* Qwen3.5's context is the one the KV sizer picks (select_kv_strategy,
+ * here --ctx-size 300 through kv_strategy_set_options), and the state holds
+ * exactly that many positions: a prompt longer than it is refused, a
+ * generation ends `length` at its end. (2026-12-02 review: the context
+ * stayed 4096 above a smaller state, a 400-token prompt wrote past the KV
+ * cache, ASan heap-buffer-overflow in q35_full_store.) */
 static void test_qwen35_context_is_the_state(void) {
     enum { CAP = 300 };
-    char bytes[32];
-    snprintf(bytes, sizeof(bytes), "%d", CAP * QKV * QHD * 2 * (int)sizeof(float));
-    setenv("DAVROS_TEST_Q35_KV_BYTES", bytes, 1);
     GGUFHeader *h = build_qwen35(0);
     const char *path = tn_test_tmp("qwen35_ctx.gguf");
     static LoadedModel M;
     memset(&M, 0, sizeof(M));
+    KVStrategyOptions ko = { CAP, 0.0f, KV_TYPE_F32, NULL, 0 };
+    kv_strategy_set_options(&ko);
     const int ok = write_header(h, path) == 0 &&
-                   load_gguf_model(&M, path, false, 4096, NULL, false) == TN_OK;
-    unsetenv("DAVROS_TEST_Q35_KV_BYTES");
+                   load_gguf_model(&M, path, true, 0, NULL, false) == TN_OK;
+    kv_strategy_set_options(NULL);
     free_bufs();
     free(h);
-    TEST_ASSERT(ok, "qwen35 file written and loaded with a 4096-token context");
+    TEST_ASSERT(ok, "qwen35 file written and loaded with --ctx-size 300");
     if (!ok) { unlink(path); return; }
     TEST_ASSERT(M.state->max_seq_len == CAP && M.config.seq_len == CAP,
-                "the model's context is the 300 positions its state holds");
+                "the sizer's 300-position context is the model's and its state's");
     static int ids[CAP + 100];
     for (int i = 0; i < CAP + 100; i++) ids[i] = 1 + i % (V - 1);
     GenerationStats st;
@@ -3647,6 +3645,32 @@ static void test_qwen35_context_is_the_state(void) {
                     st.completion_tokens == 0, "a 400-token prompt is refused");
     q35_batched_at_the_cap(&M, ids);
     loaded_model_free(&M);
+    unlink(path);
+
+    /* No fixed ceiling under the sizer: 2.4M positions of this shape (256
+     * bytes each, 614 MB, lazily committed) are past the 600 MB the state
+     * once kept to, and the state takes them when the sizer allows them. */
+    enum { BIG = 2400000 };
+    h = build_qwen35(0);
+    meta_arch_u32(h, "context_length", BIG);
+    memset(&M, 0, sizeof(M));
+    ko.ctx_size = BIG;
+    kv_strategy_set_options(&ko);
+    const int ok2 = write_header(h, path) == 0 &&
+                    load_gguf_model(&M, path, true, 0, NULL, false) == TN_OK;
+    kv_strategy_set_options(NULL);
+    free_bufs();
+    free(h);
+    if (ok2 && M.config.seq_len < BIG) {
+        printf("  (skip: the sizer gives this host %d of %d positions)\n", M.config.seq_len, BIG);
+    } else {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "a 2.4M-position context past the old 600 MB ceiling: "
+                 "state %d, context %d", ok2 ? M.state->max_seq_len : -1,
+                 ok2 ? M.config.seq_len : -1);
+        TEST_ASSERT(ok2 && M.state->max_seq_len == BIG, msg);
+    }
+    if (ok2) loaded_model_free(&M);
     unlink(path);
 }
 

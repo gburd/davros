@@ -64,65 +64,7 @@ TernaryError q35_run_state_alloc_ex(RunState *s, const Config *cfg, const MoECon
         conv_dim <= 0 || n_v_heads <= 0 || state_sz <= 0 || max_seq_len <= 0)
         return TN_ERR_INVALID_WEIGHTS;
 
-    /* Defense-in-depth RAM safety cap for this arch's OWN K/V cache.
-     *
-     * select_kv_strategy()'s existing budget check (called earlier in
-     * main.c, before this function) sizes RunState's *generic*
-     * key_cache/value_cache using config_head_dim(cfg) == dim/n_heads,
-     * which is wrong for this arch (5120/24 truncates to 213, not the real
-     * 256) — and that generic cache is skipped entirely for qwen35 now
-     * (run_state_alloc_ex's skip_kv_cache), but its budget check still
-     * doesn't know this file allocates its own, additive K/V cache.
-     *
-     * This does NOT use tn_get_free_ram() (MemAvailable) the way
-     * mla_run_state.c's sibling code effectively relies on elsewhere:
-     * MemAvailable counts this process's OWN clean, MAP_POPULATE'd model
-     * weight pages (src/memory/mapped_file.c pre-faults the whole ~7 GB
-     * file at open time) as reclaimable/"available" RAM, even though this
-     * process needs them resident to run at all. Sizing a NEW allocation
-     * off that inflated number is what caused a real near-OOM (~15.5 GB
-     * RSS on a 15 GB host, well past a 14.7 GB kill threshold) during
-     * verification — see docs/ai/mistakes.md. A fixed, conservative
-     * absolute ceiling sidesteps that self-referential accounting problem
-     * entirely instead of trying to out-guess it. */
-    if (with_kv) {
-        int n_full_layers = 0;
-        for (int l = 0; l < n_layers; l++)
-            if (q35_layer_is_full_attn(mc, l)) n_full_layers++;
-
-        /* Fixed ceiling: 600 MB total for this cache. At head_dim=256,
-         * n_kv_heads=4, 16 full-attention layers (Ternary-Bonsai-27B's
-         * actual shape), that's ~600e6 / (4*256*2*4*16) = ~4577 tokens of
-         * context — plenty for correctness verification and short
-         * benchmark prompts, while leaving generous headroom on a 15 GB
-         * host once the ~7 GB of MAP_POPULATE'd weights (always resident,
-         * see comment above) and tokenizer/other overhead are accounted
-         * for. Raise this if a host with more free RAM needs longer
-         * context — it's intentionally conservative, not tuned per-host.
-         * DAVROS_TEST_Q35_KV_BYTES stands in for it in tests. */
-        const char *test_bytes = getenv("DAVROS_TEST_Q35_KV_BYTES");
-        const tn_i64 FIXED_BUDGET_BYTES = test_bytes && *test_bytes ? atoll(test_bytes)
-                                                                    : 600000000LL;
-        tn_i64 per_pos_bytes = (tn_i64)n_kv_h * (tn_i64)head_dim * 2 * (tn_i64)sizeof(float)
-                             * (tn_i64)n_full_layers + (tn_i64)qwen4_qsa_bytes_per_pos(cfg, mc);
-        if (per_pos_bytes > 0) {
-            tn_i64 safe_max = FIXED_BUDGET_BYTES / per_pos_bytes;
-            if (safe_max < 256) safe_max = 256; /* never below a minimal usable context */
-            if (max_seq_len > (int)safe_max) max_seq_len = (int)safe_max;
-        }
-    }
-
-    /* s->max_seq_len was already set (to the original, unclamped seq_len)
-     * by the earlier run_state_alloc_ex() call in main.c. qwen35_attention.c
-     * computes q35_key_cache/q35_value_cache byte offsets as
-     * (kh * s->max_seq_len + pos) * head_dim — i.e. it trusts
-     * s->max_seq_len as the per-head stride of the buffers allocated
-     * below. If this function clamps its own *local* max_seq_len (for the
-     * 600 MB budget above) without also updating s->max_seq_len, every
-     * consumer keeps using the old, larger stride against the new,
-     * smaller allocation: an out-of-bounds write for any kh>0, reliably
-     * segfaulting in qwen35_attention_forward's very first full-attention
-     * layer. See docs/ai/mistakes.md. */
+    /* qwen35_attention.c strides the caches below by s->max_seq_len. */
     s->max_seq_len = max_seq_len;
 
     float **kc = (float **)calloc((size_t)n_layers, sizeof(float *));

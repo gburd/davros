@@ -321,16 +321,6 @@ static TernaryError load_model(LoadedModel *out, const char *model_path, bool is
             out->src = NULL;
             return TN_ERR_OOM;
         }
-        /* The state may hold fewer positions than the context asked for
-         * (its attention KV has a fixed ceiling): the model's context is
-         * what it holds, so no request, prompt or batched slot goes past
-         * it. */
-        if (out->state->max_seq_len < out->config.seq_len) {
-            if (is_primary)
-                printf("KV cache: max context %d tokens (the Qwen3.5 attention KV's ceiling)\n",
-                       out->state->max_seq_len);
-            out->config.seq_len = out->state->max_seq_len;
-        }
     }
 
     /* Qwen3-MoE attention state (allocated only when has_qk_norm=1) */
