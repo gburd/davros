@@ -19,9 +19,11 @@
  * here — draft models are GGUF-only (see include/cli/model_load.h) — and
  * stays fully inline in main() as its own separate path. */
 
-TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
-                              bool is_primary, int max_seq_len_hint,
-                              ThreadPool *tp, bool stdout_is_tty) {
+/* load_gguf_model() and load_gguf_model_ctx() in one: ctx_fn (non-primary
+ * only, may be NULL) replaces max_seq_len_hint. */
+static TernaryError load_model(LoadedModel *out, const char *model_path, bool is_primary,
+                               int max_seq_len_hint, LoadCtxFn ctx_fn, void *ctx_ud,
+                               ThreadPool *tp, bool stdout_is_tty) {
     memset(out, 0, sizeof(*out));
     moe_config_init_dense(&out->moe_config); /* dense by default; overridden below for MoE models */
     (void)tp; /* not currently consumed by weights_from_gguf() (which takes no ThreadPool
@@ -189,6 +191,17 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
          * independent head_dim, own F32 cache, not the quantized-KV path. */
         kv_strategy_print(&kv_res, out->config.seq_len);
     } else {
+        /* A caller's sizing sees the weights mapped (kv_strategy_mapped). */
+        if (ctx_fn) max_seq_len_hint = ctx_fn(out, ctx_ud);
+        if (ctx_fn && max_seq_len_hint <= 0) {
+            if (out->moe_config.is_moe) moe_weights_free(&out->weights, &out->moe_config);
+            weights_free_pointers(&out->weights);
+            if (out->gguf_store) weights_free_gguf(out->gguf_store);
+            gguf_header_free(&out->gguf_hdr);
+            src_model_close(out->src);
+            out->src = NULL;
+            return TN_ERR_OOM;
+        }
         out->config.seq_len = (max_seq_len_hint > 0) ? max_seq_len_hint : 1;
     }
 
@@ -340,6 +353,18 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
     }
 
     return TN_OK;
+}
+
+TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
+                              bool is_primary, int max_seq_len_hint,
+                              ThreadPool *tp, bool stdout_is_tty) {
+    return load_model(out, model_path, is_primary, max_seq_len_hint, NULL, NULL, tp,
+                      stdout_is_tty);
+}
+
+TernaryError load_gguf_model_ctx(LoadedModel *out, const char *model_path, LoadCtxFn ctx_fn,
+                                 void *ctx_ud, ThreadPool *tp) {
+    return load_model(out, model_path, false, 0, ctx_fn, ctx_ud, tp, false);
 }
 
 void loaded_model_free(LoadedModel *m) {

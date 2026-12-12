@@ -274,6 +274,7 @@ typedef struct {
     ModelRegistry    models;
     int              models_on;
     char            *models_dir;      /* --models-dir: loads by name read DIR/<name>.gguf */
+    atomic_llong     models_kv_bytes; /* the loaded served models' host KV (served_model.c) */
     /* The primary's file and GGUF metadata (main.c; NULL for a Hugging
      * Face directory), for the Ollama routes (api/ollama_api.h). */
     const char      *model_path;

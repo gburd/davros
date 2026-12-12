@@ -23,6 +23,8 @@
 #
 # Usage: tests/e2e_models.sh <model.gguf> <second-model.gguf>
 #   E2E_MODELS_SIGTERM_RUNS=N repeats the SIGTERM-during-swaps case.
+#   E2E_MODELS_LONG=<gguf> of a model trained for more than 8192 tokens
+#     (Qwen3-0.6B) checks a served model's context (section 9).
 #   E2E_SERVED_DEVICES="vulkan:0 vulkan:1" (a VULKAN=1 or CUDA=1 build; on
 #   a host with one GPU the same device twice, "cuda:0 cuda:0"): section 8;
 #   E2E_MODELS_BIG=<gguf> of which the second device holds one copy and not
@@ -271,8 +273,10 @@ stop_server
 #     (where prompt lookup proposes none), and the text stays the text
 #     without drafts; /v1/models names the draft. A draft of another
 #     vocabulary (the primary, when the two differ) is refused at load.
+# --ctx-size: the copy loaded later gets the same context (each served
+# model's is sized against the free RAM the ones before it left).
 start_server --serve-model "second=$TMP/dir/second.gguf,draft=$TMP/dir/second.gguf" \
-    --models-dir "$TMP/dir" --metrics --models-memory-mb 100000000 || exit 1
+    --models-dir "$TMP/dir" --metrics --models-memory-mb 100000000 --ctx-size 2048 || exit 1
 accepted() { curl -s "$URL/metrics" | awk '/^davros_spec_accepted_total /{print $2}'; }
 # A prompt with no repeats: prompt lookup finds little to propose there
 # (2 accepted of Qwen3-0.6B's 24 tokens, from repeats in its own reply),
@@ -858,6 +862,71 @@ print(" ".join(m["id"] for m in json.load(sys.stdin)["data"][1:]))')
     fi
 else
     echo "  (E2E_SERVED_DEVICES not set: served models on devices skipped)"
+fi
+
+# 9. A served model's context (row 3-125), with E2E_MODELS_LONG=<gguf> of a
+#    model trained for more than 8192 tokens (Qwen3-0.6B: 40960): loaded
+#    from --models-dir it gets more than 8192 where the RAM allows and
+#    answers a prompt longer than 8192; ctx_size asks for less; a budget
+#    with room for a short context cuts it and says so; one without room
+#    for 512 tokens is a 409 that names the numbers.
+if [ -f "${E2E_MODELS_LONG:-}" ]; then
+    ln -sfn "$(realpath "$E2E_MODELS_LONG")" "$TMP/dir/long.gguf"
+    mload() { curl -s --max-time 600 -w ' %{http_code}' -X POST "$URL/v1/models/load" -d "$1"; }
+    ctxof() {   # model: context_length and trained_context_length in /v1/models
+        curl -s --max-time 30 "$URL/v1/models" | $PY -c 'import json,sys
+m = [m for m in json.load(sys.stdin)["data"] if m["id"] == sys.argv[1]]
+print(m[0].get("context_length"), m[0].get("trained_context_length")) if m else print("none none")' "$1"
+    }
+    start_server --models-dir "$TMP/dir" --keep-alive 0 || exit 1
+    mload '{"name":"long"}' > /dev/null
+    read -r c t <<<"$(ctxof long)"
+    # ~8500 tokens: past the old 8192 cap, short enough for a loaded CI host.
+    code=$($PY - "$PORT" <<'PY'
+import json, sys, urllib.request, urllib.error
+words = " ".join(f"item{i} is blue." for i in range(1300))
+b = {"model": "long", "messages": [{"role": "user", "content": words + " What colour is item7?"}],
+     "max_tokens": 4, "temperature": 0}
+r = urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/v1/chat/completions", json.dumps(b).encode(),
+                           {"Content-Type": "application/json"})
+try:
+    u = json.load(urllib.request.urlopen(r, timeout=2400))["usage"]["prompt_tokens"]
+    print(200, u)
+except urllib.error.HTTPError as e:
+    print(e.code, 0)
+PY
+)
+    read -r st pt <<<"$code"
+    [ "${t:-0}" -gt 8192 ] && [ "${c:-0}" -gt 8192 ] && [ "$st" = 200 ] && [ "${pt:-0}" -gt 8192 ] \
+        && pass "a --models-dir model gets its context ($c of $t trained) and answers a $pt-token prompt" \
+        || fail "served context: $c of $t trained, a ${pt:-?}-token prompt answered $st"
+    r=$(mload '{"name":"short","path":"long.gguf","ctx_size":3000}')
+    [ "${r##* }" = 200 ] && echo "$r" | grep -q '"context_length":3000' && [ "$(ctxof short)" = "3000 $t" ] \
+        && pass "ctx_size asks for a context (3000), said in the load answer and /v1/models" \
+        || fail "ctx_size 3000: load '$r', listed '$(ctxof short)'"
+    r=$(mload '{"name":"bad","path":"long.gguf","ctx_size":"lots"}')
+    [ "${r##* }" = 400 ] && echo "$r" | grep -q ctx_size \
+        && pass "a ctx_size that is not a length: 400 naming ctx_size" || fail "bad ctx_size: $r"
+    stop_server
+    # Budgets: the file and 1000 MiB holds a cut context; the file and 50
+    # MiB not the 512 tokens' KV (112 MiB for Qwen3-0.6B).
+    fmb=$(( $(stat -Lc %s "$E2E_MODELS_LONG") >> 20 ))
+    start_server --models-dir "$TMP/dir" --keep-alive 0 --models-memory-mb $((fmb + 1000)) || exit 1
+    r=$(mload '{"name":"long"}')
+    read -r c _ <<<"$(ctxof long)"
+    [ "${r##* }" = 200 ] && [ "${c:-0}" -ge 512 ] && [ "$c" -lt 8192 ] &&
+        grep -q "models-memory-mb) limits it" "$TMP/server.log" \
+        && pass "a budget with room for a short context cuts it to $c and says why in the log" \
+        || fail "cut by the budget: load '${r:0:160}', context ${c:-?}"
+    stop_server
+    start_server --models-dir "$TMP/dir" --keep-alive 0 --models-memory-mb $((fmb + 50)) || exit 1
+    r=$(mload '{"name":"long"}')
+    [ "${r##* }" = 409 ] && echo "$r" | grep -q 'context of 512 tokens' \
+        && pass "a budget without room for 512 tokens: 409 naming the numbers" \
+        || fail "refused by the budget: ${r:0:240}"
+    stop_server
+else
+    echo "  (E2E_MODELS_LONG not set: the served-context checks are skipped)"
 fi
 
 bad=0

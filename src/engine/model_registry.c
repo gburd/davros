@@ -360,7 +360,8 @@ int model_registry_load(ModelRegistry *r, const char *name, const char *path,
     if (!e) { rc = MODEL_REG_E_NOMEM; goto out; }
     e->model = r->ops.load(r->ops.ud, path, spec, &e->bytes, why, why_cap);
     if (!e->model) {
-        rc = e->bytes == MODEL_LOAD_RETRY ? MODEL_REG_E_RETRY : MODEL_REG_E_LOAD;
+        rc = e->bytes == MODEL_LOAD_RETRY ? MODEL_REG_E_RETRY
+           : e->bytes == MODEL_LOAD_NO_ROOM ? MODEL_REG_E_BUDGET : MODEL_REG_E_LOAD;
         free(e);
         if (!why[0]) snprintf(why, why_cap, "could not load %s", path);
         goto out;
@@ -413,6 +414,21 @@ int model_registry_expire(ModelRegistry *r, int64_t now_ns, int64_t keep_alive_n
     }
     (void)xtc_amutex_unlock(r->wmu);
     return n;
+}
+
+int model_registry_room(ModelRegistry *r, const char *keep_name, size_t *room) {
+    if (r->budget_bytes == 0) return -1;
+    long long kept = 0;
+    xtc_rcu_read_lock_d(r->rcu);
+    const ModelTable *t = table_get(r);
+    for (int i = 0; t && i < t->n; i++) {
+        const ModelEntry *e = t->e[i];
+        if (e->pinned || (keep_name && strcmp(e->name, keep_name) == 0))
+            kept += (long long)e->bytes;
+    }
+    xtc_rcu_read_unlock_d(r->rcu);
+    *room = (size_t)kept < r->budget_bytes ? r->budget_bytes - (size_t)kept : 0;
+    return 0;
 }
 
 int model_registry_list(ModelRegistry *r, ModelInfo *out, int max) {

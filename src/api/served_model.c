@@ -35,11 +35,6 @@
 #include <malloc.h>
 #endif
 
-/* Contexts a served model gets per slot at most: its trained length, or
- * this when the file names none longer (the primary sizes its own from
- * free RAM; served models share what is left, so they stay modest). */
-#define SERVED_MODEL_CTX_MAX 8192
-
 /* The longest device list a load may name ("cpu,vulkan:0,vulkan:1"). */
 #define SERVED_DEVICE_MAX 64
 
@@ -67,6 +62,8 @@ struct ServedModel {
     atomic_int    started;      /* 0 none, 1 starting or started, -1 failed */
     xtc_pid_t     first_pid;
     size_t        bytes;        /* what the registry counts for it */
+    size_t        kv_bytes;     /* of those, its host KV's (and its draft's) */
+    int           trained_ctx;  /* the context its file names (its config's is what it got) */
     /* Unloaded, its engine stopping (ApiContext.models_retired): down once
      * the engine's clean DOWN has been reported (served_model_engine_down). */
     atomic_int    down;
@@ -141,6 +138,18 @@ static void devices_set_loop(ServedModel *m, xtc_loop_t *loop) {
         if (m->sh.device[d]) device_worker_set_loop(m->sh.device[d], loop);
 }
 
+/* The most a ctx_size may ask for (more than any trained length). */
+#define SERVED_CTX_ASK_MAX 16777216
+
+/* spec's ctx_size as a number: 0 when not given, -1 when not a context
+ * length. */
+static int served_ctx_ask(const ModelLoadSpec *spec) {
+    if (!spec || !spec->ctx_size) return 0;
+    char *end = NULL;
+    const long v = strtol(spec->ctx_size, &end, 10);
+    return end != spec->ctx_size && *end == '\0' && v >= 1 && v <= SERVED_CTX_ASK_MAX ? (int)v : -1;
+}
+
 int served_model_spec_check(const ModelLoadSpec *spec, char *why, size_t why_cap) {
     int gl, list[DEVICE_MULTI_MAX], nl;
     const int on_cpu = !spec->device || strcmp(spec->device, "cpu") == 0;
@@ -154,6 +163,9 @@ int served_model_spec_check(const ModelLoadSpec *spec, char *why, size_t why_cap
         snprintf(why, why_cap, "placement %s: not a --placement value", spec->placement);
     else if ((spec->gpu_layers || spec->placement) && on_cpu)
         snprintf(why, why_cap, "ngl and placement place the model on its device, which is the CPU");
+    else if (spec->ctx_size && served_ctx_ask(spec) <= 0)
+        snprintf(why, why_cap, "ctx_size %s: not a context length (1 to %d tokens)", spec->ctx_size,
+                 SERVED_CTX_ASK_MAX);
     else
         return 0;
     return -1;
@@ -454,6 +466,8 @@ static void served_free_parts(ServedModel *m) {
  * core that steps them, and give their device memory back with their
  * devices. */
 static void served_release(ServedModel *m) {
+    atomic_fetch_sub(&m->ctx->models_kv_bytes, (long long)m->kv_bytes);
+    m->kv_bytes = 0;
     served_free_parts(m);
     engine_shared_fini(&m->sh);
     threadpool_destroy(m->tp);
@@ -470,6 +484,120 @@ static void served_release(ServedModel *m) {
 static void served_free(ServedModel *m) {
     served_release(m);
     free(m);
+}
+
+/* What served_ctx sizes a load against, and what it found. */
+typedef struct {
+    ApiContext          *ctx;
+    const ModelLoadSpec *spec;
+    const char          *path;
+    int                  on_device;  /* its KV is in device parts, sized by device_setup */
+    int                  slots;
+    long long            pool;       /* out: the positions its slots hold together */
+    int                  no_room;    /* out: refused for the memory budget (why says so) */
+    int                  trained;    /* out: the context its file names */
+    char                *why;
+    size_t               why_cap;
+} ServedSize;
+
+/* The KV the server has reserved in host RAM, which the free count still
+ * holds until it is touched (the pools zero lazily): the primary's pool,
+ * or before its engines start the pool it will take (start_parallel: the
+ * KV budget's positions, one to --parallel contexts), and the served
+ * models' (ApiContext.models_kv_bytes, until each is freed). */
+static tn_i64 served_reserved(ApiContext *ctx) {
+    tn_i64 b = 0;
+    const long long per = kv_strategy_bytes_per_token(ctx->cfg, ctx->moe_cfg);
+    /* shortcut: a primary on device parts counts none (its CPU parts' KV
+     * is host RAM); count parts_host_bytes of the primary if that bites. */
+    if (ctx->cfg && ctx->run_state && !ctx->n_parts && per > 0) {
+        const long long seq = ctx->run_state->max_seq_len;
+        long long pos = ctx->parallel_kv_budget > 0
+                      ? ctx->parallel_kv_budget * (ctx->xeng ? ctx->n_engines : 1)
+                      : kv_strategy_budget_tokens(ctx->cfg, ctx->moe_cfg, tn_get_free_ram());
+        const long long all = (long long)(ctx->server_config.parallel > 1
+                                          ? ctx->server_config.parallel : 1) * seq;
+        if (ctx->parallel_kv_budget <= 0) pos = pos < seq ? seq : pos > all ? all : pos;
+        b += (tn_i64)(pos * per);
+    }
+    return b + (tn_i64)atomic_load(&ctx->models_kv_bytes);
+}
+
+/* The longest context a cut leaves: at least this (the KV sizer's floor),
+ * or the trained length when that is shorter; less is refused. */
+#define SERVED_CTX_MIN 512
+
+/*
+ * A served model's context (LoadCtxFn), by the primary's rule: the asked
+ * ctx_size, else --ctx-size, else the sizer's tier, capped at the trained
+ * length and at --kv-ram-fraction of the free RAM the other models' KV
+ * leaves (kv_strategy_size). Its slots share that budget's positions (at
+ * least one context, at most one per slot), as the primary's do
+ * (start_parallel). Its KV in host RAM must then fit, with its files, the
+ * registry's budget less the pinned models (model_registry_room): a load
+ * that does not is cut to what does, with a warning, and refused below
+ * SERVED_CTX_MIN (a 409 naming the numbers), never cut silently. On a
+ * device the parts' placement then sizes the context to the device
+ * (device_setup).
+ */
+static int served_ctx(const LoadedModel *lm, void *ud) {
+    ServedSize *z = (ServedSize *)ud;
+    const Config *cfg = &lm->config;
+    const MoEConfig *mc = &lm->moe_config;
+    const int trained = cfg->seq_len, ask = served_ctx_ask(z->spec);
+    const tn_i64 free_ram = tn_get_free_ram(), held = served_reserved(z->ctx);
+    tn_i64 tokens = 0;
+    int ctx = kv_strategy_size(cfg, mc, free_ram > held ? free_ram - held : 0, ask, &tokens)
+                  .max_seq_len;
+    /* Mamba and Nemotron-H slots each keep a whole context (batch_core_paged). */
+    const int each = mc->is_ssm || mc->is_nemotron_h;
+    const long long all = (long long)z->slots * ctx;
+    long long pool = each || tokens > all ? all : tokens < ctx ? ctx : tokens;
+    /* Step 1: the budget's room, when the KV is in host RAM. */
+    const long long per = kv_strategy_bytes_per_token(cfg, mc);
+    size_t room = 0;
+    const char *cut = NULL;
+    if (!z->on_device && per > 0 &&
+        model_registry_room(&z->ctx->models, z->spec ? z->spec->name : NULL, &room) == 0) {
+        /* shortcut: a draft's KV is left out here (its file is in); the
+         * registry refuses the load after if the draft's KV breaks the
+         * budget. */
+        const char *draft = z->spec ? z->spec->draft : NULL;
+        const long long files =
+            (long long)lm->src_bytes + (draft ? (long long)src_path_bytes(draft) : 0);
+        const long long fit = ((long long)room > files ? ((long long)room - files) / per : 0) /
+                              (each ? z->slots : 1);
+        const int floor = trained < SERVED_CTX_MIN ? trained : SERVED_CTX_MIN;
+        if (fit < floor) {
+            snprintf(z->why, z->why_cap,
+                     "%s: not enough room in the model memory budget (%zu MiB) for a context of "
+                     "%d tokens: %lld MiB is left beside the pinned models, and its files take "
+                     "%lld MiB and that context's KV %lld MiB",
+                     z->path, z->ctx->models.budget_bytes >> 20, floor, (long long)(room >> 20),
+                     files >> 20, (long long)floor * per * (each ? z->slots : 1) >> 20);
+            z->no_room = 1;
+            return 0;
+        }
+        if (pool > fit * (each ? z->slots : 1)) {
+            pool = fit * (each ? z->slots : 1);
+            if (ctx > fit) ctx = (int)fit;
+            cut = "the model memory budget (--models-memory-mb)";
+        }
+    }
+    /* Step 2: say what it got, and why when that is less than asked. */
+    const int given = kv_strategy_ctx_size();
+    const int want = ask > 0 ? ask : given > 0 ? given : trained;
+    if (ctx < (want < trained ? want : trained))
+        DLOG_WARN("[models] {}: context {} of the {} tokens {}: {} limits it", z->path, ctx,
+                  want < trained ? want : trained,
+                  ask > 0 ? "asked (ctx_size)" : given > 0 ? "asked (--ctx-size)"
+                                                           : "it was trained for",
+                  cut ? cut : "the free RAM (--kv-ram-fraction)");
+    DLOG_INFO("[models] {}: context {} tokens per request (trained {}), KV for {} positions "
+              "({} MiB)", z->path, ctx, trained, pool, pool * per >> 20);
+    z->pool = pool;
+    z->trained = trained;
+    return ctx;
 }
 
 /*
@@ -504,13 +632,19 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
         return NULL;
     }
     weights_gguf_set_r16_defer(device != NULL);
-    TernaryError lerr = load_gguf_model(&m->lm, path, false, SERVED_MODEL_CTX_MAX, ctx->tp, false);
+    ServedSize z = { ctx, spec, path, device != NULL, ctx->server_config.parallel, 0, 0, 0, why,
+                     why_cap };
+    TernaryError lerr = load_gguf_model_ctx(&m->lm, path, served_ctx, &z, ctx->tp);
     weights_gguf_set_r16_defer(0);
     if (lerr != TN_OK) {
-        snprintf(why, why_cap, "could not load %s as a model (a GGUF or a Hugging Face directory)", path);
+        if (z.no_room) *bytes = MODEL_LOAD_NO_ROOM;
+        else
+            snprintf(why, why_cap, "could not load %s as a model (a GGUF or a Hugging Face "
+                     "directory)", path);
         free(m);
         return NULL;
     }
+    m->trained_ctx = z.trained;
     Config *cfg = &m->lm.config;
     const MoEConfig *mc = &m->lm.moe_config;
     if (cfg->is_encoder || cfg->pooling == ENC_POOL_RANK ||
@@ -580,7 +714,10 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     }
     int ok = m->tp && prefix_cache_init(&m->cache, m->lm.state->max_seq_len) == 0;
     prompt_store_init(&m->store, 0, 0);
-    long long kv = (long long)slots * m->lm.state->max_seq_len;
+    /* The pool served_ctx sized, within the context the state holds. */
+    const long long one = m->lm.state->max_seq_len, kv_all = (long long)slots * one;
+    long long kv = z.pool > kv_all || mc->is_ssm || mc->is_nemotron_h ? kv_all
+                 : z.pool < one ? one : z.pool;
     if (ok) {
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
@@ -652,20 +789,23 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
      * --kv-type rows each their own). On a device the KV is in the parts:
      * the host holds the CPU parts' and an integrated GPU's (its memory is
      * host RAM), and the slots' own KV is never touched (batch_core.c). */
-    *bytes = m->lm.src_bytes +
-             (m->dctx ? parts_host_bytes(m->dctx)
-                      : (size_t)kv * (size_t)kv_strategy_bytes_per_token(cfg, mc));
+    m->kv_bytes = m->dctx ? parts_host_bytes(m->dctx)
+                          : (size_t)kv * (size_t)kv_strategy_bytes_per_token(cfg, mc);
+    *bytes = m->lm.src_bytes + m->kv_bytes;
     /* The draft's files and its slots' KV: what --draft-model adds for the
      * primary. Each slot's draft KV holds at most the draft's own context
      * (batch_core.c's draft slots) at the draft's bytes per position. */
     if (m->draft_on) {
         const int dseq = m->draft.config.seq_len < m->lm.state->max_seq_len
                        ? m->draft.config.seq_len : m->lm.state->max_seq_len;
-        *bytes += src_path_bytes(draft) +
-                  (size_t)slots * (size_t)dseq *
-                  (size_t)kv_strategy_bytes_per_token(&m->draft.config, &m->draft.moe_config);
+        const size_t dkv = (size_t)slots * (size_t)dseq *
+                           (size_t)kv_strategy_bytes_per_token(&m->draft.config,
+                                                               &m->draft.moe_config);
+        m->kv_bytes += dkv;
+        *bytes += src_path_bytes(draft) + dkv;
     }
     m->bytes = *bytes;
+    atomic_fetch_add(&ctx->models_kv_bytes, (long long)m->kv_bytes);
     return m;
 }
 
@@ -960,18 +1100,44 @@ static char *models_ok(const char *name) {
     return jb_finish(&jb);
 }
 
+/* A load's answer: models_ok and the context it got, beside the one its
+ * file was trained for (a cut is said, as /v1/models says it). */
+static char *models_loaded(ApiContext *ctx, const char *name) {
+    ModelEntry *e = model_registry_acquire(&ctx->models, name);
+    if (!e) return models_ok(name);   /* unloaded since */
+    const ServedModel *m = (const ServedModel *)model_registry_model(e);
+    JsonBuf jb;
+    jb_init(&jb);
+    jb_raw(&jb, "{\"id\":");
+    jb_str(&jb, name);
+    jb_raw(&jb, ",\"object\":\"model\",\"context_length\":");
+    jb_int(&jb, m->lm.config.seq_len);
+    jb_raw(&jb, ",\"trained_context_length\":");
+    jb_int(&jb, m->trained_ctx);
+    jb_raw(&jb, "}");
+    model_registry_release(e);
+    return jb_finish(&jb);
+}
+
 char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     char *name = json_field_string(body, "name");
     char *file = json_field_string(body, "path");
     ModelLoadSpec spec = { json_field_string(body, "draft"), json_field_string(body, "device"),
                            json_field_string(body, "ngl"), json_field_string(body, "placement"),
-                           NULL };
-    /* "ngl": 99 as well as "ngl": "99" or "all". */
-    double ngl;
+                           NULL, json_field_string(body, "ctx_size") };
+    /* "ngl": 99 as well as "ngl": "99" or "all"; "ctx_size" alike. */
+    double ngl, cs;
     char nbuf[32];
     if (!spec.gpu_layers && json_field_number(body, "ngl", &ngl) && ngl >= 0 && ngl <= 1e6) {
         snprintf(nbuf, sizeof(nbuf), "%d", (int)ngl);
         spec.gpu_layers = strdup(nbuf);
+    }
+    if (!spec.ctx_size && json_field_number(body, "ctx_size", &cs) && cs >= 1 &&
+        cs <= SERVED_CTX_ASK_MAX && cs == (double)(long)cs) {
+        snprintf(nbuf, sizeof(nbuf), "%ld", (long)cs);
+        spec.ctx_size = strdup(nbuf);
+    } else if (!spec.ctx_size && json_field_number(body, "ctx_size", &cs)) {
+        spec.ctx_size = strdup("-1");   /* served_model_spec_check refuses it */
     }
     int replace = 0;
     (void)json_field_bool(body, "replace", &replace);
@@ -1001,14 +1167,14 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
             snprintf(why, sizeof(why), "%s", *status == 403 ? "loading models at run time needs --models-dir"
                                                          : "a model file is a bare name in --models-dir");
         }
-        out = *status == 200 ? models_ok(name) : models_error_status(why, *status);
+        out = *status == 200 ? models_loaded(ctx, name) : models_error_status(why, *status);
     } else {
         ModelEntry *had = model_registry_acquire(&ctx->models, name);
         model_registry_release(had);
         int st = had ? 409 : api_models_load_named(ctx, name, file, &spec, why, sizeof(why));
         if (had) snprintf(why, sizeof(why), "a model named %s is loaded (\"replace\": true swaps it)", name);
         *status = st == 0 ? 200 : st;
-        out = st == 0 ? models_ok(name) : models_error_status(why, *status);
+        out = st == 0 ? models_loaded(ctx, name) : models_error_status(why, *status);
     }
     free(name);
     free(file);
@@ -1016,6 +1182,7 @@ char *api_models_load(ApiContext *ctx, const char *body, int *status) {
     free((char *)spec.device);
     free((char *)spec.gpu_layers);
     free((char *)spec.placement);
+    free((char *)spec.ctx_size);
     return out;
 }
 
@@ -1081,8 +1248,9 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
         if (e) {
             ModelView v = served_model_view(e);
             jb_raw(jb, ","); jb_key(jb, "context_length"); jb_int(jb, v.cfg->seq_len);
-            jb_raw(jb, ","); jb_key(jb, "vocab_size"); jb_int(jb, v.cfg->vocab_size);
             const ServedModel *sm = (const ServedModel *)model_registry_model(e);
+            jb_raw(jb, ","); jb_key(jb, "trained_context_length"); jb_int(jb, sm->trained_ctx);
+            jb_raw(jb, ","); jb_key(jb, "vocab_size"); jb_int(jb, v.cfg->vocab_size);
             jb_raw(jb, ","); jb_key(jb, "draft_model");
             jb_str(jb, sm->draft_on ? sm->draft_file : NULL);
             served_device_json(sm, jb);
@@ -1116,6 +1284,7 @@ void served_models_config(ApiContext *ctx, JsonBuf *jb) {
         jb_raw(jb, "{"); jb_key(jb, "id"); jb_str(jb, info[i].name);
         jb_raw(jb, ","); jb_key(jb, "device"); jb_str(jb, sm->device[0] ? sm->device : "cpu");
         jb_raw(jb, ","); jb_key(jb, "parts"); jb_int(jb, sm->dctx ? sm->dctx->n_parts : 0);
+        jb_raw(jb, ","); jb_key(jb, "context_length"); jb_int(jb, sm->lm.config.seq_len);
         jb_raw(jb, "}");
         model_registry_release(e);
     }

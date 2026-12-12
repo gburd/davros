@@ -526,6 +526,7 @@ void print_usage(const char *prog_name) {
     printf("\nSeveral models (--server; a request's \"model\" picks one; with these flags a name\n");
     printf("that is not served, not in --models-dir and not --model's answers 404):\n");
     printf("  --serve-model <name>=<path>[,draft=<path>][,device=<D>][,ngl=<N>][,placement=<M>]\n");
+    printf("                [,ctx_size=<N>]\n");
     printf("                      Repeatable (up to %d): also serve this GGUF or HF\n",
            CLI_MAX_SERVED_MODELS);
     printf("                      directory under name, on its own engine of --parallel\n");
@@ -534,7 +535,10 @@ void print_usage(const char *prog_name) {
     printf("                      primary's. device=, ngl=, placement=: its own --device,\n");
     printf("                      --gpu-layers and --placement (default: the CPU), sized to\n");
     printf("                      what the device has free after --model's parts, on\n");
-    printf("                      device threads of its own. No images on it\n");
+    printf("                      device threads of its own. ctx_size=: its context\n");
+    printf("                      (default --ctx-size, else auto from the free RAM left\n");
+    printf("                      and --models-memory-mb, at most its trained length).\n");
+    printf("                      No images on it\n");
     printf("                      (--spec ngram drafts without draft=, best_of\n");
     printf("                      and mcts run on its slot 0; --control-vector files that\n");
     printf("                      fit it steer it by name). Its LoRA\n");
@@ -543,7 +547,8 @@ void print_usage(const char *prog_name) {
     printf("  --models-dir <dir>  A request for \"model\": \"<name>\" loads <dir>/<name>.gguf\n");
     printf("                      (else the HF directory <dir>/<name>/) on first use;\n");
     printf("                      POST /v1/models/load {\"name\",\"path\"?, \"replace\"?,\n");
-    printf("                      \"draft\"?, \"device\"?, \"ngl\"?, \"placement\"?} loads or\n");
+    printf("                      \"draft\"?, \"device\"?, \"ngl\"?, \"placement\"?,\n");
+    printf("                      \"ctx_size\"?} loads or\n");
     printf("                      swaps one (on the CPU unless it names a device),\n");
     printf("                      /v1/models/unload removes it (and frees its device memory)\n");
     printf("                      (any --api-key holder may: there is no separate key)\n");
@@ -1597,7 +1602,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             const char *eq = strchr(v, '=');
             if (!eq || eq == v || eq[1] == '\0' || eq[1] == ',') {
                 fprintf(stderr, "Error: --serve-model %s: expected <name>=<path>[,draft=<path>]"
-                        "[,device=<D>][,ngl=<N>][,placement=<M>]\n", v);
+                        "[,device=<D>][,ngl=<N>][,placement=<M>][,ctx_size=<N>]\n", v);
                 return TN_ERR_INVALID_CONFIG;
             }
             if (args->num_serve_models >= CLI_MAX_SERVED_MODELS) {

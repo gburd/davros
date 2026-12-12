@@ -657,6 +657,15 @@ evicting it, frees its device memory. A device the host lacks, or one without ro
 with the reason. `GET /v1/models` shows each model's `device`, `placement` and `parts`. On a device a
 served model takes no LoRA adapters or `--control-vector` steering.
 
+A served model's context follows `--model`'s rule: `--ctx-size` when given, else what
+`--kv-ram-fraction` of the free RAM holds once `--model` and the models loaded before it have their
+KV, never more than its trained length. `,ctx_size=N` on `--serve-model` or `"ctx_size": N` on
+`POST /v1/models/load` asks for its own. With `--models-memory-mb` its KV counts toward the budget:
+a load that does not fit is cut to what does (the log says so), and one without room for 512 tokens
+answers `409`. The load answer and `GET /v1/models` give `context_length` and
+`trained_context_length`. On a device the placement sizes the context to the device, as for
+`--model`.
+
 `--isolate-engine` (with `--server` and a GPU `--device`: vulkan, cuda or hip, or a list of GPUs
 of one backend such as `vulkan:0,vulkan:1`, which all run in the one child; Linux, macOS
 and the BSDs) runs the device module in a child process, so a driver crash in a step (an abort, a

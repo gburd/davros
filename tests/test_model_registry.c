@@ -39,6 +39,11 @@ static void *fake_load(void *ud, const char *path, const ModelLoadSpec *spec, si
     (void)ud;
     (void)spec;
     unsigned long n = 0;
+    if (strcmp(path, "noroom") == 0) {   /* a loader that found the budget too small */
+        snprintf(why, cap, "budget too small");
+        *bytes = MODEL_LOAD_NO_ROOM;
+        return NULL;
+    }
     if (sscanf(path, "m:%lu", &n) != 1) { snprintf(why, cap, "no such file"); return NULL; }
     FakeModel *m = (FakeModel *)calloc(1, sizeof(*m));
     atomic_init(&m->magic, LIVE);
@@ -351,6 +356,33 @@ static void test_deferred_unload(void) {
     TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
 }
 
+/* model_registry_room: the budget less the pinned models and the one a
+ * swap keeps, whatever requests hold now (row 3-125, a served model's KV
+ * sized against it); a loader's MODEL_LOAD_NO_ROOM is the budget's 409. */
+static void test_room(void) {
+    ModelRegistry r;
+    size_t room = 7;
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init without a budget");
+    TEST_ASSERT(model_registry_room(&r, NULL, &room) == -1 && room == 7,
+                "no budget: no room asked");
+    model_registry_fini(&r);
+    TEST_ASSERT(model_registry_init(&r, &k_ops, 100) == MODEL_REG_OK, "init with budget 100");
+    char why[160];
+    TEST_ASSERT(model_registry_load(&r, "p", "m:40", NULL, MODEL_REG_PINNED, why,
+                                    sizeof(why)) == 0 &&
+                    model_registry_load(&r, "a", "m:30", NULL, 0, why, sizeof(why)) == 0,
+                "p, a");
+    ModelEntry *a = model_registry_acquire(&r, "a");
+    TEST_ASSERT(model_registry_room(&r, NULL, &room) == 0 && room == 60,
+                "a held by a request still counts as room (60)");
+    TEST_ASSERT(model_registry_room(&r, "a", &room) == 0 && room == 30, "a swap keeps a (30)");
+    model_registry_release(a);
+    TEST_ASSERT(model_registry_load(&r, "b", "noroom", NULL, 0, why, sizeof(why)) ==
+                    MODEL_REG_E_BUDGET && strcmp(why, "budget too small") == 0,
+                "the loader's no-room is the budget's refusal, with its reason");
+    model_registry_fini(&r);
+}
+
 int main(void) {
     RUN_TEST(test_names_and_unload_while_held);
     RUN_TEST(test_budget_lru_pinned);
@@ -359,6 +391,7 @@ int main(void) {
     RUN_TEST(test_evict_under_readers);
     RUN_TEST(test_concurrent_reclaim);
     RUN_TEST(test_deferred_unload);
+    RUN_TEST(test_room);
     free_dead();
     TEST_SUMMARY();
 }

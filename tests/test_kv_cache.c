@@ -357,6 +357,20 @@ static void test_strategy_options(void) {
   TEST_ASSERT_EQ(kv_strategy_bytes_per_token(&cfg, NULL), (tn_i64)32 * 8 * 144 * 2,
                  "i8 rows are priced with a scale per 32 values");
   kv_strategy_set_options(NULL);
+
+  /* A served model (row 3-125): its own ctx_size beats --ctx-size, and the
+   * pool it reports is the budget's positions at the free RAM given. */
+  tn_i64 pool = 0;
+  kv_strategy_set_options(&big);
+  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, ram, 0, &pool).max_seq_len, 3000,
+                 "a served model without ctx_size takes --ctx-size");
+  TEST_ASSERT_EQ(pool, kv_strategy_budget_tokens(&cfg, NULL, ram), "its pool is the budget's");
+  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, ram, 2000, NULL).max_seq_len, 2000,
+                 "its ctx_size replaces --ctx-size");
+  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, ram, 100000, NULL).max_seq_len, 4096,
+                 "ctx_size capped at the model's seq_len");
+  TEST_ASSERT_EQ(kv_strategy_ctx_size(), 3000, "--ctx-size as set");
+  kv_strategy_set_options(NULL);
 }
 
 static void test_strategy_full_f32(void) {

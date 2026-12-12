@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: served models get their trained context, sized from free RAM (wip/w9-servedctx, row 3-125)
+
+- What: served_model_load() sizes the context in a LoadCtxFn (load_gguf_model_ctx(), called
+  after the weights are mapped): the ModelLoadSpec's ctx_size, else --ctx-size, else the KV
+  sizer's tier, capped by kv_strategy_size() at --kv-ram-fraction of the free RAM less the KV
+  the primary and the other served models hold (ApiContext.models_kv_bytes), and the true room.
+  The slots share that budget's positions. On the CPU the model's files and KV must fit
+  model_registry_room() (budget less pinned models): cut to fit with a warning, refused below
+  512 tokens with MODEL_LOAD_NO_ROOM (409). The load answer and /v1/models add
+  trained_context_length.
+- Why: SERVED_MODEL_CTX_MAX held every served model to 8192 tokens (user report on thor).
+- Verified: see the commit message.
+- Affected: src/api/served_model.c, src/cli/model_load.c, src/kv_cache/kv_strategy.c,
+  src/engine/model_registry.c, src/cli/main.c, src/cli/args.c, tests/e2e_models.sh.
+
 ### 2026-12-12: a chat body that fails inside a message no longer leaks its content (wip/w9-apifix, row 1-41)
 
 - What: chat_request_free() also frees the slot after the last counted message, and
@@ -124,7 +139,6 @@
 - Verified: see the commit message.
 - Affected: include/sampling/gbnf_lazy.h, src/sampling/gbnf_lazy.c, src/api/tool_calls.c,
   include/api/tool_calls.h, src/api/http_server.c, tests/test_tool_calls.c.
-
 ### 2026-12-12: a stale grammar prefetch job no longer frees the state while another walks it (wip/w9-lazy2)
 
 - What: prefetch_run() in sampling/gbnf.c sets `walking` only when it takes the pending mask;

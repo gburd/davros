@@ -239,7 +239,7 @@ static int server_loras(ApiContext *ctx, const CliArgs *a, const Config *p, cons
 /* --serve-model, --models-dir, --keep-alive, --models-memory-mb: the
  * served-model registry, and the --serve-model models loaded (pinned).
  * Returns 0, or -1 after an error message. */
-/* --serve-model name=path[,draft=path][,device=D][,ngl=N][,placement=M]:
+/* --serve-model name=path[,draft=path][,device=D][,ngl=N][,placement=M][,ctx_size=N]:
  * the name and the path into name and path, and spec's fields pointing
  * into keys (keys_cap bytes; NULL: not given). Each key is checked as its
  * primary flag checks it (served_model_spec_check). Returns 0, or -1 with
@@ -279,9 +279,10 @@ static int serve_model_split(const char *value, char *name, size_t name_cap, cha
         else if (v && strcmp(k, "device") == 0) field = &spec->device;
         else if (v && strcmp(k, "ngl") == 0) field = &spec->gpu_layers;
         else if (v && strcmp(k, "placement") == 0) field = &spec->placement;
+        else if (v && strcmp(k, "ctx_size") == 0) field = &spec->ctx_size;
         if (!field || !*v || *field) {
-            snprintf(why, why_cap, "after the path, ,draft=, ,device=, ,ngl= and ,placement= are "
-                     "known, each once with a value (got \"%s\")", comma);
+            snprintf(why, why_cap, "after the path, ,draft=, ,device=, ,ngl=, ,placement= and "
+                     ",ctx_size= are known, each once with a value (got \"%s\")", comma);
             return -1;
         }
         *field = v;

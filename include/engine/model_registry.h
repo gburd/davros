@@ -60,6 +60,7 @@ typedef struct {
     const char *gpu_layers;
     const char *placement;
     const char *name;       /* the name it is served under, for messages (NULL: none) */
+    const char *ctx_size;   /* its context, as --ctx-size takes it (NULL: --ctx-size, else auto) */
 } ModelLoadSpec;
 
 typedef struct {
@@ -116,6 +117,9 @@ enum { MODEL_UNLOAD_DONE = 0, MODEL_UNLOAD_DEFERRED = 1 };
 
 /* A failed load's *bytes when a retry later can succeed (ModelLoaderOps.load). */
 #define MODEL_LOAD_RETRY SIZE_MAX
+/* A failed load's *bytes when the model does not fit budget_bytes even after
+ * evictions (MODEL_REG_E_BUDGET; why says by how much). */
+#define MODEL_LOAD_NO_ROOM (SIZE_MAX - 1)
 
 enum {
     MODEL_REG_OK = 0,
@@ -173,6 +177,14 @@ void model_registry_unloaded(ModelRegistry *r, size_t bytes);
  * while a reader is inside a lookup. Off the loop (a proc's wait yields,
  * but the unload may not). Any number of callers at once. */
 void model_registry_reclaim(ModelRegistry *r);
+
+/* The budget a load may plan on (a loader asks, to size what it holds):
+ * budget_bytes less the pinned models' bytes and keep_name's (NULL: none;
+ * a swap's old copy). Every other model may be evicted for it, so the
+ * answer does not depend on the requests running now; while they hold a
+ * model the load is refused (MODEL_REG_E_BUDGET). Returns 0, or -1 with no
+ * budget (*room untouched). */
+int  model_registry_room(ModelRegistry *r, const char *keep_name, size_t *room);
 
 /* Up to max loaded models into out, in load order. Returns how many. */
 int  model_registry_list(ModelRegistry *r, ModelInfo *out, int max);

@@ -409,7 +409,10 @@ static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
 #endif
 }
 
-tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram) {
+/* The positions the KV budget holds: --kv-ram-fraction of free_ram (or of
+ * free disk with --kv-offload), bounded by room bytes (-1: no bound). */
+static tn_i64 budget_tokens_at(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+                               tn_i64 room) {
   tn_i64 per_token = kv_strategy_bytes_per_token(cfg, mc);
   if (per_token <= 0 || free_ram <= 0) return 0;
   float frac = g_kv_opts.ram_fraction > 0.0f ? g_kv_opts.ram_fraction : KV_DEFAULT_RAM_FRACTION;
@@ -422,9 +425,13 @@ tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 
   }
   tn_i64 budget = (tn_i64)((double)base * (double)frac);
   /* The true room bounds the RAM share (select_kv_strategy_w). */
-  const tn_i64 room = true_room(cfg, mc, free_ram, atomic_load(&g_w_mapped));
   if (!on_disk && room >= 0 && budget > room) budget = room;
   return budget / per_token;
+}
+
+tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram) {
+  const tn_i64 room = true_room(cfg, mc, free_ram, atomic_load(&g_w_mapped));
+  return budget_tokens_at(cfg, mc, free_ram, room);
 }
 
 static KVStrategyResult kv_select(const Config *cfg, tn_i64 free_ram, tn_i64 room,
@@ -463,6 +470,17 @@ KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const
                                        const KVStrategyOptions *opt) {
   return kv_select(cfg, free_ram, -1, mc, opt);
 }
+
+KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+                                  int ctx_size, tn_i64 *pool_tokens) {
+  const tn_i64 room = true_room(cfg, mc, free_ram, atomic_load(&g_w_mapped));
+  KVStrategyOptions o = g_kv_opts;
+  if (ctx_size > 0) o.ctx_size = ctx_size;
+  if (pool_tokens) *pool_tokens = budget_tokens_at(cfg, mc, free_ram, room);
+  return kv_select(cfg, free_ram, room, mc, &o);
+}
+
+int kv_strategy_ctx_size(void) { return g_kv_opts.ctx_size; }
 
 /* select_kv_strategy_ex with the RAM share of the context cap bounded by
  * room bytes (the true room, select_kv_strategy_w; -1 no bound). */

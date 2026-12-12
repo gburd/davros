@@ -79,6 +79,18 @@ TernaryError load_gguf_model(LoadedModel *out, const char *model_path,
                               bool is_primary, int max_seq_len_hint,
                               ThreadPool *tp, bool stdout_is_tty);
 
+/* A load's context, from what load_gguf_model_ctx() has read: lm's
+ * config (seq_len the trained length), moe_config, src_bytes, and its
+ * weights, mapped. Returns the positions slot 0's state holds, or <= 0 to
+ * refuse the load (the callback keeps its own reason). */
+typedef int (*LoadCtxFn)(const LoadedModel *lm, void *ud);
+
+/* load_gguf_model() for a secondary model whose context ctx_fn sizes once
+ * the weights are in (a served model, row 3-125). A refusal returns
+ * TN_ERR_OOM with nothing left to free. */
+TernaryError load_gguf_model_ctx(LoadedModel *out, const char *model_path, LoadCtxFn ctx_fn,
+                                 void *ctx_ud, ThreadPool *tp);
+
 /**
  * Frees everything load_gguf_model() allocated into `*m` on a TN_OK return,
  * in the correct order (MLA/Qwen3.5/Qwen3-MoE run-state extras before the

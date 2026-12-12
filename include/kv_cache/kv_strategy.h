@@ -125,6 +125,18 @@ tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 
 KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc,
                                        const KVStrategyOptions *opt);
 
+/* select_kv_strategy() for a model loaded beside others (a served model,
+ * row 3-125): free_ram is the free count less the KV the other models have
+ * reserved and not touched, and the tier, the --kv-ram-fraction share and
+ * the true room come from it. ctx_size > 0 is asked for instead of
+ * --ctx-size, capped as --ctx-size is. *pool_tokens (may be NULL): the
+ * positions that budget holds (kv_strategy_budget_tokens()). */
+KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+                                  int ctx_size, tn_i64 *pool_tokens);
+
+/* --ctx-size (0: not given). */
+int kv_strategy_ctx_size(void);
+
 /* Process-wide options used by select_kv_strategy() (set once from the CLI
  * before any model loads, so every load path — native, GGUF, draft — sizes
  * its context the same way). NULL restores the automatic defaults. */

@@ -31,8 +31,9 @@ static const DavrosCfgKey g_schema[] = {
     { "control-vector-scaled", DAVROS_CFG_LIST, "model", "Control vectors as FILE:SCALE", NULL, 0, 0, 0 },
     { "lora",            DAVROS_CFG_LIST,   "model", "LoRA adapters: a path every request runs, or name=path (the server loads each; requests pick one)", NULL, 0, 0, 0 },
     { "serve-model",     DAVROS_CFG_LIST,   "model",
-      "Models served beside model, as name=path[,draft=path][,device=D][,ngl=N][,placement=M] "
-      "(a request's model field picks one; device=: its own --device, default the CPU)",
+      "Models served beside model, as name=path[,draft=path][,device=D][,ngl=N][,placement=M]"
+      "[,ctx_size=N] (a request's model field picks one; device=: its own --device, default "
+      "the CPU; ctx_size=: its context, default ctx-size, else auto)",
       NULL, 0, 0, 0 },
     { "models-dir",      DAVROS_CFG_STRING, "model", "Directory of GGUF models and Hugging Face model directories loaded by name on first request and by POST /v1/models/load", NULL, 0, 0, 0 },
     { "keep-alive",      DAVROS_CFG_INT,    "model", "Seconds an idle run-time model stays loaded (0 = never unload)", NULL, 0, 100000000, 0 },
