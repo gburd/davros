@@ -657,11 +657,14 @@ static void test_normalize(void) {
     n = tools_normalize("[{\"name\":\"f\",\"parameters\":{}}]", 1, err, sizeof(err));
     TEST_ASSERT(n && strstr(n, "\"type\":\"function\",\"function\":{\"name\":\"f\""), "legacy functions wrapped");
     free(n);
+    static const char NOT_UTF8[] = "[{\"type\":\"function\",\"function\":{\"name\":\"f\","
+                                   "\"parameters\":{\"enum\":[\"\xc0\xaf\"]}}}]";
     static const char *bad[] = {
         "{}", "[{\"type\":\"function\"}]", "[{\"type\":\"code\",\"function\":{\"name\":\"f\"}}]",
         "[{\"type\":\"function\",\"function\":{\"name\":\"bad name\"}}]",
         "[{\"type\":\"function\",\"function\":{\"name\":\"f\"}},{\"type\":\"function\",\"function\":{\"name\":\"f\"}}]",
         "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":3}}]", "[",
+        NOT_UTF8,
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         n = tools_normalize(bad[i], 0, err, sizeof(err));

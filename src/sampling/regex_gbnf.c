@@ -91,6 +91,11 @@ static int rx_utf8(Rx *r, unsigned *cp) {
         if ((u[i] & 0xC0) != 0x80) return rx_fail(r, "invalid UTF-8");
         v = (v << 6) | (u[i] & 0x3F);
     }
+    /* Overlong forms, surrogates and code points above U+10FFFF are not
+     * UTF-8 either (RFC 3629), so they are refused as the schema's are. */
+    static const unsigned least[5] = { 0, 0, 0x80, 0x800, 0x10000 };
+    if (v < least[len] || (v >= 0xD800 && v <= 0xDFFF) || v > 0x10FFFF)
+        return rx_fail(r, "invalid UTF-8");
     *cp = v;
     r->p += len;
     return 1;

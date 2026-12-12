@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: a schema, tool parameters or regex that is not UTF-8 is refused by name (wip/w9-apifix, row 3-117)
+
+- What: json_value_bad_utf8() (api/json_value.c) finds the first key or string of a tree that
+  is not UTF-8 and gives its path; json_schema_to_gbnf() and tools_normalize() refuse with it.
+  regex_gbnf.c's rx_utf8 also refuses overlong forms, surrogates and code points past U+10FFFF.
+- Why: json_value_parse keeps a raw string's bytes as sent, and the GBNF compiler's "line N:
+  invalid UTF-8" was the client's only message, naming a grammar line it never wrote (w9-fuzz
+  P1). The check sits at the schema compile, not in json_value_parse: the parser reads every
+  request body (and a model's tool-call arguments), and there a refusal would turn any stray
+  byte in a message into a 400.
+- Verified: test_json_schema, test_regex_gbnf and test_tool_calls cases, each failing with the
+  check planted out; fuzz_schema and fuzz_regex no longer excuse "invalid UTF-8", with three
+  new corpus inputs.
+- Affected: src/api/json_value.c, json_schema.c, tool_calls.c, src/sampling/regex_gbnf.c.
+
 ### 2026-12-12: the disk store's server reads its directory masked in every callback (wip/w9-apifix, row 3-116)
 
 - What: kvstore.c's on_init and on_info run under xtc_mask_enter()/xtc_mask_leave(), as

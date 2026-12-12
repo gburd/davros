@@ -7,9 +7,9 @@
  * http_server.c's pool_grammar() calls: json_value_parse(),
  * json_schema_to_gbnf() and the GBNF compiler on its output. A schema the
  * converter accepts whose grammar then fails to compile is a converter
- * bug, unless it failed on a size limit or on invalid UTF-8: the tree
- * parser keeps a string's bytes as sent, and the compiler refuses a
- * literal that is not UTF-8 (the request gets a 400 either way).
+ * bug, unless it failed on a size limit. A schema string that is not
+ * UTF-8 (the tree parser keeps its bytes as sent) is the converter's to
+ * refuse, naming the string, so the compiler never sees one (row 3-117).
  */
 #include "api/json_schema.h"
 #include "api/json_value.h"
@@ -32,7 +32,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     json_value_free(schema);
     if (gbnf) {
         GbnfGrammar *g = gbnf_compile(gbnf, err, sizeof(err));
-        if (!g && !strstr(err, "more than") && !strstr(err, "invalid UTF-8")) {
+        if (!g && !strstr(err, "more than")) {
             fprintf(stderr, "json_schema_to_gbnf wrote GBNF that does not compile: %s\n", err);
             abort();
         }

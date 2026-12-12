@@ -122,6 +122,9 @@ static void regex_refusals(void) {
     refused("\\q", "escape \\q");
     refused("a{1}{2}", "quantifier on a quantifier");
     refused("\\400", "above \\377");
+    refused("a\x91", "invalid UTF-8 at offset 1");
+    refused("a\xc0\xaf", "invalid UTF-8 at offset 1");   /* overlong '/' */
+    refused("\xed\xa0\x80", "invalid UTF-8 at offset 0");  /* a surrogate */
     char deep[2 * (REGEX_MAX_DEPTH + 1) + 2], *q = deep;
     for (int i = 0; i <= REGEX_MAX_DEPTH; i++) *q++ = '(';
     *q++ = 'a';

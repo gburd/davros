@@ -687,6 +687,12 @@ const char *schema_gbnf_error(const SchemaGbnf *sg) {
 
 char *json_schema_to_gbnf(const JsonValue *schema, char *err, size_t err_size) {
     if (err && err_size) err[0] = '\0';
+    char path[160];
+    if (json_value_bad_utf8(schema, path, sizeof(path))) {
+        if (err && err_size)
+            snprintf(err, err_size, "the schema's string at %s is not UTF-8", path[0] ? path : "/");
+        return NULL;
+    }
     SchemaGbnf *sg = schema_gbnf_new();
     if (!sg) { if (err && err_size) snprintf(err, err_size, "out of memory"); return NULL; }
     const char *r = schema_gbnf_add(sg, schema, schema, "");

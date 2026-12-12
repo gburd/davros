@@ -192,6 +192,12 @@ char *tools_normalize(const char *tools_json, int legacy, char *err, size_t err_
             set_err(err, err_size, "tools[%d].function.parameters must be a JSON schema object", i);
             goto done;
         }
+        char path[160];
+        if (json_value_bad_utf8(params, path, sizeof(path))) {
+            set_err(err, err_size, "tools[%d].function.parameters: the string at %s is not UTF-8",
+                    i, path);
+            goto done;
+        }
         if (i) jb_raw(&jb, ",");
         jb_raw(&jb, "{\"type\":\"function\",\"function\":");
         char *f = json_value_dump(fn);

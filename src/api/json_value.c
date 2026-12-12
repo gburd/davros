@@ -4,7 +4,9 @@
 #include "api/json_value.h"
 #include "api/json_write.h"
 #include "core/platform.h"
+#include "tokenizer/unicode.h"
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -314,6 +316,65 @@ const JsonValue *json_value_get(const JsonValue *v, const char *key) {
 
 int json_value_is_str(const JsonValue *v, const char *s) {
     return v && v->type == JV_STR && strlen(s) == v->len && memcmp(v->s, s, v->len) == 0;
+}
+
+/* Length of the well-formed UTF-8 character at s[0..n), or 0 when it is
+ * not one. tn_utf8_decode() refuses overlong forms and code points above
+ * U+10FFFF with a 1-byte U+FFFD; an encoded U+FFFD is 3 bytes. */
+static size_t utf8_char(const char *s, size_t n) {
+    size_t adv = 1;
+    const uint32_t cp = tn_utf8_decode(s, n, &adv);
+    if ((cp == TN_UNI_REPLACEMENT && adv == 1) || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    return adv;
+}
+
+static int utf8_ok(const char *s, size_t n) {
+    for (size_t i = 0, k; i < n; i += k)
+        if ((k = utf8_char(s + i, n - i)) == 0) return 0;
+    return 1;
+}
+
+/* Appends "/" and a key to path, each byte that is not UTF-8 as \xHH. */
+static void path_key(char *path, size_t size, const char *s, size_t n) {
+    size_t o = strlen(path);
+    if (o + 1 < size) path[o++] = '/';
+    for (size_t i = 0; i < n && o + 4 < size;) {
+        size_t k = utf8_char(s + i, n - i);
+        if (k == 0) {
+            snprintf(path + o, size - o, "\\x%02X", (unsigned char)s[i]);
+            o += 4;
+            i++;
+            continue;
+        }
+        if (o + k >= size) break;
+        memcpy(path + o, s + i, k);
+        o += k;
+        i += k;
+    }
+    path[o < size ? o : size - 1] = '\0';
+}
+
+/* The recursion is bounded by JSON_VALUE_MAX_DEPTH, the parser's limit. */
+static int bad_utf8_at(const JsonValue *v, char *path, size_t size) {
+    if (v->type == JV_STR) return !utf8_ok(v->s, v->len);
+    if (v->type != JV_ARR && v->type != JV_OBJ) return 0;
+    const size_t here = strlen(path);
+    for (int i = 0; i < v->n; i++) {
+        if (v->type == JV_OBJ) {
+            path_key(path, size, v->keys[i], strlen(v->keys[i]));
+            if (!utf8_ok(v->keys[i], strlen(v->keys[i]))) return 1;
+        } else {
+            snprintf(path + here, size - here, "/%d", i);
+        }
+        if (bad_utf8_at(&v->v[i], path, size)) return 1;
+        path[here] = '\0';
+    }
+    return 0;
+}
+
+int json_value_bad_utf8(const JsonValue *v, char *path, size_t path_size) {
+    path[0] = '\0';
+    return v && bad_utf8_at(v, path, path_size);
 }
 
 static void dump_str(JsonBuf *jb, const char *s, size_t n) {

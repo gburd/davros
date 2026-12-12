@@ -173,6 +173,9 @@ static void test_refused(void) {
         { "false", "matches nothing" },
         { "{\"type\":\"string\"", "not valid JSON" },
         { "{\"type\":\"array\",\"maxItems\":100000}", "maxItems" },
+        { "{\"properties\":{\"a\x91\":{}}}", "string at /properties/a\\x91 is not UTF-8" },
+        { "{\"enum\":[\"x\",\"y\xc3\"]}", "string at /enum/1 is not UTF-8" },
+        { "{\"const\":\"\xed\xa0\x80\"}", "string at /const is not UTF-8" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char err[256];

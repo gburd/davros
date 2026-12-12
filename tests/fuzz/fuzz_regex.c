@@ -30,11 +30,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     } else {
         /* The converter's own output must compile: a regex it accepts and
          * the GBNF compiler then refuses is a converter bug (but for a
-         * size limit, or invalid UTF-8 copied from the pattern). */
+         * size limit). */
         char *gbnf = regex_to_gbnf(text, err, sizeof(err));
         if (gbnf) {
             GbnfGrammar *g = gbnf_compile(gbnf, err, sizeof(err));
-            if (!g && !strstr(err, "more than") && !strstr(err, "invalid UTF-8")) {
+            if (!g && !strstr(err, "more than")) {
                 fprintf(stderr, "regex_to_gbnf wrote GBNF that does not compile: %s\n", err);
                 abort();
             }

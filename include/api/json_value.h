@@ -49,6 +49,15 @@ const JsonValue *json_value_get(const JsonValue *v, const char *key);
 /* 1 when v is a string equal to s. */
 int json_value_is_str(const JsonValue *v, const char *s);
 
+/* Finds the first key or string in v whose bytes are not UTF-8 (RFC 3629:
+ * no overlong forms, surrogates, or code points above U+10FFFF). Returns 1
+ * and writes its path from v ("/properties/a\x91", "/enum/2"; a byte
+ * that is not UTF-8 shown as \xHH) into path (path_size > 0), or 0 when
+ * every one is. The
+ * parser keeps a raw string's bytes as sent, so a caller that copies them
+ * into a grammar refuses here and names what the client sent. */
+int json_value_bad_utf8(const JsonValue *v, char *path, size_t path_size);
+
 /* The value as compact JSON text (no spaces; numbers as sent; non-ASCII
  * unescaped), heap; NULL out of memory. */
 char *json_value_dump(const JsonValue *v);
