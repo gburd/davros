@@ -242,6 +242,10 @@ static void publish(KvStore *k) {
 
 static int on_init(void *state) {
     KvStore *k = (KvStore *)state;
+    /* Masked, as every callback that reads the directory is: a kill inside
+     * kv_disk_open's scan would lose the index it is building, which is not
+     * yet in k->disk for the next init to close (row 3-116). */
+    (void)xtc_mask_enter();
     kv_disk_close(k->disk);   /* a killed predecessor's index (it ran no terminate) */
     k->disk = NULL;
     k->engine_ref = 0;
@@ -282,6 +286,7 @@ static int on_init(void *state) {
     if (k->disk) kv_disk_settle(k->disk, 0, now_s());
     if (k->disk) publish(k);
     events_publish(k);
+    (void)xtc_mask_leave();
     return XTC_OK;   /* a server without a directory answers every call with a miss */
 }
 
@@ -657,8 +662,7 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
 /* The app's drain: the engine writes its shutdown checkpoints as it
  * stops, so stay until the engine is gone (its DOWN), then stop. Without
  * an engine, stop at once. */
-static int on_info(void *state, const void *msg, size_t sz) {
-    KvStore *k = (KvStore *)state;
+static int info_step(KvStore *k, const void *msg, size_t sz) {
     if (xtc_app_is_shutdown_msg(msg, sz)) {
         xtc_pid_t eng;
         if (k->reg && xtc_reg_get(k->reg, "engine", &eng) == XTC_OK &&
@@ -689,6 +693,14 @@ static int on_info(void *state, const void *msg, size_t sz) {
         k->draining = 1;
     }
     return pending_settled(k);
+}
+
+/* Masked as on_cast is: pending_settled can rescan the directory. */
+static int on_info(void *state, const void *msg, size_t sz) {
+    (void)xtc_mask_enter();
+    const int rc = info_step((KvStore *)state, msg, sz);
+    (void)xtc_mask_leave();
+    return rc;
 }
 
 static const xtc_svr_callbacks_t g_cb = {

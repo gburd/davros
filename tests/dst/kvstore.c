@@ -957,10 +957,12 @@ int main(int argc, char **argv) {
      * its file landed after the snapshot (row 3-102). 0x99c0099aa6d6fdc8,
      * 0xbd04c34881f8320c and 0xadd5d62b210ee7: a simulated registry miss
      * had the coordinator skip the drain wait and read a put still in hand
-     * as bytes in flight (row 3-105). */
+     * as bytes in flight (row 3-105). 0x344b9addb2edba00: a server killed
+     * inside its init's directory scan lost the index it was building,
+     * which LSan reports at exit (row 3-116). */
     static const uint64_t pinned[] = { 0x93517228625d4d47ULL, 0xea33f0ddc54b2ca4ULL,
                                        0x99c0099aa6d6fdc8ULL, 0xbd04c34881f8320cULL,
-                                       0xadd5d62b210ee7ULL };
+                                       0xadd5d62b210ee7ULL, 0x344b9addb2edba00ULL };
     for (size_t i = 0; argc <= 2 && i < sizeof(pinned) / sizeof(pinned[0]); i++) {
         const int was = g_buggify;
         g_buggify = 1;

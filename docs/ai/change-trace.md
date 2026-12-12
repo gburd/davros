@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: the disk store's server reads its directory masked in every callback (wip/w9-apifix, row 3-116)
+
+- What: kvstore.c's on_init and on_info run under xtc_mask_enter()/xtc_mask_leave(), as
+  on_cast and on_call already did.
+- Why: a kill that landed inside on_init's kv_disk_open scan unwound with the half-built
+  index not yet in k->disk, so no later init or terminate freed it (4288 B per hit in the
+  store DST's 1000-seed sweep, seed 0x344b9addb2edba00 alone). on_info reaches the same scan
+  through pending_settled.
+- Verified: the seed is pinned in tests/dst/kvstore.c, where LSan fails check-dst on it with
+  the old on_init.
+- Affected: src/kv_cache/kvstore.c, tests/dst/kvstore.c.
+
 ### 2026-12-12: the CUDA MoE split streams its prompt steps' host experts to the GPU (wip/w9-cudamoe)
 
 - What: cu_model.c's split part copies a host layer's router, experts and GPT-OSS biases
