@@ -97,11 +97,12 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
 | Batched forward for MoE, MLA, SSM, hybrids | Y | Y | Y | Y | Y (its models) | P (MoE, QK-norm, MLA, Mamba; not Qwen3.5 or Nemotron-H) | 3.1 |
 | Structured output (JSON schema, grammar) | Y | Y | Y | Y | N | Y (`json_schema`, GBNF inside; no regex/choice) | 3.5 |
-| Tools, reasoning parsers | Y | Y | Y | Y | Y | P (tools: Hermes, Qwen XML (Qwen3.5/3.6, Qwen3-Coder, Qwen4), Llama 3, Mistral, Gemma 4, GPT-OSS harmony, DeepSeek V3/R1/V3.1, Kimi-K2, GLM-4.5/4.6/4.7 formats; not yet Command-R/Cohere2, Granite 3.x, LFM2/Llama 4 pythonic, MiniMax-M2, GigaChat3, Phi-4-mini, DeepSeek V3.2/V4; `<think>` and harmony's analysis channel as `reasoning_content`) | 3.4, 3.10 (row 3-91) |
+| Tools, reasoning parsers | Y | Y | Y | Y | Y | Y (tools: Hermes, Qwen XML (Qwen3.5/3.6, Qwen3-Coder, Qwen4), Llama 3, Llama 4 pythonic, Mistral, Gemma 4, GPT-OSS harmony, DeepSeek V3/R1/V3.1 and V3.2/V4 DSML, Kimi-K2, GLM-4.5/4.6/4.7, Command-R and Command-R7B/Cohere2, Granite 3, Phi-4-mini, LFM2, MiniMax-M2, GigaChat3/3.1 formats; calls constrained under `tool_choice` `auto` too, `strict` schemas; a GGUF's `tool_use` template for requests with tools; `<think>` and harmony's analysis channel as `reasoning_content`) | 3.4, 3.10 (rows 3-91, 3-103, 3-108) |
 | `logprobs`, `n` > 1, `logit_bias` | Y | Y | Y | Y | N | Y | |
-| `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (no exact tool-call replay) | 3.12 |
+| `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (`/v1/messages/count_tokens` too; no exact tool-call replay) | 3.12 |
+| Ollama's native API (`/api/*`) | N | Y | N | N | N | Y (chat, generate, embed, tags, show, ps, version) | 3.12 (row 3-98) |
 | Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU, Vulkan, CUDA; including XLM-R and ModernBERT) | 5.9 |
-| Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU) | 3.7 |
+| Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU; Qwen4 MTP and DeepSeek-V3/GLM nextn drafts; Qwen3.5/3.6 and Qwen4 too; no EAGLE-3) | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | Y (CPU; mixed adapters in one batch) | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | Y (`--serve-model`, `--models-dir`, load and unload at run time; CPU) | 3.14 |
 | Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | P (layers over up to 16 GPUs as a pipeline, one group each; tensor parallel on CUDA) | 5.6 |
@@ -135,20 +136,20 @@ report §2.1) or plan item that adds it.
 | Mixtral | runs (2026-11-16; Mixtral-8x7B-Instruct Q4_K_M wikitext PPL 5.0864, llama.cpp 5.0870); `--parallel` batched since 2026-11-16 | |
 | Qwen2-MoE, OLMoE, Granite-MoE, PhiMoE | run on the CPU (2026-12-03; wikitext PPL within 0.35% of llama.cpp, PhiMoE with its published routing: 1.79 against llama.cpp's 3.28) | GPU path |
 | MiniMax-M2 | checked against a fixture only: its runnable quant is a split GGUF (5.9) and its small quants use expert types without a dot | split GGUF; IQ expert dots |
-| Gemma 2/3 | runs on the CPU (2026-11-21; wikitext PPL +0.09% / +0.28% of llama.cpp) | GPU path |
+| Gemma 2/3 | runs on the CPU (2026-11-21; wikitext PPL +0.09% / +0.28% of llama.cpp); Gemma 3 on Vulkan and CUDA (2026-12-12, row 5-13; test_vk_model and test_cu_model pass on gemma-3-1b) | Gemma 2 on the GPU (its soft caps) |
 | Gemma 1, Gemma 4 E2B/E4B | run on the CPU (2026-12-03; Gemma 4 Q8_0 wikitext PPL +0.14% to +0.68% of llama.cpp by host, BF16 +0.08%) | GPU path; Gemma 4's tool-call and thinking syntax (3.10) |
 | Gemma 4 31B and 26B-A4B | run on the CPU (2026-12-06: per-layer KV heads, V from K, the 26B-A4B's routed experts beside a dense FFN; tiny random checkpoints match transformers fp32 and llama.cpp; the real files answer chat as llama.cpp does; --fit, --fit-measure and --expert-stream refuse the MoE; 2026-12-07: each layer's KV holds its own heads at its own width, the 31B 3840 to 1760 KiB a token in F32, row 5-148) | GPU path; a sliding layer holding only its window (row 5-168) |
 | Gemma 3n | runs on the CPU (2026-12-06, row 5-104; E2B Q8_0 chat as llama.cpp, 0.0016 mean KL) | the GPU path; vision and audio; E4B not checked |
 | Phi-3/3.5/4-mini | runs on the CPU (2026-11-21; PPL -0.47% / -0.15%) | GPU path |
 | Phi-2 | runs on the CPU (2026-12-03; F16 PPL +0.03%) | GPU path |
 | Command-R, Cohere2, Granite 3.x, OLMo 2, SmolLM3, Falcon (the 7B layout), StarCoder2 | run on the CPU (2026-12-03; each within llama.cpp's wikitext PPL, the numbers in the CHANGELOG); StarCoder2's 4096-token window is not applied, as in llama.cpp | GPU path; StarCoder2's window (5.9) |
-| GPT-OSS 20B/120B | runs on the CPU (2026-11-21; MXFP4 experts, sinks, sliding window; PPL +0.27% at 256-token chunks, +0.63% / -1.7% at 512 / 1024) | GPU path |
-| DeepSeek-V2 (full), V3, R1, Kimi-K2, and any current conversion of V2-Lite | runs on the CPU (2026-11-30: absorbed MLA, query LoRA, V3 routing; V2-Lite PPL 9.729 vs llama.cpp 9.742, GigaChat3.1 10.012 vs 9.996) | B15 FP8, B14c MTP, `deepseek-v3`/`kimi-k2` pre-tokenizers, CPU expert offload for 671B |
+| GPT-OSS 20B/120B | runs on the CPU (2026-11-21; MXFP4 experts, sinks, sliding window; PPL +0.27% at 256-token chunks, +0.63% / -1.7% at 512 / 1024); on Vulkan and CUDA (2026-12-12, row 5-13; greedy text equals the CPU's with `--n-cpu-moe 16` on an 8 GB RTX) | beside the MoE split on Vulkan (5-222); the CUDA split's speed (5-223, 5-224) |
+| DeepSeek-V2 (full), V3, R1, Kimi-K2, and any current conversion of V2-Lite | runs on the CPU (2026-11-30: absorbed MLA, query LoRA, V3 routing; V2-Lite PPL 9.729 vs llama.cpp 9.742, GigaChat3.1 10.012 vs 9.996) | B15 FP8, `deepseek-v3`/`kimi-k2` pre-tokenizers, CPU expert offload for 671B (B14c, the nextn layer as a draft, done 2026-12-11, 3.7) |
 | DeepSeek-V3.2 and V4 Flash/PRO/V4.1 (sparse attention, hyper-connections, Engram) | refused | ds4 report §2; after B14 (5.9) |
 | GLM-4.5/4.6, GLM 5.x | GLM-4.7-Flash runs on the CPU (2026-11-30); the rest refused | B11, B13, B14a; DSA and KDA layers for GLM 5 (5.9) |
 | Qwen3.5/3.6 | runs in any quant on the CPU, one request at a time (2026-11-30: Qwen3.5-0.8B Q8_0 PPL +0.08%, Q4_K_M +0.02%; max RSS 831 MiB for the 774 MiB Q8_0 file, 1277 MiB for the 1221 MiB 2B Q4_K_M) | batched rows, GPU path |
 | Qwen3-Next, Qwen3.5-MoE | run on the CPU (2026-12-04, row 5-69) | GPU path |
-| Qwen4, Qwen3.8-Flash-Next (`qwen4exp`) | runs on the CPU (2026-12-09, row 5-191: hyper-connections, the n-gram embedding, the per-layer embedding; Qwen4-35B-A3B Q4_K_M PPL 6.550 against llama.cpp's 6.536-6.551 by configuration; the indexer budget caps context at 2048) | the sparse-attention indexer past 2048 (5-203), the MTP head as a draft (5-204), GPU path |
+| Qwen4, Qwen3.8-Flash-Next (`qwen4exp`) | runs on the CPU (2026-12-09, row 5-191: hyper-connections, the n-gram embedding, the per-layer embedding; Qwen4-35B-A3B Q4_K_M PPL 6.550 against llama.cpp's 6.536-6.551 by configuration; the indexer budget caps context at 2048) | the sparse-attention indexer past 2048 (5-203), GPU path (5-215) |
 | NVIDIA Nemotron-H (`nemotron_h_moe`, e.g. Nemotron-3.5-Bolt-74B-A9B-24GB) | runs on the CPU, one request at a time (2026-11-17: greedy ids equal llama.cpp's, wikitext-2 PPL 5.8403 against 5.8368; floki 12 threads decode 6.34 tok/s against 6.88, prefill 9.35 against 14.63) | GPU path; batching (3.1); a multi-token IQ2_XXS expert kernel for prefill |
 | Mamba-2 alone, Falcon-H1, Granite-4 hybrid, Jamba | run on the CPU (2026-12-03; PPL +0.06%, -0.03%, -0.01%, +0.13% of llama.cpp) | GPU path |
 | Zamba2, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
@@ -160,7 +161,7 @@ report §2.1) or plan item that adds it.
 | NVFP4 checkpoints; FP8 and 4-bit kernels (FP8 loads as F16, AWQ/GPTQ as Q4_0/Q5_0/Q8_0); AWQ/GPTQ MoE experts | no (Hugging Face directories, FP8, AWQ and GPTQ load since 2026-11-30) | 5.10 |
 | GGUF quants without a fused kernel (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M; IQ4_XS, IQ4_NL, IQ1_S experts and TQ1_0 have native kernels since 2026-12-04) | load as F32 copies (4–8× the memory); BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still widens it); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
 | ARM | NEON dotprod kernels for every legacy and k-quant since 2026-11-21 (wixa Qwen2.5-0.5B Q4_0 11 → 63 tok/s); i8mm prompt tiles for Q8_0, Q4_0 and Q5_0 since 2026-12-04, checked at run time; clang builds take `-mcpu=native` | SVE |
-| On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5, Mamba, IQ quants, the 2026-11-20 families (Gemma, Phi, GPT-OSS) | refused by `vk_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3 and routed-expert MoE run) | 5.2 |
+| On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5/3.6 and Qwen4, Mamba and Nemotron-H, IQ quants, Gemma 2, 3n and 4, Phi, Llama 4 | refused by `vk_model_supported` and `cu_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3, routed-expert MoE, Gemma 3 and GPT-OSS run, the last two since 2026-12-12) | 5.2 (rows 5-13; Gemma 4 5-221, Qwen3.5/3.6 5-215) |
 
 ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more of resident
 weights (ds4 report §2).
@@ -182,6 +183,9 @@ it. "Not planned" is a decision, not a gap in this list.
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
+| Gemma 2, 3n and 4, Qwen3.5/3.6 and Qwen4, Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12) | 5.2 (rows 5-13, 5-215, 5-221) |
+| The REPL on a GPU `--device` (the CLI's `--prompt` runs there since 2026-12-11) | 5.2 (row 5-225) |
+| EAGLE-3, DFlash and DSpark drafts (MTP and nextn drafts done 2026-12-11) | 3.7 (rows 5-200, 3-113) |
 | Audio endpoints (`/v1/rerank` and `/v1/systemone` done 2026-11-25) | 3.24 |
 | HTTP keep-alive; a bind address for HTTPS off-host | 3.20 |
 | OTLP traces | 3.26 |
@@ -343,6 +347,10 @@ reference.
    one-ulp RMSNorm change passes, a RoPE base off by 5% fails. Open: the same long case and
    host-spread limits for the other 14 fixtures (wave 8 row 1-03); references from Hugging Face
    transformers where llama.cpp cannot run a family.)
+   (**2026-12-12**, row 1-01: the Qwen3-30B-A3B fixture failed with gcc builds on every host,
+   not on floki only: a 1e-7 gcc/clang rounding difference in layer 0's MoE output flips
+   near-tie expert picks on two unicode rows, where llama.cpp's own repack A/A reaches 0.469 KL.
+   The fixture leaves out its 2 largest-KL rows; a top-k renormalization plant still fails it.)
 9. Context-frontier speed sweep (ds4 §4.15): prefill per added interval and a fixed greedy
    probe at each context length, written as CSV next to `tools/bench_serve.py` output, so
    long-context decay is measured. (S) (**done 2026-12-02**: `tools/frontier.py`. It found the
@@ -362,6 +370,28 @@ reference.
    in the commit.)
 
 Status 2026-12-02: items 1–9 merged.
+
+(**2026-12-12**, row 1-21: libFuzzer harnesses for the parsers that read untrusted input, in
+`tests/fuzz/` (`make fuzz CC=clang`): the GGUF loader, the HTTP request head, request-body JSON,
+chat templates with messages and tools, the GBNF, regex, choice and JSON-schema compilers, the
+tool-call parsers in all 21 formats and the pre-tokenizer. `make test` replays each corpus.
+Campaigns of 21 hours in all found 10 bugs, each fixed with its reproducer: an out-of-bounds read
+and free on a GGUF header count, an unbounded 4.8 GB allocation from `block_count`, a leaked
+refused header, undefined behaviour on a NaN LM-head weight, an unauthenticated HTTP request-line
+overread, and five tool-call parses that depended on how the reply was split into pieces. Open:
+the Ollama parser in the JSON harness (1-41), a grammar step that can take 2.3 s (1-42),
+timing-bound unit tests on loaded hosts (1-43).)
+(**2026-12-10**, row 1-25: the engines survey
+([llm-engines-survey.md](research/llm-engines-survey.md)) is re-read at each engine's latest tag,
+with ik_llama.cpp, KTransformers, mistral.rs, ExLlamaV3 and MLX-LM added and a feature matrix
+whose every cell cites a file and line at its tag.)
+(**2026-12-10**, row 1-22: `tools/bench_serve.py --prompt-set agent` drives a server with an
+editor agent's traffic: seeded multi-turn sessions over a 10k-40k token shared prefix (system
+prompt, four tools, earlier calls and results), each returning turn wanting one tool call, with
+TTFT over returning turns, cold first turns apart, decode tok/s, the share of correct first calls
+and the share of prompt tokens cached. A trial on arnold against llama.cpp
+([report](reports/agent-bench-trial-2026-12-10.md)) is labelled a trial; the identical-config runs
+are on the v1 release candidate.)
 
 ### Stage 2: libxtc everywhere (design P0–P6)
 
@@ -419,7 +449,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
    and the e2e suites pass, the REPL, `/agent`, `--perplexity`, `--remote-layers`, the
    converters and `--calibrate` included. Ctrl-C stops a prefill at the next 128-row chunk:
    0.1-1.1 s at one thread on AVX2, 5-6 s on an AVX-only Xeon, row 2-32. The CLI on a GPU is
-   5.2's, row 5-11.) **One runtime for every mode.** The CLI's one-shot generation, the REPL,
+   5.2's, row 5-11, done 2026-12-11 for `--prompt`.) **One runtime for every mode.** The CLI's
+   one-shot generation, the REPL,
    `/agent`, `--perplexity`, `--calibrate`, `--remote-layers` and the vision path run as an
    `xtc_app` with a supervised engine, the same engine proc and device worker the server
    uses. One code path removes the duplicate generation loops and gives the CLI crash
@@ -431,6 +462,9 @@ waits for the fix rather than building its own (decision log 2026-11-11).
    where the device exports one). Fence-less runtimes (CUDA, HIP, Metal, Level Zero,
    OpenVINO) complete through a waiter thread that resolves an `xtc_future`, as the models
    report §3.1 describes. (M, with 5.1)
+   (**2026-12-10**, row 2-09: the OpenVINO prefill chunk's wait runs through `DvHost.wait_offload`
+   on libxtc's blocking pool, as CUDA's does, Windows included: on wini the device thread is busy
+   5.1 ms a chunk instead of 31.3, with the prompt time unchanged; no ABI change.)
 10. **The SIMD pool on libxtc where measurement allows.** The pool's spin barrier takes 12–13%
     of decode on the CPU and is the reason a shared core costs 95% of throughput (3.11). Try
     libxtc's `xtc_barrier` and `xtc_notify` for the barrier and parking, and work split into
@@ -593,6 +627,14 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    cache and `--kv-offload` moved onto the pool; preemption takes the newest running job even
    once planned, and a preempted job resumes ahead of the staged one; the block cache key uses
    the LoRA adapter's id.)
+   (**2026-12-12**, row 5-177: a mapping read in at open no longer gets `MADV_RANDOM`, which made
+   Linux's reclaim ignore its pages' accessed bits, and a tensor released after a repack drops its
+   page cache too. Gemma 4 31B Q4_K_M on a 30.8 GiB c7i decoded at 0.03 tok/s even at
+   `--ctx-size 2048`; with both, 6 of 7 runs at the KV cap were clean at 2.93-2.97 tok/s. The KV
+   sizer also leaves out the mapped read set counted in the kernel's 2 MiB granules, the largest
+   forward pass's scratch, and the memory reclaim keeps free; it can only lower a cap. Open:
+   whether that keeps the 30 GB host from paging, a rerun that logs zoneinfo and per-second
+   meminfo.)
    Report: [docs/reports/serve-paged-2026-11-17.md](reports/serve-paged-2026-11-17.md). Open:
    the remaining paths on the pool.)
 4. API: (**done 2026-11-16**: `logprobs`/`top_logprobs`, `n` > 1 with `--max-n`, `logit_bias`,
@@ -603,6 +645,20 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    `<|python_tag|>`, and Mistral's `[TOOL_CALLS]`, whole and streamed; `tests/e2e_tools.sh`
    on Qwen3-0.6B and Llama-3.2-1B. Mistral's formats are unit-tested only.) Open:
    `/v1/embeddings`, `priority`. (M each)
+   (**2026-12-11**, rows 3-91 items 5-10, 3-103, 3-106: tool calls in the Command-R and
+   Command-R7B/Cohere2, Granite 3.x, LFM2 and Llama 4 pythonic, MiniMax-M2, GigaChat3/3.1,
+   Phi-4-mini and DeepSeek V3.2/V4 DSML formats, so every family davros runs has its parser; a
+   GGUF's `tool_use` template renders requests that offer tools (aya-23, Command-R need no
+   `--chat-template-file`); a template that fails to render answers with its own error, not
+   "the prompt does not fit". Open: MiniMax-M1/M3 once davros runs those archs (3-107).)
+   (**2026-12-12**, rows 3-108, 3-110, 3-119: under `tool_choice` `auto` a lazy grammar constrains
+   each call from its format's marker to its end, in all 21 formats, and the text around calls
+   samples as before (16 of 16 replies without a call byte-identical; Qwen2.5-1.5B's malformed
+   call, which master returned as content, parses). A `strict` tool whose schema the grammar
+   cannot take is refused with 400. Under a Qwen XML template that never writes `<think>`, the
+   full `<function=NAME>` of an offered tool also starts a call, as llama.cpp reads Qwen3-Coder.
+   Open: that bare opener as a lazy-grammar trigger (3-119), a value holding `</function>`
+   (3-122), `strict` on the Responses API (3-124).)
 5. Grammar engine: JSON schema, regex, choice, GBNF to token masks with a per-state cache
    (XGrammar method), compiled on the blocking pool before admission. (M) (**2026-11-17**,
    0870c57 .. 8616450: GBNF compiled to a pushdown automaton, the mask walks a vocabulary
@@ -612,6 +668,9 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    precompiled masks, because a state's first visit walks the vocabulary on the device
    thread and a schema of long bounded strings slows the whole batch (review F7: a plain row
    31 to 21 tok/s next to three such rows).)
+   (**2026-12-12**, row 3-121: a stale prefetch job no longer clears the walking flag of a newer
+   one, so two pool threads never walk one state's mask at once; ASan and TSan failures of 8 and
+   9 in 30 interleaved rounds on arnold went to 0.)
 6. Token-budget scheduler: `--max-batched-tokens`, `--max-seqs`, `--admission
    reserve|estimate`, token-based 503 with `Retry-After`. (M) (**2026-12-02**: `--admission
    estimate` (the default on the paged pool, decision log 2026-11-17) or `reserve` (a request starts
@@ -628,6 +687,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    prompts (p99 50.1 s). On the GPU a larger step lowers both: RTX c16 `--max-batched-tokens`
    128/256/512 gave TTFT p99 3.5-4.5 / 2.7 / 2.5 s and TPOT p50 38-41 / 34.6 / 33.6-34.1 ms.
    Decision pending: a GPU default of 256 rows costs 100-311 MB more VRAM (scratch, logits).)
+   (**2026-12-10**, row 3-52: `--prefill-budget N` caps a step that carries decode rows at N rows,
+   64 on the CPU and none on a GPU, decode and draft rows first; a step of prompts only still
+   takes `--max-batched-tokens`. On a c7i with one prompt in eight at 1024 words, ITL p99 falls
+   36-46% and TPOT p99 up to 28% (Qwen3-0.6B, 4 to 32 requests), while the long prompts' TTFT p99
+   rises 0-21% (37% for SmolLM2-1.7B at 32 requests;
+   [report](reports/prefill-budget-2026-12-09.md)). On a T4 a 256-row budget cost 6-8% throughput,
+   so a GPU gets none.)
 7. n-gram/suffix speculative decoding in the server, then a draft model. (M) (**done
    2026-11-22**: prompt-lookup and draft-model speculation in the batch core; a draft is kept
    only when it is the token the request samples, so the text is unchanged, greedy or sampled.
@@ -636,6 +702,19 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    went 136/400/1008-1042 to 280-300/680-700/1016-1021; chat prompts 132/363-376/871 to
    154/389-405/867. Open: a draft model beside device parts (needs a second compute pool,
    libxtc 21.1).)
+   (**2026-12-10**, row 3-88: `--spec auto` re-tries depth 0 in its explore steps and books a step
+   that carried no draft row at depth 0, so it no longer keeps paying for drafts nobody keeps: a T4
+   at 8 requests of random text serves 353 tok/s against 316 before and 355 with `--spec off`;
+   code prompts within noise.)
+   (**2026-12-11**, rows 5-204, 5-200: Qwen3.5/3.6 and Qwen4 take drafts in the batched server
+   (prompt lookup and draft models): rejected rows are undone in the DeltaNet, conv and n-gram
+   state, with text and log-probabilities equal to `--spec off`. Qwen4's MTP block (ggml-org's
+   `mtp-*.gguf`, through `--draft-model`) drafts on the CPU at 1.19x one request and no loss at
+   4 (Qwen4-35B-A3B Q4_K_M). DeepSeek-V3 and GLM nextn layers draft from the model's own file with
+   85-90% of drafts kept, but on the CPU they lose (GLM-4.7-Flash 0.95x at 1 request, 0.87x at
+   4), so they are opt-in and `--spec auto` drafts nothing on a CPU-only server. Open: where the
+   nextn step's time goes (3-120), EAGLE-3 (not started: llama.cpp has no converter), DFlash and
+   DSpark (3-113).)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M) (**2026-11-22**: `--engines N` built: each
@@ -669,6 +748,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     text of a tool-call turn, bounded and scoped to the API key; turns that reasoned are left to
     the chat template), `GET /v1/responses/{id}`, Anthropic `thinking.budget_tokens` mapped to the
     reasoning budget.)
+   (**2026-12-11**, row 3-98: Ollama's native API, `/api/chat`, `/api/generate`, `/api/embed`,
+   `/api/tags`, `/api/show`, `/api/ps` and `/api/version`, with NDJSON streaming, Ollama's option
+   names, `format`, `tools` and `think`, on the chat route's request path, so Ollama-only clients
+   and editors connect; the official ollama Python client passes 33 of 33 checks. Pull, push,
+   create, copy, delete and the blob routes answer 404.)
+   (**2026-12-12**, row 3-109: Anthropic's `/v1/messages/count_tokens` answers the prompt tokens
+   `/v1/messages` reports for the same body, counted with the model's template and tokenizer.)
 13. (**reconnect and replay done 2026-11-15**, 60f1120: a dead or hung worker is reconnected
     with backoff for `--remote-retry-s`, the tokens so far are replayed, and the output equals an
     uninterrupted run's. Open: several prefill chunks in flight, 16/8-bit activations.)
@@ -711,6 +797,9 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     `--device`, since the KV lives in the device parts. Open: device KV read back for
     checkpoints, loading and writing off the device thread. (`/agent --save NAME` and `--resume
     NAME` done 2026-12-03: a session is tied to its model and refused on another.))
+    (**2026-12-11**, row 3-104: the store's simulation test flips a bit of a checkpoint's header
+    in a seeded share of its corrupt-I/O writes, so the header hash is under test: with the hash
+    check planted out (bug 23) the sweep fails within 200 seeds.)
 16. **Activation steering:** llama.cpp-style control vectors and ds4's per-layer direction
     (`y -= scale * d * dot(d, y)`), per request, without rebuilding the KV. (S) (**done
     2026-11-22 on the CPU**: `--control-vector`, `--control-vector-scaled`, a layer range, add and
@@ -771,6 +860,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     parts. Cost on a T4: a 64-row prompt step +4.2%, 512 rows +1.0-1.6%, decode unchanged. Open: MoE
     layers on CUDA, HIP (prompt rows on hipblasGemmEx), and decode rows past the GEMV range on F16
     and K-quant copies (cublasGemmEx from 8 rows).)
+    (**2026-12-10**, rows 5-181, 5-183: MoE layers on CUDA keep their bits too: the router runs one
+    GEMV launch at every step size, and a step's decode rows pick the expert kernel by their own
+    count while prompt rows take the tensor cores, so 7 concurrent requests match the same requests
+    one at a time on a T4 (before, 5 to 7 of 7 differed). No decode row past the GEMV takes
+    cublasGemmEx: every cuBLAS row runs 5-147's fixed plan, K-quant decode stays on the integer
+    GEMV through 16 rows, and F16 decode runs a pipelined GEMV through 8 rows (5-8 row steps
+    10-36% faster on a T4). Open: HIP (prompt rows on hipblasGemmEx).)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
@@ -879,6 +975,12 @@ to follow.
 3. Windows: the thread pool, sockets and process spawn through libxtc (it builds with MinGW
    and MSVC), the console-control shutdown path, and a `CreateProcess` agent sandbox. Hosts:
    wina and wini. (M–L)
+   (**2026-12-10**, rows 4-10, 4-45: the agent's command tool runs on Windows under the POSIX
+   tool's allow-list and limits: `ls`, `cat`, `id` and `uname` run their System32 twins, found
+   through `GetSystemDirectoryW`, under a restricted token in a job object (time, memory and
+   one-process limits), and `echo`, `pwd` and `date` answer inside davros on every platform. The
+   Windows e2e failures left after 4-21 are fixed, and `--host 0127.0.0.1` without `--api-key` is
+   refused as on Linux instead of being read as loopback.)
 4. riscv64 with RVV kernels for the hot quants. Hosts: rv and lixr (SpacemiT X1/A100). (M)
    (**done 2026-11-25** on lixr: gcc and clang `make test` pass; RVV 1.0 kernels for Q8_0, Q4_K,
    Q6_K (bit-identical to scalar) and F16, chosen at run time through riscv_hwprobe; 1.7B decode
@@ -936,6 +1038,16 @@ to follow.
 
 Solnix sparcv9 waits on the big-endian decision.
 
+(**2026-12-11**, rows 4-38, 4-46, 4-49, 4-50: the release machinery for v1. A release ships a
+source tarball (`make dist-src`, byte-identical across hosts), the glibc binary tarball, a fully
+static musl binary, `.deb`, `.rpm`, `.apk` and Arch packages with the Vulkan module, a Homebrew
+formula, `install.sh` and `SHA256SUMS`. `tools/release/build-all.sh` builds them in containers on
+any Linux host and `check-all.sh` installs and runs each; `release.yml` runs one job per format
+and publishes only on a tag ([RELEASING.md](RELEASING.md)). `make install` and a `VERSION` file
+for tarball builds; `make dist` names the missing `libstdc++.a` and its package before it
+compiles; the Ubuntu 22.04 and Alpine Vulkan builds have no warnings. Open: the v1.0.0 tag and
+release (the owner's); the CUDA, HIP and OpenVINO modules are not packaged.)
+
 ### Stage 5: Devices, placement and models (models §4–§5)
 
 davros runs one model across every processor on the machine. The engine sees devices only
@@ -988,9 +1100,29 @@ and a placement planner decides which device runs which layers and which rows.
      paged KV of 3.3 (YaRN done 2026-12-02: rope.comp computes
      rope.c's ramp and amplitude, relative L2 4.6e-6 against the CPU; LongRoPE and partial RoPE
      still refused);
-   - the CLI and REPL on the GPU (they refuse `--device` today);
+   - the CLI and REPL on the GPU (the CLI's `--prompt` done 2026-12-11, below; the REPL is
+     refused with a reason, row 5-225);
    - `--gpu-attention gqa` as the default once measured on a G = 7 model in serving.
    (L)
+   (**2026-12-11**, rows 5-11, 5-226: `davros --prompt` with `--device vulkan|cuda|hip` starts the
+   engine `--server` starts, with one slot and no listener, and runs the prompt through its batch
+   core, so the CLI's text is the server's for the same prompt and settings (e2e_cli_device 6 of
+   6 on floki's RTX with CUDA and Vulkan, arnold's UHD 630 and llvmpipe). When the placement
+   leaves no layer on the device (`--gpu-layers 0`, or `--placement auto` picking the CPU), the
+   CPU CLI runs the prompt. Open: the REPL on a GPU (5-225).)
+   (**2026-12-12**, rows 5-13, 5-205, 5-143: GPT-OSS runs on Vulkan and CUDA (its routing, router
+   and expert biases, clamped SwiGLU and file-kept Q8_0 embedding table; MXFP4 experts stay in the
+   GGUF's 17-byte blocks, not converted), and Gemma 3 on both (post-norms, GeGLU, its scales and
+   the sliding layers' own RoPE base); GPT-OSS-20B's greedy text equals the CPU's on Vulkan (3
+   chat prompts) and on CUDA with `--n-cpu-moe 16` on an 8 GB RTX. On a GPU that uses host memory a step runs as submits of
+   bounded work with bounded dispatches, so a 256-row GPT-OSS-20B step on a UHD 630 runs with no
+   i915 reset and the same bits; moe_mm skips a tile's columns past its expert by subgroup (RTX
+   moe_mm -41-49%). A step run as several submits fails when the kernel cancelled an earlier one,
+   not only the last. Against llama.cpp with identical settings on floki's RTX 3070 Ti, GPT-OSS-20B
+   with `--n-cpu-moe 16` serves 0.26-0.29x llama.cpp CUDA
+   ([report](reports/gpt-oss-20b-floki-llama-2026-12-11.md)): the CUDA split's host side, rows
+   5-223 and 5-224. Open in 5-13: Gemma 4 (5-221), Qwen3.5/3.6 (5-215), Phi, Llama 4, MLA,
+   Mamba and Nemotron-H; GPT-OSS beside the MoE split on Vulkan (5-222).)
 3. **Metal** (models §3.2). UMA: weights used in place from the mmap. Needs NEON kernels (4.1)
    for the CPU half of a split. (L)
 4. **Placement across CPU, GPU and NPU.** One planner assigns every layer, the output head
@@ -1086,6 +1218,12 @@ and a placement planner decides which device runs which layers and which rows.
    those splits (the RTX's CPU part is 27% busy at 1 request, its GPU part 52% at 16), but no move
    fits or pays: the idle GPU already holds what its memory allows, and the idle CPU is the
    slower device per layer. Both devices above 80% busy stays open.)
+   (**2026-12-10**, row 5-19: prefill and decode on different devices of one host, measured on
+   wini, where the Arc 140V and the NPU share one memory system: with the NPU running prompts the
+   Arc's decode TPOT rises 18-46%, and a built mix served 0.68-0.93x the Arc alone at 4 and 16
+   requests, never the +10% `--placement auto` needs
+   ([report](reports/npu-arc-contention-wini-2026-12-10.md)). `--device` with a GPU beside
+   `openvino` stays refused and cites the report. Open: a discrete GPU beside an NPU (5-216).)
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
@@ -1165,6 +1303,12 @@ and a placement planner decides which device runs which layers and which rows.
    16-row step 65.2 instead of 84.9; Q, K and V run in one launch (5-188, 1-3%). Open: past 16
    rows (at 20 rows the GEMV's two passes still beat cu_kq_gemm on a T4), and the 72B TP4
    confirmation of 5-184's done-when.)
+   (**2026-12-11**, row 5-193: with `--device cuda` a greedy row takes its argmax on the GPU and
+   only the token id comes back (backend ABI 24); `ignore_eos`, `min_tokens` and the chat stops
+   mask their ids on the device first, so benchmark clients take the path too. On the RTX 3070 Ti
+   at 16 requests TPOT falls 2.8% and host sampling from 79 to 14 us a step. A greedy row under an
+   armed tool-call grammar keeps the host's sampler. Open: Vulkan, top-k and top-p on the device,
+   tensor parallel, and queueing the next step from the device's ids (5-220).)
 6. **Several GPUs:** layers placed over up to 16 devices from free memory, then tensor
    parallel inside pairs of GPUs with pipeline across pairs (ds4 §4.7, vLLM/SGLang TP). Later,
    tensor parallel between two hosts over RDMA with TCP fallback, the verbs library loaded with
@@ -1228,6 +1372,11 @@ and a placement planner decides which device runs which layers and which rows.
    CPU plugin exactly at f32, with the NPU's f16 at cosine 0.998 after 28 layers;
    `--device-cache-mb` caps the graph cache (default 32 GiB, least recently used first, never a
    running part's graphs); `--device openvino` keeps its 256-row chunk.)
+   (**2026-12-10**, row 5-48: under `--placement auto` the prefill device takes no chunks while its
+   measured chunk costs more than 1.1x the CPU's step over as many rows, and one chunk in 32 still
+   goes to it as a probe, so a device that got faster comes back; `--placement single` never turns
+   it off, and `/v1/config` and `/metrics` say which side ran each chunk. On wini the NPU's chunk
+   is 6-10x cheaper than the CPU's, so auto serves as single there.)
 8. **SSD expert streaming** (ds4 §4.1; **done 2026-12-01 on the CPU**,
    [report](reports/ssd-experts-2026-11-30.md)). `--expert-stream`: the routed experts stay in
    the GGUF and each layer's picks are read into a bounded RAM cache (CLOCK, pinned while in
@@ -1250,6 +1399,9 @@ and a placement planner decides which device runs which layers and which rows.
    pool on btrfs over dm-crypt (libxtc gap); the ds4 comparison (ds4 streams only on Metal,
    CUDA and ROCm, and only its own models), which follows 5.9's ds4 families (owner,
    2026-12-07). (L)
+   (**2026-12-10**, row 1-19: e2e_expert_stream sizes its caches from the model's top-k and
+   routed experts, so it runs on Qwen3-30B-A3B as well as TinyMixtral; its 11 failures there were
+   the script's TinyMixtral-sized caches, not the streaming.)
 9. **Model families**, CPU first and each with its reference vectors (1.8):
    - Llama 3.1–3.3 RoPE factors (done 2026-11-15), Mixtral and the generic MoE loader (done
      2026-11-16, `llama` arch), Mistral sliding window (B6), other MoE archs
@@ -1257,7 +1409,8 @@ and a placement planner decides which device runs which layers and which rows.
      B10, B11);
    - embeddings and rerank (B20) with `/v1/embeddings` and `/v1/rerank`;
    - GPT-OSS (B6, B9, B12, B13, B16 MXFP4);
-   - DeepSeek-V3/R1, Kimi-K2 (B14a, B14b, B15 FP8), MTP heads as a draft (B14c);
+   - DeepSeek-V3/R1, Kimi-K2 (B14a, B14b, B15 FP8), MTP heads as a draft (B14c; Qwen4's MTP block
+     and DeepSeek-V3/GLM nextn layers done 2026-12-11, 3.7);
    - Qwen3-Next and Qwen3.5/3.6 in every quant (B19), Mamba-2 and the hybrids (B17), LFM2,
      RWKV (B18);
    - the families only ds4 runs: DeepSeek V4 Flash/PRO and V4.1 (sparse attention with an
