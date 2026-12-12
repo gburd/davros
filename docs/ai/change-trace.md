@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: a Qwen3-Coder bare call whose value holds "</function>" (wip/w9-apifix, row 3-122)
+
+- What: qwen_bare_try (api/tool_calls.c) tries each "</function>" in turn, up to 8, and
+  takes the call at the first one after which it reads; with none it holds the call for more.
+- Why: the call ended at the first "</function>", so a value holding the tag (code that
+  writes it) made the call read as content. llama.cpp reads a value up to its "</parameter>".
+- Verified: a test_tool_calls case, failing in every split with only the first tried.
+- Affected: src/api/tool_calls.c.
+
 ### 2026-12-12: a schema, tool parameters or regex that is not UTF-8 is refused by name (wip/w9-apifix, row 3-117)
 
 - What: json_value_bad_utf8() (api/json_value.c) finds the first key or string of a tree that

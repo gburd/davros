@@ -2142,25 +2142,40 @@ static int xml_section_try(ToolStream *ts, int final, const XmlCallFmt *f) {
 }
 
 /* Qwen3-Coder's call without <tool_call> (bare_calls): buf starts at
- * "<function=N>" (scan_qwen_bare). The call runs to the first "</function>",
- * and a "</tool_call>" after it (whitespace between) goes with the call when
- * the model writes one; llama.cpp's qwen3-coder.cpp:177-181 takes the same
- * form. A call that does not read goes back as content. Returns 1 when
- * the text was taken off buf, 0 when more is needed.
- * shortcut: a value holding "</function>" ends the call there, so it reads as
- * content; try each later "</function>" if a model is seen writing one. */
+ * "<function=N>" (scan_qwen_bare). The call runs to the first "</function>"
+ * after which it reads, so a parameter value holding "</function>" stays in
+ * the value, as llama.cpp's qwen3-coder.cpp reads a value up to its
+ * "</parameter>"; a "</tool_call>" after it (whitespace between) goes with
+ * the call when the model writes one (qwen3-coder.cpp:177-181). Until one
+ * reads, the call is held for a later "</function>" (step() bounds what is
+ * held by TOOL_MAX_PENDING); at the reply's end, or after 8 tries, a call
+ * that does not read goes back as content up to its first "</function>".
+ * Returns 1 when the text was taken off buf, 0 when more is needed.
+ * shortcut: at most 8 "</function>" are tried (each try parses the call
+ * again, on every piece while it is held), raise it if a model writes more. */
 static int qwen_bare_try(ToolStream *ts, int final) {
-    const char *fc = strstr(ts->buf, QX_XML.func_close);
-    if (!fc && !final) return 0;
-    const char *e = fc ? fc + strlen(QX_XML.func_close) : ts->buf + ts->len;
-    const char *t = e, *end = ts->buf + ts->len;
+    const char *end = ts->buf + ts->len, *e = NULL, *p = ts->buf;
+    size_t fl = strlen(QX_XML.func_close), cl = strlen(QX_XML.close);
+    int ok = 0, tries = 0;
+    for (const char *fc = strstr(ts->buf, QX_XML.func_close); fc && !ok && tries < 8;
+         fc = strstr(fc + fl, QX_XML.func_close), tries++) {
+        e = fc + fl;
+        p = ts->buf;
+        /* Whitespace, or the start of "</tool_call>", may still become the close. */
+        const char *t = e;
+        skip_ws(&t, end);
+        size_t rest = (size_t)(end - t);
+        if (!final && rest < cl && memcmp(t, QX_XML.close, rest) == 0) return 0;
+        ok = xml_call(ts, &QX_XML, &p, e);
+    }
+    if (!ok && !final && tries < 8) return 0;
+    if (!ok) {
+        const char *fc = strstr(ts->buf, QX_XML.func_close);
+        e = fc ? fc + fl : end;
+    }
+    const char *t = e;
     skip_ws(&t, end);
-    size_t rest = (size_t)(end - t), cl = strlen(QX_XML.close);
-    int closed = rest >= cl && memcmp(t, QX_XML.close, cl) == 0;
-    /* Whitespace, or the start of "</tool_call>", may still become the close. */
-    if (!closed && !final && rest < cl && memcmp(t, QX_XML.close, rest) == 0) return 0;
-    const char *p = ts->buf;
-    int ok = fc && xml_call(ts, &QX_XML, &p, e);
+    int closed = (size_t)(end - t) >= cl && memcmp(t, QX_XML.close, cl) == 0;
     size_t used = (size_t)((ok && closed ? t + cl : e) - ts->buf);
     if (!ok) put_content(ts, ts->buf, used);
     buf_drop(ts, used);
