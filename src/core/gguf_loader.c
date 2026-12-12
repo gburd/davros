@@ -1355,20 +1355,6 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         return TN_ERR_INVALID_CONFIG;
     }
     cfg->seq_len    = (int)gguf_meta_u32(hdr, ctx_key,     4096);
-    /* Qwen4's sparse attention equals dense attention while every complete
-     * block fits the indexer's budget, so the context stops there
-     * (transformer/qwen4.h). */
-    if (strcmp(arch, "qwen4exp") == 0) {
-        char ik[128];
-        snprintf(ik, sizeof(ik), "%s.attention.indexer.top_k", arch);
-        const int budget = (int)gguf_meta_u32(hdr, ik, 0);
-        if (budget > 0 && budget < cfg->seq_len) {
-            fprintf(stderr, "[gguf_loader] qwen4exp: context capped at %d tokens (the sparse "
-                            "attention's indexer is not implemented; below its budget "
-                            "attention is dense)\n", budget);
-            cfg->seq_len = budget;
-        }
-    }
     cfg->vocab_size = (int)gguf_meta_u32(hdr, vocab_key,   0);
 
     /* Vocab size fallback: read from token_embd.weight tensor (dims[1] = rows) */

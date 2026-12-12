@@ -3552,10 +3552,10 @@ static void test_qwen4_hyper_connections_and_ngrams(void) {
         GGUFHeader *h = build_qwen4(live);
         Loaded L;
         TernaryError le = load(h, &L);
-        snprintf(msg, sizeof(msg), "qwen4exp (%s) loads: hc, the n-gram embedding at layer 1, a "
-                 "context capped at the indexer budget (%d), unused: the 9 renamed norms only",
-                 live == 1 ? "live" : "degenerate", L.cfg.seq_len);
-        TEST_ASSERT(le == TN_OK && L.w.q4 && L.w.q4->ple_layer == 1 && L.cfg.seq_len == QSAK &&
+        snprintf(msg, sizeof(msg), "qwen4exp (%s) loads: hc, the n-gram embedding at layer 1, "
+                 "the file's context past the indexer budget (%d), unused: the 9 renamed norms "
+                 "only", live == 1 ? "live" : "degenerate", L.cfg.seq_len);
+        TEST_ASSERT(le == TN_OK && L.w.q4 && L.w.q4->ple_layer == 1 && L.cfg.seq_len == 4096 &&
                         !L.w.rms_final_weight && weights_gguf_last_unused_count() == 2 * QL + 1,
                     msg);
         if (le != TN_OK) { unload(&L, h); continue; }
