@@ -431,6 +431,31 @@ static void test_gbnf_mask_bounded(void) {
     free_tokenizer(t);
 }
 
+/* A grammar whose mask needs millions of stack operations a call (it took
+ * 0.25 s a call under the old 20M bound, row 3-118) fails on the work limit. */
+static void test_work_limit(void) {
+    char ascii[94][2];
+    const char *pieces[94];
+    for (int i = 0; i < 94; i++) {
+        ascii[i][0] = (char)('!' + i);
+        ascii[i][1] = '\0';
+        pieces[i] = ascii[i];
+    }
+    Tokenizer *t = make_tokenizer(pieces, 94, -1);
+    GbnfGrammar *g = compile_ok("root ::= .?****{2000}+");
+    GbnfState *st = g ? gbnf_state_new(g, NULL, 0) : NULL;
+    unsigned char allowed[94];
+    int rc = 0;
+    for (int i = 0; st && i < 64 && rc == 0; i++)
+        rc = gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) != 0
+                 ? -1 : gbnf_state_accept(st, "a", 1);
+    TEST_ASSERT(st && rc == -1 && strstr(gbnf_state_error(st), "too much work per token"),
+                "a grammar too costly per token fails on the work limit");
+    gbnf_state_free(st);
+    gbnf_free(g);
+    free_tokenizer(t);
+}
+
 /* Walks for n masks along fill (repeated) under grammar text, prefetch
  * off; -1 when a mask or an accept fails. */
 static long long walks_along(Tokenizer *t, const char *text, const char *fill, int n) {
@@ -563,6 +588,7 @@ int main(void) {
     RUN_TEST(test_parse_limits);
     RUN_TEST(test_match);
     RUN_TEST(test_runtime_limits);
+    RUN_TEST(test_work_limit);
     RUN_TEST(test_memory_budget);
     RUN_TEST(test_gbnf_mask);
     RUN_TEST(test_gbnf_mask_bounded);

@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-12: the GBNF work bound is 2M stack operations a call (wip/w9-apifix, row 3-118)
+
+- What: GBNF_MAX_WORK (include/sampling/gbnf.h) drops from 20M to 2M.
+- Why: one call could spend up to 20M operations (about 200 ns each on arnold and meh), and
+  `root ::= .?**{2000}+` spent 1.3 s a call (6.2M), so a request could spend that on every
+  token (w9-fuzz P4). The largest per-call
+  work measured for grammars a client writes (a probe copy of gbnf.c logging each call's
+  work): e2e_tools 89k to 128k on Qwen3-0.6B and Qwen3.5-0.8B; 16 tools of 8 typed parameters,
+  a 60-property schema and an anyOf schema through the server 131k; 32 tools of 12 parameters
+  on Qwen3's vocabulary 215k (96 tools pass the grammar's size limits first); review F6's anyOf
+  of 200 objects and a nested schema under 132k; the unit tests 20k at most. 2M is about 10x
+  the largest.
+- Verified: test_gbnf's test_work_limit (a grammar needing between 2M and 20M fails with "too
+  much work per token"), passing under the old bound; the A/B in the commit message.
+- Affected: include/sampling/gbnf.h, tests/test_gbnf.c.
+
 ### 2026-12-12: the Responses API carries a tool's strict (wip/w9-apifix, row 3-124)
 
 - What: api_dialect.c's map_tools copies a flat Responses tool's `strict` into the chat tool's

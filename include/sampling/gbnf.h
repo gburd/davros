@@ -50,7 +50,12 @@
 #define GBNF_MAX_STATES  (1u << 14)
 #define GBNF_MAX_POOL    (1u << 22)
 #define GBNF_MAX_TRANS   (1u << 18)
-#define GBNF_MAX_WORK    (20ll * 1000 * 1000)
+/* About 200 ns an operation (an i7-8850H, a Xeon E5-2697 v2), so 2M bounds a
+ * call near 0.4 s. The worst grammars measured needed 215k (32 tools of 12
+ * typed parameters on Qwen3's vocabulary; nested and anyOf schemas, e2e_tools:
+ * under 132k): this is 10x that. At 20M, root ::= .?**{2000}+ spent 1.3 s a
+ * call (row 3-118). */
+#define GBNF_MAX_WORK    (2ll * 1000 * 1000)
 #define GBNF_MAX_MASK_BYTES (16u << 20)   /* per-state token masks kept (gbnf_state_allowed) */
 
 /* Grammar elements, llama.cpp's llama_gretype. */
