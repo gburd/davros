@@ -2140,7 +2140,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     if (split > 1)
         PIECE((R < CU_GEMV_MAX_ROWS ? R : CU_GEMV_MAX_ROWS) * (size_t)sh.nq * split * (hd + 2) * 4);
     int moe_dev = 0;
-    for (int l = l0; l < l1; l++) moe_dev += (stream || !(host && host[l])) && device_moe(mc, NULL, l);
+    for (int l = l0; l < l1; l++)
+        moe_dev += (stream || !(host && host[l])) && device_moe(mc, NULL, l);
     if (moe_dev) {   /* alloc_buffers' routed-expert scratch (a streamed host layer's too) */
         const size_t E = R * (size_t)mc->num_experts_per_tok, ne = (size_t)mc->num_experts;
         const size_t eh = (size_t)mc->expert_hidden_dim;
