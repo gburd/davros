@@ -454,6 +454,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/gemma4.c
     src/transformer/gemma3n.c
     src/transformer/qwen4.c
+    src/transformer/qwen4_qsa.c
     src/transformer/nextn.c
     src/transformer/steering.c
     src/transformer/generate.c
