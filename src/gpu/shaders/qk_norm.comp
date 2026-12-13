@@ -1,19 +1,33 @@
 #version 450
 // Per-head RMSNorm of q [rows x nq*hd] and k [rows x nk*hd] in place, with
-// the weights qn and kn [hd] (Qwen3's QK-norm, before RoPE; 2026-11-19).
+// the weights qn and kn [hd] (Qwen3's QK-norm, before RoPE; 2026-11-19),
+// then of v [rows x nv*hd] without a weight (Gemma 4's V norm; nv 0: none).
 // One workgroup per (row, head): heads 0 .. nq-1 are q's, nq .. nq+nk-1
-// k's. hd <= LOCAL.
+// k's, the next nv v's. A thread takes elements i, i + LOCAL, ... (hd <= 512).
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
-layout(push_constant, scalar) uniform P { uint64_t q, k, qn, kn; uint rows, nq, nk, hd; float eps; } p;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, k, qn, kn;
+    uint rows, nq, nk, hd;
+    float eps;
+    uint nv;
+    uint64_t v;
+} p;
 void main() {
     uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, i = gl_LocalInvocationID.x;
-    if (r >= p.rows || h >= p.nq + p.nk) return;
-    bool isq = h < p.nq;
+    if (r >= p.rows || h >= p.nq + p.nk + p.nv) return;
+    bool isq = h < p.nq, isv = h >= p.nq + p.nk;
     F32Buf X = F32Buf(isq ? p.q + uint64_t(r * p.nq + h) * p.hd * 4u
+                    : isv ? p.v + uint64_t(r * p.nv + h - p.nq - p.nk) * p.hd * 4u
                           : p.k + uint64_t(r * p.nk + h - p.nq) * p.hd * 4u);
-    F32Buf W = F32Buf(isq ? p.qn : p.kn);
-    float v = i < p.hd ? X.v[i] : 0.0;
-    float ss = wg_sum(v * v);
-    if (i < p.hd) X.v[i] = v / sqrt(ss / float(p.hd) + p.eps) * W.v[i];
+    // A V head has no weight: the load reads q's weight, then a select.
+    F32Buf W = F32Buf(isq || isv ? p.qn : p.kn);
+    float v0 = i < p.hd ? X.v[i] : 0.0, v1 = i + LOCAL < p.hd ? X.v[i + LOCAL] : 0.0;
+    float ss = wg_sum(v0 * v0 + v1 * v1);
+    float inv = 1.0 / sqrt(ss / float(p.hd) + p.eps);
+    // Q and K keep the expression they had at hd <= 256 (the same bits); V is the
+    // CPU's rms_norm_unit, x * (1 / rms).
+    if (i < p.hd) X.v[i] = isv ? v0 * inv : v0 / sqrt(ss / float(p.hd) + p.eps) * W.v[i];
+    if (i + LOCAL < p.hd)
+        X.v[i + LOCAL] = isv ? v1 * inv : v1 / sqrt(ss / float(p.hd) + p.eps) * W.v[i + LOCAL];
 }

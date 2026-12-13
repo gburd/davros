@@ -6,7 +6,7 @@
 // softmax over tiles of TILE positions. Scores: one thread per (position,
 // query head). Values: teams of hd/4 threads split the tile's positions,
 // each thread one vec4 of output for every query head. hd % 4 == 0,
-// hd <= 256, G <= 8 (shared memory). out [rows x nq*hd].
+// hd <= 512, G <= 8 (shared memory). out [rows x nq*hd].
 //
 // Status (2026-11-12): kept alongside attn.comp, selected with
 // --gpu-attention gqa (DAVROS_VK_ATTN=gqa). Slower than attn.comp so far:
@@ -31,7 +31,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     // window: a sliding layer's, the last `window` positions (0 = all), in the head
     // width's slot (the width is HD), so the block stays within 128 bytes
-    uint rows, nq, nk, window, max_seq, layer, n_layers;
+    uint rows, nq, nk, window, max_seq, kv_ofs, pos_elems;
     float scale;
     // Split-K (flash-decoding, 2026-11-12): workgroup z = chunk of the row's
     // context, chunk positions each. 0 = one chunk (out_ is the output).
@@ -46,9 +46,8 @@ layout(push_constant, scalar) uniform P {
 } p;
 #define TILE 128
 #define MAX_SPLIT 32u   // vk_model.c's ATTN_MAX_SPLIT
-#define MAXHD 256
 shared float sc[G][TILE];
-shared vec4 qv[G][MAXHD / 4];
+shared vec4 qv[G][HD / 4];
 shared vec4 part[LOCAL];
 void main() {
     uint r = gl_WorkGroupID.x, kvh = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
@@ -56,8 +55,7 @@ void main() {
     I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
     uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);
     const uint h4 = HD / 4u;
-    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
-    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
+    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs + kvh * HD) * p.max_seq;
     uint64_t esz = kv_esz(KVT);
     uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
     uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;

@@ -4,6 +4,47 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-14. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-14: Gemma 4 31B on Vulkan (wip/w9-gemma4, row 5-221 stage 1)
+
+- What: vk_model runs Gemma 4 31B. Each layer has its own head width and KV head count
+  (`layer_hd`, `config_layer_kv_heads`): the KV cache keeps per slot and position every layer's
+  heads x width (`pos_elems`), a layer's block at `kv_ofs`; the kv_store and attention shaders
+  take (kv_ofs, pos_elems) in the push constants where they took (layer, n_layers), the same
+  arithmetic for one-shape models. Attention takes 512-wide heads: the shared Q row is sized by
+  the HD spec constant, a second pipeline set (`p_attn_s`, `p_attn_gqa_s`) serves the sliding
+  layers' shape, rope.comp's angle table holds 256 pairs, attn_reduce and qk_norm loop past
+  LOCAL. V from K (no attn_v) is a device copy of K's projection before its norm and RoPE; the
+  V norm rides on qk_norm.comp as more heads without a weight; `layer_output_scale` and the
+  final soft-cap are scale.comp. kv_read/kv_write and the KV and fixed byte counts follow the
+  per-layer shapes. A part with two shapes takes no prompt-block attention (attn_rows: 64 and
+  128 wide only). The refusals for E2B/E4B (per-layer embeddings, shared KV, FFN widths),
+  26B-A4B (experts beside the dense FFN) and Gemma 2's attention soft-cap stay.
+- Why: P0 for v1 (agent models on the GPU, row 5-221); Gemma 4 ran on the CPU only.
+- Tests: a tiny random Gemma 4 in 31B's layout (6 layers, 8 heads, 256/512 widths, 4/1 KV heads,
+  layer scales 0.5-1.0; transformers fp32 -> llama.cpp's converter, F32/F16/Q8_0;
+  `/scratch/davros/w9-gemma4/g4t/g4t.py`) runs test_vk_model; the CPU matches transformers on
+  it at KL 1.5e-6. New: test_vk_model part 19 (the KV export against the CPU's cache, every
+  layer's own shape, and a written slot stepping as the GPU's own). Six plants (soft-cap off,
+  V norm off, out_scale off, V-from-K reading nothing, kv_ofs uniform, the 512 path taking 256)
+  each fail test_vk_model on llvmpipe.
+- Verified: arnold llvmpipe test_vk_model 462/462 on the tiny model (F32 and Q8_0), test_vk_ops
+  708/708 UHD and 400/400 llvmpipe. Gemma 4 31B Q4_K_M on the UHD 630 (`--placement single`),
+  greedy 3 chat prompts x 32 tokens: prompts 0 and 2 the CPU's text; the haiku parts at its
+  second word. KL to llama.cpp 1579b02's CPU on 40 chunks of 512, each chunk a chat turn (raw
+  wiki text puts the instruct model at PPL 13000; in a chat turn the base scores 16.3): 31B whole
+  on thor's RTX PRO 4000 through the NVIDIA driver 0.0087 (8-bit activations) and 0.0081 with
+  DAVROS_VK_IDOT=0 (f32 activations, the UHD's and llvmpipe's path); the UHD at 2-row steps on
+  chunk 1 0.0063.
+- [KNOWN] The UHD and llvmpipe have no accelerated integer dot products, so Q4_K and Q6_K run on
+  f32 activations there, and on Gemma 4 their KL to an 8-bit-activation base (llama.cpp's CPU,
+  davros's CPU) runs above the CPU's on some chunks. That distance does not measure error: on a
+  tiny Gemma 4 Q4_K_M against transformers fp32, f32 activations come out closer than 8-bit
+  ones (KL 0.4262 against 0.4285, paired 95% interval [-0.0030, -0.0016]).
+- Not done: 31B on the UHD at long prompt steps (one 512-row FFN unit outlasts i915's
+  preemption timeout: proposed row), E2B/E4B, 26B-A4B.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/{attn,attn_gqa,attn_rows,attn_reduce,kv_store,
+  qk_norm,rope,scale}.comp, include/gpu/vk_model.h, tests/test_vk_model.c, tests/test_vk_ops.c.
+
 ### 2026-12-14: Strata and Basalt, surveyed and measured on thor (wip/w9-rivals, row 1-48)
 
 - What: docs/research/llm-engines-survey.md 11.14-11.16 and two 6.2 columns (Strata v0.2.31,
@@ -54,7 +95,6 @@
 - Routed experts (step 2): test_backend_split on TinyMixtral (CPU split bits, KV sizes, kv_io, split
   text 3/3) and Qwen3-MoE tiny (the same, text 2/3 + a near tie of 0.10); e2e_moe_split 29/0;
   TinyMixtral --device vulkan --gpu-layers 6 on the UHD 630 gives the CPU server's reply.
-
 ### 2026-12-13: libxtc builds with its own configured flags (wip/w9-xtc1212)
 
 - What: the `$(XTC_LIB)` rule clears `MAKEOVERRIDES`, so the `CFLAGS=...` that `make release`
@@ -88,7 +128,6 @@
   w9-shexp q2mtiny.sh) through test_vk_model, test_backend_split and test_cu_model. Plants
   (gate dropped, gate logit on the residual instead of the normed row, gate applied to the
   gate projection, the host's rows path without the shared expert) each fail.
-
 ### 2026-12-13: libxtc v2026.12.12, ABI 2.8.0 (wip/w9-xtc1212)
 
 - What: the submodule moves from main `a3d44713` to the tag v2026.12.12 (`3dd5f293`, 47

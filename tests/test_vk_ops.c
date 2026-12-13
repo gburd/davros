@@ -1200,11 +1200,13 @@ static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
     test_matmul_kq_cm(vk, pq);
 }
 
-typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers;
-                 uint64_t kcs, vcs; } PKv;
-typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, window, max_seq, layer,
-                 n_layers; float scale; uint32_t chunk, n_split; uint64_t part, map; uint64_t kcs,
-                 vcs, sinks; } PAttn;
+/* kv_ofs: the layer's first element of a slot's position; pos_elems: a position's elements
+ * over every layer (vk_model.c's Layer.kv_ofs and pos_elems). */
+typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, kv_ofs,
+                 pos_elems; uint64_t kcs, vcs; } PKv;
+typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, window, max_seq,
+                 kv_ofs, pos_elems; float scale; uint32_t chunk, n_split; uint64_t part, map;
+                 uint64_t kcs, vcs, sinks; } PAttn;
 
 /* attn.comp (one head a workgroup) and attn_gqa.comp over the 8-bit cache kv_store wrote (pk's
  * buffers; codes and sc its host copies): one query row of 4 query heads (2 a KV head) at
@@ -1214,7 +1216,7 @@ typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, wind
 static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1) {
     enum { NQ = 4 };
     const int nk = (int)pk->nk, hd = (int)pk->hd, ms = (int)pk->max_seq, np = p1 + 1, nb = hd / 32;
-    const size_t elems = (size_t)2 * pk->n_layers * nk * ms * hd, row = (size_t)np * nk * hd;
+    const size_t elems = (size_t)2 * pk->pos_elems * ms, row = (size_t)np * nk * hd;
     const uint32_t kspec[3] = { 64, 2, (uint32_t)hd }, aspec[3] = { 128, 2, (uint32_t)hd };
     const uint32_t gspec[4] = { 128, NQ / 2, 2, (uint32_t)hd };
     VkPipe *ps = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, sizeof(PKv), kspec, 3);
@@ -1246,8 +1248,8 @@ static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1
     w.rows = (uint32_t)np;
     const float scale = 1.0f / sqrtf((float)hd);
     PAttn a = { vk_buf_addr(bq), pk->kc, pk->vc, vk_buf_addr(bp) + (uint64_t)p1 * 4,
-                vk_buf_addr(bs), vk_buf_addr(bo), 1, NQ, (uint32_t)nk, 0, (uint32_t)ms, pk->layer,
-                pk->n_layers, scale, 0, 0, 0, 0, pk->kcs, pk->vcs, 0 };
+                vk_buf_addr(bs), vk_buf_addr(bo), 1, NQ, (uint32_t)nk, 0, (uint32_t)ms, pk->kv_ofs,
+                pk->pos_elems, scale, 0, 0, 0, 0, pk->kcs, pk->vcs, 0 };
     for (int k = 0; ps && pa && pg && k < 2; k++) {
         vk_begin(vk);
         if (k == 0) {
@@ -1271,8 +1273,8 @@ static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1
         vk_download(vk, cache[3], 0, vs, elems / 16) == 0) {
         for (int qh = 0; qh < NQ; qh++) {
             const int h = qh / (NQ / nk);
-            const size_t head = ((size_t)1 * pk->n_layers * nk + (size_t)pk->layer * nk + h) *
-                                (size_t)ms * hd;
+            const size_t head = ((size_t)1 * pk->pos_elems + pk->kv_ofs + (size_t)h * hd) *
+                                (size_t)ms;
             double sc[16], mx = -1e300, den = 0, out[128] = { 0 };
             for (int t = 0; t < np; t++) {
                 double d = 0;
@@ -1391,7 +1393,8 @@ static void test_attn_window_sinks(VkCtx *vk) {
         vk_upload(vk, bb, 0, blocks, sizeof(blocks));
         vk_upload(vk, bk2, 0, sinks, sizeof(sinks));
         PAttn a = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bv), vk_buf_addr(bp),
-                    vk_buf_addr(bs), vk_buf_addr(bo), N, NQ, NK, WIN, MS, 0, 1, scale, 0, 0, 0, 0,
+                    vk_buf_addr(bs), vk_buf_addr(bo), N, NQ, NK, WIN, MS, 0, NK * HD, scale, 0, 0,
+                    0, 0,
                     0, 0, vk_buf_addr(bk2) };
         vk_begin(vk);
         if (k == 0) {
@@ -1475,7 +1478,8 @@ static void test_kv_q8(VkCtx *vk, const int HD) {
     vk_upload(vk, bp, 0, pos, sizeof(pos));
     vk_upload(vk, bs, 0, slot, sizeof(slot));
     PKv p = { vk_buf_addr(bk), vk_buf_addr(bv), vk_buf_addr(bkc), vk_buf_addr(bvc), vk_buf_addr(bp),
-              vk_buf_addr(bs), ROWS, NK, HD, MS, LAYER, NL, vk_buf_addr(bks), vk_buf_addr(bvs) };
+              vk_buf_addr(bs), ROWS, NK, HD, MS, LAYER * NK * HD, NL * NK * HD, vk_buf_addr(bks),
+              vk_buf_addr(bvs) };
     vk_begin(vk);
     vk_dispatch(vk, pk, &p, ROWS, 1, 1);
     vk_submit_wait(vk);

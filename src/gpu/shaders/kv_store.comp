@@ -1,7 +1,9 @@
 #version 450
 // Writes each row's k and v [nk*hd] into its slot's cache at its position.
 // Cache layout per slot: [layer][kv_head][...], elements of kind KVT
-// (common.glsl: F32, F16 or Q8), slot stride given. V per head is
+// (common.glsl: F32, F16 or Q8). A slot holds pos_elems elements per
+// position (every layer's heads x width); layer's block starts kv_ofs of
+// them in, so a layer may have its own head count and width (Gemma 4). V per head is
 // [pos][hd]; K per head is [hd / 4][pos][4] (2026-11-15), so attention
 // threads that each take one position read consecutive addresses. Q8
 // (2026-11-29): each 32 elements of a head's row get an f16 scale
@@ -12,7 +14,7 @@ layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint KVT = KV_F32;
 layout(push_constant, scalar) uniform P {
     uint64_t k, v, kc, vc, pos, slot;
-    uint rows, nk, hd, max_seq, layer, n_layers;
+    uint rows, nk, hd, max_seq, kv_ofs, pos_elems;
     uint64_t kcs, vcs;        // Q8: the scale buffers
 } p;
 
@@ -44,8 +46,7 @@ void main() {
     F32Buf K = F32Buf(p.k), V = F32Buf(p.v);
     I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
     uint pos = uint(POS.v[r]), sl = uint(SL.v[r]);
-    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * p.hd;
-    uint64_t base = uint64_t(sl) * slot_elems + uint64_t(p.layer) * p.nk * p.max_seq * p.hd;
+    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs) * p.max_seq;
     uint64_t esz = kv_esz(KVT);
     uint total = p.nk * p.hd;
     if (KVT == KV_Q8) {

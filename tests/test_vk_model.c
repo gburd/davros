@@ -176,7 +176,6 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     const MoEConfig *mc = &M->moe_config;
     /* A Qwen3 with its own head width (vk_model.c's head_width()). */
     int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim : dim / c->n_heads;
-    int kvd = hd * c->n_kv_heads, qd = hd * c->n_heads;
     int moe = mc->is_moe && w->has_expert_quant && w->expert_w13_quant_per_layer;
     int kq = 0;
     for (int l = 0; moe && l < L; l++) {
@@ -203,8 +202,6 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     R = *w;
     tn_i8 ***fs[7] = { &R.wq, &R.wk, &R.wv, &R.wo, &R.w1, &R.w2, &R.w3 };
     int **ts[7] = { &R.wq_type, &R.wk_type, &R.wv_type, &R.wo_type, &R.w1_type, &R.w2_type, &R.w3_type };
-    const int ns[7] = { dim, dim, dim, qd, dim, hid, dim };
-    const int ds[7] = { qd, kvd, kvd, dim, hid, dim, hid };
     if (moe) {
         /* Routed experts: every expert dequantized to F32, so the CPU's
          * expert path takes F32 weights (moe_ffn.c's sequential path). */
@@ -238,9 +235,15 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         *fs[i] = (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *));
         *ts[i] = (int *)calloc((size_t)L, sizeof(int));
         for (int l = 0; l < L; l++) {
+            /* Gemma 4: each layer's own head width and KV heads (vk_model.c's layer_hd). */
+            const int lhd = config_layer_head_dim(c, hd, mc->attn_head_dim_swa, l);
+            const int lq = lhd * c->n_heads, lkv = lhd * config_layer_kv_heads(c, l);
+            const int ns[7] = { dim, dim, dim, lq, dim, hid, dim };
+            const int ds[7] = { lq, lkv, lkv, dim, hid, dim, hid };
             size_t e = (size_t)ns[i] * ds[i];
             (*fs[i])[l] = src[l];
             (*ts[i])[l] = st[l];
+            if (!src[l]) continue;   /* no attn_v (Gemma 4's global layers) */
             const int conv = st[l] == WEIGHT_TYPE_Q5K && ref_q5k ? -1
                                                                  : vk_q8_0_source_type(st[l]);
             if (conv >= 0) {
@@ -472,7 +475,10 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
     for (int h = 0; h < nh; h++) sk[h] = (float)(h % 5) - 1.0f;
     for (int l = 0; l < L; l++) { bo[l] = bias; as[l] = sk; }
     M->config.swa_window = WIN;
-    M->config.swa_pattern = 2;
+    /* Gemma 4's pattern sets each layer's head width and KV heads (config_layer_head_dim,
+     * config_layer_kv_heads): another one would not fit its weights, so it keeps its own. */
+    if (M->moe_config.attn_head_dim_swa <= 0 && M->config.kv_heads_global <= 0)
+        M->config.swa_pattern = 2;
     float **keep_bo[2], **keep_as[2];   /* the loader's (calloc'd, freed with the weights) */
     for (int i = 0; i < 2; i++) {
         if (!ws[i]) continue;
@@ -513,7 +519,7 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
     for (int p = 0; ok && p < P; p++) {
         const float *a = gl + (size_t)p * V, *b = cl + (size_t)p * V;
         double e = rel_l2(a, b, V), k = kl_div(b, a, V);
-        if (e > worst) worst = e;
+        if (isnan(e) || e > worst) worst = isnan(worst) ? worst : e;   /* a NaN stays */
         if (k > kl) kl = k;
         if (argmax(a, V) != argmax(b, V)) same_top = 0;
     }
@@ -536,6 +542,85 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
         if (ws[i]) { ws[i]->bo = keep_bo[i]; ws[i]->attn_sinks = keep_as[i]; }
     M->config = saved;
     free(bias); free(sk); free(bo); free(as); free(gl); free(cl); free(gg);
+}
+
+/* Part 19 (row 5-221, 2026-12-12): the KV export through every layer's own shape. Slot 0
+ * steps the 8 prompt tokens; vk_model_kv_read's canonical rows (per position, per layer, K
+ * then V of that layer's heads x width) equal the CPU's cache, which the CPU's own steps over
+ * the same tokens filled (F32 KV: within the CPU-GPU distance). Then the CPU's rows go into
+ * slot 1 with vk_model_kv_write and a step at position 8 there gives the logits of the same
+ * step on slot 0. With one shape (every model but Gemma 4) the same layout as before. */
+static void part19_kv_io(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    enum { P = 8 };
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    char err[256] = "";
+    VkModel *g = vk_model_create(vk, c, &M->weights, mc, 2, 64, P, err, sizeof(err));
+    int type = -1;
+    size_t bpp = 0;
+    TEST_ASSERT(g && vk_model_kv_info(g, &type, &bpp) == 0 && type == VK_KV_F32,
+                "part 19: an F32 KV part");
+    if (!g || type != VK_KV_F32) { vk_model_free(g); return; }
+    const int V = c->vocab_size, L = c->n_layers;
+    int ps[P], sl[P];
+    unsigned char wt[P];
+    for (int p = 0; p < P; p++) { ps[p] = p; sl[p] = 0; wt[p] = p == P - 1; }
+    float *a = (float *)malloc((size_t)V * 4), *b = (float *)malloc((size_t)V * 4);
+    float *dev = (float *)malloc((size_t)P * bpp), *cpu = (float *)malloc((size_t)P * bpp);
+    int ok = a && b && dev && cpu && vk_model_forward(g, toks, ps, sl, wt, P, a) == 0 &&
+             vk_model_kv_read(g, 0, 0, P, dev) == 0;
+    TEST_ASSERT(ok, "part 19: a prompt step and kv_read");
+    /* Step 1: the CPU's cache of the same tokens, in the canonical order. */
+    M->state->current_pos = 0;
+    for (int p = 0; ok && p < P; p++)
+        (void)transformer_forward(toks[p], p, c, cpu_weights(M), M->state, mc, tp);
+    const int wide = mc->has_qk_norm && M->state->qwen3moe_key_cache;
+    if (!wide && (!M->state->key_cache || M->state->kv_type != KV_TYPE_F32)) {
+        printf("  (the CPU KV cache is not F32) kv_read comparison skipped\n");
+        free(a); free(b); free(dev); free(cpu);
+        vk_model_free(g);
+        return;
+    }
+    const int hd0 = wide ? mc->attn_head_dim : c->dim / c->n_heads;
+    size_t at = 0;
+    double worst = 0, scale = 0;
+    for (int p = 0; ok && p < P; p++)
+        for (int l = 0; l < L; l++) {
+            const int hd = config_layer_head_dim(c, hd0, wide ? mc->attn_head_dim_swa : 0, l);
+            const int nk = wide ? config_layer_kv_heads(c, l) : c->n_kv_heads;
+            for (int kv = 0; kv < 2; kv++)
+                for (int h = 0; h < nk; h++, at += (size_t)hd) {
+                    const float *src =
+                        wide ? (kv ? M->state->qwen3moe_value_cache[l]
+                                   : M->state->qwen3moe_key_cache[l]) +
+                                   ((size_t)h * M->state->max_seq_len + (size_t)p) * hd
+                             : (kv ? M->state->value_cache : M->state->key_cache) +
+                                   KV_CACHE_IDX(l, h, p, 0, nk, M->state->max_seq_len, hd);
+                    memcpy(cpu + at, src, (size_t)hd * 4);
+                    for (int d = 0; d < hd; d++) {
+                        const double e = fabs((double)dev[at + d] - src[d]);
+                        if (e > worst) worst = e;
+                        if (fabs(src[d]) > scale) scale = fabs(src[d]);
+                    }
+                }
+        }
+    printf("  kv_read: %zu bytes a position, %zu floats laid out, worst |GPU - CPU| %.2e of "
+           "%.2e\n", bpp, at / P, worst, scale);
+    TEST_ASSERT(ok && at == (size_t)P * bpp / 4,
+                "kv_read: every layer's own heads x width, K then V, fill a position");
+    TEST_ASSERT(ok && worst <= 1e-3 * scale, "kv_read: each layer's rows equal the CPU's cache");
+    /* Step 2: the CPU's rows into slot 1, then the step at position 8 on both slots. */
+    int t8 = argmax(a, V), p8 = P, s0 = 0, s1 = 1;
+    unsigned char w1 = 1;
+    ok = ok && vk_model_kv_write(g, 1, 0, P, cpu) == 0 &&
+         vk_model_forward(g, &t8, &p8, &s0, &w1, 1, a) == 0 &&
+         vk_model_forward(g, &t8, &p8, &s1, &w1, 1, b) == 0;
+    const double e = ok ? rel_l2(b, a, V) : 1.0;
+    printf("  kv_write of the CPU's rows into slot 1: next step relative L2 %.2e vs slot 0\n", e);
+    TEST_ASSERT(ok && e < 1e-3 && argmax(a, V) == argmax(b, V),
+                "kv_write: a slot written with the CPU's KV steps as the GPU's own");
+    free(a); free(b); free(dev); free(cpu);
+    vk_model_free(g);
 }
 
 /* Plain English prompts: the first is the test's prompt, and part 13 runs
@@ -1302,6 +1387,43 @@ static void supported_refusals(void) {
         TEST_ASSERT(vk_model_supported(&c0, &ws, &mw) != NULL,
                     "vk_model_supported refuses a shared expert wider than the FFN buffers");
     }
+    /* Gemma 4 31B (row 5-221): a final soft-cap, the V norm, the sliding layers' own head
+     * width and the global layers' own KV head count, V from K (no attn_v) and
+     * layer_output_scale. E2B's and E4B's per-layer embeddings, shared KV and FFN widths,
+     * 26B-A4B's experts and Gemma 2's attention soft-cap stay refused (cases below). */
+    {
+        Config cg = c0;
+        TransformerWeights wg = w0;
+        MoEConfig mg = mc;
+        static tn_i8 *g4_wv[SR_L];
+        static const float *g4_scale[SR_L];
+        static const float one = 0.5f;
+        static Gemma4Weights g4;
+        g4_wv[0] = sr_ws[0];   /* layer 0 sliding with attn_v, layer 1 global without */
+        g4_scale[0] = g4_scale[1] = &one;
+        g4.out_scale = g4_scale;
+        cg.act_type = 2; cg.embd_scale = 8.0f; cg.attn_scale = 1.0f; cg.v_norm = 1;
+        cg.final_softcap = 30.0f; cg.swa_window = 16; cg.swa_pattern = 2;
+        cg.kv_heads_global = 1;
+        mg.has_qk_norm = true; mg.attn_head_dim = 32; mg.attn_head_dim_swa = 16;
+        wg.wv = g4_wv; wg.g4 = &g4;
+        wg.rms_post_att_weight = wg.rms_post_ffn_weight = sr_norms;
+        wg.qwen3moe_attn_q_norm = wg.qwen3moe_attn_k_norm = sr_norms;
+        why = vk_model_supported(&cg, &wg, &mg);
+        char m4[200];
+        snprintf(m4, sizeof(m4), "vk_model_supported takes Gemma 4 31B's soft-cap, V norm, "
+                 "per-layer widths and KV heads, V from K and output scale (%s)",
+                 why ? why : "taken");
+        TEST_ASSERT(why == NULL, m4);
+        MoEConfig mw = mg;
+        mw.attn_head_dim = 1024;
+        TEST_ASSERT(vk_model_supported(&cg, &wg, &mw) != NULL,
+                    "vk_model_supported refuses a head width above 512");
+        Config cn = cg;
+        cn.v_norm = 0;
+        TEST_ASSERT(vk_model_supported(&cn, &wg, &mc) != NULL,
+                    "vk_model_supported refuses a layer without attn_v outside wide heads");
+    }
     TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
     static int tern_types[SR_L];
     for (int l = 0; l < SR_L; l++) tern_types[l] = WEIGHT_TYPE_TERNARY;
@@ -1312,7 +1434,7 @@ static void supported_refusals(void) {
     TEST_ASSERT(vk_model_supported(&c0, &wt, &mc) == NULL,
                 "vk_model_supported takes ternary projections with sub-norms (BitNet)");
     static const char *const what[] = {
-        "-", "-", "an attention soft-cap", "a final soft-cap",
+        "-", "-", "an attention soft-cap", "-",
         "-", "-", "-", "-",
         "Llama 4 NoPE layers", "Llama 4 chunked attention",
         "Llama 4 QK L2 norm", "-", "-",
@@ -1327,11 +1449,11 @@ static void supported_refusals(void) {
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
         "-",   /* a shared expert's gate (Qwen2-MoE): row 5-232, taken above */
-        "layers reading an earlier layer's KV (Gemma 4)", "a V norm", "per-layer embeddings",
-        "per-layer output scales", "per-layer FFN widths", "a sliding layers' head width",
+        "layers reading an earlier layer's KV (Gemma 4)", "a V norm without the QK-norm",
+        "per-layer embeddings", "-", "per-layer FFN widths", "-",
         "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
-        "a global layers' KV head count (Gemma 4 31B)",
-        "a layer without attn_v (V from K: Gemma 4 31B)",
+        "-",
+        "a layer without attn_v outside the wide-head attention",
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
         "-",
@@ -2458,6 +2580,7 @@ int main(void) {
         part13_kv8(vk, &M, tp, toks);
         part14_yarn(vk, &M, tp, toks);
         part17_window_sinks(vk, &M, tp, toks);
+        part19_kv_io(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part15_moe_boundary(&M);
         part12_drafts(&M);

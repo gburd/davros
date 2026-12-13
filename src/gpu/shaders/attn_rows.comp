@@ -18,7 +18,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     // window: a sliding layer's, the last `window` positions (0 = all), in the head
     // width's slot (the width is HD), so the block stays within 128 bytes
-    uint rows, nq, nk, window, max_seq, layer, n_layers;
+    uint rows, nq, nk, window, max_seq, kv_ofs, pos_elems;
     float scale;
     uint chunk_, n_split_;  // split-K: positions per chunk, chunks (0: no split)
     uint64_t part_;
@@ -46,8 +46,7 @@ void main() {
     uint sl = uint(SL.v[r0]), pos0 = uint(POS.v[r0]);
     uint n_ctx = pos0 + nr;
     uint kvh = h / (p.nq / p.nk);
-    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
-    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
+    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs + kvh * HD) * p.max_seq;
     uint64_t esz = kv_esz(KVT);
     uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
     uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;

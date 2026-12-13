@@ -4,7 +4,7 @@
 // over tiles of TILE positions. Scores: one position per thread (vec4 loads
 // of k). Values: teams of hd/4 threads, each thread one vec4 of output dims,
 // split the tile's positions; the teams' sums meet in shared memory at the
-// end. GQA: head h reads kv head h / (nq / nk). hd % 4 == 0, hd <= 256.
+// end. GQA: head h reads kv head h / (nq / nk). hd % 4 == 0, hd <= 512.
 // out [rows x nq*hd]. K is stored [hd / 4][pos][4] per head (kv_store.comp),
 // so the threads of the score loop read consecutive positions. The head
 // width is a specialization constant (HD == HD), so the per-position
@@ -18,7 +18,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     // window: a sliding layer's, the last `window` positions (0 = all), in the head
     // width's slot (the width is HD), so the block stays within 128 bytes
-    uint rows, nq, nk, window, max_seq, layer, n_layers;
+    uint rows, nq, nk, window, max_seq, kv_ofs, pos_elems;
     float scale;
     uint chunk_, n_split_;  // attn_gqa.comp's (unused here)
     uint64_t part_;
@@ -27,9 +27,8 @@ layout(push_constant, scalar) uniform P {
     uint64_t sinks;         // [nq] sink logits in each head's softmax (GPT-OSS); 0 = none
 } p;
 #define TILE 256
-#define MAXHD 256
 shared float sc[TILE];
-shared vec4 qv[MAXHD / 4];
+shared vec4 qv[HD / 4];
 shared vec4 part[LOCAL];
 void main() {
     uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
@@ -45,8 +44,7 @@ void main() {
     uint kvh = h / (p.nq / p.nk);
     const uint h4 = HD / 4u, nteam = LOCAL / h4;
     uint team = lid / h4, dl = lid % h4;
-    uint64_t slot_elems = uint64_t(p.n_layers) * p.nk * p.max_seq * HD;
-    uint64_t base = uint64_t(sl) * slot_elems + (uint64_t(p.layer) * p.nk + kvh) * p.max_seq * HD;
+    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs + kvh * HD) * p.max_seq;
     uint64_t esz = kv_esz(KVT);
     uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
     uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;

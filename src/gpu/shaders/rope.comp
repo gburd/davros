@@ -50,9 +50,9 @@ float yarn_ramp(uint i) {
     float y = (float(i) - p.corr0) / max(p.corr1 - p.corr0, 0.001);
     return 1.0 - clamp(y, 0.0, 1.0);
 }
-// The row's hd/2 angles' cos and sin, scaled (hd <= 256, vk_model.c's head width bound):
+// The row's hd/2 angles' cos and sin, scaled (hd <= 512, vk_model.c's head width bound):
 // every head of the row rotates by them, as rope.c's rope_angles computes them once a token.
-shared vec2 cs_[128];
+shared vec2 cs_[256];
 void main() {
     uint r = gl_WorkGroupID.x;
     if (r >= p.rows) return;

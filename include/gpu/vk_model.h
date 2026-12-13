@@ -237,7 +237,10 @@ int vk_model_kv_kind(const VkModel *m);
  * kv_write (backend.h DvKvIo): kv_info gives the element type (VK_KV_*,
  * the same numbers as DvKvType) and bytes per position, kv_shape the
  * layers and heads; kv_read and kv_write copy positions [p0, p1) of slot
- * between the device and a buffer in the canonical layout. No step may be
+ * between the device and a buffer in the canonical layout. With per-layer
+ * shapes (Gemma 4) each layer's K then V hold that layer's own heads x
+ * width, and kv_shape gives the widest layer's (the DvKvIo shape check of
+ * a disk checkpoint then fails, as Gemma 4 keeps none). No step may be
  * in flight. Return 0 or -1. */
 int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos);
 int vk_model_kv_shape(const VkModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim);

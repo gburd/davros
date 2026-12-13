@@ -9,6 +9,7 @@
 #include "quant/rht.h"
 #include "quant/trellis.h"
 #include "core/unpack.h"
+#include "transformer/gemma4.h"
 
 #include <errno.h>
 #include <math.h>
@@ -111,14 +112,19 @@ typedef struct {
     float freq_scale, ext_factor, attn_factor, corr0, corr1;
     uint32_t rot;
 } PRope;
-typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, layer, n_layers;
-                 uint64_t kcs, vcs; } PKv;
+/* kv_ofs: the layer's first element of a slot's position (the earlier layers' heads x
+ * widths, Layer.kv_ofs); pos_elems: every layer's of the part (VkModel.pos_elems). */
+typedef struct {
+    uint64_t k, v, kc, vc, pos, slot;
+    uint32_t rows, nk, hd, max_seq, kv_ofs, pos_elems;
+    uint64_t kcs, vcs;
+} PKv;
 /* map: attn's rowmap, attn_rows' blocks. window: a sliding layer's window (0: all), in the
  * head width's place (the shaders take it as HD), so the block stays within the 128 bytes
  * every Vulkan device takes; sinks: the layer's [nq] sink logits (0: none). */
 typedef struct {
     uint64_t q, kc, vc, pos, slot, out;
-    uint32_t rows, nq, nk, window, max_seq, layer, n_layers;
+    uint32_t rows, nq, nk, window, max_seq, kv_ofs, pos_elems;
     float scale;
     uint32_t chunk, n_split;
     uint64_t part, map, kcs, vcs, sinks;
@@ -126,7 +132,10 @@ typedef struct {
 typedef char pattn_fits_check[sizeof(PAttn) <= 128 ? 1 : -1];
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; uint64_t blocks; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
-typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; } PQkNorm;
+/* nv V heads after Q's and K's, normed without a weight (Gemma 4); nv 0: none. */
+typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; uint32_t nv;
+                 uint64_t v; } PQkNorm;
+typedef struct { uint64_t x; uint32_t n, op; float s; } PScale;   /* scale.comp */
 typedef struct {
     uint64_t logits, pick, wgt;
     uint32_t rows, ne, k, gating, norm;   /* gating: 0 softmax, 1 sigmoid, 2 softmax of picks */
@@ -345,6 +354,11 @@ typedef struct {
     VkBuf *bq, *bk, *bv;      /* NULL when the model has no bias */
     VkBuf *bo, *sinks;        /* output bias [dim] and sink logits [nq] (GPT-OSS); NULL: none */
     VkBuf *qn, *kn;           /* per-head QK-norm weights [hd] (Qwen3); NULL: none */
+    /* The layer's attention shape (layer_hd, layer_nk): head width, KV heads, Q and K/V
+     * widths, and its KV's first element of a slot's position. kind 1: the sliding layers'
+     * own width and KV heads (Gemma 4), which take the *_s attention pipelines. */
+    int    hd, nk, qd, kvd, kv_ofs, kind;
+    float  out_scale;         /* x *= it after the layer (Gemma 4's layer_output_scale); 0: none */
     /* A MoE layer (w1, w2, w3 NULL): the F32 router [ne][dim] and every
      * expert's gate, up and down stacked, expert e at e x the stride. */
     VkBuf *router, *e1, *e2, *e3;
@@ -374,6 +388,10 @@ struct VkModel {
     int n_slots, max_seq, max_rows;
     int dim, hidden, nq, nk, hd, kv_dim, vocab;
     int qd;                               /* nq * hd: dim, or wider (Qwen3's independent head width) */
+    /* With per-layer shapes (Gemma 4) nk, hd, qd and kv_dim are the widest layer's, which size
+     * the scratch; each Layer has its own. pos_elems: a slot position's KV elements, every
+     * layer's heads x width. */
+    int pos_elems;
     int l0, n_layers;                     /* model layers [l0, l0 + n_layers) */
     int first, last;                      /* embeds tokens (l0 == 0); runs the head (ends the model) */
     Layer *L;                             /* [n_layers], layer l0 + i at i */
@@ -406,6 +424,8 @@ struct VkModel {
     uint32_t kq_epi;                      /* matmul_kq_cm's EPI: vk_kq_epi() */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
+    VkPipe *p_attn_s, *p_attn_gqa_s;      /* kind 1 layers' attn and attn_gqa (Gemma 4); or NULL */
+    VkPipe *p_scale;                      /* scale.comp */
     VkPipe *p_qk_norm;
     VkPipe *p_moe_route, *p_moe_sort, *p_moe_mm, *p_moe_combine;   /* MoE models only */
     VkPipe *p_moe_bias;                   /* the experts' biases (GPT-OSS) */
@@ -504,6 +524,55 @@ const DvHost *vk_model_host(void) { return g_host; }
  * Qwen3 with key_length != dim/n_heads), else dim/n_heads. */
 static int head_width(const Config *cfg, const MoEConfig *mc) {
     return mc && mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
+}
+
+/* Layer l's head width and KV head count, as the CPU's wide-head cache keeps them
+ * (config_layer_head_dim, config_layer_kv_heads): Gemma 4's sliding layers have their own
+ * width (MoEConfig.attn_head_dim_swa) and its global layers their own KV head count
+ * (Config.kv_heads_global); every other model's layers share head_width and n_kv_heads. */
+static int layer_hd(const Config *cfg, const MoEConfig *mc, int l) {
+    return config_layer_head_dim(cfg, head_width(cfg, mc), mc ? mc->attn_head_dim_swa : 0, l);
+}
+
+static int layer_nk(const Config *cfg, int l) { return config_layer_kv_heads(cfg, l); }
+
+/* Layer l's KV elements per position: its heads x width. */
+static size_t layer_kv_elems(const Config *cfg, const MoEConfig *mc, int l) {
+    return (size_t)layer_nk(cfg, l) * (size_t)layer_hd(cfg, mc, l);
+}
+
+/* Layers [l0, l1)'s widest head, most KV heads, widest K/V row and the KV elements of one
+ * position over all of them: what a part's scratch and cache take (vk_model_create_split,
+ * vk_model_fixed_bytes, vk_model_kv_bytes_per_pos). *q8_hd is a layer's width that is not a
+ * multiple of 32 (8-bit KV needs whole blocks, kv_kind), else the widest. mixed: the
+ * layers have more than one (width, KV heads), so attn_rows (one shape) is not made. */
+typedef struct { int hd, nk, kvd, q8_hd, mixed; size_t pos_elems; } PartShape;
+
+static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    PartShape s = { 0, 0, 0, 0, 0, 0 };
+    int odd = 0;
+    for (int l = l0; l < l1; l++) {
+        const int hd = layer_hd(cfg, mc, l), nk = layer_nk(cfg, l);
+        s.mixed |= hd != layer_hd(cfg, mc, l0) || nk != layer_nk(cfg, l0);
+        if (hd > s.hd) s.hd = hd;
+        if (nk > s.nk) s.nk = nk;
+        if (hd * nk > s.kvd) s.kvd = hd * nk;
+        if (hd % 32) odd = hd;
+        s.pos_elems += layer_kv_elems(cfg, mc, l);
+    }
+    s.q8_hd = odd ? odd : s.hd;
+    return s;
+}
+
+/* The fewest KV heads of any layer: the largest query group (attn_gqa's G bound). */
+static int min_kv_heads(const Config *cfg) {
+    return cfg->kv_heads_global > 0 && cfg->kv_heads_global < cfg->n_kv_heads
+               ? cfg->kv_heads_global : cfg->n_kv_heads;
+}
+
+/* The head width the sliding layers' own RoPE table (rope_freq_swa) covers. */
+static int swa_width(const Config *cfg, const MoEConfig *mc) {
+    return mc && mc->attn_head_dim_swa > 0 ? mc->attn_head_dim_swa : head_width(cfg, mc);
 }
 
 /* The dims of a head RoPE rotates: Phi-3's rope_dim, else the whole head (hd). */
@@ -692,9 +761,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->rope_freq_swa && cfg->rope_dim > 0 && cfg->rope_dim < hd)
         return "sliding layers' own RoPE base with a partial rotary width is not on the GPU path "
                "yet";
-    /* Gemma's embedding and query scales run; its soft caps (Gemma 2, 3n) do not. */
-    if (cfg->attn_softcap != 0.0f || cfg->final_softcap != 0.0f)
-        return "Gemma's soft caps are not on the GPU path yet";
+    /* Gemma's embedding and query scales and its final soft-cap (Gemma 4) run; the attention
+     * soft-cap (Gemma 2) does not. */
+    if (cfg->attn_softcap != 0.0f)
+        return "Gemma 2's attention soft-cap is not on the GPU path yet";
     if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "Llama 4's chunked and NoPE attention is not on the GPU path yet";
     /* act_type 2 is Gemma's GeGLU (silu_mul.comp); act_type 3 (GPT-OSS's clamped SwiGLU) is
@@ -715,19 +785,24 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "a QK-norm over all heads (OLMo 2) is not on the GPU path yet";
     if (cfg->kv_layers > 0)
         return "layers that read an earlier layer's KV (Gemma 4) are not on the GPU path yet";
-    if (cfg->v_norm) return "a V norm (Gemma 4) is not on the GPU path yet";
-    if (cfg->ple_dim > 0 || w->g4)
-        return "per-layer embeddings and output scales (Gemma 4) are not on the GPU path yet";
+    /* Gemma 4 31B's pieces run: the V norm, per-layer head widths and KV head counts, V from
+     * K and layer_output_scale. E2B's and E4B's per-layer embeddings and FFN widths and
+     * 26B-A4B's experts beside the dense FFN do not. */
+    if (cfg->ple_dim > 0)
+        return "per-layer embeddings (Gemma 4) are not on the GPU path yet";
+    /* qk_norm.comp runs the V norm beside the QK-norm (Gemma 4 has both). */
+    if (cfg->v_norm && !qk_norm(w, mc, 0, 0))
+        return "a V norm without the per-head QK-norm";
+    if (w->g4 && w->g4->router_scale)
+        return "Gemma 4's routed experts beside the dense FFN (26B-A4B) are not on the GPU path "
+               "yet";
     if (w->g3n || cfg->altup_n > 0)
         return "AltUp streams and LAuReL (Gemma 3n) are not on the GPU path yet";
     if (w->q4)
         return "hyper-connections and the n-gram embedding (Qwen4) are not on the GPU path yet";
     if (w->ffn_sparsity)
         return "the FFN's activation sparsity (Gemma 3n) is not on the GPU path yet";
-    if (w->ffn_dim || (mc && mc->attn_head_dim_swa > 0))
-        return "per-layer head and FFN widths (Gemma 4) are not on the GPU path yet";
-    if (cfg->kv_heads_global > 0)
-        return "per-layer KV head counts (Gemma 4) are not on the GPU path yet";
+    if (w->ffn_dim) return "per-layer FFN widths (Gemma 4) are not on the GPU path yet";
     /* A table kept in the file (GPT-OSS's Q8_0 token_embd): each row decodes through the
      * host's dequant (embed_row), as the CPU's embed_token_raw. */
     if (w->embd_raw && (!g_host->dequant || gguf_row_bytes((GGUFType)w->embd_raw_type, 32) == 0))
@@ -741,11 +816,18 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
             return "FFN and attention-norm biases (Phi-2) are not on the GPU path yet";
         if (!w->w3[l] && !(mc && moe_layer_is_moe(mc, l)))
             return "a gateless FFN (Phi-2) is not on the GPU path yet";
-        if (!w->wv[l]) return "V from K's projection (Gemma 4) is not on the GPU path yet";
+        /* V from K's projection (Gemma 4's global layers: record_step copies K into V) is
+         * the wide-head attention's, qwen3moe_attention.c's. */
+        if (!w->wv[l] && !(mc && mc->has_qk_norm))
+            return "a layer without attn_v outside the wide-head attention";
         if (w->ffn_norm_b && w->ffn_norm_b[l])
             return "FFN-norm biases (StarCoder2) are not on the GPU path yet";
+        const int lhd = layer_hd(cfg, mc, l), lnk = layer_nk(cfg, l);
+        if (lhd > 512) return "head width above 512";
+        if (lhd % 4) return "head width not a multiple of 4";
+        if (lnk <= 0 || cfg->n_heads % lnk) return "heads not a multiple of KV heads";
     }
-    if (hd > 256) return "head width above 256";
+    if (hd > 512) return "head width above 512";
     if (hd % 4) return "head width not a multiple of 4";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
@@ -1358,6 +1440,7 @@ void vk_model_free(VkModel *m) {
     free(m->c_hpick);
     free(m->c_hwgt);
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
+                     m->p_attn_s, m->p_attn_gqa_s, m->p_scale,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
                      m->p_moe_bias, m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
                      m->p_rms_q8, m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1],
@@ -1530,8 +1613,8 @@ static void kq_shape_probe(VkModel *m, int wt, int slot, const char *tn) {
         const Layer *y = &m->L[l];
         const int ffn = m->ne == 0;
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
-            { y->wq, y->tq, m->dim, m->qd, m->q }, { y->wk, y->tk, m->dim, m->kv_dim, m->k },
-            { y->wv, y->tv, m->dim, m->kv_dim, m->v }, { y->wo, y->to, m->qd, m->dim, m->xb },
+            { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
+            { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
             { ffn ? y->w1 : NULL, y->t1, m->dim, m->hidden, m->hb },
             { ffn ? y->w2 : NULL, y->t2, m->hidden, m->dim, m->xb },
             { ffn ? y->w3 : NULL, y->t3, m->dim, m->hidden, m->hb2 } };
@@ -1611,8 +1694,8 @@ static void kq_cs_probe(VkModel *m) {
         const Layer *y = &m->L[l];
         const int ffn = m->ne == 0;
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
-            { y->wq, y->tq, m->dim, m->qd, m->q }, { y->wk, y->tk, m->dim, m->kv_dim, m->k },
-            { y->wv, y->tv, m->dim, m->kv_dim, m->v }, { y->wo, y->to, m->qd, m->dim, m->xb },
+            { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
+            { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
             { ffn ? y->w1 : NULL, y->t1, m->dim, m->hidden, m->hb },
             { ffn ? y->w2 : NULL, y->t2, m->hidden, m->dim, m->xb },
             { ffn ? y->w3 : NULL, y->t3, m->dim, m->hidden, m->hb2 } };
@@ -1672,6 +1755,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
+    m->qd = m->nq * m->hd;
+    /* Per-layer shapes (Gemma 4): the scratch takes the widest layer's head width and KV
+     * heads, and a slot position the sum of every layer's KV (part_shape). */
+    const PartShape ps = part_shape(cfg, mc, l0, l1);
+    m->hd = ps.hd; m->nk = ps.nk; m->kv_dim = ps.kvd; m->pos_elems = (int)ps.pos_elems;
     m->qd = m->nq * m->hd;
     if (mc && mc->is_moe) {
         m->ne = mc->num_experts;
@@ -1863,25 +1951,48 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     }
     m->p_rms    = vk_pipe_new(vk, VKS_RMSNORM, VKS_RMSNORM_LEN, 36, local, 1);
     m->p_rope   = vk_pipe_new(vk, VKS_ROPE, VKS_ROPE_LEN, (uint32_t)sizeof(PRope), local, 1);
-    m->kvt = kv_kind(kv, m->hd);
+    /* Layers of a second attention shape (Gemma 4's sliding ones: another head width and KV
+     * head count) take kind 1 pipelines (Layer.kind, layer_shape); kind 0 is the model's own
+     * width with the global layers' KV heads. */
+    const int hd0 = head_width(cfg, mc), nk0 = cfg->kv_heads_global > 0 ? cfg->kv_heads_global
+                                                                        : cfg->n_kv_heads;
+    int hd1 = 0, nk1 = 0;
+    for (int l = l0; l < l1 && !hd1; l++)
+        if (layer_hd(cfg, mc, l) != hd0 || layer_nk(cfg, l) != nk0) {
+            hd1 = layer_hd(cfg, mc, l);
+            nk1 = layer_nk(cfg, l);
+        }
+    m->kvt = kv_kind(kv, ps.q8_hd);
     if (kv == VK_KV_Q8 && m->kvt != VK_KV_Q8)
         fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 "
-                "(this model: %d): F16 KV\n", m->hd);
-    const uint32_t kv_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd };
+                "(this model: %d): F16 KV\n", ps.q8_hd);
+    const uint32_t kv_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0 };
     m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, (uint32_t)sizeof(PKv), kv_spec,
                               2);
     m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec, 3);
     /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
      * pipeline (vk_model_set_attention refuses them). */
-    const uint32_t gqa_g = m->nq / m->nk <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / m->nk) : 1u;
-    const uint32_t gqa_spec[4] = { LOCAL, gqa_g, (uint32_t)m->kvt, (uint32_t)m->hd };
+    const uint32_t gqa_g = m->nq / nk0 <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / nk0) : 1u;
+    const uint32_t gqa_spec[4] = { LOCAL, gqa_g, (uint32_t)m->kvt, (uint32_t)hd0 };
     m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 4);
+    if (hd1) {
+        const uint32_t spec_s[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd1 };
+        const uint32_t g1 = m->nq / nk1 <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / nk1) : 1u;
+        const uint32_t gqa_s[4] = { LOCAL, g1, (uint32_t)m->kvt, (uint32_t)hd1 };
+        m->p_attn_s = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), spec_s, 3);
+        m->p_attn_gqa_s = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn),
+                                      gqa_s, 4);
+        vk_pipe_set_name(m->p_attn_s, "attn_s");
+        vk_pipe_set_name(m->p_attn_gqa_s, "attn_gqa_s");
+        if (!m->p_attn_s || !m->p_attn_gqa_s) FAIL("could not create the compute pipelines");
+    }
     m->p_attn_reduce = vk_pipe_new(vk, VKS_ATTN_REDUCE, VKS_ATTN_REDUCE_LEN, (uint32_t)sizeof(PAttnReduce), local, 1);
     vk_pipe_set_name(m->p_attn_reduce, "attn_reduce");
     const char *arows = getenv("DAVROS_VK_ATTN_ROWS");
     m->attn_rows_min = arows ? atoi(arows)
                              : vk_dev_tune(vk_vendor_id(vk), vk_device_id(vk)).attn_rows_min;
-    if (m->hd == 64 || m->hd == 128) {
+    /* attn_rows takes one shape: a part with two has none (its prompt rows take attn). */
+    if ((m->hd == 64 || m->hd == 128) && !ps.mixed) {
         const uint32_t rows_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd };
         m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn), rows_spec, 3);
         vk_pipe_set_name(m->p_attn_rows, "attn_rows");
@@ -1900,7 +2011,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->attn_split = -1;   /* auto: each row's chunks by its own context (forward_begin_x) */
     if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
-    m->attn_kind = attn_at_create(attn, m->nq, m->nk);
+    m->attn_kind = attn_at_create(attn, m->nq, min_kv_heads(cfg));
     m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, 24, local, 1);
     m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
     vk_pipe_set_name(m->p_qk_norm, "qk_norm");
@@ -1935,6 +2046,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             FAIL("could not create the MoE pipelines");
     }
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
+    m->p_scale  = vk_pipe_new(vk, VKS_SCALE, VKS_SCALE_LEN, (uint32_t)sizeof(PScale), local, 1);
+    vk_pipe_set_name(m->p_scale, "scale");
     for (int l = l0; l < l1; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
@@ -1972,7 +2085,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     vk_pipe_set_name(m->p_rope, "rope"); vk_pipe_set_name(m->p_kv, "kv_store");
     vk_pipe_set_name(m->p_attn, "attn"); vk_pipe_set_name(m->p_silu, "silu_mul");
     vk_pipe_set_name(m->p_add, "add");
-    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_qk_norm || !m->p_rope || !m->p_kv || !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add)
+    if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_qk_norm || !m->p_rope || !m->p_kv ||
+        !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add || !m->p_scale)
         FAIL("could not create the compute pipelines");
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
     for (int i = 0; i < m->n_layers; i++) {
@@ -1991,10 +2105,24 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
              y->t1 == WT_Q5K || y->t2 == WT_Q5K || y->t3 == WT_Q5K))
             FAIL("Q5_K kept native needs matvec_kq5 and matmul_kq_cm_q5k, which this part "
                  "did not build");
-        y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, qd, tscale(w->sq, l));
-        y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, kvd, tscale(w->sk, l));
-        y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, kvd, tscale(w->sv, l));
-        y->wo = upload_proj(m, y, 3, w->wo[l], w->wo_type[l], y->to, qd, dim, tscale(w->so, l));
+        /* The layer's own attention shape (Gemma 4: per-layer widths and KV heads); kind 1
+         * when it is the second one the part's pipelines were made for. */
+        y->hd = layer_hd(cfg, mc, l);
+        y->nk = layer_nk(cfg, l);
+        y->qd = m->nq * y->hd;
+        y->kvd = y->nk * y->hd;
+        y->kind = m->p_attn_s && y->hd == hd1 && y->nk == nk1;
+        if (!y->kind && (y->hd != hd0 || y->nk != nk0))
+            FAIL("more than two attention shapes among the layers");
+        y->kv_ofs = i == 0 ? 0 : m->L[i - 1].kv_ofs + m->L[i - 1].kvd;
+        y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, y->qd, tscale(w->sq, l));
+        y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, y->kvd, tscale(w->sk, l));
+        /* No attn_v (Gemma 4's global layers): V is K's projection (record_step). */
+        if (w->wv[l])
+            y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, y->kvd,
+                                tscale(w->sv, l));
+        y->wo = upload_proj(m, y, 3, w->wo[l], w->wo_type[l], y->to, y->qd, dim, tscale(w->so, l));
+        if (w->g4 && w->g4->out_scale && w->g4->out_scale[l]) y->out_scale = *w->g4->out_scale[l];
         if (m->ne > 0 && host_layer(m->host ? m->host->layers : NULL, l)) {
             /* The MoE split: the host runs this layer's FFN from the mmap. */
         } else if (m->ne > 0) {
@@ -2056,22 +2184,23 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             y->post_att = upload(m, w->rms_post_att_weight[l], (size_t)dim * 4);
         if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l])
             y->post_ffn = upload(m, w->rms_post_ffn_weight[l], (size_t)dim * 4);
-        if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)qd * 4);
+        if (w->bq && w->bq[l]) y->bq = upload(m, w->bq[l], (size_t)y->qd * 4);
         const float *qn = qk_norm(w, mc, l, 0), *kn = qk_norm(w, mc, l, 1);
-        if (qn) y->qn = upload(m, qn, (size_t)m->hd * 4);
-        if (kn) y->kn = upload(m, kn, (size_t)m->hd * 4);
-        if (w->bk && w->bk[l]) y->bk = upload(m, w->bk[l], (size_t)kvd * 4);
-        if (w->bv && w->bv[l]) y->bv = upload(m, w->bv[l], (size_t)kvd * 4);
+        if (qn) y->qn = upload(m, qn, (size_t)y->hd * 4);
+        if (kn) y->kn = upload(m, kn, (size_t)y->hd * 4);
+        if (w->bk && w->bk[l]) y->bk = upload(m, w->bk[l], (size_t)y->kvd * 4);
+        if (w->bv && w->bv[l]) y->bv = upload(m, w->bv[l], (size_t)y->kvd * 4);
         if (w->bo && w->bo[l]) y->bo = upload(m, w->bo[l], (size_t)dim * 4);
         if (w->attn_sinks && w->attn_sinks[l])
             y->sinks = upload(m, w->attn_sinks[l], (size_t)m->nq * 4);
-        m->wt_mask |= 1u << y->tq | 1u << y->tk | 1u << y->tv | 1u << y->to;
+        m->wt_mask |= 1u << y->tq | 1u << y->tk | (y->wv ? 1u << y->tv : 0u) | 1u << y->to;
         if (m->ne == 0) m->wt_mask |= 1u << y->t1 | 1u << y->t2 | 1u << y->t3;   /* experts: moe_mm, one kernel */
         const int lt[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                             w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int k = 0; k < (m->ne == 0 ? 7 : 4); k++) m->q5k_n += lt[k] == WEIGHT_TYPE_Q5K;
         m->q5k_own = q5;
-        if (!y->wq || !y->wk || !y->wv || !y->wo || (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
+        if (!y->wq || !y->wk || (w->wv[l] && !y->wv) || !y->wo ||
+            (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
             !y->rms_att || !y->rms_ffn ||
             (qn && !y->qn) || (kn && !y->kn) || (w->bo && w->bo[l] && !y->bo) ||
             (w->attn_sinks && w->attn_sinks[l] && !y->sinks) ||
@@ -2104,7 +2233,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
      * (Config.seq_len, which sizes the CPU's states) passes the original one, the short ones
      * (rope_freq_factors) otherwise, so a part and the CPU rotate alike whatever context the
      * part was fitted to. */
-    m->rot = rope_rot(cfg, m->hd);
+    m->rot = rope_rot(cfg, head_width(cfg, mc));
     const float *ff = cfg->rope_factors_long && cfg->seq_len > cfg->rope_orig_ctx_len
                           ? cfg->rope_factors_long : cfg->rope_freq_factors;
     float *fr = (float *)malloc((size_t)(m->rot / 2) * sizeof(float));
@@ -2113,7 +2242,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->freq = upload(m, fr, (size_t)(m->rot / 2) * 4);
     free(fr);
     if (w->rope_freq_swa) {
-        m->freq_swa = upload(m, w->rope_freq_swa, (size_t)(m->hd / 2) * 4);
+        m->freq_swa = upload(m, w->rope_freq_swa, (size_t)(swa_width(cfg, mc) / 2) * 4);
         if (!m->freq_swa) FAIL("out of device memory (RoPE table)");
     }
     /* The YaRN ramp's bounds, attention.c's expression for the CPU's pass (over the rotated
@@ -2129,8 +2258,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->yarn_corr[0] = start < 0.0f ? 0.0f : start > hdf - 1.0f ? hdf - 1.0f : start;
         m->yarn_corr[1] = end < 0.0f ? 0.0f : end > hdf - 1.0f ? hdf - 1.0f : end;
     }
-    size_t kv_elems = (size_t)n_slots * (size_t)m->n_layers * (size_t)m->nk * (size_t)max_seq *
-                      (size_t)m->hd;
+    size_t kv_elems = (size_t)n_slots * (size_t)m->pos_elems * (size_t)max_seq;
     size_t kv_bytes = kv_elems * (m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1);
     m->kc = scratch(m, kv_bytes);
     m->vc = scratch(m, kv_bytes);
@@ -2237,9 +2365,8 @@ int vk_model_device_lost(VkModel *m) { return m ? vk_device_lost(m->vk) : 0; }
 
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
-    int hd = head_width(cfg, mc);
-    return (size_t)2 * (size_t)(l1 - l0) * (size_t)(hd * cfg->n_kv_heads) *
-           kv_sixteenths(kv_kind(kv, hd)) / 16;
+    const PartShape ps = part_shape(cfg, mc, l0, l1);
+    return (size_t)2 * ps.pos_elems * kv_sixteenths(kv_kind(kv, ps.q8_hd)) / 16;
 }
 
 int vk_model_kv_kind(const VkModel *m) { return m ? m->kvt : VK_KV_F16; }
@@ -2270,8 +2397,8 @@ static size_t proj_dev_bytes(const void *src, int t, int q5k, int n, int d) {
 static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                               int l, int host, int q5k, size_t es, size_t *tr_big,
                               int *tr_wide) {
-    const int dim = cfg->dim, hid = cfg->hidden_dim, hd = head_width(cfg, mc);
-    const int qd = hd * cfg->n_heads, kvd = hd * cfg->n_kv_heads;
+    const int dim = cfg->dim, hid = cfg->hidden_dim, hd = layer_hd(cfg, mc, l);
+    const int qd = hd * cfg->n_heads, kvd = hd * layer_nk(cfg, l);
     const int moe = mc && mc->is_moe;
     const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
     const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
@@ -2282,7 +2409,7 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     /* Step 1: the projections, as upload_proj stores them. */
     for (int i = 0; i < 7; i++) {
         if (ty[i] == WEIGHT_TYPE_TRELLIS && nin[i] > *tr_wide) *tr_wide = nin[i];
-        if (i >= 4 && moe) continue;
+        if ((i >= 4 && moe) || !src[i]) continue;   /* no attn_v: V from K (Gemma 4) */
         b += proj_dev_bytes(src[i], ty[i], q5k, nin[i], dout[i]);
         if (ty[i] == WEIGHT_TYPE_TRELLIS) {
             const TrMatrix *tm = (const TrMatrix *)src[i];
@@ -2343,8 +2470,9 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
     if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1)
         return 0;
     const size_t R = (size_t)max_rows, dim = (size_t)cfg->dim, hid = (size_t)cfg->hidden_dim;
-    const size_t V = (size_t)cfg->vocab_size, hd = (size_t)head_width(cfg, mc);
-    const size_t nq = (size_t)cfg->n_heads, qd = hd * nq, kvd = hd * (size_t)cfg->n_kv_heads;
+    const PartShape ps = part_shape(cfg, mc, l0, l1);
+    const size_t V = (size_t)cfg->vocab_size, hd = (size_t)ps.hd;
+    const size_t nq = (size_t)cfg->n_heads, qd = hd * nq, kvd = (size_t)ps.kvd;
     const int last = l1 == cfg->n_layers;
     /* Step 1: the weights, the head on the last part, the RoPE table. */
     size_t total = 0, tr_big = 0;
@@ -2354,8 +2482,8 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         total += layer_dev_bytes(cfg, w, mc, l, host_layer(host, l), vk_q5k_native(vk), es, &tr_big,
                                  &tr_wide);
     if (last) total += dim * 4 + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
-    total += (size_t)rope_rot(cfg, (int)hd) / 2 * 4;
-    if (w->rope_freq_swa) total += hd / 2 * 4;   /* freq_swa, Gemma 3's sliding layers' table */
+    total += (size_t)rope_rot(cfg, head_width(cfg, mc)) / 2 * 4;
+    if (w->rope_freq_swa) total += (size_t)swa_width(cfg, mc) / 2 * 4;   /* freq_swa (Gemma 3, 4) */
     /* Step 2: the step scratch for R rows, as vk_model_create_split makes
      * it. The 8-bit input codes are taken at R rows wherever the device
      * has integer dots (an upper bound: without an int8 matmul the part
@@ -2388,9 +2516,9 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
      * (vk_model_set_attention) takes those partials from what the part
      * leaves free, and the part keeps head attention without room. */
     int rctx, rchunk, rwgs;
-    const int gqa = attn_at_create(attn, cfg->n_heads, cfg->n_kv_heads) == VK_ATTN_GQA;
-    if ((hd == 64 || hd == 128) && !rows_split_conf(&rctx, &rchunk, &rwgs) && max_seq >= rctx &&
-        !gqa)
+    const int gqa = attn_at_create(attn, cfg->n_heads, min_kv_heads(cfg)) == VK_ATTN_GQA;
+    if ((hd == 64 || hd == 128) && !ps.mixed && !rows_split_conf(&rctx, &rchunk, &rwgs) &&
+        max_seq >= rctx && !gqa)
         total += R * nq * ROWS_MAX_SPLIT * (hd + 2) * 4;
     if (gqa)
         total += R * nq * ATTN_MAX_SPLIT * (hd + 2) * 4;
@@ -2411,7 +2539,7 @@ VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
  * them, and fails, leaving the kind as it was, when they do not fit. */
 int vk_model_set_attention(VkModel *m, int kind) {
     if (!m || (kind != VK_ATTN_HEAD && kind != VK_ATTN_GQA)) return -1;
-    if (kind == VK_ATTN_GQA && m->nq / m->nk > ATTN_GQA_MAXG) return -1;
+    if (kind == VK_ATTN_GQA && m->nq / min_kv_heads(m->cfg) > ATTN_GQA_MAXG) return -1;
     if (kind == VK_ATTN_GQA && !m->attn_part) {
         m->attn_part = scratch(m, (size_t)m->max_rows * (size_t)m->nq * ATTN_MAX_SPLIT *
                                   (size_t)(m->hd + 2) * 4);
@@ -2426,6 +2554,7 @@ int vk_model_attention(const VkModel *m) { return m ? m->attn_kind : VK_ATTN_HEA
 void vk_model_profile_report(VkModel *m, FILE *f) {
     if (!m) return;
     VkPipe *ps[] = { m->p_matvec, m->p_matmul, m->p_matmul_cm, m->p_matmul_cm_s, m->p_rms, m->p_rope, m->p_kv, m->p_attn, m->p_attn_gqa, m->p_attn_reduce, m->p_silu, m->p_add, m->p_quant, m->p_attn_rows, m->p_qk_norm,
+                     m->p_attn_s, m->p_attn_gqa_s, m->p_scale,
                      m->p_moe_route, m->p_moe_sort, m->p_moe_mm, m->p_moe_combine, m->p_moe_mv,
                      m->p_moe_bias,
                      m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8, m->p_rms_q8,
@@ -2691,6 +2820,13 @@ static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
     vk_dispatch(m->vk, m->p_add, &p, (uint32_t)((rows * width + LOCAL - 1) / LOCAL), 1, 1);
 }
 
+/* x *= s (op 0) or x = s * tanh(x / s) (op 1) over n elements (scale.comp), then a barrier. */
+static void scale_rows(VkModel *m, VkBuf *x, int n, int op, float s) {
+    PScale p = { vk_buf_addr(x), (uint32_t)n, (uint32_t)op, s };
+    vk_dispatch(m->vk, m->p_scale, &p, (uint32_t)((n + LOCAL - 1) / LOCAL), 1, 1);
+    vk_barrier(m->vk);
+}
+
 /* x += y over n elements (add.comp), then a barrier. */
 static void add_rows(VkModel *m, VkBuf *x, const VkBuf *y, int n) {
     PAdd p = { vk_buf_addr(x), vk_buf_addr(y), (uint32_t)n, 0 };
@@ -2910,8 +3046,7 @@ static double ffn_fmas(const VkModel *m, int n) {
 static int record_step(VkModel *m, int n, const unsigned char *want, int split, int chunk,
                        uint64_t pos_addr, uint64_t slot_addr, int from, int *stop) {
     const Config *cfg = m->cfg;
-    int dim = m->dim, kvd = m->kv_dim, hid = m->hidden, qd = m->qd;
-    float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)m->hd);
+    int dim = m->dim, hid = m->hidden;
     *stop = -1;
     m->trh_used = 0;
     if (m->st_lead >= 0) {
@@ -2938,19 +3073,33 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 }, GU[2] = { 4, 6 }, DOWN[1] = { 5 };
     for (int l = from; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
+        /* The layer's own shape (Gemma 4's layers differ in head width and KV heads). */
+        const int qd = y->qd, kvd = y->kvd, hd = y->hd, nk = y->nk;
+        const float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)hd);
         if (submit_cut(m, attn_fmas(m, n))) return 0;
         norm_x(m, y->rms_att, n,
-               reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) || reads_xq(m, y->tv, n));
-        tr_rotate(m, y, QKV, 3, m->xb, dim, n);
+               reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) ||
+                   (y->wv && reads_xq(m, y->tv, n)));
+        tr_rotate(m, y, QKV, y->wv ? 3 : 2, m->xb, dim, n);
         mmw(m, y, 0, y->wq, y->tq, m->xb, m->q, dim, qd, n, 0);
         mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
-        mmw(m, y, 2, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
+        if (y->wv) mmw(m, y, 2, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
         vk_barrier(m->vk);
+        /* A layer without attn_v (Gemma 4's global ones) takes V from K's projection, before
+         * K's norm and RoPE (qwen3moe_attention.c's order). */
+        if (!y->wv) {
+            vk_copy(m->vk, m->k, 0, m->v, 0, (size_t)n * (size_t)kvd * 4);
+            vk_barrier(m->vk);
+        }
         if (y->bq) { add_bias(m, m->q, y->bq, n, qd); add_bias(m, m->k, y->bk, n, kvd); add_bias(m, m->v, y->bv, n, kvd); vk_barrier(m->vk); }
         if (y->qn) {   /* both norms or neither (the loader's pair) */
+            /* Gemma 4's V norm (no weight) rides along as nv more heads. */
+            const uint32_t nv = cfg->v_norm ? (uint32_t)nk : 0u;
             PQkNorm pq = { vk_buf_addr(m->q), vk_buf_addr(m->k), vk_buf_addr(y->qn), vk_buf_addr(y->kn), (uint32_t)n,
-                           (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, cfg->rms_norm_eps };
-            vk_dispatch(m->vk, m->p_qk_norm, &pq, (uint32_t)n, (uint32_t)(m->nq + m->nk), 1);
+                           (uint32_t)m->nq, (uint32_t)nk, (uint32_t)hd, cfg->rms_norm_eps, nv,
+                           vk_buf_addr(m->v) };
+            vk_dispatch(m->vk, m->p_qk_norm, &pq, (uint32_t)n, (uint32_t)m->nq + (uint32_t)nk + nv,
+                        1);
             vk_barrier(m->vk);
         }
         const int swa = config_layer_is_swa(cfg, m->l0 + l);
@@ -2959,35 +3108,37 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         const int own = swa && m->freq_swa;
         PRope ro = { vk_buf_addr(m->q), vk_buf_addr(m->k), pos_addr,
                      vk_buf_addr(own ? m->freq_swa : m->freq), (uint32_t)n,
-                     (uint32_t)m->nq, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)cfg->rope_layout,
+                     (uint32_t)m->nq, (uint32_t)nk, (uint32_t)hd, (uint32_t)cfg->rope_layout,
                      own ? 1.0f : cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f,
                      own ? 0.0f : cfg->rope_yarn_ext_factor,
                      own ? 1.0f : cfg->rope_yarn_attn_factor, m->yarn_corr[0],
-                     m->yarn_corr[1], (uint32_t)(own ? m->hd : m->rot) };
+                     m->yarn_corr[1], (uint32_t)(own ? hd : m->rot) };
         vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
-                   (uint32_t)n, (uint32_t)m->nk, (uint32_t)m->hd, (uint32_t)m->max_seq, (uint32_t)l,
-                   (uint32_t)m->n_layers, kv_addr(m->kcs), kv_addr(m->vcs) };
+                   (uint32_t)n, (uint32_t)nk, (uint32_t)hd, (uint32_t)m->max_seq,
+                   (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, kv_addr(m->kcs), kv_addr(m->vcs) };
         vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
         PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
-                     vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq, (uint32_t)m->nk,
+                     vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq, (uint32_t)nk,
                      swa ? (uint32_t)cfg->swa_window : 0u,
-                     (uint32_t)m->max_seq, (uint32_t)l, (uint32_t)m->n_layers, scale, 0, 0,
+                     (uint32_t)m->max_seq, (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, scale, 0, 0,
                      vk_buf_addr(m->attn_part), 0, kv_addr(m->kcs), kv_addr(m->vcs),
                      kv_addr(y->sinks) };
+        VkPipe *p_attn = y->kind ? m->p_attn_s : m->p_attn;
+        VkPipe *p_gqa = y->kind ? m->p_attn_gqa_s : m->p_attn_gqa;
         if (m->attn_kind == VK_ATTN_GQA && split > 1) {
             /* split-K: (row, KV head, chunk) workgroups, then combine */
             pa.n_split = (uint32_t)split;
             pa.chunk = (uint32_t)chunk;
-            vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, (uint32_t)split);
+            vk_dispatch(m->vk, p_gqa, &pa, (uint32_t)n, (uint32_t)nk, (uint32_t)split);
             vk_barrier(m->vk);
             PAttnReduce pr2 = { vk_buf_addr(m->attn_part), vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq,
-                                (uint32_t)m->hd, (uint32_t)split, 0 };
+                                (uint32_t)hd, (uint32_t)split, 0 };
             vk_dispatch(m->vk, m->p_attn_reduce, &pr2, (uint32_t)n, (uint32_t)m->nq, 1);
         } else if (m->attn_kind == VK_ATTN_GQA) {   /* one workgroup per KV head, K/V read once per group */
-            vk_dispatch(m->vk, m->p_attn_gqa, &pa, (uint32_t)n, (uint32_t)m->nk, 1);
+            vk_dispatch(m->vk, p_gqa, &pa, (uint32_t)n, (uint32_t)nk, 1);
         } else if (m->n_blocks > 0) {
             /* Prompt runs in blocks on attn_rows, the other rows on attn
              * through the row map (meta, written by begin). */
@@ -3013,10 +3164,10 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             }
             if (m->n_rest > 0) {
                 pa.map = blocks + (uint64_t)m->max_rows * 8;
-                vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)m->n_rest, (uint32_t)m->nq, 1);
+                vk_dispatch(m->vk, p_attn, &pa, (uint32_t)m->n_rest, (uint32_t)m->nq, 1);
             }
         } else {
-            vk_dispatch(m->vk, m->p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
+            vk_dispatch(m->vk, p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
         }
         vk_barrier(m->vk);
         if (y->sub_att) sub_norm(m, m->att, y->sub_att, qd, n);
@@ -3073,6 +3224,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
             vk_barrier(m->vk);
         }
+        /* Gemma 4: x *= layer_output_scale after the FFN's residual (gemma4_layer_tail). */
+        if (y->out_scale != 0.0f) scale_rows(m, m->x, n * dim, 0, y->out_scale);
     }
     /* A part that does not end the model: its rows' hidden states out. */
     if (!m->last) {
@@ -3107,6 +3260,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         quant_x(m, m->xb, dim, pn, reads_xq(m, m->tcls, wanted));
         mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, pn, wanted, 0);
         vk_barrier(m->vk);
+        /* Gemma's final soft-cap, forward.c's logits_softcap. */
+        if (cfg->final_softcap > 0.0f)
+            scale_rows(m, m->logits, pn * m->vocab, 1, cfg->final_softcap);
         vk_copy(m->vk, m->logits, 0, m->logits_host, (size_t)nw * m->vocab * 4,
                 (size_t)pn * m->vocab * 4);
         vk_barrier(m->vk);
@@ -4210,18 +4366,23 @@ static size_t k_at(int seq, int d, int pos) {
     return ((size_t)(d / 4) * (size_t)seq + (size_t)pos) * 4u + (size_t)(d % 4);
 }
 
-/* Head region h of layer l of slot sl: the element offset in kc / vc. */
+/* Head region h of layer l of slot sl: the element offset in kc / vc (record_step's
+ * kv_ofs and pos_elems, as kv_store.comp's base). */
 static size_t head_base(const VkModel *m, int sl, int l, int h) {
-    return (((size_t)sl * (size_t)m->n_layers + (size_t)l) * (size_t)m->nk + (size_t)h) *
-           (size_t)m->max_seq * (size_t)m->hd;
+    const Layer *y = &m->L[l];
+    return ((size_t)sl * (size_t)m->pos_elems + (size_t)y->kv_ofs + (size_t)h * (size_t)y->hd) *
+           (size_t)m->max_seq;
+}
+
+/* The canonical bytes of n elements of the cache's type. */
+static size_t kv_row_bytes(const VkModel *m, size_t n) {
+    return m->kvt == VK_KV_Q8 ? n / 32u * 34u : n * kv_code_bytes(m->kvt);
 }
 
 int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos) {
     if (!m) return -1;
-    const size_t row = (size_t)m->nk * (size_t)m->hd;
     *type = m->kvt;
-    *bytes_per_pos = 2u * (size_t)m->n_layers *
-                     (m->kvt == VK_KV_Q8 ? row / 32u * 34u : row * kv_code_bytes(m->kvt));
+    *bytes_per_pos = 2u * kv_row_bytes(m, (size_t)m->pos_elems);
     return 0;
 }
 
@@ -4232,6 +4393,7 @@ typedef struct {
     uint16_t      *sc;
     int            seq;
     int            is_k;
+    int            hd;              /* the layer's head width */
 } KvHead;
 
 /* Copies one canonical row (hd elements of the head at position pos of
@@ -4240,7 +4402,7 @@ typedef struct {
 static void kv_row_copy(const VkModel *m, const KvHead *r, int pos, unsigned char *out,
                         const unsigned char *in) {
     const size_t es = kv_code_bytes(m->kvt), seq = (size_t)r->seq;
-    const int hd = m->hd, is_k = r->is_k;
+    const int hd = r->hd, is_k = r->is_k;
     unsigned char *reg = r->reg;
     if (m->kvt != VK_KV_Q8) {
         for (int d = 0; d < hd; d++) {
@@ -4274,11 +4436,12 @@ static void kv_row_copy(const VkModel *m, const KvHead *r, int pos, unsigned cha
  * them packed in that order: each head's K codes as [hd / 4][n][4], V's
  * as [n][hd], K's scales as [hd / 32][n], V's as [n][hd / 32]. */
 static size_t kv_runs(const VkModel *m, int what, int sl, int p0, int p1, VkRun *runs) {
-    const size_t es = kv_code_bytes(m->kvt), n = (size_t)(p1 - p0), hd = (size_t)m->hd;
+    const size_t es = kv_code_bytes(m->kvt), n = (size_t)(p1 - p0);
     const size_t ms = (size_t)m->max_seq, q0 = (size_t)p0;
     size_t c = 0;
     for (int l = 0; l < m->n_layers; l++)
-        for (int h = 0; h < m->nk; h++) {
+        for (int h = 0; h < m->L[l].nk; h++) {
+            const size_t hd = (size_t)m->L[l].hd;
             /* In elements; the head's scales start at base / 16 bytes. */
             const size_t base = head_base(m, sl, l, h);
             if (what == 0) {
@@ -4302,6 +4465,8 @@ static size_t kv_runs(const VkModel *m, int what, int sl, int p0, int p1, VkRun 
     return c;
 }
 
+/* With per-layer shapes (Gemma 4) the heads and width are the widest layer's; the
+ * canonical layout keeps each layer's own (vk_model.h). */
 int vk_model_kv_shape(const VkModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim) {
     if (!m) return -1;
     *l0 = m->l0;
@@ -4320,14 +4485,15 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
     if (vk_model_kv_info(m, &type, &bpp) != 0 || slot < 0 || slot >= m->n_slots || p0 < 0 ||
         p1 <= p0 || p1 > m->max_seq || (!out && !in))
         return -1;
-    /* Step 1: the packed regions, every head's in order, and the runs. */
+    /* Step 1: the packed regions, every head's in order (each layer's heads of its own
+     * width), and the runs. */
     const int n = p1 - p0, q8 = m->kvt == VK_KV_Q8;
     const size_t heads = (size_t)m->n_layers * (size_t)m->nk, hd = (size_t)m->hd;
-    const size_t region = (size_t)n * hd, es = kv_code_bytes(m->kvt);
-    unsigned char *kc = (unsigned char *)malloc(heads * region * es);
-    unsigned char *vc = (unsigned char *)malloc(heads * region * es);
-    uint16_t *ks = q8 ? (uint16_t *)malloc(heads * region / 32u * 2u) : NULL;
-    uint16_t *vs = q8 ? (uint16_t *)malloc(heads * region / 32u * 2u) : NULL;
+    const size_t elems = (size_t)n * (size_t)m->pos_elems, es = kv_code_bytes(m->kvt);
+    unsigned char *kc = (unsigned char *)malloc(elems * es);
+    unsigned char *vc = (unsigned char *)malloc(elems * es);
+    uint16_t *ks = q8 ? (uint16_t *)malloc(elems / 32u * 2u) : NULL;
+    uint16_t *vs = q8 ? (uint16_t *)malloc(elems / 32u * 2u) : NULL;
     VkRun *runs = (VkRun *)malloc(heads * (hd / 4 > 0 ? hd / 4 : 1) * sizeof(VkRun));
     int rc = kc && vc && runs && (!q8 || (ks && vs)) ? 0 : -1;
     VkBuf *buf[4] = { m->kc, m->vc, m->kcs, m->vcs };
@@ -4335,19 +4501,26 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
     /* Step 2: a read brings the runs down. */
     for (int w = 0; out && rc == 0 && w < (q8 ? 4 : 2); w++)
         rc = vk_runs_io(m->vk, buf[w], runs, kv_runs(m, w, slot, p0, p1, runs), host[w], 0);
-    /* Step 3: each canonical row from or to its head's packed region. */
-    const size_t row = q8 ? hd / 32u * 34u : hd * es, half = (size_t)m->nk * row;
-    for (size_t i = 0; rc == 0 && i < heads; i++) {
-        const int l = (int)(i / (size_t)m->nk), h = (int)(i % (size_t)m->nk);
-        for (int is_k = 1; is_k >= 0; is_k--) {
-            KvHead r = { (is_k ? kc : vc) + i * region * es,
-                         q8 ? (is_k ? ks : vs) + i * (region / 32u) : NULL, n, is_k };
-            for (int pos = 0; pos < n; pos++) {
-                const size_t at = (size_t)pos * bpp + (size_t)l * 2u * half +
-                                  (is_k ? 0 : half) + (size_t)h * row;
-                kv_row_copy(m, &r, pos, out ? out + at : NULL, in ? in + at : NULL);
+    /* Step 3: each canonical row from or to its head's packed region. A position holds
+     * each layer's K then V (kv_row_bytes of its heads x width); reg counts the elements
+     * of the regions before this head. */
+    size_t reg = 0, lay = 0;
+    for (int l = 0; rc == 0 && l < m->n_layers; l++) {
+        const Layer *y = &m->L[l];
+        const size_t row = kv_row_bytes(m, (size_t)y->hd), half = (size_t)y->nk * row;
+        for (int h = 0; h < y->nk; h++) {
+            for (int is_k = 1; is_k >= 0; is_k--) {
+                KvHead r = { (is_k ? kc : vc) + reg * es,
+                             q8 ? (is_k ? ks : vs) + reg / 32u : NULL, n, is_k, y->hd };
+                for (int pos = 0; pos < n; pos++) {
+                    const size_t at = (size_t)pos * bpp + lay + (is_k ? 0 : half) +
+                                      (size_t)h * row;
+                    kv_row_copy(m, &r, pos, out ? out + at : NULL, in ? in + at : NULL);
+                }
             }
+            reg += (size_t)n * (size_t)y->hd;
         }
+        lay += 2u * half;
     }
     /* Step 4: a write sends them up. */
     for (int w = 0; in && rc == 0 && w < (q8 ? 4 : 2); w++)
