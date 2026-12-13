@@ -167,6 +167,48 @@ static void shared_to_f32(LoadedModel *M) {
     }
 }
 
+/* The reference form of a projection set (layer l of [0, L): n[l] x d[l]):
+ * a copy of the arrays with each type the upload converts to Q8_0 as that
+ * Q8_0 (vk_to_q8_0, run on the CPU's F32-activation Q8_0 kernel: the same
+ * weights both sides) and each K-quant dequantized to F32. A layer with no
+ * matrix in the set (Qwen3.5 keeps its linear and full-attention layers'
+ * projections apart) stays NULL. */
+static void ref_matrices(tn_i8 ***fs, int **ts, int L, const int *n, const int *d) {
+    tn_i8 **src = *fs;
+    const int *st = *ts;
+    *fs = (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *));
+    *ts = (int *)calloc((size_t)L, sizeof(int));
+    for (int l = 0; l < L; l++) {
+        const size_t e = (size_t)n[l] * d[l];
+        (*fs)[l] = src[l];
+        (*ts)[l] = st[l];
+        if (!src[l]) continue;
+        const int conv = st[l] == WEIGHT_TYPE_Q5K && ref_q5k ? -1 : vk_q8_0_source_type(st[l]);
+        if (conv >= 0) {
+            unsigned char *q = (unsigned char *)malloc(e / 32 * 34);
+            TEST_ASSERT(q && vk_to_q8_0(q, src[l], conv, n[l], d[l]) == 0, "convert to Q8_0");
+            (*fs)[l] = (tn_i8 *)q;
+            (*ts)[l] = WEIGHT_TYPE_Q8_0;
+            continue;
+        }
+        if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 &&
+            st[l] != WEIGHT_TYPE_Q5K && st[l] != WEIGHT_TYPE_Q6K)
+            continue;
+        float *f = (float *)malloc(e * sizeof(float));
+        if (st[l] == WEIGHT_TYPE_Q6K) gguf_dequant_q6_k(f, src[l], e);
+        else if (st[l] == WEIGHT_TYPE_Q5K) gguf_dequant_q5_k(f, src[l], e);
+        else if (st[l] == WEIGHT_TYPE_Q4K) gguf_dequant_q4_k(f, src[l], e);
+        else {
+            unsigned char *q = (unsigned char *)malloc(e / 256 * 144);
+            vk_q4k_unpack_x8(q, (const unsigned char *)src[l], n[l], d[l]);
+            gguf_dequant_q4_k(f, q, e);
+            free(q);
+        }
+        (*fs)[l] = (tn_i8 *)f;
+        (*ts)[l] = WEIGHT_TYPE_F32;
+    }
+}
+
 static const TransformerWeights *cpu_weights(LoadedModel *M) {
     TransformerWeights *w = &M->weights;
     if (built) return built > 0 ? &R : w;
@@ -174,8 +216,10 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     const Config *c = &M->config;
     int L = c->n_layers, dim = c->dim, hid = c->hidden_dim;
     const MoEConfig *mc = &M->moe_config;
-    /* A Qwen3 with its own head width (vk_model.c's head_width()). */
-    int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim : dim / c->n_heads;
+    /* A Qwen3 or Qwen3.5 with its own head width (vk_model.c's head_width()). */
+    const int q35 = mc->has_linear_attn;
+    int hd = (mc->has_qk_norm || q35) && mc->attn_head_dim > 0 ? mc->attn_head_dim
+                                                               : dim / c->n_heads;
     int moe = mc->is_moe && w->has_expert_quant && w->expert_w13_quant_per_layer;
     int kq = 0;
     for (int l = 0; moe && l < L; l++) {
@@ -197,6 +241,11 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 ||
                   t[i] == WEIGHT_TYPE_Q5K || t[i] == WEIGHT_TYPE_Q6K ||
                   vk_q8_0_source_type(t[i]) >= 0;
+        for (int k = 0; q35 && k < 5; k++) {
+            const int tk = w->q35_ssm_type[k][l];
+            kq |= tk == WEIGHT_TYPE_Q4K || tk == WEIGHT_TYPE_Q5K || tk == WEIGHT_TYPE_Q6K ||
+                  vk_q8_0_source_type(tk) >= 0;
+        }
     }
     if (!kq) return w;
     R = *w;
@@ -230,47 +279,38 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     }
     if (shared) shared_to_f32(M);
     for (int i = 0; i < (moe ? 4 : 7); i++) {
-        tn_i8 **src = *fs[i];
-        const int *st = *ts[i];
-        *fs[i] = (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *));
-        *ts[i] = (int *)calloc((size_t)L, sizeof(int));
+        /* Gemma 4: each layer's own head width and KV heads (vk_model.c's layer_hd);
+         * Qwen3.5's wq gives [Q | gate], twice the query width. */
+        int *ns = (int *)calloc((size_t)L, sizeof(int));
+        int *ds = (int *)calloc((size_t)L, sizeof(int));
         for (int l = 0; l < L; l++) {
-            /* Gemma 4: each layer's own head width and KV heads (vk_model.c's layer_hd). */
             const int lhd = config_layer_head_dim(c, hd, mc->attn_head_dim_swa, l);
             const int lq = lhd * c->n_heads, lkv = lhd * config_layer_kv_heads(c, l);
-            const int ns[7] = { dim, dim, dim, lq, dim, hid, dim };
-            const int ds[7] = { lq, lkv, lkv, dim, hid, dim, hid };
-            size_t e = (size_t)ns[i] * ds[i];
-            (*fs[i])[l] = src[l];
-            (*ts[i])[l] = st[l];
-            if (!src[l]) continue;   /* no attn_v (Gemma 4's global layers) */
-            const int conv = st[l] == WEIGHT_TYPE_Q5K && ref_q5k ? -1
-                                                                 : vk_q8_0_source_type(st[l]);
-            if (conv >= 0) {
-                /* The Q8_0 the GPU gets (vk_to_q8_0), on the CPU's
-                 * F32-activation Q8_0 kernel: the same weights both sides. */
-                unsigned char *q = (unsigned char *)malloc(e / 32 * 34);
-                TEST_ASSERT(q && vk_to_q8_0(q, src[l], conv, ns[i], ds[i]) == 0, "convert to Q8_0");
-                (*fs[i])[l] = (tn_i8 *)q;
-                (*ts[i])[l] = WEIGHT_TYPE_Q8_0;
-                continue;
-            }
-            if (st[l] != WEIGHT_TYPE_Q4K && st[l] != WEIGHT_TYPE_Q4K_X8 &&
-                st[l] != WEIGHT_TYPE_Q5K && st[l] != WEIGHT_TYPE_Q6K)
-                continue;
-            float *f = (float *)malloc(e * sizeof(float));
-            if (st[l] == WEIGHT_TYPE_Q6K) gguf_dequant_q6_k(f, src[l], e);
-            else if (st[l] == WEIGHT_TYPE_Q5K) gguf_dequant_q5_k(f, src[l], e);
-            else if (st[l] == WEIGHT_TYPE_Q4K) gguf_dequant_q4_k(f, src[l], e);
-            else {
-                unsigned char *q = (unsigned char *)malloc(e / 256 * 144);
-                vk_q4k_unpack_x8(q, (const unsigned char *)src[l], ns[i], ds[i]);
-                gguf_dequant_q4_k(f, q, e);
-                free(q);
-            }
-            (*fs[i])[l] = (tn_i8 *)f;
-            (*ts[i])[l] = WEIGHT_TYPE_F32;
+            const int n7[7] = { dim, dim, dim, lq, dim, hid, dim };
+            const int d7[7] = { q35 ? 2 * lq : lq, lkv, lkv, dim, hid, dim, hid };
+            ns[l] = n7[i];
+            ds[l] = d7[i];
         }
+        ref_matrices(fs[i], ts[i], L, ns, ds);
+        free(ns);
+        free(ds);
+    }
+    if (q35) {
+        /* The Gated DeltaNet layers' projections (vk_model.c's upload_linear); the
+         * full-attention layers' are the 7 above, and each set skips the other's layers. */
+        const int ss = mc->ssm_state_size, vd = mc->ssm_inner_size, nv = mc->ssm_time_step_rank;
+        const int conv = 2 * mc->ssm_group_count * ss + vd;
+        tn_i8 ***qs[5] = { &R.q35_ssm_qkv, &R.q35_ssm_gate, &R.q35_ssm_alpha, &R.q35_ssm_beta,
+                           &R.q35_ssm_out };
+        const int qn[5] = { dim, dim, dim, dim, vd }, qd5[5] = { conv, vd, nv, nv, dim };
+        int *ns = (int *)calloc((size_t)L, sizeof(int));
+        int *ds = (int *)calloc((size_t)L, sizeof(int));
+        for (int k = 0; k < 5; k++) {
+            for (int l = 0; l < L; l++) { ns[l] = qn[k]; ds[l] = qd5[k]; }
+            ref_matrices(qs[k], &R.q35_ssm_type[k], L, ns, ds);
+        }
+        free(ns);
+        free(ds);
     }
     if (w->wcls_raw && (w->wcls_raw_type == GGUF_TYPE_Q4_K || w->wcls_raw_type == GGUF_TYPE_Q6_K)) {
         size_t e = (size_t)c->vocab_size * dim;
@@ -330,6 +370,16 @@ static void cpu_weights_free(LoadedModel *M) {
                 if (fs[i][l] != orig[i][l]) free(fs[i][l]);
             free(fs[i]);
             free(ts[i]);
+        }
+        tn_i8 **qf[5] = { R.q35_ssm_qkv, R.q35_ssm_gate, R.q35_ssm_alpha, R.q35_ssm_beta,
+                          R.q35_ssm_out };
+        tn_i8 **qo[5] = { w->q35_ssm_qkv, w->q35_ssm_gate, w->q35_ssm_alpha, w->q35_ssm_beta,
+                          w->q35_ssm_out };
+        for (int k = 0; mc->has_linear_attn && k < 5; k++) {
+            for (int l = 0; l < M->config.n_layers; l++)
+                if (qf[k][l] != qo[k][l]) free(qf[k][l]);
+            free(qf[k]);
+            free(R.q35_ssm_type[k]);
         }
         if (bf_head && w->wcls == bf_head) w->wcls = NULL;
         free(bf_head);
@@ -456,6 +506,11 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
     TransformerWeights *ws[2] = { &M->weights, built > 0 ? &R : NULL };
     const int L = M->config.n_layers, dim = M->config.dim, nh = M->config.n_heads;
     const int sinks = M->moe_config.has_qk_norm;
+    if (M->moe_config.has_linear_attn) {
+        printf("  (Qwen3.5's attention takes no output bias, sinks or window on the CPU) "
+               "sliding window, sinks and output bias skipped\n");
+        return;
+    }
     float *bias = (float *)malloc((size_t)dim * sizeof(float));
     float *sk = (float *)malloc((size_t)nh * sizeof(float));
     float **bo = (float **)calloc((size_t)L, sizeof(float *));
@@ -555,6 +610,22 @@ static void part19_kv_io(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *t
     const Config *c = &M->config;
     const MoEConfig *mc = &M->moe_config;
     char err[256] = "";
+    if (mc->has_linear_attn) {
+        /* Qwen3.5 (row 5-215): a slot is its full layers' KV and its recurrent state and
+         * conv history; a per-position export would hand a caller half of it, so the part
+         * refuses kv_info, kv_read and kv_write (the host then keeps no checkpoint). */
+        VkModel *g = vk_model_create(vk, c, &M->weights, mc, 2, 64, P, err, sizeof(err));
+        int type = -1;
+        size_t bpp = 0;
+        unsigned char buf[64] = { 0 };
+        TEST_ASSERT(g != NULL, "part 19: upload the recurrent model");
+        TEST_ASSERT(g && vk_model_kv_info(g, &type, &bpp) != 0 &&
+                        vk_model_kv_read(g, 0, 0, 1, buf) != 0 &&
+                        vk_model_kv_write(g, 0, 0, 1, buf) != 0,
+                    "part 19: a recurrent part refuses the per-position KV export");
+        vk_model_free(g);
+        return;
+    }
     VkModel *g = vk_model_create(vk, c, &M->weights, mc, 2, 64, P, err, sizeof(err));
     int type = -1;
     size_t bpp = 0;
@@ -716,7 +787,7 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     /* The wide-head (QK-norm) attention keeps the CPU's cache in F32
      * whatever --kv-type says (kv_strategy.c): there is no CPU 8-bit cache
      * to hold the GPU's to. */
-    if (mc->has_qk_norm) {
+    if (mc->has_qk_norm || mc->has_linear_attn) {
         printf("  (the CPU keeps this model's KV in F32: no 8-bit reference) "
                "8-bit KV comparison skipped\n");
         return;
@@ -1061,6 +1132,11 @@ static void part15_moe_boundary(LoadedModel *M) {
 static void part12_drafts(LoadedModel *M) {
     enum { S = 3, P = 300, R = 32 };   /* P: three 128-position chunks, where the old GQA split followed n */
     char err[256] = "";
+    if (M->moe_config.has_linear_attn) {
+        printf("  (a recurrent state advances at each step: a decode row does not run twice at "
+               "one position without a rollback) drafts skipped\n");
+        return;
+    }
     const char *dv = getenv("DAVROS_VK_DEVICE");
     int V = M->config.vocab_size;
     unsetenv("DAVROS_VK_IDOT");
@@ -1525,6 +1601,30 @@ static void supported_refusals(void) {
                  why ? why : "accepted");
         TEST_ASSERT(why != NULL, msg);
     }
+    /* Qwen3.5's Gated DeltaNet (row 5-215): a 128-wide state runs; routed
+     * experts beside it (Qwen3.5-MoE) and other state widths do not. */
+    static float *q35_f[SR_L];
+    static int *q35_t[5] = { sr_types, sr_types, sr_types, sr_types, sr_types };
+    MoEConfig q = mc;
+    q.has_linear_attn = 1; q.full_attention_interval = 2; q.attn_head_dim = 16;
+    q.attn_rope_dim = 8; q.ssm_conv_kernel = 4; q.ssm_group_count = 2;
+    q.ssm_time_step_rank = 2; q.ssm_state_size = 128; q.ssm_inner_size = 256;
+    Config cq = c0;
+    cq.dim = 256;
+    TransformerWeights wq = w0;
+    for (int l = 0; l < SR_L; l++) q35_f[l] = sr_norm;
+    memcpy(wq.q35_ssm_type, q35_t, sizeof(q35_t));
+    wq.q35_ssm_conv1d = wq.q35_ssm_a = wq.q35_ssm_dt_bias = wq.q35_ssm_norm = q35_f;
+    TEST_ASSERT(vk_model_supported(&cq, &wq, &q) == NULL,
+                "vk_model_supported takes Qwen3.5's Gated DeltaNet");
+    MoEConfig q2 = q;
+    q2.ssm_state_size = 64; q2.ssm_inner_size = 128;
+    TEST_ASSERT(vk_model_supported(&cq, &wq, &q2) != NULL,
+                "vk_model_supported refuses a Gated DeltaNet state other than 128 wide");
+    q2 = q;
+    q2.is_moe = true;
+    TEST_ASSERT(vk_model_supported(&cq, &wq, &q2) != NULL,
+                "vk_model_supported refuses Qwen3.5-MoE's routed experts");
 }
 
 /* vk_dev_tune (row 5-160): the measured devices' entries by PCI ID, the
@@ -1632,8 +1732,8 @@ static void part_count_check(VkCtx *vk, LoadedModel *M) {
                               { 0, 256, 512, VK_ATTN_GQA }, { 0, 1024, 64, VK_ATTN_GQA } };
     size_t head0 = 0, head1024 = 0;
     const MoEConfig *mc = &M->moe_config;
-    const int hd = mc->has_qk_norm && mc->attn_head_dim > 0 ? mc->attn_head_dim
-                                                            : cfg->dim / cfg->n_heads;
+    const int hd = (mc->has_qk_norm || mc->has_linear_attn) && mc->attn_head_dim > 0
+                       ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
     size_t wide = (size_t)(cfg->hidden_dim > cfg->dim ? cfg->hidden_dim : cfg->dim);
     if ((size_t)hd * (size_t)cfg->n_heads > wide) wide = (size_t)hd * (size_t)cfg->n_heads;
     for (int c = 0; c < 6; c++) {
@@ -1650,7 +1750,7 @@ static void part_count_check(VkCtx *vk, LoadedModel *M) {
         const size_t held = vk_model_device_bytes(g) - kv;
         const size_t readback = hm ? 0 : (size_t)rows * (size_t)cfg->vocab_size * 4;
         const size_t count = vk_model_fixed_bytes(vk, cfg, &M->weights, &M->moe_config, l0, n,
-                                                  seq, rows, attn, NULL, hm) + readback;
+                                                  1, seq, rows, attn, NULL, hm) + readback;
         printf("  part %d-%d, %d positions, %d rows%s: holds %.4f GB besides its KV, counted "
                "%.4f GB\n", l0, n - 1, seq, rows, attn == VK_ATTN_GQA ? ", GQA" : "",
                (double)held / 1e9, (double)count / 1e9);
@@ -1934,6 +2034,80 @@ static void part16_gqa_ctx(VkCtx *vk, LoadedModel *M) {
  * cuts it at every layer half and classifier pass (vk_model_set_submit_budget), twice: every
  * logit of both cut steps must have the uncut step's bits, and the cut step must have run as
  * more submits (vk_busy's count). */
+/* Part 20 (row 5-215): a recurrent model's per-slot state (Qwen3.5's Gated
+ * DeltaNet: q35_conv.comp's history, q35_delta.comp's state). Four slots run
+ * interleaved: slot 0 a prompt in chunks of 5 rows (each chunk's state
+ * carried to the next), slots 1-3 one-row decode steps beside it in the same
+ * steps; then slot 2 starts a new sequence at position 0 on its dirty state.
+ * Each slot's last logits must equal its tokens run alone on the CPU. A
+ * state not reset at position 0, a conv history one row off, or a state
+ * shared across slots fails one of them. */
+static void part20_recurrent_slots(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
+    enum { S = 4, P = 23, C = 5 };
+    if (!M->moe_config.has_linear_attn) return;
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, S, 64, 16, err,
+                                 sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (recurrent slots)");
+    float *gl = (float *)malloc((size_t)16 * V * sizeof(float));
+    float *last = (float *)malloc((size_t)S * V * sizeof(float));
+    int tok[S][P];
+    for (int s = 0; s < S; s++)
+        for (int p = 0; p < P; p++) tok[s][p] = 1 + (37 * p + 101 * s + 7) % 9000;
+    int ok = g && gl && last;
+    /* Step k: slot 0's rows [5k, 5k + 5) (a prompt chunk), then one row of
+     * each other slot at position k. */
+    int at0 = 0;
+    for (int k = 0; ok && at0 < P; k++) {
+        int tk[16], ps[16], sl[16], n = 0;
+        unsigned char wt[16];
+        const int c = P - at0 < C ? P - at0 : C;
+        for (int i = 0; i < c; i++, n++) {
+            tk[n] = tok[0][at0 + i]; ps[n] = at0 + i; sl[n] = 0; wt[n] = at0 + i == P - 1;
+        }
+        for (int s = 1; s < S; s++, n++) { tk[n] = tok[s][k]; ps[n] = k; sl[n] = s; wt[n] = 1; }
+        ok = vk_model_forward(g, tk, ps, sl, wt, n, gl) == 0;
+        int o = 0;
+        for (int r = 0; r < n; r++) {
+            if (!wt[r]) continue;
+            memcpy(last + (size_t)sl[r] * V, gl + (size_t)o * V, (size_t)V * sizeof(float));
+            o++;
+        }
+        at0 += c;
+    }
+    /* Slot 2 starts over with slot 3's tokens: its old state must not leak. */
+    const int k2 = (P + C - 1) / C;
+    for (int p = 0; ok && p < k2; p++) {
+        int s2 = 2;
+        unsigned char w1 = 1;
+        ok = vk_model_forward(g, &tok[3][p], &p, &s2, &w1, 1, last + (size_t)2 * V) == 0;
+    }
+    TEST_ASSERT(ok, "gpu steps (recurrent slots)");
+    /* The CPU, each slot's tokens alone from position 0. */
+    const int len[S] = { P, k2, k2, k2 };
+    const int src[S] = { 0, 1, 3, 3 };
+    double worst = 0;
+    int same = 1;
+    for (int s = 0; ok && s < S; s++) {
+        const float *cl = NULL;
+        for (int p = 0; p < len[s]; p++)
+            cl = transformer_forward(tok[src[s]][p], p, &M->config, cpu_weights(M), M->state,
+                                     &M->moe_config, tp);
+        const double e = rel_l2(last + (size_t)s * V, cl, V);
+        if (e > worst) worst = e;
+        same &= argmax(last + (size_t)s * V, V) == argmax(cl, V);
+    }
+    printf("  recurrent slots: 4 slots interleaved, a 5-row chunked prompt, a reused slot: "
+           "worst relative L2 %.2e vs the CPU, argmax %s\n", worst, same ? "same" : "differs");
+    TEST_ASSERT(ok && worst < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && same,
+                "each slot's state is its own: interleaved, chunked and reused slots match the "
+                "CPU");
+    free(gl);
+    free(last);
+    vk_model_free(g);
+}
+
 static void part18_submit_cuts(VkCtx *vk, LoadedModel *M) {
     const int V = M->config.vocab_size;
     char err[256] = "";
@@ -1997,18 +2171,22 @@ static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) 
     float *gl = (float *)malloc((size_t)V * sizeof(float));
     int tk[2 * C], ps[2 * C], sl[2 * C], ok = g && gl;
     unsigned char wt[2 * C];
-    /* Slot 1 alone up to the last chunk; slot 0 alone up to its last chunk. */
+    /* Slot 1 alone up to the last chunk; slot 0 alone up to its last chunk.
+     * Each position runs once: a recurrent model's state (Qwen3.5) takes a
+     * position run twice as two tokens. */
     for (int p0 = 0; ok && p0 < LONG - C; p0 += C) {
-        for (int i = 0; i < C; i++) {
+        const int k = LONG - C - p0 < C ? LONG - C - p0 : C;
+        for (int i = 0; i < k; i++) {
             tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; sl[i] = 1; wt[i] = 0;
         }
-        ok = vk_model_forward(g, tk, ps, sl, wt, C, NULL) == 0;
+        ok = vk_model_forward(g, tk, ps, sl, wt, k, NULL) == 0;
     }
     for (int p0 = 0; ok && p0 < SHORT - C; p0 += C) {
-        for (int i = 0; i < C; i++) {
+        const int k = SHORT - C - p0 < C ? SHORT - C - p0 : C;
+        for (int i = 0; i < k; i++) {
             tk[i] = 3 + (p0 + i) % 700; ps[i] = p0 + i; sl[i] = 0; wt[i] = 0;
         }
-        ok = vk_model_forward(g, tk, ps, sl, wt, C, NULL) == 0;
+        ok = vk_model_forward(g, tk, ps, sl, wt, k, NULL) == 0;
     }
     /* Then one step with both last chunks: slot 0's (5 chunks), slot 1's (18). */
     int n = 0;
@@ -2178,13 +2356,17 @@ int main(void) {
         vk_cmd_cache_stats(vk, &rep, &rec);
         printf("  command-buffer cache: %llu replays, %llu recordings\n", rep, rec);
         TEST_ASSERT(rep >= 10, "decode steps replay a stored recording");
-        int p = 23, slot = 0, tk = seq[23];
+        /* A recurrent model (Qwen3.5) advances its state at every step of a
+         * position, so the step it repeats is slot 1's first: a position-0
+         * row starts from a zero state each time. */
+        const int recur = M.moe_config.has_linear_attn;
+        int p = recur ? 0 : 23, slot = recur ? 1 : 0, tk = seq[p];
         unsigned char want = 1;
         float *a = (float *)malloc((size_t)V * sizeof(float)), *b = (float *)malloc((size_t)V * sizeof(float));
         TEST_ASSERT(vk_model_forward(gm, &tk, &p, &slot, &want, 1, a) == 0, "replayed step");
         unsigned long long rec0 = 0;
         vk_cmd_cache_stats(vk, &rep, &rec0);
-        int tk2[2] = { tk, tk }, p2[2] = { 23, 23 }, s2[2] = { 0, 0 };
+        int tk2[2] = { tk, tk }, p2[2] = { p, p }, s2[2] = { slot, slot };
         unsigned char w2[2] = { 1, 1 };
         TEST_ASSERT(vk_model_forward(gm, tk2, p2, s2, w2, 2, gl) == 0, "two-row step");
         vk_cmd_cache_stats(vk, &rep, &rec);
@@ -2421,7 +2603,19 @@ int main(void) {
          * with a bound of 8 rows so every device with the 8-bit path runs
          * it): each row's distribution as close to the f32 one as the CPU's
          * 8-bit path. */
-        for (int cm = 0; g8 && ref && cm < 1 + vk_has_coopmat_s8(vk8); cm++) {
+        /* As part12b: a GPU whose integer dots are emulated (i915 on a UHD
+         * 630) hangs on a forced matmul_q8 step over a 248k-token head
+         * (Qwen3.5, i915 "GPU HANG", row 1-13); llvmpipe covers the path. */
+        unsetenv("DAVROS_VK_IDOT");
+        VkCtx *pv7 = vk8 ? vk_open(dv ? atoi(dv) : -1, err, sizeof(err)) : NULL;
+        const int run7 = pv7 && (vk_has_idot(pv7) || vk_is_cpu_device(pv7) ||
+                                 (size_t)M.config.vocab_size * M.config.dim < 100000000u);
+        if (pv7) vk_close(pv7);
+        setenv("DAVROS_VK_IDOT", "1", 1);
+        if (g8 && ref && !run7)
+            printf("  (integer dots emulated on this GPU, a large head) matmul_q8 prompt step "
+                   "skipped\n");
+        for (int cm = 0; g8 && ref && run7 && cm < 1 + vk_has_coopmat_s8(vk8); cm++) {
             /* cm: the same on matmul_q8_cm, int8 cooperative matrices (2026-11-30). */
             const char *kern = cm ? "matmul_q8_cm" : "matmul_q8";
             setenv("DAVROS_VK_Q8MM", cm ? "cm" : "1", 1);
@@ -2595,6 +2789,7 @@ int main(void) {
         part12b_wide_drafts(&M, 1);
         part16_gqa_ctx(vk, &M);
         part18_submit_cuts(vk, &M);
+        part20_recurrent_slots(vk, &M, tp);
     }
 
     free(gl);

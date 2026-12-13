@@ -391,10 +391,18 @@ char *api_config_json(const ApiContext *ctx) {
     jb_int(&jb, ctx ? ctx->server_config.prefill_budget : 0);
     /* ROADMAP 3.7: prompt-lookup drafts, the default for requests (--spec)
      * and the tokens per step (--spec-tokens). */
+    /* Why the batched engine drafts nothing whatever --spec says, or null. */
+    BatchCoreOptions so;
+    memset(&so, 0, sizeof(so));
+    so.n_parts = ctx ? ctx->n_parts : 0;
+    const char *spec_no = ctx && ctx->engine.core ? batch_core_spec_refusal(ctx->moe_cfg, &so)
+                                                  : NULL;
     jb_raw(&jb, ","); jb_key(&jb, "spec");
-    jb_str(&jb, ctx && ctx->spec_draft
+    jb_str(&jb, spec_no ? "off"
+                : ctx && ctx->spec_draft
                     ? (batch_core_drafts_mtp(ctx->engine.core) ? "mtp" : "draft")
                     : ctx && ctx->server_config.spec_ngram ? "ngram" : "off");
+    jb_raw(&jb, ","); jb_key(&jb, "spec_note"); jb_str(&jb, spec_no);
     jb_raw(&jb, ","); jb_key(&jb, "draft_model"); jb_str(&jb, ctx && ctx->spec_draft ? ctx->draft_name : NULL);
     jb_raw(&jb, ","); jb_key(&jb, "spec_tokens"); jb_int(&jb, ctx ? ctx->server_config.spec_tokens : 0);
     jb_raw(&jb, ","); jb_key(&jb, "draft_threads");   /* the draft's own pool, 0: none */

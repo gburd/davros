@@ -92,7 +92,8 @@ static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
 static size_t vb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                   const DvPartSpec *spec) {
     return spec ? vk_model_fixed_bytes(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
-                                       spec->max_seq, spec->max_rows, attn_request(spec),
+                                       spec->n_slots, spec->max_seq, spec->max_rows,
+                                       attn_request(spec),
                                        spec->host_ffn ? spec->host_ffn->layers : NULL,
                                        vk_device_is_host_memory(ctx(d)))
                 : 0;

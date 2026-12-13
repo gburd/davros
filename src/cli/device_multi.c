@@ -230,15 +230,16 @@ static void size_rooms(MultiDev *d, int n, int attention) {
     }
 }
 
-/* What a part of layers [l0, l1) takes on device di besides its KV: a
+/* What a part of layers [l0, l1) holding `slots` sequences takes on device di besides its KV: a
  * run's largest rank's share (tp_fixed_bytes), else device_part_bytes()
  * (the backend's count, or the weights as the device stores them). 0 when
  * the backend's count fails (a type it does not take: supported() refused
  * it already). */
 static size_t part_fixed(const MultiDev *di, const Config *cfg, const TransformerWeights *w,
-                         const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows) {
+                         const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows,
+                         int slots) {
     if (di->tp > 1) {   /* a run: its largest rank's share */
-        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL, di->attention };
+        DvPartSpec s = { l0, l1, slots, max_seq, rows, mc, NULL, di->attention };
         size_t most = 0;
         for (int r = 0; r < di->tp; r++) {
             size_t b = di->ops->tp_fixed_bytes(cfg, w, &s, r, di->tp);
@@ -248,10 +249,10 @@ static size_t part_fixed(const MultiDev *di, const Config *cfg, const Transforme
         return most;
     }
     if (di->exact) {
-        DvPartSpec s = { l0, l1, 1, max_seq, rows, mc, NULL, di->attention };
+        DvPartSpec s = { l0, l1, slots, max_seq, rows, mc, NULL, di->attention };
         return di->ops->part_fixed_bytes(di->dev, cfg, w, &s);
     }
-    const GpuPartSize ps = { l0, l1, max_seq, rows, file, di->attention };
+    const GpuPartSize ps = { l0, l1, max_seq, rows, file, di->attention, slots };
     return device_part_bytes(di->ops, di->dev, cfg, w, mc, &ps);
 }
 
@@ -285,7 +286,7 @@ static int layers_cap(const MultiDev *di, int last, const Config *cfg, const Tra
     if (di->is_cpu) return n;
     for (int g = last ? n : n - 1; g > 0; g--) {
         int l0 = last ? n - g : 0, l1 = last ? n : g;
-        size_t fixed = part_fixed(di, cfg, w, mc, file, l0, l1, ctx, o->rows);
+        size_t fixed = part_fixed(di, cfg, w, mc, file, l0, l1, ctx, o->rows, o->slots);
         size_t kv = (size_t)o->slots * (size_t)ctx * kv_per_pos(di, cfg, mc, l0, l1);
         if (fixed > 0 && fixed + kv <= di->room) return g;
     }
@@ -454,7 +455,7 @@ static int fit_ctx_at(const MultiDev *d, int nd, const int *layers, const Config
             f[k].max_pos = budget > 0 ? budget : 0;
         } else {
             f[k].room = (double)d[i].room;
-            size_t fixed = part_fixed(&d[i], cfg, w, mc, file, l0, l1, ctx, o->rows);
+            size_t fixed = part_fixed(&d[i], cfg, w, mc, file, l0, l1, ctx, o->rows, o->slots);
             f[k].fixed = fixed > 0 ? (double)fixed : -1.0;   /* 0: the backend cannot size it */
             f[k].kv_per_pos = (double)kv_per_pos(&d[i], cfg, mc, l0, l1);
         }
@@ -536,7 +537,7 @@ static void warn_if_one_beats(ApiContext *ctx, const MultiDev *d0, const Config 
     if (rows > o->slots) rows = o->slots;
     if (rows < 1 || d0->is_cpu || d0->tp > 1 || k < 2) return;
     size_t file = src_path_bytes(o->model_path);
-    size_t need = part_fixed(d0, cfg, w, mc, file, 0, n, ctx_len, o->rows) +
+    size_t need = part_fixed(d0, cfg, w, mc, file, 0, n, ctx_len, o->rows, o->slots) +
                   (size_t)o->slots * (size_t)ctx_len * kv_per_pos(d0, cfg, mc, 0, n);
     /* The whole model and every request's KV must fit the device's room
      * at open (size_rooms): else one device alone is no option. The probe
@@ -549,7 +550,7 @@ static void warn_if_one_beats(ApiContext *ctx, const MultiDev *d0, const Config 
         return;
     }
     int probe_ctx = ctx_len < 1024 ? ctx_len : 1024;
-    size_t probe = part_fixed(d0, cfg, w, mc, file, 0, n, probe_ctx, rows) +
+    size_t probe = part_fixed(d0, cfg, w, mc, file, 0, n, probe_ctx, rows, o->slots) +
                    (size_t)probe_ctx * kv_per_pos(d0, cfg, mc, 0, n);
     size_t free_now = dv_device_free(d0->ops, d0->dev);
     if (free_now < probe + MULTI_RESERVE) {

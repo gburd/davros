@@ -25,6 +25,10 @@
 # "--device vulkan" (the sequential reference stays on the CPU, so the GPU
 # must give the same text; use an F16 model, whose CPU path has no 8-bit
 # activation rounding). E2E_PARALLEL_N: concurrent requests (default 4).
+# E2E_RECURRENT_ARGS: a device for the recurrent model too, e.g. "--device
+# vulkan": N requests at once there give each one's text alone (logprobs within 1e-3)
+# (each slot's state is its own), and --spec ngram there drafts nothing until
+# a device part can undo rejected rows (/v1/config spec "off" and spec_note).
 set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]}"
@@ -593,7 +597,7 @@ fi
 # as well as kept, so the undo ran (the draft leg rejects only with a
 # draft other than the model itself). ---
 if [ -n "$RECURRENT_MODEL" ]; then
-    rq() {   # tag: N concurrent requests -> $TMP/r<tag><i>.txt (code, content, logprobs)
+    rq() {   # tag [serial]: N requests -> $TMP/r<tag><i>.txt (code, content, logprobs)
         local pids='' msg opts
         opts='"max_tokens":64,"temperature":0,"logprobs":true'
         opts="$opts"',"chat_template_kwargs":{"enable_thinking":false}'
@@ -604,6 +608,9 @@ if [ -n "$RECURRENT_MODEL" ]; then
                 -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$msg\"}],$opts}" \
                 > "$TMP/r$1$i.code" &
             pids="$pids $!"
+            # serial: each waits for the one before (a one-slot server on a slow device would
+            # time the last ones out in its queue)
+            [ -n "${2:-}" ] && wait $!
         done
         # shellcheck disable=SC2086  # a list of pids
         wait $pids
@@ -633,6 +640,52 @@ print(sys.argv[2], repr(c["message"].get("content")), lp)' \
     stop_server
     ok_off=$(grep -c '^200 ' "$TMP"/roff*.txt | awk -F: '{s+=$2} END{print s}')
     [ "$ok_off" = "$N" ] || fail "recurrent --spec off: $ok_off of $N replies read"
+    if [ -n "${E2E_RECURRENT_ARGS:-}" ]; then
+        # The device's text, one request at a time, is the reference: its f32 activations part
+        # from the CPU's 8-bit ones at near ties, so the CPU's text is not. A context of 4096:
+        # at Qwen3.5's own 262144 the KV of 4 slots is one 6.4 GB buffer, past llvmpipe's and
+        # many GPUs' largest allocation, which nothing clamps the context to yet.
+        # shellcheck disable=SC2086  # a flag list
+        start_server "$RECURRENT_MODEL" --parallel 1 --queue-size 8 --spec off --ctx-size 4096 \
+            $E2E_RECURRENT_ARGS || exit 1
+        rq dev1 serial
+        stop_server
+        # shellcheck disable=SC2086  # a flag list
+        start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --spec ngram \
+            --spec-tokens 4 --ctx-size 4096 $E2E_RECURRENT_ARGS || exit 1
+        cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json, sys
+p = json.load(sys.stdin)["features"]["parallel"]
+print(p["spec"], "note" if p.get("spec_note") else "none")')
+        rq dev
+        read -r prop acc <<< "$(drafts)"
+        stop_server
+        # The same text; logprobs within 1e-3: on a GPU a row's last bits follow the kernels
+        # its step's row count picks (vk_model_same_kernel_rows), as for any model.
+        k=0
+        for i in $(seq 1 "$N"); do
+            python3 - "$TMP/rdev$i.txt" "$TMP/rdev1$i.txt" <<'PY' && k=$((k + 1))
+import ast, sys
+def parse(path):
+    code, rest = open(path).read().split(" ", 1)
+    text, lp = rest.rsplit(" [", 1)
+    return code, ast.literal_eval(text), ast.literal_eval("[" + lp)
+a, b = parse(sys.argv[1]), parse(sys.argv[2])
+sys.exit(0 if a[0] == b[0] == "200" and a[1] == b[1] and len(a[2]) == len(b[2]) and
+         all(abs(x - y) < 1e-3 for x, y in zip(a[2], b[2])) else 1)
+PY
+        done
+        if [ "$cfg" = "off note" ] && [ "$k" = "$N" ] && [ "$prop" = 0 ]; then
+            pass "recurrent model, $E2E_RECURRENT_ARGS: $N requests at once, each one's text alone\
+ (logprobs within 1e-3); --spec ngram off there with a note"
+        else
+            fail "recurrent model, $E2E_RECURRENT_ARGS: /v1/config '$cfg', $k of $N replies equal\
+ the device's one-at-a-time text, drafts $prop"
+            for i in $(seq 1 "$N"); do
+                cmp -s "$TMP/rdev$i.txt" "$TMP/rdev1$i.txt" && continue
+                { head -c 160 "$TMP/rdev1$i.txt"; echo; head -c 160 "$TMP/rdev$i.txt"; echo; } >&2
+            done
+        fi
+    fi
     for leg in ngram draft; do
         if [ $leg = ngram ]; then
             start_server "$RECURRENT_MODEL" --parallel "$N" --queue-size 8 --spec ngram \

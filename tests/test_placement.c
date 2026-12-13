@@ -1068,13 +1068,13 @@ static void test_part_bytes(void) {
     est.name = "estimate";
     /* Step 1: a backend without a count: the file's share. */
     const size_t file = 1187801280, head = (size_t)128256 * 2560 * 2;
-    GpuPartSize all = { 0, L, 256, 512, file, DV_ATTN_HEAD };
+    GpuPartSize all = { 0, L, 256, 512, file, DV_ATTN_HEAD, 1 };
     TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &all), file / L * L,
                    "a whole model without a count: the file's share, no head on top");
-    GpuPartSize back = { 12, L, 256, 512, file, DV_ATTN_HEAD };
+    GpuPartSize back = { 12, L, 256, 512, file, DV_ATTN_HEAD, 1 };
     TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &back), file / L * 12 + head,
                    "the last layers without the first: their share and the F16 head");
-    GpuPartSize front = { 0, 12, 256, 512, file, DV_ATTN_HEAD };
+    GpuPartSize front = { 0, 12, 256, 512, file, DV_ATTN_HEAD, 1 };
     TEST_ASSERT_EQ(device_part_bytes(&est, NULL, &cfg, &w, NULL, &front), file / L * 12,
                    "the first layers: their share, no head");
     /* Step 2: a backend's own count, and its estimate when the count fails. */
@@ -1145,7 +1145,7 @@ static void test_part_ctx(void) {
     cnt.name = "counted";
     cnt.part_fixed_bytes = stub_fixed_split;
     cnt.kv_bytes_per_pos = stub_kv_1k;
-    GpuPartSize ps = { 0, 24, 4096, 512, 0, DV_ATTN_HEAD };
+    GpuPartSize ps = { 0, 24, 4096, 512, 0, DV_ATTN_HEAD, 1 };
     /* 1.1 GB: 1.0 GB and the KV of 4096 positions fit only without the
      * scratch; the count at 4096 (1.14 GB) alone is over. */
     TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1100000000, 1), 768,

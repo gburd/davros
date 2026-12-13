@@ -504,6 +504,19 @@ int main(void) {
         o.admission = BATCH_CORE_ADMIT_RESERVE;
         TEST_ASSERT(batch_core_admission_refusal(&ssm, &o) == NULL,
                     "reserve on a recurrent model is accepted");
+        /* Row 5-215: a Qwen3.5 state on a device part has no undo for rejected draft rows,
+         * so the core drafts nothing there, and says why; on the CPU it drafts. */
+        MoEConfig q35;
+        memset(&q35, 0, sizeof(q35));
+        q35.has_linear_attn = 1;
+        TEST_ASSERT(batch_core_spec_refusal(&q35, &o) == NULL,
+                    "a recurrent model drafts on the CPU (its rollback record)");
+        o.n_parts = 1;
+        why = batch_core_spec_refusal(&q35, &o);
+        TEST_ASSERT(why && strstr(why, "GPU"), "a recurrent model on a device part drafts "
+                                               "nothing, with the reason");
+        TEST_ASSERT(batch_core_spec_refusal(&M.moe_config, &o) == NULL,
+                    "a dense model on a device part drafts");
     }
     /* ROADMAP 3.6: --max-batched-tokens 8 and --max-seqs 3 bound every
      * step, and the text is still each request's alone. */

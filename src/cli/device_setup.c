@@ -98,8 +98,8 @@ size_t device_part_bytes(const DvBackendOps *ops, DvDevice *gd, const Config *cf
                          const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps) {
     const int n = cfg->n_layers;
     if (dv_op_has(ops, part_fixed_bytes)) {
-        DvPartSpec s = { ps->l0, ps->l1, 1, ps->max_seq, ps->rows, mc, NULL,
-                         dv_spec_attention(ops, ps->attention) };
+        DvPartSpec s = { ps->l0, ps->l1, ps->slots > 0 ? ps->slots : 1, ps->max_seq, ps->rows,
+                         mc, NULL, dv_spec_attention(ops, ps->attention) };
         size_t b = ops->part_fixed_bytes(gd, cfg, w, &s);
         if (b > 0) return b;
     }
@@ -1115,7 +1115,7 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
     if (p && strcmp(p, "layers") == 0) return pp->gl < n ? "layers" : "single";
     if (pp->gl < n) return "layers";            /* auto with an explicit --gpu-layers split */
     GpuPartSize ps = { 0, n, max_seq < 256 ? max_seq : 256, o->rows, file_bytes(o->model_path),
-                       device_attention(o) };
+                       device_attention(o), o->slots };
     /* An explicit --gpu-layers all (or n or more) keeps the whole model
      * on the GPU (plan_fit may still add the CPU's own copy); only an
      * unset one lets auto split it. */
@@ -1166,7 +1166,7 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     {
         size_t dev = device_room(ops, gd), room = device_part_room(ops, gd, dev);
         const GpuPartSize ps = { n_layers - gl, n_layers, max_seq, o->rows,
-                                 file_bytes(o->model_path), device_attention(o) };
+                                 file_bytes(o->model_path), device_attention(o), o->slots };
         ctx_len = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots);
         if (ctx_len == 0) {
             fprintf(stderr, "Error: --device %s (%s): %d layer%s and the KV of %d request%s of 256 "
@@ -2263,7 +2263,7 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
      * does not fit whole (as choose_mode's test), or when the device runs
      * no experts at all. */
     const GpuPartSize ps = { 0, cfg->n_layers, max_seq < 256 ? max_seq : 256, o->rows,
-                             file_bytes(o->model_path), device_attention(o) };
+                             file_bytes(o->model_path), device_attention(o), o->slots };
     if (!ops->supported(gd, cfg, w, mc) &&
         gpu_layers_fit(ops, gd, cfg, w, mc, ps, o->slots) >= cfg->n_layers)
         return 0;

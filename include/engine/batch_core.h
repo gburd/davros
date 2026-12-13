@@ -385,6 +385,9 @@ int  batch_core_gpu(const BatchCore *bc);       /* the core steps on device part
  * its plan thread has the SIMD pool to itself (no CPU part beside a
  * GPU's) or the draft has a pool of its own (opt.draft_tp). */
 int  batch_core_drafts(const BatchCore *bc);
+/* Why a core with opt would draft nothing (--spec, --draft-model), or NULL
+ * when the model's state lets it. */
+const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions *opt);
 /* 1 when that draft is Qwen4's MTP block (transformer/qwen4.h). */
 int  batch_core_drafts_mtp(const BatchCore *bc);
 

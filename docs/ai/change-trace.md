@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-14: Qwen3.5/3.6 on Vulkan (wip/w9-qwen35gpu, row 5-215)
+
+- What: dense Qwen3.5/3.6 runs on a Vulkan part. A Gated DeltaNet layer runs record_linear():
+  the qkv, z, beta and alpha projections, q35_conv.comp (the causal conv1d and SiLU, a thread a
+  channel), q35_delta.comp (L2-norm of q and k, the decay and beta gates, the delta rule, the
+  gated norm; a workgroup a v-head, a thread a state column) and the out projection. The full
+  layers split wq's [Q | gate] (q35_gate.comp), rotate NEOX over attn_rope_dim and gate the
+  attention output. Each slot's recurrent state and conv history live in two part buffers (rs,
+  cs); a row at position 0 reads zeros. The KV holds the full layers only. vk_model_fixed_bytes
+  counts the state per slot (it takes n_slots; placement passes --parallel's slots).
+- Why: row 5-215 (P0, agent models on the GPU).
+- Caveats: a recurrent model on a device part drafts nothing (batch_core_spec_refusal, shown in
+  /v1/config), as the device state has no undo yet (rollback ops: next commit, ABI 25); its
+  kv_io returns -1 (no state export); the CPU's parts refuse Qwen3.5, so no CPU/GPU split;
+  Qwen3.5-MoE and Qwen4 stay refused.
+- Verified: see the commit message.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/q35_*.comp, src/gpu/vk_backend.c,
+  src/engine/batch_core.c, src/api/api_info.c, src/backend/cpu_backend.c,
+  src/cli/device_setup.c, src/cli/device_multi.c, tests/test_vk_model.c,
+  tests/test_batch_core_preempt.c, tests/test_placement.c, tests/e2e_parallel.sh.
+
 ### 2026-12-13: GPUs take K-quant embedding tables the file keeps (wip/w9-qwen35gpu)
 
 - What: vk_model_supported() and cu_model_supported() size a file-kept embedding row

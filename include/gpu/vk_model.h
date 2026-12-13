@@ -216,7 +216,7 @@ int vk_model_device_lost(VkModel *m);
  * included. */
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv);
 /* The device bytes vk_model_create_split would take for layers [l0, l1)
- * at max_seq positions and max_rows rows a step, all but the KV
+ * with n_slots sequences at max_seq positions and max_rows rows a step, all but the KV
  * (vk_model_kv_bytes_per_pos's): each buffer it makes, at its size
  * (weights as stored, norms, the head on the last part, the step and
  * attention scratch). host (NULL: none) is the MoE split's host->layers:
@@ -226,11 +226,12 @@ size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
  * memory only where it is host RAM. vk (NULL: none) says whether the
  * part would make the 8-bit input codes and which trellis copy it makes.
  * attn is create's: GQA counts its partials. NB: a switch to GQA after
- * create (vk_model_set_attention) takes them from what is left. 0 for a
+ * create (vk_model_set_attention) takes them from what is left. A
+ * recurrent model's per-slot state (Qwen3.5) counts n_slots times. 0 for a
  * bad range. */
 size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const TransformerWeights *w,
-                            const MoEConfig *mc, int l0, int l1, int max_seq, int max_rows,
-                            int attn, const unsigned char *host, int host_bufs);
+                            const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                            int max_rows, int attn, const unsigned char *host, int host_bufs);
 /* The KV elements the model holds (VK_KV_F32, VK_KV_F16 or VK_KV_Q8). */
 int vk_model_kv_kind(const VkModel *m);
 /* The part's KV by position for DvBackendOps kv_io_info / kv_read /
@@ -240,8 +241,10 @@ int vk_model_kv_kind(const VkModel *m);
  * between the device and a buffer in the canonical layout. With per-layer
  * shapes (Gemma 4) each layer's K then V hold that layer's own heads x
  * width, and kv_shape gives the widest layer's (the DvKvIo shape check of
- * a disk checkpoint then fails, as Gemma 4 keeps none). No step may be
- * in flight. Return 0 or -1. */
+ * a disk checkpoint then fails, as Gemma 4 keeps none). A part with
+ * Qwen3.5's Gated DeltaNet layers refuses all three (-1): its slots hold a
+ * recurrent state and conv history no per-position copy carries. No step
+ * may be in flight. Return 0 or -1. */
 int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos);
 int vk_model_kv_shape(const VkModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim);
 int vk_model_kv_read(VkModel *m, int slot, int p0, int p1, void *dst);

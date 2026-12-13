@@ -1,0 +1,44 @@
+#version 450
+// Qwen3.5's Gated DeltaNet short conv (qwen35_attention.c's q35_conv_channel): for each
+// channel c of a step's rows, the depthwise causal conv1d over the channel's K - 1 earlier
+// pre-conv samples and the row's own, then SiLU. One thread per channel walks the rows in
+// order (a slot's rows come in position order), the history in registers: a row whose slot
+// differs from the row before it loads that slot's history, a row at position 0 (where a
+// sequence starts) takes zeros, and the slot's last row stores it back.
+//   x    [rows][C]       pre-conv samples (the qkv projection)
+//   out  [rows][C]       SiLU(conv)
+//   hist [slot][nlin][K - 1][C]   per slot and linear layer
+//   kern [C][K]          the taps of channel c contiguous (ssm_conv1d.weight)
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, out_, hist, kern, pos, slot;
+    uint rows, C, K, li, nlin;
+} p;
+#define KMAX 8
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.C) return;
+    F32Buf X = F32Buf(p.x), O = F32Buf(p.out_), W = F32Buf(p.kern);
+    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
+    uint nh = p.K - 1u;
+    float h[KMAX - 1];
+    float w[KMAX];
+    for (uint i = 0; i < p.K; i++) w[i] = W.v[c * p.K + i];
+    for (uint r = 0; r < p.rows; r++) {
+        uint sl = uint(SL.v[r]);
+        F32Buf HS = F32Buf(p.hist + (uint64_t(sl) * p.nlin + p.li) * nh * p.C * 4u);
+        bool fresh = POS.v[r] == 0;
+        if (fresh || r == 0u || uint(SL.v[r - 1u]) != sl)
+            for (uint i = 0; i < nh; i++) h[i] = fresh ? 0.0 : HS.v[i * p.C + c];
+        float xv = X.v[r * p.C + c];
+        float acc = 0.0;
+        for (uint i = 0; i < nh; i++) acc += w[i] * h[i];
+        acc += w[nh] * xv;
+        for (uint i = 0; i + 1u < nh; i++) h[i] = h[i + 1u];
+        if (nh > 0u) h[nh - 1u] = xv;
+        O.v[r * p.C + c] = acc / (1.0 + exp(-acc));
+        if (r + 1u == p.rows || uint(SL.v[r + 1u]) != sl)
+            for (uint i = 0; i < nh; i++) HS.v[i * p.C + c] = h[i];
+    }
+}

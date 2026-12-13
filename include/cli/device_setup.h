@@ -103,13 +103,15 @@ size_t device_room(const DvBackendOps *ops, DvDevice *d);
 int device_attention(const DeviceSetupOptions *o);
 
 /* A GPU part to size (device_part_bytes): layers [l0, l1), its context and
- * rows a step, the model file's bytes (the estimate without a count), and
- * the attention kernel it takes at create. */
+ * rows a step, the model file's bytes (the estimate without a count), the
+ * attention kernel it takes at create, and the sequences it holds (a
+ * recurrent model's state is per sequence, not per position). */
 typedef struct {
     int    l0, l1;
     int    max_seq, rows;
     size_t file;
     int    attention;   /* device_attention's; the module's count sees it from ABI 20 */
+    int    slots;       /* 0 counts as 1 */
 } GpuPartSize;
 
 /* What a part on (ops, gd) holds besides its KV: the backend's count

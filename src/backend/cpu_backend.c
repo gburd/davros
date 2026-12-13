@@ -91,6 +91,12 @@ static const char *cpu_supported(const DvDevice *d, const Config *cfg,
     if (!cfg || !w) return "no model";
     if (!transformer_forward_multi_supported(w, mc))
         return "the model does not run batched on the CPU";
+    /* A Qwen3.5/3.6 split would need its Gated DeltaNet state on the host
+     * part: the model runs whole on one device or not split at all. */
+    if (mc && mc->has_linear_attn)
+        return "a Qwen3.5/3.6 (Gated DeltaNet) model does not run on the CPU's parts yet, so it "
+               "does not split between the CPU and a GPU: it runs on a GPU only when the whole "
+               "model fits there, else on the CPU (--device cpu)";
     /* A part's slots hold KV for its own layers only: the generic cache and
      * the wide-head one (cpu_part_create) are indexed so; MLA's latent
      * cache and recurrent state are not yet, and shared experts are not

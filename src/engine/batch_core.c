@@ -339,6 +339,15 @@ struct BatchCore {
     double     pf_t0;                          /* the step's start (last_secs) */
 };
 
+const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
+    /* arm_rollbacks and qwen35_rollback_settle undo a host RunState's rows;
+     * a device part's state has no undo yet. */
+    if (moe_is_recurrent(mc) && opt && opt->n_parts > 0)
+        return "speculative decoding is off: a recurrent model (Qwen3.5/3.6) on a GPU part "
+               "cannot undo rejected draft rows yet";
+    return NULL;
+}
+
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
     return transformer_forward_multi_supported(w, mc);
 }
@@ -3686,7 +3695,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     int depth = spec_depth_max(bc);
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    bc->spec_ok = transformer_spec_rollback(mc);
+    bc->spec_ok = transformer_spec_rollback(mc) && !batch_core_spec_refusal(mc, opt);
     bc->paged = batch_core_paged(mc, opt);
     bc->recurrent = moe_is_recurrent(mc);
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;

@@ -1,0 +1,66 @@
+#version 450
+// Qwen3.5's Gated DeltaNet recurrence (qwen35_attention.c: q35_linear_qk_norm, q35_linear_gate,
+// q35_delta_head, q35_gated_norm_head) for one v-head per workgroup, a step's rows in order.
+// Thread d owns column d of the head's [SS][SS] state ([i][d], S[i] in registers). Per row:
+// q and k of the row's q/k head are L2-normalized (to shared memory), beta = sigmoid(beta),
+// g = exp(a * softplus(alpha + dt_bias)); then S *= g, v_pred[d] = sum_i S[i][d] k[i],
+// S[i][d] += k[i] beta (v[d] - v_pred[d]), o[d] = sum_i S[i][d] q[i] / sqrt(SS), and the
+// gated norm o = rmsnorm(o) * nw * silu(z). As the conv, a row whose slot differs from the
+// row before it loads that slot's state, a row at position 0 takes zeros, and the slot's
+// last row stores it back.
+//   xc   [rows][C]  the conv's output [q (nk heads) | k (nk heads) | v (nv heads)], each SS
+//   z    [rows][nv * SS], beta and alpha [rows][nv]
+//   st   [slot][nlin][nv][SS][SS]
+//   out  [rows][nv * SS]
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint SS = 128;
+layout(push_constant, scalar) uniform P {
+    uint64_t xc, z, beta, alpha, st, out_, a, dtb, nw, pos, slot;
+    uint rows, nk, nv, li, nlin, block_heads;
+    float eps;
+} p;
+shared float qs[SS], ks[SS];
+void main() {
+    uint hv = gl_WorkGroupID.x, d = gl_LocalInvocationID.x;
+    if (hv >= p.nv) return;
+    F32Buf XC = F32Buf(p.xc), Z = F32Buf(p.z), B = F32Buf(p.beta), AL = F32Buf(p.alpha);
+    F32Buf O = F32Buf(p.out_), A = F32Buf(p.a), DT = F32Buf(p.dtb);
+    F32Buf NW = F32Buf(p.nw);
+    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
+    // Cyclic head repeat (Qwen3.5) or blocks of nv / nk (Qwen3-Next): q35_head_repeat_index.
+    uint kh = p.block_heads != 0u ? hv / (p.nv / p.nk) : hv % p.nk;
+    uint C = (2u * p.nk + p.nv) * SS;
+    float qscale = 1.0 / sqrt(float(SS));
+    float S[SS];
+    for (uint r = 0; r < p.rows; r++) {
+        uint sl = uint(SL.v[r]);
+        F32Buf ST = F32Buf(p.st + ((uint64_t(sl) * p.nlin + p.li) * p.nv + hv) * SS * SS * 4u);
+        bool fresh = POS.v[r] == 0;
+        if (fresh || r == 0u || uint(SL.v[r - 1u]) != sl)
+            [[unroll]] for (uint i = 0; i < SS; i++) S[i] = fresh ? 0.0 : ST.v[i * SS + d];
+        uint row = r * C;
+        float qd = XC.v[row + kh * SS + d], kd = XC.v[row + (p.nk + kh) * SS + d];
+        float vd = XC.v[row + (2u * p.nk + hv) * SS + d];
+        float qn = wg_sum(qd * qd), kn = wg_sum(kd * kd);
+        qs[d] = qd / max(sqrt(qn), p.eps) * qscale;
+        ks[d] = kd / max(sqrt(kn), p.eps);
+        barrier();
+        float bh = 1.0 / (1.0 + exp(-B.v[r * p.nv + hv]));
+        float ab = AL.v[r * p.nv + hv] + DT.v[hv];
+        float sp = ab > 20.0 ? ab : log(1.0 + exp(ab));
+        float g = exp(A.v[hv] * sp);
+        float vp = 0.0;
+        [[unroll]] for (uint i = 0; i < SS; i++) { S[i] *= g; vp += S[i] * ks[i]; }
+        float delta = bh * (vd - vp);
+        float o = 0.0;
+        [[unroll]] for (uint i = 0; i < SS; i++) { S[i] += ks[i] * delta; o += S[i] * qs[i]; }
+        barrier();   // every thread's reads of qs and ks before the next row's writes
+        float ss2 = wg_sum(o * o);
+        float zd = Z.v[(r * p.nv + hv) * SS + d];
+        o = o / sqrt(ss2 / float(SS) + p.eps) * NW.v[d];
+        O.v[(r * p.nv + hv) * SS + d] = o * (zd / (1.0 + exp(-zd)));
+        if (r + 1u == p.rows || uint(SL.v[r + 1u]) != sl)
+            [[unroll]] for (uint i = 0; i < SS; i++) ST.v[i * SS + d] = S[i];
+    }
+}
