@@ -36,7 +36,7 @@ plan is `docs/ROADMAP.md`. Today: CPU SIMD kernels plus a Vulkan backend for den
 - **Build systems:** `Makefile` (primary, per-file SIMD flag control) and `CMakeLists.txt`
   (used by the security-audit workflow). Both are first-class — keep them in sync.
 - **Runtime deps:** POSIX threads (`-pthread`), libm, libstdc++ (C tests link C++ objects).
-- **libxtc** (concurrency runtime, ISC): git submodule `third_party/libxtc` pinned at libxtc main `d51d9c8a` (v2.2.0 plus the 2.3 receive mark and `xtc_recv_match_ex`),
+- **libxtc** (concurrency runtime, ISC): git submodule `third_party/libxtc` pinned at the libxtc release v2026.12.12 (`3dd5f293`, ABI level 2.8.0),
   built per variant by `dist/configure --with-tls=none --with-accel=auto|no [--with-io-backend=epoll]`
   into `build/xtc/libxtc.a` (Makefile) or an ExternalProject (CMake; an ASan copy for tests),
   statically linked. davros-side settings live in `src/runtime/xtc_rt.c` (256 KiB fiber stacks,

@@ -1,8 +1,24 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-12. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-13. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-13: libxtc v2026.12.12, ABI 2.8.0 (wip/w9-xtc1212)
+
+- What: the submodule moves from main `a3d44713` to the tag v2026.12.12 (`3dd5f293`, 47
+  first-parent commits). `dist/version.in` reads 2.8.0 and `dist/release.in` 2026.12.12, so
+  `davros --version` and `/debug/runtime` print `2026.12.12`. What davros can see: the child
+  pump of an `xtc_xproc` channel waits for room in the root's mailbox instead of dropping the
+  frame (`--isolate-engine`'s device process); the library's own messages (a DOWN, a reply)
+  are never refused for a full mailbox; the simulator keeps per-pair delivery order (report
+  40), which can move check-dst schedules. Nothing davros calls was renamed: no
+  `xtc_exit_pid_deadline`, `xtc_proc_loop`, `xtc_unlink`, `xtc_xproc_link`,
+  `xtc_net_unix_recv_creds` or `xtc_io_poll` in src, include, tests or tools, no switch over
+  `xtc_err_t` (the two new enumerators), and davros runs no coroutine tasks, so the coroutine
+  wait fixes (`xtc_accel_wait_fence`, `xtc_blocking_run`) do not reach it. No davros code has
+  to change for the bump.
+- Affected: third_party/libxtc, CHANGELOG.md, docs/ai/project-overview.md.
 
 ### 2026-12-12: no fixed 600 MB ceiling on the Qwen3.5 family's attention KV (wip/w9-qwen4idx)
 
