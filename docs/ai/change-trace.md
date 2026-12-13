@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-13: GPUs take K-quant embedding tables the file keeps (wip/w9-qwen35gpu)
+
+- What: vk_model_supported() and cu_model_supported() size a file-kept embedding row
+  (embd_raw) at the model's width, cfg->dim, as embed_row() decodes it.
+- Why: both asked gguf_row_bytes(type, 32), the bytes of a 32-element row, which is 0 for
+  the K-quants' 256-element blocks, so every model whose loader keeps a Q4_K, Q5_K or Q6_K
+  token_embd in the file (Qwen3.5-2B Q4_K_M's Q6_K table) was refused on both GPUs.
+- Verified: supported_refusals in test_vk_model and test_cu_model take a file-kept Q6_K
+  table; with the old check planted back, the Vulkan case fails.
+- Affected: src/gpu/vk_model.c, src/cuda/cu_model.c.
+
 ### 2026-12-16: the libxtc pin names the tagged v2026.12.12 commit (lead)
 
 - What: third_party/libxtc moves from `3dd5f293` to `c71819c4`, the commit Codeberg's signed

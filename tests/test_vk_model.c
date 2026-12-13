@@ -1321,6 +1321,13 @@ static void supported_refusals(void) {
         we.wcls_raw = sr_embd; we.wcls_raw_type = GGUF_TYPE_Q8_0;
         TEST_ASSERT(vk_model_supported(&c0, &we, &mc) == NULL,
                     "vk_model_supported takes a file-kept Q8_0 embedding with a Q8_0 head");
+        /* A K-quant table (Qwen3.5-2B Q4_K_M's Q6_K token_embd) decodes rows of 256-element
+         * blocks: a row is the model's width, not one 32-element block. */
+        Config ck = c0;
+        ck.dim = 256;
+        we.embd_raw_type = GGUF_TYPE_Q6_K;
+        TEST_ASSERT(vk_model_supported(&ck, &we, &mc) == NULL,
+                    "vk_model_supported takes a file-kept Q6_K embedding");
     }
     /* Gemma 3 (2026-12-10): GeGLU, the embedding and query scales, both post-norms and the
      * sliding layers' own RoPE base; its soft caps (Gemma 2), a partial rotary width with

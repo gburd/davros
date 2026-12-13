@@ -805,7 +805,8 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->ffn_dim) return "per-layer FFN widths (Gemma 4) are not on the GPU path yet";
     /* A table kept in the file (GPT-OSS's Q8_0 token_embd): each row decodes through the
      * host's dequant (embed_row), as the CPU's embed_token_raw. */
-    if (w->embd_raw && (!g_host->dequant || gguf_row_bytes((GGUFType)w->embd_raw_type, 32) == 0))
+    if (w->embd_raw &&
+        (!g_host->dequant || gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)cfg->dim) == 0))
         return "a quantized embedding table of a type the host cannot decode";
     for (int l = 0; l < cfg->n_layers; l++) {
         /* Gemma's post-norms run in a dense layer (record_step); a routed-expert layer's FFN

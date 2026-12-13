@@ -978,7 +978,7 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     /* A table kept in the file (GPT-OSS's Q8_0 token_embd) decodes a row at
      * a time through the host's dequant (embed_row); upload_cls then needs
      * a head of its own or a BF16 one. */
-    if (w->embd_raw && gguf_row_bytes((GGUFType)w->embd_raw_type, 32) == 0)
+    if (w->embd_raw && gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)cfg->dim) == 0)
         return "a quantized embedding table of a type the host cannot decode";
     if (!w->embd_f32 && !w->token_embedding_table && !w->embd_raw) return "no embedding table";
     if (!w->embd_f32 && !w->token_embedding_table && !w->wcls &&
