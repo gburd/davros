@@ -121,9 +121,12 @@ int cu_rmsnorm(void *st, const float *x, const float *w, float *out, int n, int 
  * out's first rows32 rows only (out may not be x). */
 int cu_rmsnorm_h(void *st, const float *x, const float *w, float *out, void *outh, int n, int rows,
                  int rows32, float eps);
-/* Per-head RMSNorm of q [rows][nq][hd] and k [rows][nk][hd] (Qwen3). */
-int cu_qk_norm(void *st, float *q, float *k, const float *qn, const float *kn, int rows, int nq, int nk,
-               int hd, float eps);
+/* Per-head RMSNorm of q [rows][nq][hd] and k [rows][nk][hd] (Qwen3), then of v
+ * [rows][nv][hd] without a weight (Gemma 4's V norm; nv 0: none). hd at most 512. */
+int cu_qk_norm(void *st, float *q, float *k, float *v, const float *qn, const float *kn, int rows,
+               int nq, int nk, int nv, int hd, float eps);
+/* x[i] *= s (op 0) or x[i] = s * tanh(x[i] / s) (op 1, Gemma's final soft-cap), n elements. */
+int cu_scale(void *st, float *x, size_t n, int op, float s);
 /* RoPE of q and k at each row's position pos[r] (device ints), as
  * math/rope.c's apply_rope_ex: layout 0 rotates pairs (2i, 2i + 1), 1
  * (NEOX) pairs (i, i + rot / 2), over the first rot dims of each head
@@ -191,13 +194,15 @@ int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, const f
 typedef struct {
     void *k, *v;
 } CuKvScales;
-/* k, v [rows][nk][hd] into the cache at (slot[r], layer, head, pos[r]):
+/* k, v [rows][nk][hd] into the cache at (slot[r], head, pos[r]) of a layer whose block of a
+ * slot's position starts kv_ofs elements in, of pos_elems per position (every layer's heads
+ * x width: Gemma 4's layers have their own):
  * F16 (sc NULL, saturated to +-65504), or 8-bit codes with their scale
  * (sc set: amax / 127 per 32 elements, codes rounded half to even, as the
  * Vulkan module's 8-bit cache; hd a multiple of 32). */
 int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const CuKvScales *sc,
-                const int *pos, const int *slot, int rows, int nk, int hd, int max_seq, int layer,
-                int n_layers);
+                const int *pos, const int *slot, int rows, int nk, int hd, int max_seq, int kv_ofs,
+                int pos_elems);
 /* A layer's attention options (row 5-09): a sliding window (the last
  * window positions, the row's own included; 0 = all) and sink logits
  * [nq] in each head's softmax sum (GPT-OSS; NULL = none). NULL: neither. */
@@ -214,10 +219,12 @@ typedef struct {
  * partials in part, [rows][nq][n_split][hd + 2] floats; a row's result
  * then depends on chunk, not on n_split or the other rows. part NULL: one
  * block per (row, KV head), n_split and chunk ignored (other bits).
- * hd is 64, 128 or 256 and nq / nk at most 8 (cu_attn_ok). */
+ * hd is 64, 128, 256 or 512 and nq / nk at most 8 (cu_attn_ok). kv_ofs and pos_elems
+ * place the layer's KV as cu_kv_store. */
 int cu_attention(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
                  const int *pos, const int *slot, float *out, float *part, int rows, int nq, int nk,
-                 int hd, int max_seq, int layer, int n_layers, float scale, int n_split, int chunk,
+                 int hd, int max_seq, int kv_ofs, int pos_elems, float scale, int n_split,
+                 int chunk,
                  const int *rowmap, const CuAttnOpt *opt);
 /* Attention for prompt runs on tensor cores: blocks holds n_blocks (first
  * row, rows) pairs, each up to CU_ATTN_RB rows of one slot at consecutive
@@ -237,7 +244,7 @@ int cu_attn_rows_ok(int hd, unsigned mask);
 int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc,
                       const CuKvScales *sc, const int *pos, const int *slot, float *out,
                       const int *blocks, int n_blocks, int nq, int nk, int hd, int max_seq,
-                      int layer, int n_layers, float scale, const CuAttnOpt *opt);
+                      int kv_ofs, int pos_elems, float scale, const CuAttnOpt *opt);
 int cu_attn_ok(int hd, int group);
 /* Trellis codes (quant/trellis.h, 2026-11-23). x [rows][n] rotated into
  * out [rows][n] (quant/rht.h tr_rht's bits): signs one bit a column, bt

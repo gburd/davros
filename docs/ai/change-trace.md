@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-14. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-14: Gemma 4 31B on CUDA (wip/w9-gemma4, row 5-221 stage 1)
+
+- What: cu_model takes the Vulkan commit's per-layer KV layout (`kv_ofs`, `pos_elems`) in its
+  kv_store and attention kernels, kv_read/kv_write and its byte counts. attn_kernel<512> gives a
+  lane two 16-byte chunks of a row and meets the warps one query head at a time (static shared
+  memory under 48 KiB). V from K is a device copy of K's projection before its norm and RoPE;
+  the V norm rides on the QK-norm kernel; `layer_output_scale` and the final soft-cap are
+  cu_scale. cu_attention_rows stays 64 and 128 wide, so a two-shape part takes no prompt-block
+  attention. The E2B/E4B, 26B-A4B and Gemma 2 soft-cap refusals stay; tensor parallel refuses
+  Gemma 4.
+- Why: P0 for v1 (row 5-221).
+- Tests: the tiny Gemma 4 runs test_cu_model (F16 and Q8_0); new kv_io_check (the KV export
+  against the CPU's cache, every layer's own shape); test_cu_ops' attention at 512 wide with
+  groups of 8 and 1. The six plants each fail test_cu_model on the RTX 3070 Ti. The split
+  attention and 8-bit KV bounds take Gemma 4's (unscaled queries over 512-wide heads carry the
+  cuBLAS prompt steps' F16 rounding further: 3.1e-3 against 1.3e-3).
+- Verified: floki RTX 3070 Ti (cuda-leg.sh): test_cu_ops 744/744, test_cu_model 690/690
+  SmolLM2 and the tiny Gemma 4 (F16, Q8_0), e2e_gpu_split, e2e_cli_device cuda 8/0. 31B Q4_K_M
+  whole on thor's RTX PRO 4000 (24 GB, sm_120, `--placement single`): greedy 3 chat prompts x 32
+  tokens equal the CPU's text; KL to llama.cpp 1579b02's CPU on 40 chunks of 512 (each chunk a
+  chat turn, base PPL 16.3) 0.0083, same top 97.9%.
+  With 5-233's CPU part, `--gpu-layers 30` (layers 0-29 on the CPU, 30-59 on the card): greedy
+  equals the CPU's text on CUDA (3 of 3) and on Vulkan (2 of 3; the haiku's near tie).
+- Affected: src/cuda/cu_model.c, src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h,
+  tests/test_cu_model.c, tests/test_cu_ops.c.
+
 ### 2026-12-14: Gemma 4 31B on Vulkan (wip/w9-gemma4, row 5-221 stage 1)
 
 - What: vk_model runs Gemma 4 31B. Each layer has its own head width and KV head count

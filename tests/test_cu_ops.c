@@ -383,7 +383,7 @@ static int attn_case_q8(AttnCase *c, size_t n) {
         ok = cudaMemcpy(kr_d, kr, (size_t)rows * kvd * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
              cudaMemcpy(vr_d, vr, (size_t)rows * kvd * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
              cu_kv_store(NULL, kr_d, vr_d, c->kc, c->vc, &c->sc, pos_d, slot_d, rows, c->nk, c->hd,
-                         A_SEQ, l, A_LAYERS) == 0;
+                         A_SEQ, l * c->nk * c->hd, A_LAYERS * c->nk * c->hd) == 0;
     }
     ok = ok && cudaMemcpy(kq, c->kc, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
          cudaMemcpy(vq, c->vc, n, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -479,8 +479,9 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask, const Att
     }
     if (cu_attn_rows_ok(c->hd, mask)) {
         int ok = cu_attention_rows(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d,
-                                   o_d, blk_d, nb, c->nq, c->nk, c->hd, A_SEQ, A_LAYER, A_LAYERS,
-                                   scale, &dopt) == 0 &&
+                                   o_d, blk_d, nb, c->nq, c->nk, c->hd, A_SEQ,
+                                   A_LAYER * c->nk * c->hd, A_LAYERS * c->nk * c->hd, scale,
+                                   &dopt) == 0 &&
                  cudaMemcpy(o_rows, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
         snprintf(what, sizeof(what), "prompt attention hd %d%s%s, rows %d..%d (%d blocks)", c->hd,
                  c->sc.k ? " 8-bit KV" : "", tag, p0, p0 + nr - 1, nb);
@@ -496,8 +497,9 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask, const Att
     for (int split = 0; split < 3; split++) {
         int ns = split == 0 ? 1 : split == 1 ? n_split : (p0 + nr + CHUNK - 1) / CHUNK;
         int ok = cu_attention(NULL, q_d, c->kc, c->vc, c->sc.k ? &c->sc : NULL, pos_d, slot_d, o_d,
-                              split ? part_d : NULL, nr, c->nq, c->nk, c->hd, A_SEQ, A_LAYER,
-                              A_LAYERS, scale, ns, CHUNK, NULL, &dopt) == 0 &&
+                              split ? part_d : NULL, nr, c->nq, c->nk, c->hd, A_SEQ,
+                              A_LAYER * c->nk * c->hd, A_LAYERS * c->nk * c->hd, scale, ns, CHUNK,
+                              NULL, &dopt) == 0 &&
                  cudaMemcpy(o_one, o_d, qn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
         snprintf(what, sizeof(what), "one-row attention hd %d%s%s G %d, rows %d..%d, %d split(s)",
                  c->hd, c->sc.k ? " 8-bit KV" : "", tag, c->nq / c->nk, p0, p0 + nr - 1, ns);
@@ -689,7 +691,9 @@ done:
 }
 
 static void attn_parts(unsigned mask) {
-    static const int shapes[][3] = { { 64, 8, 2 }, { 128, 4, 2 }, { 256, 4, 1 } };   /* hd, nq, nk */
+    /* hd, nq, nk; 512 wide with 8 query heads a KV head is Gemma 4 31B's global layers. */
+    static const int shapes[][3] = { { 64, 8, 2 }, { 128, 4, 2 }, { 256, 4, 1 }, { 512, 8, 1 },
+                                     { 512, 2, 2 } };
     static const int runs[][2] = { { 0, 64 }, { 37, 50 }, { 100, 130 }, { 0, 5 } };    /* p0, rows */
     for (int q8 = 0; q8 < 2; q8++)
         for (size_t s = 0; s < sizeof(shapes) / sizeof(*shapes); s++) {
