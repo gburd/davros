@@ -407,6 +407,11 @@ $(XTC_LIB): $(XTC_SRC)/dist/configure
 	    { tail -20 configure.log >&2; exit 1; }
 	$(MAKE) -C $(XTC_BUILD) libxtc.a > $(XTC_BUILD)/make.log 2>&1 || { tail -20 $(XTC_BUILD)/make.log >&2; exit 1; }
 
+# release and debug run this make with CFLAGS=... on its command line, which MAKEFLAGS would
+# pass to libxtc's make, replacing the flags its configure chose (-std=c11 -D_DEFAULT_SOURCE
+# -fPIC ...) with davros's own: keep this make's command-line variables out of it.
+$(XTC_LIB): MAKEOVERRIDES :=
+
 # Every object may include libxtc headers, which need the generated xtc_config.h.
 $(OBJS): | $(XTC_LIB)
 

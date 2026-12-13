@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-13. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-13: libxtc builds with its own configured flags (wip/w9-xtc1212)
+
+- What: the `$(XTC_LIB)` rule clears `MAKEOVERRIDES`, so the `CFLAGS=...` that `make release`
+  and `make debug` put on their sub-make's command line no longer reaches libxtc's own make
+  through `MAKEFLAGS`. libxtc's objects compile with the flags its configure chose
+  (`-std=c11 -D_DEFAULT_SOURCE -fPIC -pthread -DXTC_BUILDING_DLL`, plus davros's optimisation,
+  arch and sanitizer flags passed at configure time), where they compiled with davros's
+  (`-std=c99 -Wpedantic -D_POSIX_C_SOURCE=200809L`).
+- Why: `build/xtc/make.log` held about 400 warnings (gcc 402 release, clang 321), nearly all
+  C11 keywords under `-std=c99 -Wpedantic`, and no `-std=c11` at all; no warning count read
+  that log.
+- Affected: Makefile.
+
 ### 2026-12-13: shared experts on the GPU MoE path, Vulkan and CUDA (row 5-232, wip/w9-shexp)
 
 - What: a MoE layer whose experts run on the device now runs its shared expert there too
