@@ -175,6 +175,14 @@ int cu_moe_sort(void *st, const int *pick, int *eid, int *er, int *ofs, int entr
 int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const float *in, float *out,
                 const int *ofs, const int *er, int n, int d, int ne, int k, int entries,
                 int gather, int scatter);
+/* cu_moe_gemv for Q4_K or Q6_K experts on cu_quant_q8k activations xq
+ * (rows_all rows of n): out[scatter ? er[i] : i] = W_e . xq[gather ? er[i]
+ * / k : i] for sorted entry i of expert e = eid[i]. Each entry's result has
+ * the bits of cu_gemv_kq8 of its row on its expert's weights, so it does
+ * not depend on the other entries. -1: wt not a K-quant or n % 256. */
+int cu_moe_gemv_kq8(void *st, const void *w, size_t stride, int wt, const void *xq, float *out,
+                    const int *eid, const int *ofs, const int *er, int n, int d, int k,
+                    int entries, int rows_all, int gather, int scatter);
 /* cu_moe_gemv on F16 tensor cores for prefill-sized steps (row 5-123): xh
  * is the input as half ([rows][n], gathered by er[i] / k when gather, or
  * [entries][n]), max_entries the most entries one expert can hold (the

@@ -2931,7 +2931,8 @@ static void moe_gate_bias(CuModel *m, const CuExperts *ex, float *g, float *u, c
  * picks and weights already in m->pick and m->wgt (cu_moe_route): the
  * rows' entries grouped by expert, gate and up for every entry from its
  * row of xb, the gate, and down into its entries of m->ey, on the F16
- * tensor cores (gemm: cu_moe_gemm, row 5-123) or cu_moe_gemv. An entry's
+ * tensor cores (gemm: cu_moe_gemm, row 5-123) or the GEMV (K-quants on
+ * 8-bit activations, cu_moe_gemv_kq8, row 5-240; else cu_moe_gemv). An entry's
  * result depends on its row and the kernel alone, not on the other
  * entries, so rows split over two calls of one kernel get the bits of
  * one call. Each expert's weights are read once a call for all the
@@ -2956,11 +2957,35 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
         CHK(cu_f32_to_f16(st, g, u, (size_t)E * eh));
         CHK(cu_moe_gemm(st, ex->e2, ex->s2, ex->t2, u, y, o, er, eh, dim, ne, k, rows, 0, 1));
     } else {
-        CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, xb, g, o, er, dim, eh, ne, k, E, 1, 0));
-        CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, xb, u, o, er, dim, eh, ne, k, E, 1, 0));
+        /* K-quant experts on 8-bit activations, as mm()'s cu_gemv_kq8: the
+         * rows of xb (quantized once a buffer, m->xq_of), and down's input
+         * into u's buffer, which act_mul is done with. */
+        const int q13 = m->q8_act && (ex->t13 == CU_WT_Q4K || ex->t13 == CU_WT_Q6K);
+        const int q2 = m->q8_act && (ex->t2 == CU_WT_Q4K || ex->t2 == CU_WT_Q6K);
+        if (q13 && (m->xq_of != xb || m->xq_rows != rows || !m->xq_k)) {
+            CHK(cu_quant_q8k(st, xb, m->xq, dim, rows));
+            m->xq_of = xb;
+            m->xq_rows = rows;
+            m->xq_k = 1;
+        }
+        if (q13) {
+            CHK(cu_moe_gemv_kq8(st, ex->e1, ex->s13, ex->t13, m->xq, g, eid, o, er, dim, eh, k, E,
+                                rows, 1, 0));
+            CHK(cu_moe_gemv_kq8(st, ex->e3, ex->s13, ex->t13, m->xq, u, eid, o, er, dim, eh, k, E,
+                                rows, 1, 0));
+        } else {
+            CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, xb, g, o, er, dim, eh, ne, k, E, 1, 0));
+            CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, xb, u, o, er, dim, eh, ne, k, E, 1, 0));
+        }
         moe_gate_bias(m, ex, g, u, eid, er, E);
         CHK(cu_act_mul(st, g, u, (size_t)E * eh, m->cfg->act_type));
-        CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, g, y, o, er, eh, dim, ne, k, E, 0, 1));
+        if (q2) {
+            CHK(cu_quant_q8k(st, g, u, eh, E));
+            CHK(cu_moe_gemv_kq8(st, ex->e2, ex->s2, ex->t2, u, y, eid, o, er, eh, dim, k, E, E, 0,
+                                1));
+        } else {
+            CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, g, y, o, er, eh, dim, ne, k, E, 0, 1));
+        }
     }
     if (ex->b2) CHK(cu_moe_bias(st, y, ex->b2, eid, er, E, dim, 1));
 }

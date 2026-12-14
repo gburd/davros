@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-14. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-14: CUDA K-quant experts on 8-bit activations at decode (row 5-240, wip/w9-moedec)
+
+- What: moe_rows' GEMV branch runs Q4_K and Q6_K experts on cu_moe_gemv_kq8 (8-bit activations
+  in blocks of 256, integer dots) when 8-bit activations are on (the default; DAVROS_CU_Q8_F32
+  and other expert types keep cu_moe_gemv). The kernel is gemv_kq8_kernel's body per expert:
+  gemv_kq8_body now reads and writes rows through a row source (Q8Rows for the dense kernels,
+  unchanged; Q8Entries for an expert's gathered or scattered entries), so each entry has
+  cu_gemv_kq8's bits for its row on its expert. The grid spans the step's entries: block z works
+  when z starts a group of R entries of expert eid[z]. Gate and up share the dense path's
+  quantized xb (xq_of); down's input is quantized into u's buffer.
+- Why: the F32 expert GEMV took 4.41 of an 11.1 ms token after the router fix (llama.cpp's
+  mul_mat_vec_q on Q8_1 activations: 2.03). Now 2.17 plus 0.19 of quantization.
+- Caveat: decode rows' bits change (F32 to 8-bit activations); KL vs llama.cpp's CPU on the
+  chat-wrapped 40 x 512: 0.0078 -> 0.0064, no difference resolved. c16 is flat: at 16 rows each
+  expert gets about one entry and the step's time is elsewhere.
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  tests/test_cu_ops.c (moe_kq8_type), tests/test_cu_model.c (part 18 on 8-bit activations).
+
 ### 2026-12-14: the CUDA MoE router a warp per row (row 5-240, wip/w9-moedec)
 
 - What: cu_moe_route's moe_route_kernel runs a warp per row (four rows a 128-thread block)

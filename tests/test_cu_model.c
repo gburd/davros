@@ -2131,10 +2131,10 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
  * CPU's forward pass, the median within SPLIT_MAX_REL (a near tie in the
  * router may move a row, as part 14) and the argmax at 6 of 8 or more; then
  * S = cu_model_same_kernel_rows(1) slots in S-row steps against each slot in
- * 1-row steps, the same bits: an entry's expert result does not depend on
- * the step's other rows, the router runs the GEMV at every row count, and
- * the experts switch kernels at CU_MOE_GEMM_ROWS, which same_kernel_rows
- * reports. */
+ * 1-row steps, on F32 and on 8-bit activations, the same bits: an entry's
+ * expert result does not depend on the step's other rows, the router runs
+ * the GEMV at every row count, and the experts switch kernels at
+ * CU_MOE_GEMM_ROWS, which same_kernel_rows reports. */
 static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     enum { S_MAX = 16, P = 6 };
     const Config *c = &M->config;
@@ -2191,22 +2191,31 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     TEST_ASSERT(S >= 1 && S <= S_MAX, "MoE on the device: same_kernel_rows within the part's rows");
     int tk[S_MAX], ps[S_MAX], sl[S_MAX];
     unsigned char wt[S_MAX];
-    for (int q = 0; q < P; q++) {
-        for (int s = 0; s < S; s++) {
-            tk[s] = 1 + (37 * s + 11 * q) % 1000; ps[s] = q; sl[s] = s; wt[s] = 1;
-        }
-        TEST_ASSERT(fwd(p, tk, ps, sl, wt, S, gl + (size_t)q * S * V) == 0, "an S-row MoE step");
-    }
-    int exact = 0;
-    for (int s = 0; s < S; s++)
+    /* With F32 activations, then on 8-bit ones (the default: K-quant
+     * experts on cu_moe_gemv_kq8). The second pass rewrites each slot's
+     * positions 0 .. P - 1 from the start. */
+    for (int q8 = 0; q8 < 2; q8++) {
+        cu_model_set_q8_activations(p, q8);
         for (int q = 0; q < P; q++) {
-            int t = 1 + (37 * s + 11 * q) % 1000;
-            unsigned char w1 = 1;
-            TEST_ASSERT(fwd(p, &t, &q, &s, &w1, 1, one) == 0, "a 1-row MoE step");
-            exact += memcmp(one, gl + ((size_t)q * S + s) * V, (size_t)V * sizeof(float)) == 0;
+            for (int s = 0; s < S; s++) {
+                tk[s] = 1 + (37 * s + 11 * q) % 1000; ps[s] = q; sl[s] = s; wt[s] = 1;
+            }
+            TEST_ASSERT(fwd(p, tk, ps, sl, wt, S, gl + (size_t)q * S * V) == 0,
+                        "an S-row MoE step");
         }
-    printf("  MoE on the device: %d-row vs 1-row steps, %d/%d bit-identical\n", S, exact, S * P);
-    TEST_ASSERT(exact == S * P, "MoE on the device: S-row and 1-row steps give the same bits");
+        int exact = 0;
+        for (int s = 0; s < S; s++)
+            for (int q = 0; q < P; q++) {
+                int t = 1 + (37 * s + 11 * q) % 1000;
+                unsigned char w1 = 1;
+                TEST_ASSERT(fwd(p, &t, &q, &s, &w1, 1, one) == 0, "a 1-row MoE step");
+                exact += memcmp(one, gl + ((size_t)q * S + s) * V, (size_t)V * sizeof(float)) == 0;
+            }
+        printf("  MoE on the device, %s activations: %d-row vs 1-row steps, %d/%d bit-identical\n",
+               q8 ? "8-bit" : "F32", S, exact, S * P);
+        TEST_ASSERT(exact == S * P, "MoE on the device: S-row and 1-row steps give the same bits");
+    }
+    cu_model_set_q8_activations(p, 0);
     /* A 24-row prompt step takes the experts on tensor cores (cu_moe_gemm)
      * where it can: its last row within GEMM_MAX_REL of 24 one-row steps
      * (cu_moe_gemv) of the same prompt into another slot. */
