@@ -160,9 +160,10 @@ tokens, the second half of each scored (`llama-perplexity --kl-divergence-base`;
 Every number in the column is against that base, so it measures distance from the Q4_K_M on the CPU,
 not from BF16: Basalt's NVFP4 is a different quantization of the BF16 model (its own figure against
 BF16 is chat KLD 0.097, `docs/precision/qwen4-35b-a3b.md:64-69`), and llama.cpp's GPU row differs from
-the base only in arithmetic. davros's `tools/kl_divergence` refuses Qwen4 (its CPU part runs only
-dense attention, `src/backend/cpu_backend.c:85`, row 5-233), so davros has perplexity on the same
-chunks only: 6.546 against the base's 6.553.
+the base only in arithmetic. davros's `tools/kl_divergence` refused Qwen4 at `f3175a449` ("only dense attention models run
+batched on the CPU"); at `ee0f89e01` its CPU part still refuses Qwen4's recurrent layers and shared
+experts (`src/backend/cpu_backend.c:98-101`, row 5-233), so davros has perplexity on the same chunks
+only: 6.546 against the base's 6.553.
 
 Drafting is worth 1.7x to Basalt at one request (6.8 to 4.0 ms) and 1.2x to davros (79 to 66 ms).
 Basalt's NVFP4 pack without its drafter (6.8 ms) and Strata's Q4_K_M route without one (7.0 ms, A1)
@@ -175,8 +176,9 @@ card; this run does not explain why (Strata was not profiled).
   8-bit activations with integer dots.
 - davros CPU prompt processing on Qwen4-35B-A3B about 1.9x slower than llama.cpp's at 48 threads
   (A1 TTFT): profile the prompt path (QSA indexer, PLE gather, DeltaNet chunks).
-- `tools/kl_divergence` cannot make or score a Qwen4 KL (the CPU part's refusal, row 5-233): a
-  Qwen4 KL against llama.cpp needs it, or a CPU-only path in the tool.
+- `tools/kl_divergence` cannot make or score a Qwen4 KL (the CPU part refuses recurrent layers and
+  shared experts, cpu_backend.c:98-101; row 5-233's later steps): a Qwen4 KL against llama.cpp
+  needs them, or a CPU-only path in the tool.
 - Strata's own pack with MTP (8.7 ms a token) is slower than its GGUF route without drafts (7.0)
   on this card: not davros's problem, noted for a later rerun with Strata's `strata bench run`.
 - `tools/bench_serve.py` waits the whole 600 s of `wait_health` after its server has exited: stop
