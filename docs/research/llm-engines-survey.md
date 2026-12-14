@@ -5,6 +5,10 @@ their latest tags against davros at master `40bd0928`, and §11 holds each engin
 with a citation for every cell. The refresh adds ik_llama.cpp, KTransformers, mistral.rs,
 ExLlamaV3 and MLX-LM. Nothing here is measured; row 1-23 measures after v1.
 
+Row 1-48 (2026-12-14) added Strata and Basalt (§11.14-§11.16), two engines that run a big
+mixture-of-experts model on one consumer GPU with the experts that do not fit in RAM; their
+measurement against davros on thor is `docs/reports/rivals-thor-2026-12-14.md`.
+
 First survey 2026-11-08 (§1-§5, §7-§10, unchanged): vLLM, SGLang, LMDeploy (TurboMind and
 PyTorch engines), TensorRT-LLM (PyTorch executor, C++ batch manager, Triton backend), Ollama and
 the llama.cpp server it wraps; a prioritized gap list, and a short list of
@@ -48,6 +52,15 @@ the default branch's head was read.
 | `exl3@1.7.2` | github.com/turboderp-org/exllamav3 | v1.7.2 | `896a4f1213ce` (2026-12-09) | |
 | `mlx@0.32.2` | github.com/ml-explore/mlx-lm | v0.32.2 | `93e6d4a6447b` (2026-10-16) | |
 | `dv@40bd0928` | davros master | | `40bd09289` (2026-12-10) | the davros column cites `docs/ROADMAP.md` lines at this commit |
+
+Row 1-48 (2026-12-14) added two engines built around one niche, a big mixture-of-experts model on
+one consumer GPU, read the same way (shallow clones in `/scratch/davros/w9-rivals/refs/<name>`):
+
+| Tag | Repository | Tag read | Commit (date) | Notes |
+|---|---|---|---|---|
+| `strata@0.2.31` | github.com/Niko1221/Strata | v0.2.31 | `53f58154dc32` (2026-12-13) | app and server 0.2.31, engine `strata` 0.1.80 (`engine/CMakeLists.txt`) |
+| `basalt@0.7.3` | github.com/jesdga95/basalt | v0.7.3 | `fc721dec25ad` (2026-12-10) | |
+| `dv@f3175a44` | davros master | | `f3175a449` (2026-12-14) | the davros cells of §11.14-§11.15 cite `docs/ROADMAP.md` at this commit |
 
 Citations are written `tag:path:line` (line numbers at the commits above). Papers:
 
@@ -679,7 +692,9 @@ from that engine's §11 entry, read at the tag in its column header; each davros
 found (a grep of the tree at the tag found nothing), exp = the project calls it experimental.
 The model row checks eight recent families: DeepSeek-V4 (DSV4), GLM-5.x (GLM5),
 Qwen3.5 (Q3.5), Qwen4 / Qwen3.8 (Q4), Gemma 4 (G4), GPT-OSS (OSS), Nemotron-H (NH) and BitNet
-(BN). §6.3 is the first survey's matrix, kept as it stood on 2026-11-08.
+(BN). §6.3 is the first survey's matrix, kept as it stood on 2026-11-08. Row 1-48 (2026-12-14) added
+the Strata and Basalt columns of §6.2 from §11.14 and §11.15; its davros column stays at `40bd0928`,
+and §11.16 compares the two with davros at `f3175a449`.
 
 ### 6.1 Data-centre serving engines
 
@@ -706,26 +721,26 @@ Qwen3.5 (Q3.5), Qwen4 / Qwen3.8 (Q4), Gemma 4 (G4), GPT-OSS (OSS), Nemotron-H (N
 
 ### 6.2 Local and single-host engines
 
-| Area | llama.cpp v1.1.1 (2026-12-04) | Ollama 0.40.21 (2026-12-03) | ik_llama.cpp HEAD (2026-12-10) | ds4 HEAD (2026-12-09) | mistral.rs 0.9.5 (2026-10-19) | ExLlamaV3 1.7.2 (2026-12-09) | MLX-LM 0.32.2 (2026-10-16) | davros `40bd0928` |
-|---|---|---|---|---|---|---|---|---|
-| Devices and backends | CPU, CUDA, HIP, MUSA, Metal, Vulkan, SYCL, OpenCL, WebGPU, CANN, OpenVINO, Hexagon, zDNN, ZenDNN, RPC, VirtGPU, ET, HRX (exp) | NVIDIA, AMD ROCm, Metal, Vulkan (llama.cpp); an MLX runner on Metal and CUDA | CPU (AVX2+, NEON) and CUDA; ROCm, Vulkan, Metal unmaintained | Metal, CUDA, ROCm (Strix Halo) | CUDA (Ampere+), Metal, CPU | CUDA (Turing+), ROCm (RDNA); MoE experts on the CPU | Apple silicon; MLX's CUDA and CPU back ends | as §6.1 |
-| NPUs | Ascend (CANN), Intel NPU (OpenVINO), Qualcomm Hexagon | N | N | N | N | N | N | as §6.1 |
-| Several devices at once | layer split; tensor parallel (exp); RPC across hosts; experts on the CPU | through llama-server | split mode graph; tensor overrides; RPC | layer placement and TP on CUDA; two Macs or Sparks over RDMA | NCCL TP, layer mapping, multi-node, ring | TP, EP | `mx.distributed` | as §6.1 |
-| Quant formats | GGUF: 45 types (k-quants, IQ, TQ1_0/TQ2_0, MXFP4, NVFP4, F8_E4M3, Q1_0) | GGUF (llama.cpp); MLX | GGUF plus IQK (IQ2_K-IQ6_K, repacked _R4/_R16), trellis IQ1_KT-IQ4_KT, IQ1_BN/IQ2_BN | its own GGUF files only | ISQ (Q2K-Q8_0, AFQ), FP8, NVFP4, MXFP4, HQQ, GPTQ, AWQ, GGUF without IQ types, UQFF | EXL3 (QTIP), FP16 | MLX affine, AWQ, GPTQ, DWQ; GGUF export only | as §6.1 |
-| Model families (of 8) | 8 | 8 (llama.cpp `b12973`) | 8 | 3: DSV4, GLM5, Q4 | 4: Q3.5, Q4, G4, OSS | 7: all but BN | 7: all but Q4 | as §6.1 |
-| Spec: MTP | Y | Y (through llama-server) | Y (GLM, Qwen3.5-3.8, Gemma 4, Step 3.7) | Y (GLM, Qwen3.8, Qwen4) | Y (Gemma 4, Qwen3.5, Qwen3.8) | Y | N | as §6.1 |
-| Spec: EAGLE-3 | Y | Y (through llama-server) | Y | N | N | N | N | as §6.1 |
-| Spec: n-gram | Y (5 kinds) | N (not passed) | Y | N | N | Y | N | as §6.1 |
-| Spec: draft model | Y | Y | Y | N | N (`SpeculativeConfig` is `Off` or `Mtp`; §11) | Y | Y (per request; batching off) | as §6.1 |
-| Spec: other kinds | DFlash, DFlash2, DSpark, LiliCorr | DFlash (MLX runner) | DFlash, DFlash 2, DSpark, suffix | DSpark | DFlash, DFlash 2 | DFlash, hybrid | | as §6.1 |
-| Prefix caching | per-slot reuse, host prompt cache (8 GiB default), context checkpoints | llama-server's | prompt cache save, restore and list | per-slot live prefix | paged blocks on CUDA and Metal; off on the CPU | paged, chained page hashes; recurrent checkpoints | LRU prompt cache | as §6.1 |
-| KV offload | `--slot-save-path` | N | slot save; MoE expert cache | disk KV across restarts | N found | host tier, disk tier | prompt cache files | as §6.1 |
-| Tool-call parsers | auto-parser from the chat template, PEG formats; MCP tools | 24 Go parsers, else llama-server | function calls, auto-parser | its models' own | 10; `strict` tool arguments; MCP client and server | in TabbyAPI (not read) | 14 | as §6.1 |
-| Structured output | GBNF, JSON schema; llguidance (build option) | `format`: JSON or a JSON schema | GBNF, JSON schema | N | llguidance: JSON schema, regex, Lark | llguidance, Formatron | N | as §6.1 |
-| OS | Linux, macOS, Windows; FreeBSD in the CPU code | Linux, macOS, Windows | Linux, Windows, Android | macOS, Linux | Linux, macOS, Windows (CPU) | Linux, Windows (NVIDIA); Linux (AMD) | macOS, Linux | as §6.1 |
-| API: OpenAI | chat, completions, embeddings, responses, rerank, audio, realtime | chat, completions, embeddings, responses, audio | chat, completions, embeddings, responses | chat, completions, responses | chat, completions, embeddings, responses, audio, images | through TabbyAPI | chat, completions | as §6.1 |
-| API: Anthropic | `/v1/messages`, `count_tokens` | `/v1/messages` | `/v1/messages`, `count_tokens` | `/v1/messages` | `/v1/messages`, `count_tokens` | N | N | as §6.1 |
-| API: Ollama native | N | Y (`/api/*`) | `/api/tags` only (the model list) | N | N | N | N | as §6.1 |
+| Area | llama.cpp v1.1.1 (2026-12-04) | Ollama 0.40.21 (2026-12-03) | ik_llama.cpp HEAD (2026-12-10) | ds4 HEAD (2026-12-09) | mistral.rs 0.9.5 (2026-10-19) | ExLlamaV3 1.7.2 (2026-12-09) | MLX-LM 0.32.2 (2026-10-16) | Strata 0.2.31 (2026-12-13) | Basalt 0.7.3 (2026-12-10) | davros `40bd0928` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Devices and backends | CPU, CUDA, HIP, MUSA, Metal, Vulkan, SYCL, OpenCL, WebGPU, CANN, OpenVINO, Hexagon, zDNN, ZenDNN, RPC, VirtGPU, ET, HRX (exp) | NVIDIA, AMD ROCm, Metal, Vulkan (llama.cpp); an MLX runner on Metal and CUDA | CPU (AVX2+, NEON) and CUDA; ROCm, Vulkan, Metal unmaintained | Metal, CUDA, ROCm (Strix Halo) | CUDA (Ampere+), Metal, CPU | CUDA (Turing+), ROCm (RDNA); MoE experts on the CPU | Apple silicon; MLX's CUDA and CPU back ends | CUDA (RTX 20-50), HIP (RDNA2-4), SYCL (exp), Metal; the GPU holds attention and an expert cache, the CPU computes the other experts | CUDA on Blackwell only (sm_120, sm_121), cuBLAS; CPU experts in RAM | as §6.1 |
+| NPUs | Ascend (CANN), Intel NPU (OpenVINO), Qualcomm Hexagon | N | N | N | N | N | N | N | N | as §6.1 |
+| Several devices at once | layer split; tensor parallel (exp); RPC across hosts; experts on the CPU | through llama-server | split mode graph; tensor overrides; RPC | layer placement and TP on CUDA; two Macs or Sparks over RDMA | NCCL TP, layer mapping, multi-node, ring | TP, EP | `mx.distributed` | layer split over cards of one make; GPU + CPU experts at once | `peer`, `split`, `tensor`, `pool` modes; GPU + RAM experts | as §6.1 |
+| Quant formats | GGUF: 45 types (k-quants, IQ, TQ1_0/TQ2_0, MXFP4, NVFP4, F8_E4M3, Q1_0) | GGUF (llama.cpp); MLX | GGUF plus IQK (IQ2_K-IQ6_K, repacked _R4/_R16), trellis IQ1_KT-IQ4_KT, IQ1_BN/IQ2_BN | its own GGUF files only | ISQ (Q2K-Q8_0, AFQ), FP8, NVFP4, MXFP4, HQQ, GPTQ, AWQ, GGUF without IQ types, UQFF | EXL3 (QTIP), FP16 | MLX affine, AWQ, GPTQ, DWQ; GGUF export only | its `.strata` packs; Unsloth and ISTA-DASLab GGUFs read in place; NVFP4 experts (Flash-Next) | its `.basalt` packs: NVFP4 and MXFP8 experts, int8/Q8_0/Q6_K dense, STQ-Trellis 1.5-4 bpw, EXL3; converted from GGUF, NVFP4, FP8, BF16 | as §6.1 |
+| Model families (of 8) | 8 | 8 (llama.cpp `b12973`) | 8 | 3: DSV4, GLM5, Q4 | 4: Q3.5, Q4, G4, OSS | 7: all but BN | 7: all but Q4 | 2: Q3.5 (Qwen3.6-35B-A3B), Q4; Hy4, Inkling 2, Ling-3.2 as other engines | 5: DSV4, GLM5, Q3.5, Q4, G4 | as §6.1 |
+| Spec: MTP | Y | Y (through llama-server) | Y (GLM, Qwen3.5-3.8, Gemma 4, Step 3.7) | Y (GLM, Qwen3.8, Qwen4) | Y (Gemma 4, Qwen3.5, Qwen3.8) | Y | N | Y | Y | as §6.1 |
+| Spec: EAGLE-3 | Y | Y (through llama-server) | Y | N | N | N | N | N (an Eagle-2 tree on Strix Halo only) | N | as §6.1 |
+| Spec: n-gram | Y (5 kinds) | N (not passed) | Y | N | N | Y | N | Y (prompt lookup, by measured gain) | Y (`suffix-draft`) | as §6.1 |
+| Spec: draft model | Y | Y | Y | N | N (`SpeculativeConfig` is `Off` or `Mtp`; §11) | Y | Y (per request; batching off) | N | N | as §6.1 |
+| Spec: other kinds | DFlash, DFlash2, DSpark, LiliCorr | DFlash (MLX runner) | DFlash, DFlash 2, DSpark, suffix | DSpark | DFlash, DFlash 2 | DFlash, hybrid | suffix drafter, DFlash2 (opt-in) | DFlash 2 (default on one card), DSpark, DFly2 | | as §6.1 |
+| Prefix caching | per-slot reuse, host prompt cache (8 GiB default), context checkpoints | llama-server's | prompt cache save, restore and list | per-slot live prefix | paged blocks on CUDA and Metal; off on the CPU | paged, chained page hashes; recurrent checkpoints | LRU prompt cache | 6 checkpoints per conversation in RAM; the system prompt kept | 3 checkpoints per slot; RAM conversation cache | as §6.1 |
+| KV offload | `--slot-save-path` | N | slot save; MoE expert cache | disk KV across restarts | N found | host tier, disk tier | prompt cache files | session files; KV streamed from RAM past 64K | conversation cache on disk; KV window in VRAM, the rest in pinned RAM | as §6.1 |
+| Tool-call parsers | auto-parser from the chat template, PEG formats; MCP tools | 24 Go parsers, else llama-server | function calls, auto-parser | its models' own | 10; `strict` tool arguments; MCP client and server | in TabbyAPI (not read) | 14 | its models' own, with recovery of malformed calls | its models' own | as §6.1 |
+| Structured output | GBNF, JSON schema; llguidance (build option) | `format`: JSON or a JSON schema | GBNF, JSON schema | N | llguidance: JSON schema, regex, Lark | llguidance, Formatron | N | JSON checked after the reply (no grammar) | JSON schema by grammar in the engine; GBNF on completions | as §6.1 |
+| OS | Linux, macOS, Windows; FreeBSD in the CPU code | Linux, macOS, Windows | Linux, Windows, Android | macOS, Linux | Linux, macOS, Windows (CPU) | Linux, Windows (NVIDIA); Linux (AMD) | macOS, Linux | Windows, Linux, macOS | Linux, Windows (x64, Arm64) | as §6.1 |
+| API: OpenAI | chat, completions, embeddings, responses, rerank, audio, realtime | chat, completions, embeddings, responses, audio | chat, completions, embeddings, responses | chat, completions, responses | chat, completions, embeddings, responses, audio, images | through TabbyAPI | chat, completions | chat, responses | chat, completions, responses | as §6.1 |
+| API: Anthropic | `/v1/messages`, `count_tokens` | `/v1/messages` | `/v1/messages`, `count_tokens` | `/v1/messages` | `/v1/messages`, `count_tokens` | N | N | `/v1/messages`, `count_tokens` | `/v1/messages`, `count_tokens` | as §6.1 |
+| API: Ollama native | N | Y (`/api/*`) | `/api/tags` only (the model list) | N | N | N | N | N | N | as §6.1 |
 
 ### 6.3 The 2026-11-08 matrix
 
@@ -1326,3 +1341,106 @@ A llama.cpp fork, "last synced in August 2024", that "has diverged substantially
   (`SERVER.md:127-130`) turns batching off (`server.py:460`); an LRU prompt cache
   (`server.py:1914`); KV bits (`SERVER.md:33-40`); 14 tool parsers (`mlx_lm/tool_parsers/`); no
   `response_format` (grep); `mx.distributed` (`server.py:331`).
+
+### 11.14 Strata 0.2.31 (`strata@0.2.31`, 2026-12-13; added by row 1-48)
+
+A desktop app, a terminal and a Python server (`terminal/serve/server.py`) in front of a C++/CUDA
+engine (`engine/`) that runs one model per process; it is built to run mixture-of-experts models
+"that normally run on servers" on a 12-24 GB card (`docs/HOW_IT_WORKS.md:3-4`).
+
+- **Devices and OS**: NVIDIA RTX 20 to 50, AMD RX 6000 (experimental) to 9000 and R9700, Intel Arc
+  on Linux, Apple silicon, Strix Halo and the DGX Spark (`README.md:170-178`); CUDA, HIP, SYCL
+  (experimental) and Metal backends in one CMake project (`engine/CMakeLists.txt:3-5,30`).
+- **Models**: the engine runs only the families its build names: `qwen4exp` (Qwen3.8-Flash-Next and
+  its fine-tunes, and Qwen4-35B-A3B in a build of the `q4_lite` geometry) and `qwen35moe`
+  (Qwen3.6-35B-A3B), with Hy4-Flash, Inkling 2 Mini and Ling-3.2-Air as separate engines
+  (`engine/include/strata/artifact/model_family.hpp:15-31,71`); the kernels are compiled for one
+  model shape (`engine/cmake/strata_geometry.cmake:1-12`). A Qwen3, Llama or Gemma GGUF is refused.
+- **Formats**: its own `.strata` packs (Qwen4-35B-A3B Compact, Balanced and Ultra,
+  `README.md:36-38`), Unsloth's and ISTA-DASLab's GGUFs of those models read in place (a 40-block
+  trunk view made of byte slices of the file, `docs/QWEN4_35B.md:17-35`; `docs/UNSLOTH_Q4.md:85-100`),
+  NVFP4 routed experts (`docs/NVFP4.md:5-8`).
+- **Placement (the core idea)**: the GPU holds attention and DeltaNet, routers, shared experts, the
+  head, the MTP layer, the hot part of the KV and an expert cache that fills the rest of VRAM with the
+  most-routed experts and adapts to the conversation; RAM holds every expert, and the CPU computes the
+  ones the GPU lacks at the same time as the GPU computes its own; the n-gram (PLE) table is read from
+  the SSD a few rows per token with unbuffered 4 KiB reads (`docs/DETAILS.md:1606-1613`;
+  `engine/include/strata/ngram/ple_reader.hpp:1-15`). The cache is sized from measured hit rates
+  (`engine/include/strata/core/expert_cache.hpp:3-21`). Prompt chunks up to 8,192 tokens stream the
+  next layer's experts over PCIe while attention runs (`docs/DETAILS.md:1618-1620`).
+- **CPU pool**: one worker per physical core of the GPU's socket, at most 32 by default; a NUMA split
+  of each expert's rows across two nodes (`docs/DETAILS.md:1394-1430`).
+- **Speculative decoding**: the model's MTP layer, prompt lookup and a suffix drafter
+  (`docs/DETAILS.md:1614-1617`; `engine/src/spec/suffix_drafter.cpp`); DFlash2 opt-in for Qwen4 on
+  NVIDIA (`docs/QWEN4_35B.md:297-305`); an Eagle-2 tree on Strix Halo only
+  (`engine/src/q4lite/q4_spec.hpp:41-54`). A native pack needs `--spec 2` or more to start
+  (`engine/src/program/generate.cpp:6254-6258`).
+- **Concurrency**: one request at a time unless `"parallel": N` (`docs/DETAILS.md:707`); N slots
+  decode in one verify window, with no MTP drafts in a batch window by default and one admission at
+  a time (`docs/BATCHING.md:1-10,668-681`).
+- **Prefix caching and KV**: up to 6 checkpoints in RAM per conversation, the system prompt's kept
+  (`docs/DETAILS.md:855-862`); session files on disk (`:929-933`); KV `int8` (default), `q4_0`,
+  `k8v4`, and a streamed KV with only the read part in VRAM (`:250-254`); 1M context measured
+  (`docs/QWEN4_35B.md:73-76`).
+- **API**: `/v1/chat/completions`, `/v1/messages`, `/v1/responses` (`docs/DETAILS.md:478-482`); no
+  `/v1/completions` or `/v1/embeddings` (grep of `terminal/serve/server.py`); `/v1/messages/count_tokens`
+  (`server.py:7920`); structured output is a JSON check after generation, not a grammar
+  (`terminal/serve/structured.py:1-8`); vision (`docs/QWEN4_35B.md:197`).
+
+### 11.15 Basalt 0.7.3 (`basalt@0.7.3`, 2026-12-10; added by row 1-48)
+
+A C++/CUDA engine (`basalt`) behind a Python server (`serve/`) for NVIDIA Blackwell only.
+
+- **Devices and OS**: Linux x86-64 (AVX2) and Windows x64 with an sm_120 card, and the sm_121
+  integrated GPU of the DGX Spark and RTX Spark; CUDA 13 and cuBLAS (`README.md:20-26`); every path
+  but an sm_89 peer card is Blackwell-only (`docs/platforms.md:3-9`); CUDA 13.0 or newer is a configure
+  error otherwise (`CMakeLists.txt:76-78`). Several cards in `peer`, `split`, `tensor` or `pool` modes
+  (`docs/configuration/gpus.md:12-17`).
+- **Models**: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.6-35B-A3B,
+  Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash (`README.md:3-4,87-98`).
+- **Formats**: one `.basalt` file per model (weights, tokenizer, drafters, vision, metadata;
+  `docs/model-file.md:1-11`), converted from GGUF, NVFP4, FP8, BF16 or EXL3 checkpoints by
+  `tools/convert/convert.py` (its usage, `tools/convert/convert.py:1-25`); the Qwen4 release pack has NVFP4 routed experts rounded with
+  error feedback against expert input statistics, int8 dense rows and an IQ4_NL n-gram table
+  (`docs/models/qwen4-35b-a3b.md:16-20`); STQ-Trellis packs of 1.5-4 bpw (`README.md:102`).
+- **Placement**: experts that do not fit VRAM in RAM (`README.md:3-5`), an expert cache of what fits
+  after the weights, KV and reserve (`docs/configuration/index.md:146`), a RAM budget hottest first
+  (`:134`), the n-gram table read from the SSD or locked in RAM (`:143`); the adaptive tier that swaps
+  the most-routed experts into VRAM runs for Flash-Next only (`docs/configuration/adaptive.md:1-4`).
+- **Speculative decoding**: MTP, DFlash 2, DSpark, DFly2 and an assistant drafter per model
+  (`README.md:87-98`); on by default, exact unless `relaxed-drafting` (`docs/configuration/index.md:162-176`);
+  prompt lookup (`suffix-draft`, `:172`).
+- **Concurrency**: continuous batching after vLLM's v1 scheduler (FCFS, a 2048-token step, newest-first
+  preemption) with swap preemption to RAM instead of recompute, a long prompt that yields at chunk
+  boundaries to a short one, and bitwise batch invariance when every expert runs on one side
+  (`docs/architecture/continuous.md:48-65`); `--max-running N` slots up to 64 (`docs/running.md:12-21`).
+- **Prefix caching and KV**: three checkpoints per slot (`docs/running.md:31-35`), a conversation cache
+  in RAM and on disk (`:189-216`); KV `fp16`, `int8`, `nvfp4`, `q4_0`, `k8v4` for Qwen4 and a VRAM-resident
+  window with the rest pinned in RAM (`docs/configuration/index.md:121-122`); 1M context for Qwen4
+  (`README.md:92`).
+- **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`,
+  `/v1/responses`, `/tokenize`, KoboldCpp's `/api/v1/generate` (`serve/handler.py:53-55`); no
+  embeddings (`:61-64`); JSON schema enforced by a grammar in the engine (`serve/api/structured.py:1`)
+  and GBNF on `/v1/completions` (`serve/handler.py:1392-1395`); vision and video (`README.md:106-110`).
+
+### 11.16 What Strata and Basalt do that davros does not, and the reverse
+
+Against davros master `f3175a449` (`R:` = `docs/ROADMAP.md` line there):
+
+| Mechanism | Strata | Basalt | davros |
+|---|---|---|---|
+| Big MoE on one GPU with experts in RAM | Y: GPU expert cache + CPU experts in parallel (§11.14) | Y: expert cache + experts in RAM (§11.15) | P: `--cpu-moe`/`--n-cpu-moe` on Vulkan and CUDA, but not for Qwen3.5/3.6 or Qwen4 on any GPU (R:111, :164, :186) |
+| Expert placement by measured heat, adapting while serving | Y (adaptive tier, `expert_cache.hpp:57-62`) | Flash-Next only | P: `--moe-cache-mib N\|auto` keeps hot experts on the GPU beside the split's host layers, opt-in, its speed not measured (R:1203-1205); not for Qwen3.5/3.6 or Qwen4 |
+| CPU and GPU computing experts of one layer at once | Y | Y | P (the MoE split runs host experts beside device layers, R:111) |
+| n-gram (PLE) table read from SSD per token | Y | Y | N (read from the mapped GGUF in RAM) |
+| NVFP4 weights | Y (Flash-Next experts) | Y (default Qwen4 pack) | N (R:161, :184) |
+| DFlash / DFlash 2 drafts | Y (opt-in, NVIDIA) | Y (default on one card) | N; MTP for Qwen4 yes (R:105) |
+| 1M context | Y (measured) | Y | N measured (Qwen4 runs past 2048 since 5-203, R:152) |
+| Vision | Y (Qwen4, Flash-Next, Qwen3.6) | Y, and video | N (old path only, R:159) |
+| Model families | 5, all MoE hybrids, one shape per build | 10 MoE and dense | 60+ families on the CPU (R:139-160) |
+| Devices | CUDA, HIP, SYCL, Metal | Blackwell CUDA only | CPU (x86, Arm, RISC-V), Vulkan, CUDA, HIP built, Intel NPU (R:113-114) |
+| OS | Windows, Linux, macOS | Linux, Windows | Linux, Windows, macOS (CPU), FreeBSD, illumos (R:117) |
+| Structured output | JSON validated after the fact | grammar in the engine | JSON schema, GBNF (R:99) |
+| `/v1/completions`, embeddings, rerank, Ollama `/api/*` | N, N, N, N | Y, N, N, N | Y, Y, Y, Y (R:101-104) |
+| Ternary / BitNet | N | N | Y (R:116) |
+| Multi-LoRA, multi-model, engine restart with HTTP up | N found | N found | Y (R:106-107, :118) |
