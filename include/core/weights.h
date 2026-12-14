@@ -443,7 +443,8 @@ void weights_free_pointers(TransformerWeights *w);
  * l0 + l of w. Nothing is allocated: never pass the view to
  * weights_free_pointers. Used with a Config whose n_layers is the range's
  * (backend/cpu_backend, 2026-11-15); MoE, MLA, SSM and hybrid arrays are
- * not shifted (those models do not run per range).
+ * not shifted: a CPU part runs a QK-norm model's range on the whole
+ * weights at the layers' own indices instead, and refuses the rest.
  */
 void weights_layer_view(TransformerWeights *out, const TransformerWeights *w, int l0);
 

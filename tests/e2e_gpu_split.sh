@@ -36,8 +36,9 @@
 #     llvmpipe with 1.4 GB free sizes the GPU part by its Q8_0 copy and
 #     splits by layers (the file alone would fit);
 #   - with DAVROS_GPU_SPLIT_QKNORM_MODEL (Qwen3-0.6B, whose QK-norm the CPU's
-#     parts refuse), auto on llvmpipe with 1.0 GB free serves on the CPU
-#     alone instead of choosing a split that cannot run.
+#     parts run since row 5-233), auto on llvmpipe with 1.0 GB free weighs
+#     the layer splits against the CPU alone, and --gpu-layers 14 splits it
+#     and serves with both parts busy.
 # Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
 # E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so,
 # E2E_DEVICE=hip on davros-hip.so (the same sources); the llvmpipe checks
@@ -529,32 +530,55 @@ print(json.load(sys.stdin)["features"]["placement"]["devices"])')
     else
         echo "  (DAVROS_GPU_SPLIT_IQ_MODEL not set: the IQ fit check skipped)"
     fi
-    # A model the CPU's parts refuse (5-153: Qwen3's QK-norm) that does
-    # not fit whole: no split can run it, so auto serves on the CPU alone
-    # (it chose a split and the start exited). Qwen3-0.6B Q8_0 does not
-    # fit 1.0 GB free whole on llvmpipe, and some of its layers do (0.8
-    # and 1.2 GB split and exited before; 1.6 GB holds it whole).
+    # A QK-norm model (Qwen3, row 5-233: the CPU's parts run it) that does
+    # not fit whole: auto weighs the layer splits against the CPU alone
+    # (5-153 had it serve on the CPU without a probe, as the parts refused
+    # it). Qwen3-0.6B Q8_0 does not fit 1.0 GB free whole on llvmpipe, and
+    # some of its layers do. Then an explicit split by --gpu-layers serves
+    # with both parts busy (the text equals the CPU's only on f32
+    # activations: test_backend_split's split text).
     QK=${DAVROS_GPU_SPLIT_QKNORM_MODEL:-}
     if [ -n "$QK" ] && [ -f "$QK" ]; then
+        qk_complete() {
+            curl -s --max-time 120 -X POST "http://127.0.0.1:$PORT/v1/completions" \
+                 -H "Content-Type: application/json" \
+                 -d '{"prompt":"The capital of France is","max_tokens":8,"temperature":0}' |
+                 python3 -c 'import json,sys
+print(json.load(sys.stdin)["choices"][0]["text"], end="")' 2>/dev/null
+        }
         DAVROS_CACHE_DIR="$TMP/qkcache" DAVROS_TEST_FREE_RAM=1000000000 MODEL="$QK" \
             start_server --device "vulkan:$LVP" --parallel 2 || exit 1
         qk=$(device)
         # Qwen3 thinks first (chat content stays empty in 24 tokens): a
         # plain completion's text shows the model served.
-        qk_ans=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/completions" \
-                 -H "Content-Type: application/json" \
-                 -d '{"prompt":"The capital of France is","max_tokens":8,"temperature":0}' |
-                 python3 -c 'import json,sys
-print(json.load(sys.stdin)["choices"][0]["text"], end="")' 2>/dev/null)
+        qk_ans=$(qk_complete)
         stop_server
-        if [ "$qk" = "cpu 0" ] && [ -n "$qk_ans" ] &&
-           grep -q "the CPU's parts cannot run a split" "$TMP/server.log"; then
-            pass "auto, a QK-norm model that does not fit: served on the CPU alone"
+        if [ -n "$qk_ans" ] &&
+           grep -q '^\[placement\] auto: .* split by layers' "$TMP/server.log" &&
+           grep -q 'the best split for' "$TMP/server.log" &&
+           ! grep -q "the CPU's parts cannot run a split" "$TMP/server.log"; then
+            pass "auto, a QK-norm model that does not fit: the splits weighed ($qk)"
         else
-            fail "auto, a QK-norm model in 1.0 GB: '$qk', reply '${qk_ans:0:40}'"
+            fail "auto, a QK-norm model in 1.0 GB: '$qk', reply '${qk_ans:0:40}', $(grep -m1 \
+                  '^\[placement\] auto' "$TMP/server.log")"
+        fi
+        MODEL="$QK" start_server --device "vulkan:$LVP" --gpu-layers 14 || exit 1
+        qk=$(device)
+        qk_ans=$(qk_complete)
+        curl -s --max-time 10 "http://127.0.0.1:$PORT/metrics" > "$TMP/qkmetrics.txt"
+        stop_server
+        busy=$(sed -n 's/^davros_part_busy_seconds_total{device="\(cpu0\|gpu0\)".*} //p' \
+               "$TMP/qkmetrics.txt" | tr '\n' ' ')
+        if [ "$qk" = "vulkan 14" ] && [ -n "$qk_ans" ] &&
+           python3 -c 'import sys
+v = [float(x) for x in sys.argv[1:]]
+sys.exit(0 if len(v) == 2 and min(v) > 0 else 1)' $busy 2>/dev/null; then
+            pass "a QK-norm model split by --gpu-layers 14: served, both parts busy ($busy)"
+        else
+            fail "QK-norm --gpu-layers 14: '$qk', reply '${qk_ans:0:40}', busy '$busy'"
         fi
     else
-        echo "  (DAVROS_GPU_SPLIT_QKNORM_MODEL not set: the QK-norm fallback check skipped)"
+        echo "  (DAVROS_GPU_SPLIT_QKNORM_MODEL not set: the QK-norm split checks skipped)"
     fi
 else
     echo "  (llvmpipe not listed: the slow-GPU checks skipped)"

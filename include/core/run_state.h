@@ -379,6 +379,11 @@ TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
  * reads the pool's F32 rows of attn_head_dim through kv_row()). */
 TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
                                          int max_seq_len, int with_kv);
+/* The same with the KV of layers [l0, l1) only, each at the layer's own
+ * index (a CPU part's range, backend/cpu_backend): the other layers'
+ * qwen3moe_key_cache entries stay NULL. l0 == l1 is with_kv 0. */
+TernaryError qwen3moe_run_state_alloc_layers(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                             int max_seq_len, int l0, int l1);
 
 /**
  * Free qwen3moe_key_cache/qwen3moe_value_cache/qwen3moe_rope_freq and the

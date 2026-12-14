@@ -242,10 +242,12 @@ void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *m
         const DvBackendOps *ops = ctx->part_ops[i];
         /* The CPU backend's parts, in this process or in an --isolate-engine
          * child ("cpu-isolated", which takes --kv-type from this one), keep
-         * the CPU's own KV rows (kvq_row_layout), which the GPU byte counts
+         * the CPU's own KV rows (kvq_row_layout; the wide-head cache of a
+         * QK-norm model in F32 at any --kv-type), which the GPU byte counts
          * below do not describe. */
         if (strcmp(ops->name, "cpu") == 0 || strcmp(ops->name, "cpu-isolated") == 0) {
-            ctx->part_kv[i] = kv_strategy_kv_type() == KV_TYPE_I8   ? "i8"
+            ctx->part_kv[i] = mc && mc->has_qk_norm                ? "f32"
+                              : kv_strategy_kv_type() == KV_TYPE_I8 ? "i8"
                               : kv_strategy_kv_type() == KV_TYPE_I4 ? "i4"
                                                                     : "f32";
             continue;
@@ -1123,8 +1125,8 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
         return "single";
     }
     /* A split runs its first layers on the CPU's parts, which refuse some
-     * models the CPU alone serves (Qwen3's QK-norm): those run on the CPU
-     * (gl 0), the one placement left that can run them. */
+     * models the CPU alone serves (routed experts, MLA, recurrent layers):
+     * those run on the CPU (gl 0), the one placement left that can run them. */
     const char *why = dv_backend_cpu()->supported(NULL, cfg, pp->w, pp->mc);
     if (why) {
         printf("[placement] auto: the model and %d x 256 positions of KV do not fit %s (%.1f GB "
@@ -2454,8 +2456,8 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     if (pp.gl < n_layers || pp.data || pp.auto_fit) {
         cpu_backend_set_pool(tp);
         /* auto with a model the GPU holds whole only compares the CPU's
-         * copy with the GPU's: a model the CPU parts cannot run (Qwen3's
-         * QK-norm) goes to the GPU alone. */
+         * copy with the GPU's: a model the CPU parts cannot run (MLA,
+         * recurrent layers) goes to the GPU alone. */
         const char *why = pp.auto_fit && !pp.data && pp.gl == n_layers ? cpu->supported(NULL, cfg, w, mc) : NULL;
         if (why) {
             pp.auto_fit = 0;

@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-13. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-13: the CPU part runs QK-norm and wide-head models (wip/w9-cpupart, ROADMAP 5.3, row 5-233)
+
+- What: backend/cpu_backend.c's parts take a model with mc->has_qk_norm (Qwen3, Gemma 3, Gemma 4
+  dense, Phi-3, OLMo 2 and the other wide-head files). Such a part keeps the model's own Config,
+  weights and MoEConfig and runs transformer_forward_layers(l0, l1) with the layers' own indices;
+  its slots hold the wide-head cache for [l0, l1) only (qwen3moe_run_state_alloc_layers). kv_io moves
+  each own-KV layer's heads at its own width (Gemma 4); kv_bytes_per_pos counts the same. part_create
+  refuses a range that cannot run alone: Gemma 4's per-layer embeddings past layer 0, a layer whose
+  KV source is before the range, a slice of Gemma 3n. supported() still refuses routed experts, MLA
+  and recurrent layers. device_note_kv_types names a wide-head CPU part's KV f32.
+- Why: cpu_supported refused every QK-norm model, so --gpu-layers could not split Qwen3 or Gemma
+  (Gemma 4 31B on an 8 GB card; w9-gemma4), auto served them on the CPU alone (5-153), and
+  tools/kl_divergence had no CPU base for them.
+- Dense models keep the view path (weights_layer_view, a Config of l1 - l0 layers): the generic
+  KV cache is indexed from layer 0 and its ranges share the layer index with the view.
+- kv_strategy's kv_bytes_per_token counts every layer when kv_layers >= n_layers, so the CPU
+  part's byte count and the strategy's agree for any range.
+- Tests: test_backend_split's model-free refusals (test_cpu_refusals), the wide-head kv_io layout,
+  and the split's greedy text on 3 prompts x 32 tokens against one CPU part (test_split_text, Vulkan
+  with F32 KV; CUDA with F16 KV); test_kv_bytes skips a backend that refuses the model (it ran
+  part_create unchecked and crashed in Vulkan's upload on Gemma 4). test_backend_load's reference
+  states come from run_state_alloc_model. e2e_gpu_split's QK-norm case expects auto to weigh the
+  splits and --gpu-layers 14 to serve with both parts busy.
+- Verified: test_backend_split's plants each fail alone (the split's CPU part without QK-norm:
+  Qwen3-0.6B and Gemma 3 1B 6 checks each; Gemma 4's sliding layers at the global width: 3; kv_io
+  sized by the widest layer: 4). Split text 3/3 prompts on llvmpipe (SmolLM2 F16, Qwen3-0.6B,
+  Gemma 3 1B) and on CUDA (RTX 3070 Ti: Qwen3-0.6B, Gemma 3 1B). kl_divergence --device cpu on
+  Qwen3-0.6B: a base whose CPU rerun scores KLD 0; on Gemma 4 31B, chunk 1 0.358 against
+  llama.cpp's CPU base (llama.cpp's own CPU 0.359 after 3 chunks).
+
 ### 2026-12-13: libxtc builds with its own configured flags (wip/w9-xtc1212)
 
 - What: the `$(XTC_LIB)` rule clears `MAKEOVERRIDES`, so the `CFLAGS=...` that `make release`

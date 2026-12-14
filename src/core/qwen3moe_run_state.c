@@ -25,6 +25,11 @@ TernaryError qwen3moe_run_state_alloc(RunState *s, const Config *cfg,
 
 TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const MoEConfig *mc,
                                          int max_seq_len, int with_kv) {
+    return qwen3moe_run_state_alloc_layers(s, cfg, mc, max_seq_len, 0, with_kv ? cfg->n_layers : 0);
+}
+
+TernaryError qwen3moe_run_state_alloc_layers(RunState *s, const Config *cfg, const MoEConfig *mc,
+                                             int max_seq_len, int l0, int l1) {
     if (!mc || !mc->has_qk_norm) return TN_OK; /* not this arch — no-op */
 
     /* s->key_cache/value_cache should already be NULL here: main.c calls
@@ -42,7 +47,8 @@ TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const M
     int n_kv_h   = cfg->n_kv_heads;
     int head_dim = mc->attn_head_dim;
 
-    if (n_layers <= 0 || n_kv_h <= 0 || head_dim <= 0 || max_seq_len <= 0)
+    if (n_layers <= 0 || n_kv_h <= 0 || head_dim <= 0 || max_seq_len <= 0 || l0 < 0 || l1 < l0 ||
+        l1 > n_layers)
         return TN_ERR_INVALID_WEIGHTS;
     s->qwen3moe_head_dim = head_dim;
     s->qwen3moe_head_dim_swa = mc->attn_head_dim_swa;
@@ -50,7 +56,7 @@ TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const M
     /* The KV, unless a paged slot keeps it in the batch core's pool. Each
      * layer holds its own KV heads at its own head width (Gemma 4's global
      * layers have fewer heads, its sliding layers narrower ones). */
-    if (with_kv) {
+    if (l1 > l0) {
         float **kc = (float **)calloc((size_t)n_layers, sizeof(float *));
         float **vc = (float **)calloc((size_t)n_layers, sizeof(float *));
         if (!kc || !vc) { free(kc); free(vc); return TN_ERR_OOM; }
@@ -58,7 +64,7 @@ TernaryError qwen3moe_run_state_alloc_ex(RunState *s, const Config *cfg, const M
         s->qwen3moe_value_cache = vc;
 
         /* A Gemma 4 layer that reads an earlier layer's KV has none. */
-        for (int l = 0; l < n_layers; l++) {
+        for (int l = l0; l < l1; l++) {
             if (config_kv_source(cfg, l) != l) continue;
             const int hd_l = config_layer_head_dim(cfg, head_dim, mc->attn_head_dim_swa, l);
             const size_t kv_elems = (size_t)config_layer_kv_heads(cfg, l) *

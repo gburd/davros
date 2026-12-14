@@ -342,8 +342,9 @@ static void test_cpu_whole_model(void) {
     memset(&sb, 0, sizeof(sb));
     int V = M.config.vocab_size;
     float *want_l = (float *)malloc((size_t)ROWS * V * sizeof(float));
-    int ok = p && want_l && run_state_alloc(&ref[0], &M.config, SEQ) == TN_OK &&
-             run_state_alloc(&ref[1], &M.config, SEQ) == TN_OK &&
+    const MoEConfig *mc = &M.moe_config;
+    int ok = p && want_l && run_state_alloc_model(&ref[0], &M.config, mc, SEQ) == TN_OK &&
+             run_state_alloc_model(&ref[1], &M.config, mc, SEQ) == TN_OK &&
              spec_batch_scratch_alloc(&sb, &M.config, ROWS) == TN_OK;
     TEST_ASSERT(ok, "reference state");
     /* Step 1: slot 0 prefills 4 tokens, slot 1 two (last rows want logits).
@@ -372,8 +373,8 @@ static void test_cpu_whole_model(void) {
     ops->busy(d, &busy, &steps);
     TEST_ASSERT(steps == 2 && busy > 0, "busy time and steps counted");
     spec_batch_scratch_free(&sb);
-    run_state_free(&ref[0]);
-    run_state_free(&ref[1]);
+    run_state_free_model(&ref[0], &M.config, &M.moe_config);
+    run_state_free_model(&ref[1], &M.config, &M.moe_config);
     free(want_l);
     ops->part_free(p);
     (ops->close)(d);

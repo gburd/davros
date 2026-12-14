@@ -29,8 +29,14 @@ struct DvPart {
      * which the GPU modules need (they keep the pointer). */
     const Config             *cfg_seen;
     Config                    cfg_then;
-    Config                    cfg;        /* the model's, with n_layers = l1 - l0 */
-    TransformerWeights        w;          /* weights_layer_view at l0 */
+    /* wide (spec->mc->has_qk_norm: Qwen3, Gemma 3 and 4, Phi-3, ...): the
+     * model's own cfg, w and mc, and the layers keep their indices (the
+     * wide-head attention reads per-layer shapes and norms by them). Else
+     * cfg's n_layers is l1 - l0 and w is weights_layer_view at l0. */
+    int                       wide;
+    MoEConfig                 mc;         /* wide: spec->mc's copy */
+    Config                    cfg;
+    TransformerWeights        w;
     DvPartSpec                spec;
     int                       last;       /* l1 == the model's n_layers: runs the head */
     RunState                 *slots;      /* [n_slots], KV for the range's layers */
@@ -79,10 +85,50 @@ static const char *cpu_supported(const DvDevice *d, const Config *cfg,
                                  const TransformerWeights *w, const MoEConfig *mc) {
     (void)d;
     if (!cfg || !w) return "no model";
-    /* The parts run without a MoEConfig: plain llama-style layers only. */
-    if (!transformer_forward_multi_supported(w, mc) ||
-        (mc && (mc->is_moe || mc->has_qk_norm || mc->has_mla || moe_is_recurrent(mc))))
-        return "only dense attention models run batched on the CPU";
+    if (!transformer_forward_multi_supported(w, mc))
+        return "the model does not run batched on the CPU";
+    /* A part's slots hold KV for its own layers only: the generic cache and
+     * the wide-head one (cpu_part_create) are indexed so; MLA's latent
+     * cache, recurrent state and routed experts are not yet. */
+    if (mc && (mc->is_moe || mc->has_mla || moe_is_recurrent(mc)))
+        return "MLA, recurrent layers and routed experts do not run in a CPU part yet";
+    return NULL;
+}
+
+/* Bytes of KV a wide-head part's slot keeps per position for layers
+ * [l0, l1): each layer with a cache of its own (config_kv_source), at its
+ * own KV heads and head width, K and V in F32 (qwen3moe_run_state_alloc). */
+static size_t wide_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    size_t floats = 0;
+    for (int l = l0; l < l1; l++) {
+        if (config_kv_source(cfg, l) != l) continue;
+        floats += (size_t)config_layer_kv_heads(cfg, l) *
+                  (size_t)config_layer_head_dim(cfg, mc->attn_head_dim, mc->attn_head_dim_swa, l);
+    }
+    return floats * 2u * sizeof(float);
+}
+
+/* As cpu_part_create counts the slots' KV: the generic cache at --kv-type,
+ * the wide-head one in F32. */
+static size_t cpu_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
+                                   int l0, int l1) {
+    (void)d;
+    if (mc && mc->has_qk_norm) return wide_kv_bytes_per_pos(cfg, mc, l0, l1);
+    Config c = *cfg;
+    c.n_layers = l1 - l0;
+    return (size_t)kv_strategy_bytes_per_token(&c, NULL);
+}
+
+/* Why a wide-head part cannot hold layers [l0, l1), or NULL. */
+static const char *wide_range_why(const Config *cfg, const TransformerWeights *w, int l0, int l1) {
+    if (w->g3n && (l0 != 0 || l1 != cfg->n_layers))
+        return "Gemma 3n's AltUp streams span every layer: its CPU part holds the whole model";
+    if (cfg->ple_dim > 0 && l0 != 0)
+        return "Gemma 4's per-layer embeddings come from the tokens: its CPU part starts at "
+               "layer 0";
+    for (int l = l0; l < l1; l++)
+        if (config_kv_source(cfg, l) < l0)
+            return "a layer of the range reads the KV of a layer before it (Gemma 4's shared KV)";
     return NULL;
 }
 
@@ -90,7 +136,8 @@ static const char *cpu_supported(const DvDevice *d, const Config *cfg,
 
 static void cpu_part_free(DvPart *p) {
     if (!p) return;
-    for (int i = 0; p->slots && i < p->spec.n_slots; i++) run_state_free(&p->slots[i]);
+    for (int i = 0; p->slots && i < p->spec.n_slots; i++)
+        run_state_free_model(&p->slots[i], &p->cfg, &p->mc);
     free(p->slots);
     free(p->row_state);
     spec_batch_scratch_free(&p->sb);
@@ -114,16 +161,37 @@ static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const Transformer
         p->cfg_then = *cfg;
     }
     p->cfg = *cfg;
-    p->cfg.n_layers = spec->l1 - spec->l0;
     p->last = spec->l1 == cfg->n_layers;
-    weights_layer_view(&p->w, w, spec->l0);
+    p->wide = spec->mc && spec->mc->has_qk_norm;
+    const char *why = p->wide ? wide_range_why(cfg, w, spec->l0, spec->l1) : NULL;
+    if (why) {
+        set_err(err, err_cap, why);
+        free(p);
+        return NULL;
+    }
+    if (p->wide) {
+        p->mc = *spec->mc;
+        p->w = *w;
+    } else {
+        p->cfg.n_layers = spec->l1 - spec->l0;
+        weights_layer_view(&p->w, w, spec->l0);
+    }
 
-    /* Step 1: one RunState per slot, sized for the range's layers. */
+    /* Step 1: one RunState per slot, with KV for the range's layers only:
+     * the generic cache of l1 - l0 layers, or the wide-head cache's
+     * buffers of layers l0 .. l1 - 1 at their own indices. */
     p->slots = (RunState *)calloc((size_t)spec->n_slots, sizeof(RunState));
     p->row_state = (RunState **)calloc((size_t)spec->max_rows, sizeof(RunState *));
     if (!p->slots || !p->row_state) goto oom;
-    for (int i = 0; i < spec->n_slots; i++)
-        if (run_state_alloc(&p->slots[i], &p->cfg, spec->max_seq) != TN_OK) goto oom;
+    for (int i = 0; i < spec->n_slots; i++) {
+        RunState *s = &p->slots[i];
+        TernaryError e = p->wide ? run_state_alloc_ex(s, &p->cfg, spec->max_seq, true)
+                                 : run_state_alloc(s, &p->cfg, spec->max_seq);
+        if (e == TN_OK && p->wide)
+            e = qwen3moe_run_state_alloc_layers(s, &p->cfg, &p->mc, spec->max_seq, spec->l0,
+                                                spec->l1);
+        if (e != TN_OK) goto oom;
+    }
 
     /* Step 2: batch scratch, and the logits rows for the part with the head. */
     if (spec_batch_scratch_alloc(&p->sb, &p->cfg, spec->max_rows) != TN_OK) goto oom;
@@ -134,9 +202,9 @@ static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const Transformer
         if (!p->logits) goto oom;
         p->bytes += n * sizeof(float);
     }
-    /* The slots' KV at --kv-type, as run_state_alloc stores it. */
+    /* The slots' KV, as cpu_kv_bytes_per_pos counts it. */
     p->bytes += (size_t)spec->n_slots * (size_t)spec->max_seq *
-                (size_t)kv_strategy_bytes_per_token(&p->cfg, NULL);
+                cpu_kv_bytes_per_pos(d, cfg, spec->mc, spec->l0, spec->l1);
     return p;
 oom:
     set_err(err, err_cap, "out of memory for the CPU part's KV cache or scratch");
@@ -145,16 +213,6 @@ oom:
 }
 
 static size_t cpu_part_memory(const DvPart *p) { return p ? p->bytes : 0; }
-
-/* As cpu_part_create counts the slots' KV: at --kv-type. */
-static size_t cpu_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
-                                   int l0, int l1) {
-    (void)mc;   /* the parts run plain llama-style layers only (cpu_supported) */
-    (void)d;
-    Config c = *cfg;
-    c.n_layers = l1 - l0;
-    return (size_t)kv_strategy_bytes_per_token(&c, NULL);
-}
 
 static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
@@ -174,9 +232,13 @@ static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
         p->row_state[r] = &p->slots[s->slot[r]];
     }
     unsigned long long t0 = now_ns();
-    TernaryError e = transformer_forward_multi_rows(s->tokens, s->x, s->pos, p->row_state, s->n,
-                                                    p->last, s->want, &p->cfg, &p->w, &p->sb,
-                                                    NULL, p->d->tp, p->logits);
+    TernaryError e = p->wide
+        ? transformer_forward_layers(s->tokens, s->x, s->pos, p->row_state, s->n, p->spec.l0,
+                                     p->spec.l1, p->last, s->want, &p->cfg, &p->w, &p->sb,
+                                     &p->mc, p->d->tp, p->logits)
+        : transformer_forward_multi_rows(s->tokens, s->x, s->pos, p->row_state, s->n, p->last,
+                                         s->want, &p->cfg, &p->w, &p->sb, NULL, p->d->tp,
+                                         p->logits);
     atomic_fetch_add(&p->d->busy_ns, now_ns() - t0);
     atomic_fetch_add(&p->d->steps, 1);
     if (e != TN_OK) return -1;
@@ -231,11 +293,29 @@ static size_t cpu_device_free(const DvDevice *d) {
 
 /* ── KV by position (ABI DV_ABI_KV_IO) ──────────────────────────────────
  * The slots' F32 cache (--kv-type f32) through kv_row; a quantized cache
- * keeps another layout and has no kv_io (-1). */
+ * keeps another layout and has no kv_io (-1). A wide-head part's cache is
+ * F32 at any --kv-type: each layer with a cache of its own holds its own
+ * KV heads at its own width (Gemma 4), and its K then V take that many
+ * floats in a position's row (the widest layer's shape is the one
+ * reported; a model of one shape fills the documented layout exactly). */
 static int cpu_kv_io_info(const DvPart *p, DvKvIo *info) {
-    if (!p || !info || p->spec.n_slots < 1 || p->slots[0].kv_type != KV_TYPE_F32 ||
-        !p->slots[0].key_cache)
-        return -1;
+    if (!p || !info || p->spec.n_slots < 1) return -1;
+    if (p->wide) {
+        memset(info, 0, sizeof(*info));
+        info->type = DV_KV_F32;
+        info->l0 = p->spec.l0;
+        info->l1 = p->spec.l1;
+        for (int l = p->spec.l0; l < p->spec.l1; l++) {
+            const int nk = config_layer_kv_heads(&p->cfg, l);
+            const int hd = config_layer_head_dim(&p->cfg, p->mc.attn_head_dim,
+                                                 p->mc.attn_head_dim_swa, l);
+            if (nk > info->n_kv_heads) info->n_kv_heads = nk;
+            if (hd > info->head_dim) info->head_dim = hd;
+        }
+        info->bytes_per_pos = wide_kv_bytes_per_pos(&p->cfg, &p->mc, p->spec.l0, p->spec.l1);
+        return 0;
+    }
+    if (p->slots[0].kv_type != KV_TYPE_F32 || !p->slots[0].key_cache) return -1;
     memset(info, 0, sizeof(*info));
     info->type = DV_KV_F32;
     info->l0 = p->spec.l0;
@@ -255,9 +335,41 @@ static int cpu_kv_range(const DvPart *p, int slot, int p0, int p1, DvKvIo *io) {
     return 0;
 }
 
+/* A wide-head part's positions [p0, p1) of slot s between its cache and
+ * a buffer in cpu_kv_io_info's order: into out when it is set, else from
+ * in. */
+static void wide_kv_move(const DvPart *p, RunState *s, int p0, int p1, float *out,
+                         const float *in) {
+    size_t at = 0;   /* floats into the buffer */
+    for (int pos = p0; pos < p1; pos++)
+        for (int l = p->spec.l0; l < p->spec.l1; l++) {
+            if (config_kv_source(&p->cfg, l) != l) continue;
+            const int nk = config_layer_kv_heads(&p->cfg, l);
+            const size_t hd = (size_t)config_layer_head_dim(&p->cfg, p->mc.attn_head_dim,
+                                                            p->mc.attn_head_dim_swa, l);
+            const size_t half = (size_t)nk * hd, row = hd * sizeof(float);
+            for (int h = 0; h < nk; h++) {
+                const size_t c = ((size_t)h * (size_t)s->max_seq_len + (size_t)pos) * hd;
+                const size_t k = at + (size_t)h * hd;
+                if (out) {
+                    memcpy(out + k, s->qwen3moe_key_cache[l] + c, row);
+                    memcpy(out + k + half, s->qwen3moe_value_cache[l] + c, row);
+                } else {
+                    memcpy(s->qwen3moe_key_cache[l] + c, in + k, row);
+                    memcpy(s->qwen3moe_value_cache[l] + c, in + k + half, row);
+                }
+            }
+            at += 2 * half;
+        }
+}
+
 static int cpu_kv_read(DvPart *p, int slot, int p0, int p1, void *dst) {
     DvKvIo io;
     if (cpu_kv_range(p, slot, p0, p1, &io) != 0) return -1;
+    if (p->wide) {
+        wide_kv_move(p, &p->slots[slot], p0, p1, (float *)dst, NULL);
+        return 0;
+    }
     const RunState *s = &p->slots[slot];
     const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
     const size_t lay = (size_t)nh * hd, row = (size_t)hd * sizeof(float);
@@ -276,6 +388,10 @@ static int cpu_kv_read(DvPart *p, int slot, int p0, int p1, void *dst) {
 static int cpu_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     DvKvIo io;
     if (cpu_kv_range(p, slot, p0, p1, &io) != 0) return -1;
+    if (p->wide) {
+        wide_kv_move(p, &p->slots[slot], p0, p1, NULL, (const float *)src);
+        return 0;
+    }
     RunState *s = &p->slots[slot];
     const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
     const size_t lay = (size_t)nh * hd, row = (size_t)hd * sizeof(float);

@@ -16,6 +16,12 @@
  *      bounds (relative L2 1e-3, 1e-2 with cooperative matrices) and the
  *      same greedy 32 tokens; the GPU part's device counts a busy step for
  *      each of the split's steps. DAVROS_VK_DEVICE=n picks the device.
+ *      With F32 KV on the GPU (DAVROS_VK_KV=f32) and f32 activations on
+ *      both, the split's greedy text on 3 prompts in the model's own
+ *      tokenizer x 32 tokens equals the whole model's on one CPU part (a
+ *      QK-norm model's first k layers run through the wide-head path),
+ *      but for at most one prompt that leaves it at a near tie; the same
+ *      on CUDA (F16 KV) when davros-cuda.so loads.
  *   3. Each backend's kv_bytes_per_pos (the CLI's context sizing) matches
  *      the KV its part_create allocates: the CPU at --kv-type, the GPU with
  *      F16, with F32 (DAVROS_VK_KV=f32) and with 8-bit (--kv-type i8)
@@ -25,7 +31,12 @@
  *      DAVROS_SPLIT_THREADS sets the CPU pool (default 4).
  *
  * Parts 1 and 2 also check that a part's output is right when its rows'
- * slots and positions differ (two sequences in one step).
+ * slots and positions differ (two sequences in one step). Without a
+ * model, the CPU part's refusals: supported() takes QK-norm models and
+ * refuses routed experts, MLA and linear attention; part_create refuses a
+ * wide-head range that cannot run alone (Gemma 4's per-layer embeddings
+ * past layer 0, a layer reading the KV of a layer before the range, a
+ * slice of Gemma 3n).
  *
  * With a MoE model (DAVROS_TEST_MODEL=TinyMixtral-4x248M-MoE.Q4_K_M.gguf),
  * which the CPU parts do not take, part 5 replaces 1-4: the MoE split
@@ -62,7 +73,10 @@
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/ffn.h"
 #include "transformer/forward.h"
+#include "transformer/gemma3n.h"
 #include "transformer/moe_stream.h"
+#include "tokenizer/tokenizer.h"
+#include "tokenizer/tokenizer_gguf.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -204,6 +218,69 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
 
 static Trace trace(const Placement *pl) { return trace_rows(pl, 0, NULL); }
 
+/* The CPU part's refusals, without a model: supported() takes a QK-norm
+ * (wide-head) model and refuses routed experts, MLA and recurrent layers;
+ * part_create refuses a wide-head range that cannot run alone: Gemma 4's
+ * per-layer embeddings past layer 0, a layer reading the KV of a layer
+ * before the range, and a slice of Gemma 3n's AltUp stack. */
+static void test_cpu_refusals(void) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    Config c;
+    TransformerWeights w;
+    MoEConfig mc;
+    memset(&c, 0, sizeof(c));
+    memset(&w, 0, sizeof(w));
+    memset(&mc, 0, sizeof(mc));
+    c.n_layers = 4;
+    TEST_ASSERT(cpu->supported(NULL, &c, &w, &mc) == NULL, "CPU part: a dense model runs");
+    mc.has_qk_norm = 1;
+    mc.attn_head_dim = 64;
+    TEST_ASSERT(cpu->supported(NULL, &c, &w, &mc) == NULL,
+                "CPU part: a QK-norm (wide-head) model runs");
+    static const struct { int moe, mla, lin; const char *what; } bad[] = {
+        { 1, 0, 0, "routed experts" }, { 0, 1, 0, "MLA" }, { 0, 0, 1, "linear attention" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        MoEConfig m = mc;
+        m.is_moe = bad[i].moe != 0;
+        m.has_mla = bad[i].mla;
+        m.has_linear_attn = bad[i].lin;
+        char what[96];
+        snprintf(what, sizeof(what), "CPU part: %s refused", bad[i].what);
+        TEST_ASSERT(cpu->supported(NULL, &c, &w, &m) != NULL, what);
+    }
+    char err[256] = "";
+    DvDevice *d = cpu->open(0, err, sizeof(err));
+    TEST_ASSERT(d != NULL, "open the CPU device");
+    if (!d) return;
+    /* Gemma 4's layout: every other layer slides, layers from kv_layers on
+     * read the last such layer's KV before kv_layers. */
+    c.dim = 64; c.n_heads = 4; c.n_kv_heads = 2; c.vocab_size = 8;
+    c.swa_window = 16; c.swa_pattern = 2;
+    struct { int l0, l1, ple, kv_layers, g3n; const char *want, *what; } cases[] = {
+        { 2, 4, 8, 0, 0, "per-layer embeddings", "per-layer embeddings past layer 0" },
+        { 2, 4, 0, 2, 0, "reads the KV", "a layer reading the KV of a layer before the range" },
+        { 0, 2, 0, 0, 1, "AltUp", "a slice of Gemma 3n's layers" },
+    };
+    Gemma3nWeights g3n;
+    memset(&g3n, 0, sizeof(g3n));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        Config ci = c;
+        TransformerWeights wi = w;
+        ci.ple_dim = cases[i].ple;
+        ci.kv_layers = cases[i].kv_layers;
+        wi.g3n = cases[i].g3n ? &g3n : NULL;
+        DvPartSpec spec = { cases[i].l0, cases[i].l1, 1, 16, 2, &mc, NULL, DV_ATTN_HEAD };
+        err[0] = '\0';
+        DvPart *p = cpu->part_create(d, &ci, &wi, &spec, err, sizeof(err));
+        char what[128 + sizeof(err)];
+        snprintf(what, sizeof(what), "CPU part refuses %s (%s)", cases[i].what, err);
+        TEST_ASSERT(p == NULL && strstr(err, cases[i].want) != NULL, what);
+        cpu->part_free(p);
+    }
+    (cpu->close)(d);
+}
+
 static void test_cpu_split(int k) {
     const DvBackendOps *cpu = dv_backend_cpu();
     Placement whole = { 0 }, split = { 0 };
@@ -296,6 +373,103 @@ static double top2_gap(const float *x, int n) {
         else if (x[i] > b) b = x[i];
     }
     return (double)a - b;
+}
+
+/* Greedy text of a placement for one prompt: the prompt in steps of up to
+ * ROWS rows on slot 0 from position 0, then DECODE tokens, each fed back.
+ * gap (when set) gets each pick's top-two margin. Returns 0, or -1 when a
+ * step failed. */
+static int greedy_text(const Placement *pl, const int *prompt, int n, int *out, double *gap) {
+    int pos[ROWS], slot[ROWS] = { 0 };
+    unsigned char want[ROWS];
+    const float *l = NULL;
+    for (int p0 = 0; p0 < n; p0 += ROWS) {
+        const int m = n - p0 < ROWS ? n - p0 : ROWS;
+        for (int r = 0; r < m; r++) {
+            pos[r] = p0 + r;
+            want[r] = p0 + r == n - 1;
+        }
+        DvStep s = { m, prompt + p0, NULL, pos, slot, want, NULL };
+        l = run(pl, &s);
+        if (p0 + m < n) continue;
+        if (!l) return -1;
+    }
+    for (int i = 0; i < DECODE; i++) {
+        out[i] = argmax(l, V);
+        if (gap) gap[i] = top2_gap(l, V);
+        if (i + 1 == DECODE) break;
+        int p = n + i;
+        DvStep d = { 1, &out[i], NULL, &p, slot, NULL, NULL };
+        if (!(l = run(pl, &d))) return -1;
+    }
+    return 0;
+}
+
+/* The split's greedy text against the CPU alone's (the whole model in one
+ * CPU part), on 3 prompts of the model's own tokenizer x DECODE tokens:
+ * the CPU's first k layers, then the device's, must write what the CPU
+ * writes. The caller sets f32 activations on both sides and the widest KV
+ * the device keeps; the device's arithmetic still differs from the CPU's
+ * (ROADMAP 3.18 promises equal text only within one kernel choice), so a
+ * prompt may leave the CPU's text only at a near tie, the CPU's top two
+ * within TIE_MARGIN, and at most one prompt may. A part that runs a layer
+ * wrong leaves it at once with a clear margin. */
+static void test_split_text(const DvBackendOps *ops, int k) {
+    static const char *const prompts[3] = {
+        "The capital of France is",
+        "Here is a short poem about the sea:",
+        "def fibonacci(n):",
+    };
+    static Tokenizer T;
+    memset(&T, 0, sizeof(T));
+    if (tokenizer_load_from_gguf(&T, &M.gguf_hdr) != TN_OK) {
+        printf("  (no tokenizer in the file) split text skipped\n");
+        return;
+    }
+    const DvBackendOps *cpu = dv_backend_cpu();
+    const int n_l = M.config.n_layers;
+    Placement whole = { 0 }, split = { 0 };
+    if (place(&whole, cpu, 0, n_l) != 0 || place(&split, cpu, 0, k) != 0 ||
+        place(&split, ops, k, n_l) != 0) {
+        printf("  (no CPU + %s placement) split text skipped\n", ops->name);
+        placement_free(&whole);
+        placement_free(&split);
+        tokenizer_free(&T);
+        return;
+    }
+    int same = 0, ties = 0, clear = 0;
+    for (int i = 0; i < 3; i++) {
+        int ids[64], n = 0;
+        int bos = M.config.bos_token_id >= 0 ? M.config.bos_token_id : T.bos_token_id;
+        if (T.add_bos_token && bos >= 0) ids[n++] = bos;
+        const int got = tokenizer_encode(&T, prompts[i], strlen(prompts[i]), ids + n, 64 - n);
+        n = got < 0 ? 0 : n + got;
+        int a[DECODE], b[DECODE];
+        double gap[DECODE];
+        if (n < 1 || n + DECODE > SEQ || greedy_text(&whole, ids, n, a, gap) != 0 ||
+            greedy_text(&split, ids, n, b, NULL) != 0) {
+            printf("  prompt %d: a step failed\n", i);
+            continue;
+        }
+        int at = 0;
+        while (at < DECODE && a[at] == b[at]) at++;
+        if (at == DECODE) {
+            same++;
+            continue;
+        }
+        if (gap[at] < TIE_MARGIN) ties++;
+        else clear++;
+        printf("  prompt %d: the split's text leaves the CPU's at token %d (%d against %d, "
+               "the CPU's margin %.3f)\n", i, at, b[at], a[at], gap[at]);
+    }
+    printf("  CPU layers 0-%d + %s layers %d-%d: %d of 3 prompts x %d tokens as the CPU "
+           "alone, %d leave it at a near tie\n", k - 1, ops->name, k, n_l - 1, same, DECODE,
+           ties);
+    TEST_ASSERT(clear == 0 && same + ties == 3 && ties <= 1,
+                "CPU + device split: the CPU's greedy text on 3 prompts (one near tie at most)");
+    placement_free(&whole);
+    placement_free(&split);
+    tokenizer_free(&T);
 }
 
 /* The MoE split's logits against the whole model on the GPU, each slot
@@ -760,38 +934,56 @@ static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *w
  * any part (kvio_run, the prefill device beside parts). */
 static void test_kv_io_layout(void) {
     const DvBackendOps *cpu = dv_backend_cpu();
+    const MoEConfig *mc = &M.moe_config;
+    const int wide = mc->has_qk_norm;
     Placement a = { 0 };
     const int n = M.config.n_layers, P = 6;
     RunState rs;
     memset(&rs, 0, sizeof(rs));
-    if (place(&a, cpu, 0, n) != 0 || run_state_alloc(&rs, &M.config, SEQ) != TN_OK) {
+    if (place(&a, cpu, 0, n) != 0 || run_state_alloc_model(&rs, &M.config, mc, SEQ) != TN_OK) {
         TEST_ASSERT(0, "kv_io layout: a CPU part and a host RunState");
         placement_free(&a);
         return;
     }
     static const int tk[6] = { 1, 504, 3458, 314, 260, 3575 };
     for (int p = 0; p < P; p++)
-        (void)transformer_forward(tk[p], p, &M.config, &M.weights, &rs, NULL, TP);
+        (void)transformer_forward(tk[p], p, &M.config, &M.weights, &rs, wide ? mc : NULL, TP);
     DvKvIo io;
     int ok = cpu->kv_io_info(a.part[0], &io) == 0 && io.type == DV_KV_F32;
-    const int nh = io.n_kv_heads, hd = io.head_dim;
     float *doc = ok ? (float *)malloc((size_t)P * io.bytes_per_pos) : NULL;
     float *back = doc ? (float *)malloc((size_t)P * io.bytes_per_pos) : NULL;
     ok = back != NULL;
+    /* Per position, per layer with a cache of its own, K then V, each the
+     * layer's KV heads x its head width (a wide-head model's layers may
+     * differ: Gemma 4). */
+    size_t at = 0;
     for (int p = 0; ok && p < P; p++)
-        for (int l = 0; l < n; l++)
+        for (int l = 0; l < n; l++) {
+            if (wide && config_kv_source(&M.config, l) != l) continue;
+            const int nh = wide ? config_layer_kv_heads(&M.config, l) : io.n_kv_heads;
+            const int hd = wide ? config_layer_head_dim(&M.config, mc->attn_head_dim,
+                                                        mc->attn_head_dim_swa, l)
+                                : io.head_dim;
             for (int kv = 0; kv < 2; kv++)
-                for (int h = 0; h < nh; h++)
-                    memcpy(doc + (((size_t)p * n + l) * 2 + kv) * nh * hd + (size_t)h * hd,
-                           (kv ? rs.value_cache : rs.key_cache) + kv_row(&rs, l, h, p, nh) * hd,
-                           (size_t)hd * sizeof(float));
+                for (int h = 0; h < nh; h++, at += (size_t)hd) {
+                    const float *src =
+                        wide ? (kv ? rs.qwen3moe_value_cache[l] : rs.qwen3moe_key_cache[l]) +
+                                   ((size_t)h * SEQ + (size_t)p) * (size_t)hd
+                             : (kv ? rs.value_cache : rs.key_cache) +
+                                   kv_row(&rs, l, h, p, nh) * (size_t)hd;
+                    memcpy(doc + at, src, (size_t)hd * sizeof(float));
+                }
+        }
+    ok = ok && at * sizeof(float) == (size_t)P * io.bytes_per_pos;
     ok = ok && cpu->kv_write(a.part[0], 1, 0, P, doc) == 0;
     ok = ok && cpu->kv_read(a.part[0], 1, 0, P, back) == 0;
     TEST_ASSERT(ok && memcmp(doc, back, (size_t)P * io.bytes_per_pos) == 0,
                 "kv_io layout: the CPU part reads back the documented order it was written");
     int tok = 9690, pa = P, sl = 1;
     DvStep st = { 1, &tok, NULL, &pa, &sl, NULL, NULL };
-    float *want = ok ? transformer_forward(tok, P, &M.config, &M.weights, &rs, NULL, TP) : NULL;
+    float *want = ok ? transformer_forward(tok, P, &M.config, &M.weights, &rs, wide ? mc : NULL,
+                                           TP)
+                     : NULL;
     float *host = want ? (float *)malloc((size_t)M.config.vocab_size * sizeof(float)) : NULL;
     if (host) memcpy(host, want, (size_t)M.config.vocab_size * sizeof(float));
     float *got = host ? run(&a, &st) : NULL;
@@ -802,7 +994,7 @@ static void test_kv_io_layout(void) {
     free(host);
     free(doc);
     free(back);
-    run_state_free(&rs);
+    run_state_free_model(&rs, &M.config, mc);
     placement_free(&a);
 }
 
@@ -831,6 +1023,12 @@ static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *w
     char err[256] = "";
     DvDevice *d = ops->open(dev_index(ops), err, sizeof(err));
     if (!d) { printf("  (%s: %s) KV size check skipped\n", ops->name, err); return; }
+    const char *why = ops->supported(d, &M.config, &M.weights, &M.moe_config);
+    if (why) {
+        printf("  (%s: %s) KV size check skipped\n", ops->name, why);
+        (ops->close)(d);
+        return;
+    }
     size_t mem[2] = { 0, 0 };
     for (int i = 0; i < 2; i++) {
         DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD };
@@ -901,6 +1099,7 @@ int main(void) {
     char idot_saved[8] = "";
     if (idot_set) snprintf(idot_saved, sizeof(idot_saved), "%s", idot_env);
     setenv("DAVROS_VK_IDOT", "0", 1);
+    test_cpu_refusals();
     /* The module beside ./davros: build/ under the root the tests run from
      * (DAVROS_BACKEND_PATH takes absolute directories only). */
     char build_dir[4096];
@@ -938,12 +1137,16 @@ int main(void) {
         const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
         if (!vk) printf("  (%s) GPU split skipped\n", err);
         else {
+            /* F16 KV (the default) and DAVROS_VK_KV=f32 below; the caller's
+             * value comes back after. */
+            char kv_env[16] = "";
+            const char *kv_was = getenv("DAVROS_VK_KV");
+            if (kv_was) snprintf(kv_env, sizeof(kv_env), "%s", kv_was);
             tn_q8_0_f32_activations = 1;
             test_gpu_split(vk, k);
+            setenv("DAVROS_VK_KV", "f32", 1);
+            test_split_text(vk, k);
             tn_q8_0_f32_activations = 0;
-            /* F16 KV (the default) and DAVROS_VK_KV=f32. */
-            char kv_env[16] = "";
-            if (getenv("DAVROS_VK_KV")) snprintf(kv_env, sizeof(kv_env), "%s", getenv("DAVROS_VK_KV"));
             unsetenv("DAVROS_VK_KV");
             test_kv_bytes(vk, k, M.config.n_layers, "F16 KV");
             test_kv_io(vk, k, 0.0, "Vulkan F16 KV");
@@ -971,6 +1174,12 @@ int main(void) {
             kv_strategy_set_options(&ko);
             test_kv_io(cu, k, 0.0, "CUDA 8-bit KV");
             kv_strategy_set_options(NULL);
+            /* F16 KV (its widest) and f32 activations on both sides. */
+            setenv("DAVROS_CU_Q8_F32", "1", 1);
+            tn_q8_0_f32_activations = 1;
+            test_split_text(cu, k);
+            tn_q8_0_f32_activations = 0;
+            unsetenv("DAVROS_CU_Q8_F32");
         }
         if (getenv("DAVROS_SPLIT_BENCH")) {
             if (idot_set) setenv("DAVROS_VK_IDOT", idot_saved, 1);

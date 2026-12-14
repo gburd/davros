@@ -8,8 +8,10 @@
  * A part runs its layer range through the CPU forward pass
  * (transformer_forward_multi_rows) on the caller's thread: begin finishes
  * the step and returns fence -1. Each slot has a RunState of its own whose
- * KV cache holds only the part's layers. Generic dense/GQA models only (the
- * batched forward's set; supported() says why not).
+ * KV cache holds only the part's layers: the generic cache of l1 - l0
+ * layers, or for a QK-norm model (Qwen3, Gemma 3 and 4) the wide-head
+ * cache's buffers of the range's layers at their own indices. Routed
+ * experts, MLA and recurrent layers are refused (supported() says why).
  */
 
 #include "backend/backend.h"

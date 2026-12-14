@@ -315,7 +315,8 @@ static tn_i64 kv_bytes_per_token(const Config *cfg, const MoEConfig *mc, int kv_
    * its own width (Gemma 4's global layers' fewer heads, its sliding
    * layers' narrower rows), in the contiguous state and the batch core's
    * pool alike; the generic cache n_kv_heads rows of one width a layer. */
-  const int kv_layers = cfg->kv_layers > 0 ? cfg->kv_layers : cfg->n_layers;
+  const int kv_layers = cfg->kv_layers > 0 && cfg->kv_layers < cfg->n_layers ? cfg->kv_layers
+                                                                             : cfg->n_layers;
   if (mc && mc->has_qk_norm) {
     tn_i64 floats = 0;
     for (int l = 0; l < kv_layers; l++)
