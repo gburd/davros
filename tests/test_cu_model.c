@@ -2135,7 +2135,11 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     free(gl); free(one);
     cu_model_free(p);
     moe_same_rows(d, M);
-    moe_streamed(d, M, tp);
+    /* shortcut: a layer with a shared expert does not stream (cu_model.c st_layout). */
+    if (mc->n_shared_experts > 0)
+        printf("  (shared experts do not stream yet) part 20 skipped\n");
+    else
+        moe_streamed(d, M, tp);
 }
 
 /* cu_model_supported refuses every Config and weight feature the kernels do
@@ -2251,6 +2255,46 @@ static void supported_refusals(void) {
         TEST_ASSERT(cu_model_supported(&c, &w0, &m) != NULL,
                     "cu_model_supported refuses GeGLU in routed experts");
     }
+    /* Row 5-232 (2026-12-13): a shared expert beside the routed ones, with Qwen2-MoE's
+     * sigmoid gate or without one; a type the module does not read, a width past the FFN
+     * buffers stay refused, and a split's host layers leave theirs to the host. */
+    {
+        static tn_i8 *sh_w[SR_L];
+        static int sh_t[SR_L], ex_t[SR_L], sh_bad[SR_L] = { GGUF_TYPE_TQ1_0, GGUF_TYPE_TQ1_0 };
+        for (int l = 0; l < SR_L; l++) {
+            sh_w[l] = sr_ws[l]; sh_t[l] = GGUF_TYPE_Q8_0; ex_t[l] = GGUF_TYPE_Q8_0;
+        }
+        TransformerWeights w = w0;
+        MoEConfig m = mc;
+        m.is_moe = true; m.num_experts = 4; m.num_experts_per_tok = 2;
+        m.expert_hidden_dim = SR_DIM; m.expert_gating_func = MOE_GATING_SOFTMAX;
+        m.n_shared_experts = 1; m.shared_expert_hidden_dim = SR_DIM;
+        w.has_expert_quant = 1; w.moe_gate_w = sr_ws; w.w3 = sr_none_w;
+        w.expert_w13_quant_per_layer = w.expert_w2_quant_per_layer = ex_t;
+        w.moe_shared_w1 = w.moe_shared_w3 = w.moe_shared_w2 = sh_w;
+        w.shared_w1_type_per_layer = w.shared_w3_type_per_layer = sh_t;
+        w.shared_w2_type_per_layer = sh_t;
+        why = cu_model_supported(&c0, &w, &m);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes a shared expert (%s)",
+                 why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+        w.moe_shared_gate = sr_biases;
+        why = cu_model_supported(&c0, &w, &m);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes a gated shared expert (Qwen2-MoE) "
+                 "(%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+        TransformerWeights wb = w;
+        wb.shared_w2_type_per_layer = sh_bad;
+        TEST_ASSERT(cu_model_supported(&c0, &wb, &m) != NULL,
+                    "cu_model_supported refuses a shared expert type the module does not read");
+        static const unsigned char host[SR_L] = { 1, 1 };
+        TEST_ASSERT(cu_model_supported_split(&c0, &wb, &m, host) == NULL,
+                    "cu_model_supported leaves a host layer's shared expert to the host");
+        MoEConfig mw = m;
+        mw.shared_expert_hidden_dim = 2 * SR_DIM;   /* past hidden_dim (hb, hb2) */
+        TEST_ASSERT(cu_model_supported(&c0, &w, &mw) != NULL,
+                    "cu_model_supported refuses a shared expert wider than the FFN buffers");
+    }
     static const char *const what[] = {
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
@@ -2258,7 +2302,7 @@ static void supported_refusals(void) {
         "an FFN-norm bias (StarCoder2)",
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
-        "a shared expert's gate (Qwen2-MoE)",
+        "-",   /* a shared expert's gate (Qwen2-MoE): row 5-232, taken below */
         "layers reading an earlier layer's KV (Gemma 4)", "a V norm", "per-layer embeddings",
         "per-layer output scales", "per-layer FFN widths", "a sliding layers' head width",
         "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
@@ -2270,6 +2314,7 @@ static void supported_refusals(void) {
         "hyper-connections (Qwen4)",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
+        if (what[i][0] == '-') continue;   /* runs on the device now */
         Config c = c0;
         TransformerWeights w = w0;
         MoEConfig m = mc;
@@ -2287,7 +2332,6 @@ static void supported_refusals(void) {
         case 10: c.residual_scale = 0.22f; break;
         case 11: c.logit_scale = 0.25f; break;
         case 12: c.qk_norm_full = 1; break;
-        case 13: w.moe_shared_gate = sr_biases; break;
         case 14: c.kv_layers = 1; break;
         case 15: c.v_norm = 1; break;
         case 16: c.ple_dim = 8; break;

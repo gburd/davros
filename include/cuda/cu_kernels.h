@@ -181,8 +181,10 @@ int cu_moe_gemm(void *st, const void *w, size_t stride, int wt, const void *xh, 
  * cu_moe_gemv writes them). */
 int cu_moe_bias(void *st, float *out, const float *b, const int *eid, const int *er, int entries,
                 int d, int scatter);
-/* x [rows][dim] += sum over c < k of wgt[r][c] y[r k + c], in pick order. */
-int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, int rows, int dim, int k);
+/* x [rows][dim] += sum over c < k of wgt[r][c] y[r k + c], in pick order, then the shared
+ * expert's output sy [rows][dim] (NULL: none) times sigmoid(sg[r]) (sg NULL: times 1). */
+int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, const float *sy,
+                   const float *sg, int rows, int dim, int k);
 /* The scales of an 8-bit KV cache (--kv-type i8, 2026-12-02): one F16
  * per 32 elements of a head's row, at the element's offset / 32. NULL in
  * the calls below: the cache's elements are F16. */

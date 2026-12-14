@@ -1493,13 +1493,16 @@ moe_gemv_kernel(const uint8_t *__restrict__ w, size_t stride, int wt,
 }
 
 /* x[r][j] += sum over c < k of wgt[r][c] y[r k + c][j], in pick order. */
-__global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, int rows, int dim,
-                                   int k) {
+__global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, const float *sy,
+                                   const float *sg, int rows, int dim, int k) {
     size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (size_t)rows * dim) return;
     int r = (int)(t / dim), j = (int)(t % dim);
     float s = x[t];
     for (int c = 0; c < k; c++) s += wgt[(size_t)r * k + c] * y[((size_t)r * k + c) * dim + j];
+    /* The shared expert after the routed picks (moe_ffn.c's order), times sigmoid of its
+     * gate's logit where the layer has one (Qwen2-MoE). */
+    if (sy) s += (sg ? 1.0f / (1.0f + expf(-sg[r])) : 1.0f) * sy[t];
     x[t] = s;
 }
 
@@ -1561,10 +1564,11 @@ extern "C" int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const
     return LAUNCHED();
 }
 
-extern "C" int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, int rows,
-                              int dim, int k) {
+extern "C" int cu_moe_combine(void *st, float *x, const float *y, const float *wgt,
+                              const float *sy, const float *sg, int rows, int dim, int k) {
     size_t t = (size_t)rows * dim;
-    moe_combine_kernel<<<(unsigned)((t + 255) / 256), 256, 0, ST(st)>>>(x, y, wgt, rows, dim, k);
+    moe_combine_kernel<<<(unsigned)((t + 255) / 256), 256, 0, ST(st)>>>(x, y, wgt, sy, sg, rows,
+                                                                         dim, k);
     return LAUNCHED();
 }
 

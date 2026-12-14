@@ -475,6 +475,10 @@ typedef struct {
     int    t13, t2;
     size_t s13, s2;
     float *rb, *b1, *b3, *b2;
+    /* The layer's shared expert (Qwen2-MoE, Qwen3.5-MoE; sh1.q NULL: none): gate, up and
+     * down as dense projections, and the gate's row [dim] (NULL: weight 1). */
+    CuW    sh1, sh3, sh2;
+    float *shg;
 } CuExperts;
 
 /* A host layer's router and experts as the streamed prompt steps copy
@@ -540,6 +544,8 @@ struct CuModel {
     float moe_scale;
     float *rlog, *wgt, *eh, *eh2, *ey;   /* [R][ne], [E], [E][ehid] x 2, [E][dim] */
     int *pick, *eid, *eer, *eofs;        /* [E] x 3, [ne + 1] */
+    int shid;                            /* shared expert width, 0: no device layer has one */
+    float *shy, *shl;                    /* its output [R][dim] and gate logits [R] */
     int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
     int attn_rows_min;            /* shortest run for cu_attention_rows (0: never) */
     int n_blocks, n_rest;         /* this step: run blocks, rows left to cu_attention (meta) */
@@ -722,6 +728,59 @@ static int device_moe(const MoEConfig *mc, const unsigned char *host, int l) {
     return mc && mc->is_moe && moe_layer_is_moe(mc, l) && !(host && host[l]);
 }
 
+/* A shared expert matrix's GGUF type (shared_w*_type_per_layer) as the loader type the
+ * dense projections' upload takes (map_type), or -1. */
+static int shared_type(int gguf) {
+    switch (gguf) {
+    case GGUF_TYPE_F16: return WEIGHT_TYPE_F16;
+    case GGUF_TYPE_BF16: return WEIGHT_TYPE_BF16;
+    case GGUF_TYPE_Q8_0: return WEIGHT_TYPE_Q8_0;
+    case GGUF_TYPE_Q4_K: return WEIGHT_TYPE_Q4K;
+    case GGUF_TYPE_Q5_K: return WEIGHT_TYPE_Q5K;
+    case GGUF_TYPE_Q6_K: return WEIGHT_TYPE_Q6K;
+    case GGUF_TYPE_Q4_0: return WEIGHT_TYPE_Q4_0;
+    case GGUF_TYPE_Q4_1: return WEIGHT_TYPE_Q4_1;
+    case GGUF_TYPE_Q5_0: return WEIGHT_TYPE_Q5_0;
+    case GGUF_TYPE_Q5_1: return WEIGHT_TYPE_Q5_1;
+    case GGUF_TYPE_Q2_K: return WEIGHT_TYPE_Q2K;
+    case GGUF_TYPE_Q3_K: return WEIGHT_TYPE_Q3K;
+    case GGUF_TYPE_IQ4_XS: return WEIGHT_TYPE_IQ4XS;
+    case GGUF_TYPE_IQ4_NL: return WEIGHT_TYPE_IQ4NL;
+    default: return -1;
+    }
+}
+
+/* Whether layer l has a shared expert (n_shared_experts, its gate, up and down). */
+static int has_shared(const TransformerWeights *w, const MoEConfig *mc, int l) {
+    return mc->n_shared_experts > 0 && w->moe_shared_w1 && w->moe_shared_w1[l];
+}
+
+/* Why device layer l's shared expert cannot run here, or NULL: types the dense upload
+ * takes (K-quants on 256-wide inputs, the rest on 32-wide), a width within the FFN
+ * buffers (hb, hb2: hidden_dim wide). */
+static const char *shared_unsupported(const Config *cfg, const TransformerWeights *w,
+                                      const MoEConfig *mc, int l) {
+    const int sh = mc->shared_expert_hidden_dim;
+    if (!w->moe_shared_w3 || !w->moe_shared_w2 || !w->moe_shared_w3[l] || !w->moe_shared_w2[l] ||
+        !w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
+        !w->shared_w3_type_per_layer)
+        return "a shared expert without its up and down matrices or their types";
+    if (sh <= 0 || sh % 32 || sh > cfg->hidden_dim)
+        return "a shared expert wider than the FFN buffers or not a multiple of 32";
+    const int t[3] = { w->shared_w1_type_per_layer[l], w->shared_w3_type_per_layer[l],
+                       w->shared_w2_type_per_layer[l] };
+    for (int i = 0; i < 3; i++) {
+        const int lt = shared_type(t[i]);
+        if (lt < 0 || map_type(lt) < 0)
+            return "a shared expert type the " CU_API " module does not read";
+        const int kq = lt == WEIGHT_TYPE_Q4K || lt == WEIGHT_TYPE_Q5K || lt == WEIGHT_TYPE_Q6K ||
+                       lt == WEIGHT_TYPE_Q2K || lt == WEIGHT_TYPE_Q3K || lt == WEIGHT_TYPE_IQ4XS;
+        if (kq && (i == 2 ? sh : cfg->dim) % 256)
+            return "K-quant shared experts need widths that are multiples of 256";
+    }
+    return NULL;
+}
+
 /* Why the device cannot run a MoE model's routed experts (the layers that
  * are not host's), or NULL; vk_model.c's moe_supported, for the GEMV's
  * weight types. */
@@ -736,7 +795,6 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
 #endif
     if (mc->first_k_dense_replace > 0 || mc->moe_layer_step > 0)
         return "dense layers among the MoE layers are not on the " CU_API " expert path yet";
-    if (mc->n_shared_experts > 0) return "shared experts are not on the " CU_API " path yet";
     if (mc->num_experts_per_tok < 1 || mc->num_experts_per_tok > CU_MOE_MAXK ||
         mc->num_experts > CU_MOE_MAXE)
         return "more experts per token than the " CU_API " router takes";
@@ -764,6 +822,10 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
         if (((a == CU_WT_Q4K || a == CU_WT_Q6K) && cfg->dim % 256) ||
             ((b == CU_WT_Q4K || b == CU_WT_Q6K) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";
+        if (has_shared(w, mc, l)) {
+            const char *why = shared_unsupported(cfg, w, mc, l);
+            if (why) return why;
+        }
     }
     return NULL;
 }
@@ -787,10 +849,6 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         if (why) return why;
     }
     if (host && !(mc && mc->is_moe)) return "the host runs only routed-expert FFNs";
-    /* Qwen2-MoE's shared-expert gate runs with the host's FFN only. */
-    for (int l = 0; w->moe_shared_gate && l < cfg->n_layers; l++)
-        if (w->moe_shared_gate[l] && !(host && host[l]))
-            return "a gated shared expert (Qwen2-MoE) runs on the host only (--cpu-moe)";
 #if defined(DAVROS_HIP)
     /* Not run on an AMD GPU yet (none in reach), as tensor parallel. */
     if (host) return "the MoE split (--cpu-moe) is not tested on HIP yet";
@@ -1435,13 +1493,14 @@ static void make_f16_copies(CuModel *m) {
     size_t need_tmp = 0;
     int all = 1;
     for (int i = 0; i <= m->n_layers; i++) {
-        CuW *ws[7] = { NULL };
+        CuW *ws[10] = { NULL };
         int k = 0;
         if (i < m->n_layers) {
             CuLayer *y = &m->L[i];
-            CuW *t[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
+            CuW *t[10] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
+                           &y->ex.sh1, &y->ex.sh3, &y->ex.sh2 };
             memcpy(ws, t, sizeof(t));
-            k = 7;
+            k = 10;
         } else if (m->head) {
             ws[0] = &m->cls;
             k = 1;
@@ -1487,8 +1546,9 @@ void cu_model_free(CuModel *m) {
     cudaStreamSynchronize(m->dev->stream);
     for (int i = 0; m->L && i < m->n_layers; i++) {
         CuLayer *y = &m->L[i];
-        CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
-        for (int j = 0; j < 7; j++) free_w(ws[j]);
+        CuW *ws[10] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
+                        &y->ex.sh1, &y->ex.sh3, &y->ex.sh2 };
+        for (int j = 0; j < 10; j++) free_w(ws[j]);
     }
     free(m->L);
     free_w(&m->cls);
@@ -1545,8 +1605,8 @@ static int upload_proj(CuModel *m, CuW *const *ws, int i, const void *src, int t
 }
 
 /* Layer l's router and experts (CuExperts) into m's arena, in
- * part_layout's order. */
-static int upload_moe(CuModel *m, CuExperts *x, int l) {
+ * part_layout's order, then its shared expert where it has one. */
+static int upload_moe(CuModel *m, CuExperts *x, const MoEConfig *mc, int l) {
     const TransformerWeights *w = m->w;
     const int g13 = w->expert_w13_quant_per_layer[l], g2 = w->expert_w2_quant_per_layer[l];
     x->t13 = expert_type(g13);
@@ -1565,6 +1625,22 @@ static int upload_moe(CuModel *m, CuExperts *x, int l) {
         *dst[i] = (float *)dev_upload(m, src[i][l], bytes[i]);
         if (!*dst[i]) return -1;
     }
+    if (has_shared(w, mc, l)) {
+        /* The shared expert: three dense projections, then its gate's row (F32). */
+        const int sh = mc->shared_expert_hidden_dim;
+        if (upload_weight(m, &x->sh1, w->moe_shared_w1[l],
+                          shared_type(w->shared_w1_type_per_layer[l]), m->dim, sh) != 0 ||
+            upload_weight(m, &x->sh3, w->moe_shared_w3[l],
+                          shared_type(w->shared_w3_type_per_layer[l]), m->dim, sh) != 0 ||
+            upload_weight(m, &x->sh2, w->moe_shared_w2[l],
+                          shared_type(w->shared_w2_type_per_layer[l]), sh, m->dim) != 0)
+            return -1;
+        if (w->moe_shared_gate && w->moe_shared_gate[l]) {
+            x->shg = (float *)dev_upload(m, w->moe_shared_gate[l], (size_t)m->dim * 4);
+            if (!x->shg) return -1;
+        }
+        m->shid = sh;
+    }
     return 0;
 }
 
@@ -1576,7 +1652,9 @@ static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const M
     memset(&y, 0, sizeof(y));
     y.t13 = expert_type(w->expert_w13_quant_per_layer[l]);
     y.t2 = expert_type(w->expert_w2_quant_per_layer[l]);
-    if (y.t13 < 0 || y.t2 < 0) return y;
+    /* shortcut: a layer with a shared expert does not stream (its set holds no shared
+     * expert, which runs with the layer's experts); stream it when a split model needs it. */
+    if (y.t13 < 0 || y.t2 < 0 || has_shared(w, mc, l)) return y;
     const size_t ne = (size_t)mc->num_experts, eh = (size_t)mc->expert_hidden_dim;
     const size_t dim = (size_t)cfg->dim;
     y.s13 = plain_bytes(y.t13, (int)dim, (int)eh);
@@ -1641,7 +1719,7 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     const int np = host_l || device_moe(mc, NULL, l) ? 4 : 7;
     for (int i = 0; i < np; i++)
         if (upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
-    if (!host_l && device_moe(mc, NULL, l) && upload_moe(m, &y->ex, l) != 0) return -1;
+    if (!host_l && device_moe(mc, NULL, l) && upload_moe(m, &y->ex, mc, l) != 0) return -1;
     y->rms_att = (float *)dev_upload(m, w->rms_att_weight[l], (size_t)dim * 4);
     y->rms_ffn = (float *)dev_upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
     if (!y->rms_att || !y->rms_ffn) return -1;
@@ -1730,6 +1808,11 @@ static int alloc_buffers(CuModel *m) {
         if (!m->rlog || !m->pick || !m->wgt || !m->eid || !m->eer || !m->eofs || !m->eh ||
             !m->eh2 || !m->ey)
             return -1;
+        if (m->shid > 0) {
+            m->shy = (float *)dev_take(m, R * dim * 4);
+            m->shl = (float *)dev_take(m, R * 4);
+            if (!m->shy || !m->shl) return -1;
+        }
     }
     /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R). */
     m->meta_bytes = R * dim * 4 + 6 * R * 4;
@@ -2100,6 +2183,21 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             if (w->moe_b1 && w->moe_b1[l]) PIECE(ne * eh * 4);
             if (w->moe_b3 && w->moe_b3[l]) PIECE(ne * eh * 4);
             if (w->moe_b2 && w->moe_b2[l]) PIECE(ne * dim * 4);
+            if (has_shared(w, mc, l)) {   /* upload_moe's shared expert, then its gate */
+                const int s = mc->shared_expert_hidden_dim;
+                const int st[3] = { shared_type(w->shared_w1_type_per_layer[l]),
+                                    shared_type(w->shared_w3_type_per_layer[l]),
+                                    shared_type(w->shared_w2_type_per_layer[l]) };
+                for (int i = 0; i < 3; i++) {
+                    const int wt = map_type(st[i]);
+                    const int pn = i == 2 ? s : (int)dim, pd = i == 2 ? (int)dim : s;
+                    if (wt < 0) return 0;
+                    PIECE(plain_bytes(wt, pn, pd));
+                    if (wt != CU_WT_F16 && (size_t)pn * (size_t)pd * 2 > *tmp)
+                        *tmp = (size_t)pn * (size_t)pd * 2;
+                }
+                if (w->moe_shared_gate && w->moe_shared_gate[l]) PIECE(dim * 4);
+            }
         }
         PIECE(dim * 4);
         PIECE(dim * 4);
@@ -2151,6 +2249,13 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         PIECE(E * eh * 4);
         PIECE(E * eh * 4);
         PIECE(E * dim * 4);
+        int shared = 0;
+        for (int l = l0; l < l1; l++)
+            shared |= !(host && host[l]) && device_moe(mc, NULL, l) && has_shared(w, mc, l);
+        if (shared) {   /* alloc_buffers' shy, shl */
+            PIECE(R * dim * 4);
+            PIECE(R * 4);
+        }
     }
     PIECE(R * dim * 4 + 6 * R * 4);
     if (n > 1) {   /* tp_part, tp_counter, tp_err */
@@ -2356,18 +2461,19 @@ static int lt_pick(CuDev *dv, CuLtPlan *p, int max_rows) {
  * room in wtmp), after make_f16_copies. A shape without one keeps
  * cublasGemmEx, whose bits depend on the step's rows. */
 static void lt_plans(CuModel *m) {
-    m->lt = (CuLtPlan *)calloc((size_t)7 * m->n_layers + 1, sizeof(CuLtPlan));
+    m->lt = (CuLtPlan *)calloc((size_t)10 * m->n_layers + 1, sizeof(CuLtPlan));
     if (!m->lt) return;
     for (int i = 0; i <= m->n_layers; i++) {
         CuLayer *y = i < m->n_layers ? &m->L[i] : NULL;
-        CuW *ws[7] = { NULL };
+        CuW *ws[10] = { NULL };
         if (y) {
-            CuW *t[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
+            CuW *t[10] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
+                           &y->ex.sh1, &y->ex.sh3, &y->ex.sh2 };
             memcpy(ws, t, sizeof(t));
         } else if (m->head) {
             ws[0] = &m->cls;
         }
-        for (int j = 0; j < 7 && ws[j]; j++) {
+        for (int j = 0; j < 10 && ws[j]; j++) {
             CuW *o = ws[j];
             if (!o->q && !o->tr) continue;   /* the host's FFN (MoE split) */
             if (!o->h && !(m->wtmp && (size_t)o->n * o->d * 2 <= m->wtmp_bytes)) continue;
@@ -2766,6 +2872,20 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
     if (ex->b2) CHK(cu_moe_bias(st, y, ex->b2, eid, er, E, dim, 1));
 }
 
+/* The shared expert of a device MoE layer for n rows of m->xb: m->shy = w2 . (act(w1 . xb)
+ * * (w3 . xb)) on mm()'s kernels (a dense FFN's), and with a gate (Qwen2-MoE) m->shl =
+ * shg . xb per row in f32 on the router's GEMV, whose bits do not depend on the step's rows.
+ * cu_moe_combine adds sigmoid(shl) * shy after the routed sum, the CPU's order (moe_ffn.c
+ * shared_expert_weight). */
+static void record_shared(CuModel *m, const CuExperts *ex, int n) {
+    void *st = (void *)m->dev->stream;
+    if (ex->shg) CHK(cu_gemv_wide(st, ex->shg, CU_WT_F32, m->xb, m->shl, m->dim, 1, n, 0));
+    mm(m, &ex->sh1, m->xb, m->hb, n, 0);
+    mm(m, &ex->sh3, m->xb, m->hb2, n, 0);
+    CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * ex->sh1.d, m->cfg->act_type));
+    mm(m, &ex->sh2, m->hb, m->shy, n, 0);
+}
+
 /* Layer y's routed experts for n rows of m->xb into the residual m->x, as
  * vk_model.c's record_moe_set: the router's logits in f32 on the GEMV,
  * whose bits do not depend on the step's rows (never F16 inputs: a
@@ -2779,6 +2899,7 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
  * how its prompt is chunked. */
 static void record_moe(CuModel *m, const CuExperts *ex, int n) {
     void *st = (void *)m->dev->stream;
+    if (ex->sh1.q) record_shared(m, ex, n);
     CHK(cu_gemv_wide(st, ex->router, CU_WT_F32, m->xb, m->rlog, m->dim, m->ne, n, 0));
     CHK(cu_moe_route(st, m->rlog, ex->rb, m->pick, m->wgt, n, m->ne, m->top_k, m->moe_gating,
                      m->moe_norm, m->moe_scale));
@@ -2794,7 +2915,8 @@ static void record_moe(CuModel *m, const CuExperts *ex, int n) {
         moe_rows(m, ex, 0, nd, 0);
         moe_rows(m, ex, nd, n - nd, 1);
     }
-    CHK(cu_moe_combine(st, m->x, m->ey, m->wgt, n, m->dim, m->top_k));
+    CHK(cu_moe_combine(st, m->x, m->ey, m->wgt, ex->sh1.q ? m->shy : NULL,
+                       ex->sh1.q && ex->shg ? m->shl : NULL, n, m->dim, m->top_k));
 }
 
 static void record_ffn(CuModel *m, int l, int n) {
@@ -3270,8 +3392,9 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
     if (m->head) lim = same_rows_w(m, &m->cls, rows, lim);
     for (int l = 0; l < m->n_layers; l++) {
         const CuLayer *y = &m->L[l];
-        const CuW *ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
-        for (int j = 0; j < 7; j++) {
+        const CuW *ws[10] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
+                              &y->ex.sh1, &y->ex.sh3, &y->ex.sh2 };
+        for (int j = 0; j < 10; j++) {
             if (!ws[j]->q && !ws[j]->tr) continue;   /* the host's FFN (MoE split) */
             lim = same_rows_w(m, ws[j], rows, lim);
         }
