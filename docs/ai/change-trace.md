@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-13. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-13: shared experts on the GPU MoE path, Vulkan (row 5-232, wip/w9-shexp)
+
+- What: a MoE layer whose experts run on the device now runs its shared expert there too
+  (Qwen2-MoE / Qwen1.5-MoE, and the shared expert of Qwen3.5-MoE, Qwen3-Next and Qwen4):
+  gate, up and down uploaded as dense projections in the forms the dense FFN takes, the
+  projections on mm()'s kernels, and Qwen2-MoE's gate logit (ffn_gate_inp_shexp . xb) in f32
+  on the router's kernel. moe_combine.comp adds sigmoid(logit) times the shared output
+  after the routed sum, moe_ffn.c's order. The module's refusals of shared experts and of
+  the gate are gone; a shared expert type the upload does not take, a
+  K-quant on a width that is not a multiple of 256, and a width past hidden_dim are refused.
+- The MoE split: a host layer's shared expert runs on the host with its experts
+  (moe_ffn_forward_rows_partial), the layer's experts and shared expert in one place.
+- Not done: a layer with a shared expert does not stream its prompt steps (stream_layout:
+  a `shortcut:` comment); the hot-expert cache's layers are host layers, so their
+  shared expert is the host's.
+- Tests: supported_refusals cases in test_vk_model; a tiny random qwen2moe (8 experts, top
+  4, shared 512 wide; arnold /scratch/davros/models/w9shexp/q2mtiny-*.gguf, w9-shexp
+  q2mtiny.sh) through test_vk_model and test_backend_split. Plants
+  (gate dropped, gate logit on the residual instead of the normed row, gate applied to the
+  gate projection, the host's rows path without the shared expert) each fail.
+
 ### 2026-12-13: libxtc v2026.12.12, ABI 2.8.0 (wip/w9-xtc1212)
 
 - What: the submodule moves from main `a3d44713` to the tag v2026.12.12 (`3dd5f293`, 47

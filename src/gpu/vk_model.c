@@ -141,7 +141,7 @@ typedef struct {
     uint64_t tl;   /* moe_mm only: moe_sort's tile list, and the dispatch's first tile */
     uint32_t t0;
 } PMoeMm;
-typedef struct { uint64_t x, y, wgt; uint32_t rows, dim, k; } PMoeCombine;
+typedef struct { uint64_t x, y, wgt, sy, sg; uint32_t rows, dim, k; } PMoeCombine;
 #define MOE_MAXK 16     /* MAXK in moe_route.comp */
 #define MOE_MAXE 512    /* cnt[] in moe_sort.comp */
 
@@ -351,6 +351,10 @@ typedef struct {
     VkBuf *rb, *eb1, *eb3, *eb2;  /* router logit bias [ne], experts' [ne][width] (GPT-OSS) */
     int    te13, te2;             /* their shader weight types */
     size_t s13, s2;               /* bytes per expert */
+    /* Its shared expert (Qwen2-MoE, Qwen3.5-MoE), NULL: none: gate, up and down in their
+     * expert form, the gate's row [dim] (NULL: weight 1) and their shader weight types. */
+    VkBuf *sh1, *sh3, *sh2, *shg;
+    int    tsh1, tsh3, tsh2;
     VkTr *tr[7];                  /* trellis forms of q, k, v, o, 1, 2, 3 (NULL: not trellis) */
     /* A host layer's cache of hot experts (DvHostFfn.cache_bytes): c_n
      * slots of gate, up and down at the strides above (te13 .. s2 set);
@@ -412,6 +416,8 @@ struct VkModel {
     float wscale;
     VkBuf *rlog, *pick, *wgt, *eid, *exr, *eer, *eofs, *eh, *eh2, *ey;   /* MoE scratch */
     VkBuf *etl;                           /* moe_sort's tile list for moe_mm (moe_tiles ints) */
+    int shid;                             /* shared expert width, 0: no GPU layer has one */
+    VkBuf *shy, *shl;                     /* its output [rows][dim] and gate logits [rows] */
     int etl_n;                            /* the tiles moe_sort_rec's last sort may have written */
     double submit_fmas;                   /* a submit's budget (SUBMIT_FMAS_HOST_MEM), 0: none */
     double sub_work;                      /* multiply-adds recorded into the open submit */
@@ -532,6 +538,59 @@ static int expert_type(int gguf) {
 /* Whether expert type t (expert_type) is a 256-element K-quant block. */
 static int expert_kq(int t) { return t == WT_Q4K || t == WT_Q6K; }
 
+/* A shared expert matrix's GGUF type (shared_w*_type_per_layer) as the loader type
+ * upload_w takes, the dense projections' path, or -1 for one it does not take. */
+static int shared_type(int gguf) {
+    switch (gguf) {
+    case GGUF_TYPE_F32: return WEIGHT_TYPE_F32;
+    case GGUF_TYPE_F16: return WEIGHT_TYPE_F16;
+    case GGUF_TYPE_BF16: return WEIGHT_TYPE_BF16;
+    case GGUF_TYPE_Q8_0: return WEIGHT_TYPE_Q8_0;
+    case GGUF_TYPE_Q4_K: return WEIGHT_TYPE_Q4K;
+    case GGUF_TYPE_Q5_K: return WEIGHT_TYPE_Q5K;
+    case GGUF_TYPE_Q6_K: return WEIGHT_TYPE_Q6K;
+    case GGUF_TYPE_Q4_0: return WEIGHT_TYPE_Q4_0;
+    case GGUF_TYPE_Q4_1: return WEIGHT_TYPE_Q4_1;
+    case GGUF_TYPE_Q5_0: return WEIGHT_TYPE_Q5_0;
+    case GGUF_TYPE_Q5_1: return WEIGHT_TYPE_Q5_1;
+    case GGUF_TYPE_Q2_K: return WEIGHT_TYPE_Q2K;
+    case GGUF_TYPE_Q3_K: return WEIGHT_TYPE_Q3K;
+    case GGUF_TYPE_IQ4_XS: return WEIGHT_TYPE_IQ4XS;
+    case GGUF_TYPE_IQ4_NL: return WEIGHT_TYPE_IQ4NL;
+    default: return -1;
+    }
+}
+
+/* Whether layer l has a shared expert (n_shared_experts, its gate, up and down). */
+static int has_shared(const TransformerWeights *w, const MoEConfig *mc, int l) {
+    return mc->n_shared_experts > 0 && w->moe_shared_w1 && w->moe_shared_w1[l];
+}
+
+/* Why layer l's shared expert cannot run on the GPU, or NULL: types upload_w takes
+ * (K-quants on 256-wide inputs, the rest on 32-wide), a width within the FFN buffers
+ * (hb, hb2: hidden_dim wide). */
+static const char *shared_supported(const Config *cfg, const TransformerWeights *w,
+                                    const MoEConfig *mc, int l) {
+    const int sh = mc->shared_expert_hidden_dim;
+    if (!w->moe_shared_w3 || !w->moe_shared_w2 || !w->moe_shared_w3[l] || !w->moe_shared_w2[l] ||
+        !w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
+        !w->shared_w3_type_per_layer)
+        return "a shared expert without its up and down matrices or their types";
+    if (sh <= 0 || sh % 32 || sh > cfg->hidden_dim)
+        return "a shared expert wider than the FFN buffers or not a multiple of 32";
+    const int t[3] = { w->shared_w1_type_per_layer[l], w->shared_w3_type_per_layer[l],
+                       w->shared_w2_type_per_layer[l] };
+    for (int i = 0; i < 3; i++) {
+        const int lt = shared_type(t[i]);
+        if (lt < 0) return "a shared expert type the GPU does not read";
+        const int kq = lt == WEIGHT_TYPE_Q4K || lt == WEIGHT_TYPE_Q5K || lt == WEIGHT_TYPE_Q6K ||
+                       lt == WEIGHT_TYPE_Q2K || lt == WEIGHT_TYPE_Q3K || lt == WEIGHT_TYPE_IQ4XS;
+        if (kq && (i == 2 ? sh : cfg->dim) % 256)
+            return "K-quant shared experts need widths that are multiples of 256";
+    }
+    return NULL;
+}
+
 /* Whether layer l's FFN is the host's (the MoE split, DvHostFfn). */
 static int host_layer(const unsigned char *host, int l) { return host && host[l]; }
 
@@ -557,7 +616,6 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
     int gpu_moe = 0;
     for (int l = 0; l < cfg->n_layers; l++) gpu_moe += !host_layer(host, l);
     if (!gpu_moe) return NULL;
-    if (mc->n_shared_experts > 0) return "shared experts are not on the GPU path yet";
     if (mc->num_experts_per_tok > MOE_MAXK || mc->num_experts > MOE_MAXE || mc->num_experts_per_tok < 1)
         return "more experts per token than the GPU router takes";
     /* Routing moe_route.comp does not do (Llama 4, DeepSeek-V3), whatever else refuses those
@@ -578,9 +636,6 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
                      (w->moe_b2 && w->moe_b2[l]) || (w->moe_b3 && w->moe_b3[l])))
             return "router and expert biases do not run beside the MoE split yet";
     }
-    for (int l = 0; l < cfg->n_layers; l++)
-        if (w->moe_shared_gate && w->moe_shared_gate[l])
-            return "a gated shared expert (Qwen2-MoE) is not on the GPU path yet";
     if (!w->has_expert_quant || !w->moe_gate_w || !w->expert_w13_quant_per_layer || !w->expert_w2_quant_per_layer)
         return "experts not in the GGUF stacked layout";
     if (mc->expert_hidden_dim % 32) return "expert width not a multiple of 32";
@@ -593,6 +648,10 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
         if ((expert_kq(expert_type(a)) && cfg->dim % 256) ||
             (expert_kq(expert_type(b)) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";
+        if (has_shared(w, mc, l)) {
+            const char *why = shared_supported(cfg, w, mc, l);
+            if (why) return why;
+        }
     }
     return NULL;
 }
@@ -1276,7 +1335,7 @@ void vk_model_free(VkModel *m) {
                         y->bq, y->bk, y->bv, y->bo, y->sinks, y->qn, y->kn,
                         y->router, y->e1, y->e2, y->e3, y->rb, y->eb1, y->eb3, y->eb2,
                         y->sub_att, y->sub_ffn, y->post_att, y->post_ffn,
-                        y->c_e1, y->c_e3, y->c_e2 };
+                        y->c_e1, y->c_e3, y->c_e2, y->sh1, y->sh3, y->sh2, y->shg };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         free(y->slot_of);
         free(y->ex_of);
@@ -1293,7 +1352,7 @@ void vk_model_free(VkModel *m) {
                     m->etl,
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
                     m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
-                    m->c_stage };
+                    m->c_stage, m->shy, m->shl };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     free(m->st_lay);
     free(m->c_hpick);
@@ -1956,6 +2015,29 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                 (w->moe_b1 && w->moe_b1[l] && !y->eb1) || (w->moe_b3 && w->moe_b3[l] && !y->eb3) ||
                 (w->moe_b2 && w->moe_b2[l] && !y->eb2))
                 FAIL("out of device memory uploading the expert biases");
+            if (has_shared(w, mc, l)) {
+                /* The shared expert: three dense projections (upload_w's forms), and its
+                 * gate's row as the router's, F32. */
+                const int sh = mc->shared_expert_hidden_dim;
+                const int s1 = shared_type(w->shared_w1_type_per_layer[l]);
+                const int s3 = shared_type(w->shared_w3_type_per_layer[l]);
+                const int s2 = shared_type(w->shared_w2_type_per_layer[l]);
+                y->tsh1 = map_type(s1, q5); y->tsh3 = map_type(s3, q5); y->tsh2 = map_type(s2, q5);
+                if (q5 && (!m->p_matvec_kq5[0] || !m->p_matmul_kq_cm[3]) &&
+                    (y->tsh1 == WT_Q5K || y->tsh3 == WT_Q5K || y->tsh2 == WT_Q5K))
+                    FAIL("Q5_K kept native needs matvec_kq5 and matmul_kq_cm_q5k, which this "
+                         "part did not build");
+                y->sh1 = upload_w(m, w->moe_shared_w1[l], s1, y->tsh1, dim, sh);
+                y->sh3 = upload_w(m, w->moe_shared_w3[l], s3, y->tsh3, dim, sh);
+                y->sh2 = upload_w(m, w->moe_shared_w2[l], s2, y->tsh2, sh, dim);
+                if (w->moe_shared_gate && w->moe_shared_gate[l])
+                    y->shg = upload(m, w->moe_shared_gate[l], (size_t)dim * 4);
+                if (!y->sh1 || !y->sh3 || !y->sh2 ||
+                    (w->moe_shared_gate && w->moe_shared_gate[l] && !y->shg))
+                    FAIL("out of device memory uploading the shared expert");
+                m->shid = sh;
+                m->wt_mask |= 1u << y->tsh1 | 1u << y->tsh3 | 1u << y->tsh2;
+            }
         } else {
             y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid,
                                  tscale(w->s1, l));
@@ -2088,6 +2170,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->etl = scratch(m, (size_t)moe_tiles((int)E, m->ne) * 4);
         m->eh = scratch(m, E * (size_t)m->ehid * 4); m->eh2 = scratch(m, E * (size_t)m->ehid * 4);
         m->ey = scratch(m, E * (size_t)dim * 4);
+        if (m->shid > 0) {
+            m->shy = scratch(m, R * dim * 4);
+            m->shl = scratch(m, R * 4);
+            if (!m->shy || !m->shl) FAIL("out of device memory (MoE scratch)");
+        }
         if (!m->rlog || !m->pick || !m->wgt || !m->eid || !m->exr || !m->eer || !m->eofs ||
             !m->etl || !m->eh ||
             !m->eh2 || !m->ey)
@@ -2216,6 +2303,13 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
         if (w->moe_b1 && w->moe_b1[l]) b += ne * (size_t)eh * 4;
         if (w->moe_b3 && w->moe_b3[l]) b += ne * (size_t)eh * 4;
         if (w->moe_b2 && w->moe_b2[l]) b += ne * (size_t)dim * 4;
+        if (has_shared(w, mc, l)) {   /* as record_moe's upload of it */
+            const int sh = mc->shared_expert_hidden_dim;
+            b += proj_dev_bytes(NULL, shared_type(w->shared_w1_type_per_layer[l]), q5k, dim, sh);
+            b += proj_dev_bytes(NULL, shared_type(w->shared_w3_type_per_layer[l]), q5k, dim, sh);
+            b += proj_dev_bytes(NULL, shared_type(w->shared_w2_type_per_layer[l]), q5k, sh, dim);
+            if (w->moe_shared_gate && w->moe_shared_gate[l]) b += (size_t)dim * 4;
+        }
     }
     /* Step 3: the norms, biases and QK-norm weights. */
     b += 2 * (size_t)dim * 4;
@@ -2279,6 +2373,9 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         total += R * ne * 4 + 5 * E * 4 + (ne + 1) * 4;
         total += (size_t)moe_tiles((int)E, (int)ne) * 4;   /* moe_mm's tile list */
         total += E * (2 * (size_t)mc->expert_hidden_dim + dim) * 4;
+        int shared = 0;
+        for (int l = l0; l < l1; l++) shared |= !host_layer(host, l) && has_shared(w, mc, l);
+        if (shared) total += R * (dim + 1) * 4;   /* shy, shl */
     }
     if (!vk || vk_has_idot(vk)) {
         size_t wide = hid > dim ? hid : dim;
@@ -2680,14 +2777,45 @@ typedef struct {
     int te13, te2;
     size_t s13, s2;
     uint64_t rb, eb1, eb3, eb2;   /* biases (GPT-OSS), 0: none */
+    uint64_t sy, sg;              /* the shared expert's output and gate logits, 0: none */
 } ExpSet;
 
 static void record_moe_set(VkModel *m, const ExpSet *y, int n);
 
+/* The shared expert of GPU MoE layer y for n rows of xb (record_step's norm_x quantized it
+ * into xq where the gate and up projections read 8-bit activations): shy = w2 . (act(w1 .
+ * xb) * (w3 . xb)) and, with a gate (Qwen2-MoE), shl = shg . xb per row, in f32 as the
+ * router's logits. moe_combine adds sigmoid(shl) * shy after the routed sum, the CPU's
+ * order (moe_ffn.c shared_expert_weight). Ends without a barrier: record_moe_set's first
+ * one orders these writes before its combine. */
+static void record_shared(VkModel *m, const Layer *y, int n) {
+    const int dim = m->dim, sh = m->shid;
+    mm(m, y->sh1, y->tsh1, m->xb, m->hb, dim, sh, n, n, 0);
+    mm(m, y->sh3, y->tsh3, m->xb, m->hb2, dim, sh, n, n, 0);
+    if (y->shg) {
+        PMatmul pg = { vk_buf_addr(y->shg), vk_buf_addr(m->xb), vk_buf_addr(m->shl),
+                       (uint32_t)dim, 1, (uint32_t)n, WT_F32, 0, 0 };
+        if (n <= 16) vk_dispatch(m->vk, m->p_matvec, &pg, 1, 1, 1);
+        else vk_dispatch(m->vk, m->p_matmul, &pg, 1, ((uint32_t)n + 63) / 64, 1);
+    }
+    vk_barrier(m->vk);
+    PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * sh),
+                 (uint32_t)m->cfg->act_type };
+    vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * sh + LOCAL - 1) / LOCAL), 1, 1);
+    vk_barrier(m->vk);
+    quant_x(m, m->hb, sh, n, reads_xq(m, y->tsh2, n));
+    mm(m, y->sh2, y->tsh2, m->hb, m->shy, sh, dim, n, n, 0);
+}
+
 static void record_moe(VkModel *m, const Layer *y, int n) {
     ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3),
                   vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2, kv_addr(y->rb),
-                  kv_addr(y->eb1), kv_addr(y->eb3), kv_addr(y->eb2) };
+                  kv_addr(y->eb1), kv_addr(y->eb3), kv_addr(y->eb2), 0, 0 };
+    if (y->sh1) {
+        record_shared(m, y, n);
+        es.sy = vk_buf_addr(m->shy);
+        es.sg = kv_addr(y->shg) ? vk_buf_addr(m->shl) : 0;
+    }
     record_moe_set(m, &es, n);
 }
 
@@ -2724,8 +2852,8 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     moe_mm(m, y->e2, y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
     vk_barrier(m->vk);
     if (y->eb2) { moe_bias(m, m->ey, y->eb2, E, dim, 1); vk_barrier(m->vk); }
-    PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), vk_buf_addr(m->wgt), (uint32_t)n, (uint32_t)dim,
-                       (uint32_t)k };
+    PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), vk_buf_addr(m->wgt), y->sy, y->sg,
+                       (uint32_t)n, (uint32_t)dim, (uint32_t)k };
     vk_dispatch(m->vk, m->p_moe_combine, &pc, (uint32_t)((n * dim + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
 }
@@ -2763,7 +2891,8 @@ static double attn_fmas(const VkModel *m, int n) {
 /* A layer's FFN half for n rows: the dense FFN, or n x top-k experts and the router. */
 static double ffn_fmas(const VkModel *m, int n) {
     if (m->ne > 0)
-        return (double)n * ((double)m->dim * m->ne + 3.0 * m->dim * m->ehid * m->top_k);
+        return (double)n * ((double)m->dim * m->ne + 3.0 * m->dim * m->ehid * m->top_k +
+                            3.0 * m->dim * m->shid);
     return 3.0 * (double)m->dim * m->hidden * n;
 }
 
@@ -2918,7 +3047,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             return n;
         }
         if (submit_cut(m, ffn_fmas(m, n))) return 0;
-        norm_x(m, y->rms_ffn, n, m->ne == 0 && (reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)));
+        norm_x(m, y->rms_ffn, n, m->ne == 0 ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
+                                 : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
         if (m->ne > 0) {
             record_moe(m, y, n);
             continue;
@@ -3116,7 +3246,9 @@ static StLay stream_layout(const VkModel *m, int l) {
     memset(&y, 0, sizeof(y));
     y.te13 = expert_type(w->expert_w13_quant_per_layer[l]);
     y.te2 = expert_type(w->expert_w2_quant_per_layer[l]);
-    if (y.te13 < 0 || y.te2 < 0) return y;
+    /* shortcut: a layer with a shared expert does not stream (its set holds no shared
+     * expert, which runs with the layer's experts); stream it when a split model needs it. */
+    if (y.te13 < 0 || y.te2 < 0 || (w->moe_shared_w1 && w->moe_shared_w1[l])) return y;
     y.s13 = device_weight_bytes(y.te13, m->dim, m->ehid);
     y.s2 = device_weight_bytes(y.te2, m->ehid, m->dim);
     size_t al = 256, ne = (size_t)m->ne, off = 0;
@@ -3181,7 +3313,7 @@ static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n) {
     vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
     ExpSet es = { base + sl->router, base + sl->e1, base + sl->e3, base + sl->e2,
-                  sl->te13, sl->te2, sl->s13, sl->s2, 0, 0, 0, 0 };
+                  sl->te13, sl->te2, sl->s13, sl->s2, 0, 0, 0, 0, 0, 0 };
     record_moe_set(m, &es, n);
 }
 
@@ -3597,8 +3729,8 @@ static void record_cached_half(VkModel *m, int i, int r0, int rn) {
     vk_barrier(m->vk);
     moe_mm(m, vk_buf_addr(y->c_e2), y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
     vk_barrier(m->vk);
-    PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), wgt, (uint32_t)rn, (uint32_t)dim,
-                       (uint32_t)k };
+    PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), wgt, 0, 0, (uint32_t)rn,
+                       (uint32_t)dim, (uint32_t)k };
     vk_dispatch(m->vk, m->p_moe_combine, &pc, (uint32_t)((rn * dim + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
 }

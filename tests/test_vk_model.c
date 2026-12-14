@@ -128,6 +128,45 @@ static int built;
 static tn_u16 *bf_head;   /* the K-quant head as BF16, shared with M's weights */
 static int ref_q5k;       /* the device keeps Q5_K (vk_q5k_native): dequantize, not Q8_0 */
 
+/* R's shared experts (Qwen2-MoE) as F32 copies, their types GGUF_TYPE_F32, from the
+ * weights the GPU gets: the types the upload converts to Q8_0 (vk_q8_0_source_type) as
+ * that Q8_0, dequantized. cpu_weights_free frees them. */
+static void shared_to_f32(LoadedModel *M) {
+    const TransformerWeights *w = &M->weights;
+    const int L = M->config.n_layers, dim = M->config.dim;
+    const int sh = M->moe_config.shared_expert_hidden_dim;
+    tn_i8 ***fs[3] = { &R.moe_shared_w1, &R.moe_shared_w3, &R.moe_shared_w2 };
+    int **ts[3] = { &R.shared_w1_type_per_layer, &R.shared_w3_type_per_layer,
+                    &R.shared_w2_type_per_layer };
+    tn_i8 **src[3] = { w->moe_shared_w1, w->moe_shared_w3, w->moe_shared_w2 };
+    const int *st[3] = { w->shared_w1_type_per_layer, w->shared_w3_type_per_layer,
+                         w->shared_w2_type_per_layer };
+    const size_t e = (size_t)dim * sh;
+    for (int i = 0; i < 3; i++) {
+        *fs[i] = (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *));
+        *ts[i] = (int *)calloc((size_t)L, sizeof(int));   /* GGUF_TYPE_F32 == 0 */
+        const int n = i == 2 ? sh : dim, d = i == 2 ? dim : sh;
+        for (int l = 0; l < L; l++) {
+            if (!src[i][l]) continue;
+            float *f = (float *)malloc(e * sizeof(float));
+            const int t = st[i][l];
+            const int conv = t == GGUF_TYPE_Q5_K && ref_q5k ? -1 : t;
+            unsigned char *q = NULL;
+            if (conv >= 0 && conv != GGUF_TYPE_F32 && conv != GGUF_TYPE_F16 &&
+                conv != GGUF_TYPE_BF16 && conv != GGUF_TYPE_Q8_0 && conv != GGUF_TYPE_Q4_K &&
+                conv != GGUF_TYPE_Q6_K) {
+                q = (unsigned char *)malloc(e / 32 * 34);
+                TEST_ASSERT(q && vk_to_q8_0(q, src[i][l], conv, n, d) == 0,
+                            "convert a shared expert to Q8_0");
+            }
+            gguf_dequant(f, q ? (const void *)q : (const void *)src[i][l],
+                         q ? GGUF_TYPE_Q8_0 : t, e);
+            free(q);
+            (*fs[i])[l] = (tn_i8 *)f;
+        }
+    }
+}
+
 static const TransformerWeights *cpu_weights(LoadedModel *M) {
     TransformerWeights *w = &M->weights;
     if (built) return built > 0 ? &R : w;
@@ -144,6 +183,15 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         int a = w->expert_w13_quant_per_layer[l], b = w->expert_w2_quant_per_layer[l];
         kq |= a == GGUF_TYPE_Q4_K || a == GGUF_TYPE_Q6_K || b == GGUF_TYPE_Q4_K || b == GGUF_TYPE_Q6_K;
     }
+    /* A shared expert (Qwen2-MoE) in any type but F32: the CPU's fused executor rounds
+     * its activations to 8 bits, the GPU's f32 kernels do not. */
+    const int shared = moe && mc->n_shared_experts > 0 && w->moe_shared_w1 &&
+                       w->shared_w1_type_per_layer && w->shared_w2_type_per_layer &&
+                       w->shared_w3_type_per_layer;
+    for (int l = 0; shared && l < L; l++)
+        kq |= w->moe_shared_w1[l] && (w->shared_w1_type_per_layer[l] != GGUF_TYPE_F32 ||
+                                      w->shared_w3_type_per_layer[l] != GGUF_TYPE_F32 ||
+                                      w->shared_w2_type_per_layer[l] != GGUF_TYPE_F32);
     for (int l = 0; l < L; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int i = 0; i < (moe ? 4 : 7); i++)
@@ -183,6 +231,7 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         }
         R.expert_w13_quant_type = R.expert_w2_quant_type = GGUF_TYPE_F32;
     }
+    if (shared) shared_to_f32(M);
     for (int i = 0; i < (moe ? 4 : 7); i++) {
         tn_i8 **src = *fs[i];
         const int *st = *ts[i];
@@ -264,6 +313,14 @@ static void cpu_weights_free(LoadedModel *M) {
             }
             free(R.expert_w13_quant_per_layer);
             free(R.expert_w2_quant_per_layer);
+            tn_i8 **sf[3] = { R.moe_shared_w1, R.moe_shared_w3, R.moe_shared_w2 };
+            int *stt[3] = { R.shared_w1_type_per_layer, R.shared_w3_type_per_layer,
+                            R.shared_w2_type_per_layer };
+            for (int i = 0; R.moe_shared_w1 != w->moe_shared_w1 && i < 3; i++) {
+                for (int l = 0; l < M->config.n_layers; l++) free(sf[i][l]);
+                free(sf[i]);
+                free(stt[i]);
+            }
         }
         for (int i = 0; i < (mc->is_moe ? 4 : 7); i++) {
             for (int l = 0; l < M->config.n_layers; l++)
@@ -1206,6 +1263,45 @@ static void supported_refusals(void) {
         TEST_ASSERT(vk_model_supported(&cg, &wm, &moe) != NULL,
                     "vk_model_supported refuses GeGLU in routed experts");
     }
+    /* Row 5-232 (2026-12-13): a shared expert beside the routed ones, with Qwen2-MoE's
+     * sigmoid gate or without one; a type the GPU does not read, a K-quant on a width that
+     * is not a multiple of 256, a width past the FFN buffers stay refused. On the host's
+     * layers of a split (host layer 0) layer 0's shared expert is the host's to run. */
+    {
+        static tn_i8 *sh_w[SR_L];
+        static int sh_t[SR_L], sh_bad[SR_L] = { GGUF_TYPE_TQ1_0, GGUF_TYPE_TQ1_0 };
+        static int sh_k[SR_L] = { GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K };
+        for (int l = 0; l < SR_L; l++) { sh_w[l] = (tn_i8 *)(void *)sr_w; sh_t[l] = GGUF_TYPE_F16; }
+        TransformerWeights ws = wm;
+        MoEConfig ms = moe;
+        ms.n_shared_experts = 1;
+        ms.shared_expert_hidden_dim = SR_DIM;
+        ws.moe_shared_w1 = ws.moe_shared_w3 = ws.moe_shared_w2 = sh_w;
+        ws.shared_w1_type_per_layer = ws.shared_w3_type_per_layer = sh_t;
+        ws.shared_w2_type_per_layer = sh_t;
+        why = vk_model_supported(&c0, &ws, &ms);
+        char m5[200];
+        snprintf(m5, sizeof(m5), "vk_model_supported takes a shared expert (%s)",
+                 why ? why : "taken");
+        TEST_ASSERT(why == NULL, m5);
+        ws.moe_shared_gate = sr_biases;
+        TEST_ASSERT(vk_model_supported(&c0, &ws, &ms) == NULL,
+                    "vk_model_supported takes a gated shared expert (Qwen2-MoE)");
+        TransformerWeights wb2 = ws;
+        wb2.shared_w2_type_per_layer = sh_bad;
+        TEST_ASSERT(vk_model_supported(&c0, &wb2, &ms) != NULL,
+                    "vk_model_supported refuses a shared expert type the shaders do not read");
+        static const unsigned char host0[SR_L] = { 1, 1 };
+        TEST_ASSERT(vk_model_supported_split(&c0, &wb2, &ms, host0) == NULL,
+                    "vk_model_supported leaves a host layer's shared expert to the host");
+        wb2.shared_w2_type_per_layer = sh_k;   /* Q4_K on a 64-wide input */
+        TEST_ASSERT(vk_model_supported(&c0, &wb2, &ms) != NULL,
+                    "vk_model_supported refuses a K-quant shared expert on a narrow width");
+        MoEConfig mw = ms;
+        mw.shared_expert_hidden_dim = 4 * SR_DIM;   /* past hidden_dim (hb, hb2) */
+        TEST_ASSERT(vk_model_supported(&c0, &ws, &mw) != NULL,
+                    "vk_model_supported refuses a shared expert wider than the FFN buffers");
+    }
     TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
     static int tern_types[SR_L];
     for (int l = 0; l < SR_L; l++) tern_types[l] = WEIGHT_TYPE_TERNARY;
@@ -1230,7 +1326,7 @@ static void supported_refusals(void) {
         "an FFN-norm bias (StarCoder2)",
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
-        "a shared expert's gate (Qwen2-MoE)",
+        "-",   /* a shared expert's gate (Qwen2-MoE): row 5-232, taken above */
         "layers reading an earlier layer's KV (Gemma 4)", "a V norm", "per-layer embeddings",
         "per-layer output scales", "per-layer FFN widths", "a sliding layers' head width",
         "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
@@ -1244,7 +1340,7 @@ static void supported_refusals(void) {
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         if (what[i][0] == '-') continue;   /* runs on the GPU now (taken above) */
         Config c = c0;
-        const int routed = (i >= 17 && i <= 24) || i == 38;
+        const int routed = i >= 17 && i <= 24;
         TransformerWeights w = routed ? wm : w0;
         MoEConfig m = routed ? moe : mc;
         switch (i) {
@@ -1277,7 +1373,6 @@ static void supported_refusals(void) {
         case 35: c.residual_scale = 0.22f; break;
         case 36: c.logit_scale = 0.25f; break;
         case 37: c.qk_norm_full = 1; break;
-        case 38: w.moe_shared_gate = sr_biases; break;
         case 39: c.kv_layers = 1; break;
         case 40: c.v_norm = 1; break;
         case 41: c.ple_dim = 8; break;
