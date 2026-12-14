@@ -1,8 +1,24 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-13. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-14. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-14: Strata and Basalt, surveyed and measured on thor (wip/w9-rivals, row 1-48)
+
+- What: docs/research/llm-engines-survey.md 11.14-11.16 and two 6.2 columns (Strata v0.2.31,
+  Basalt v0.7.3, each claim cited at its tag); docs/reports/rivals-thor-2026-12-14.md, the
+  measurement on thor with llama.cpp v1.1.1 as the reference: Table A2 (Qwen3-Coder-30B-A3B
+  Q4_K_M whole on the RTX PRO 4000: davros CUDA 0.38x/0.49x/0.57x llama.cpp at 1/4/16 requests,
+  with an Nsight split per decode token), Table A1 (Qwen4-35B-A3B Q4_K_M at one request: davros
+  CPU against llama.cpp CPU, llama.cpp GPU with CPU experts and Strata), Table B (each engine's
+  own pack and defaults, with KL against one llama.cpp base).
+- Why: owner question, 2026-12-14 ("where are we against Strata and Basalt").
+- Found: davros's CUDA MoE router runs one thread per row (9.2 of 20.9 ms a token at one
+  request; llama.cpp 0.15 ms), and its routed experts' decode GEMV is F32 (4.4 ms against
+  llama.cpp's 2.0 + 0.7). Row 5-240 takes both.
+- Verified: every engine built from source on thor with CUDA 13.0.88; runs under thor-hold.sh,
+  waiting for a load under 4; A/A before the A2 A/B; evidence under /scratch/davros/w9-rivals/ev.
 
 ### 2026-12-13: the CPU part runs QK-norm and wide-head models (wip/w9-cpupart, ROADMAP 5.3, row 5-233)
 

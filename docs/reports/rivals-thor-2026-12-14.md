@@ -21,7 +21,8 @@ common reference. The survey of both engines is `docs/research/llm-engines-surve
   GPU, llama.cpp (attention on the card, experts on the CPU) reaches 23 ms and Strata (an expert
   cache filling the card) 7.0 ms. That 11x is the missing feature (5-231), not a kernel race.
 - Table B, each engine's own pack and defaults: Basalt's NVFP4 pack with its DFlash 2 drafter
-  decodes at 3.9-4.2 ms a token and davros (CPU, MTP sidecar) at 65-67 ms.
+  decodes at 3.9-4.2 ms a token (6.8 with the drafter off), Strata's Balanced pack with MTP at 8.7
+  ms, and davros (CPU, MTP sidecar) at 65-67 ms.
 
 ## Host and builds
 
@@ -145,12 +146,28 @@ Qwen4 on CUDA (5-231 after 5-215).
 
 | Engine | Pack | Defaults that differ | c1 TPOT p50 ms | c1 TTFT p50 ms | c4 tok/s | Quality |
 |---|---|---|---|---|---|---|
-| Basalt | Qwen4-35B-A3B-NVFP4.basalt (34.4 GB) | DFlash 2 drafter (accepted 59-83%, 1.5-2.3 tokens a window), KV int8 | 3.9, 4.2 | 119, 125 | 308.9, 319.7 | see below |
-| davros | the Q4_K_M GGUF, CPU | MTP drafts from Unsloth's Q8_0 sidecar | 65.3, 66.5 | 3578, 2627 | 15.9, 17.3 | see below |
-| Strata | Balanced v3 .strata + PLE Q4 + MTP | MTP `--spec 2` | pending | pending | pending | pending |
+| Basalt | Qwen4-35B-A3B-NVFP4.basalt (34.4 GB) | DFlash 2 drafter (accepted 59-83%, 1.5-2.3 tokens a window), KV int8 | 3.9, 4.2 | 119, 125 | 308.9, 319.7 | KL 0.0985 (median 0.034), same top-1 87.8%, PPL 6.531, through its decode path (`tools/ppl_gate.py`) |
+| Basalt, drafter off | the same, `"spec": 0` | KV int8 | 6.8, 6.8 | 124, 125 | 221.0, 231.3 | as above |
+| Strata | Qwen4-35B-A3B-Balanced-v3.strata (24.9 GB) + PLE Q4 + MTP.strata, on strata-q4-lite | MTP `--spec 2` (qwen4_family.STRATA_SPEC_ARGS); one slot: the server passes no `--parallel` to strata-q4-lite until the engine reports it (`terminal/strata_control/qwen4_family.py:705-710`; its log: "1 slot") | 8.8, 8.7 | 246, 245 | 92.5, 93.5 (one at a time; TTFT p50 3.6 s) | Strata publishes 0.0266 KL against BF16 for Balanced v2 (22.64 GB; 36 prompts x 160 tokens, measured 2026-12-04, the model card at `7075570a`), not for the v3 file run here; its API gives at most 20 log-probabilities a token through chat (`terminal/serve/server_parts/core.py:52-59`), not the full distribution a KL against llama.cpp's base needs |
+| davros | the Q4_K_M GGUF, CPU | MTP drafts from Unsloth's Q8_0 sidecar | 65.3, 66.5 | 3578, 2627 | 15.9, 17.3 | PPL 6.546 (`--perplexity`); no KL (below) |
+| llama.cpp | the Q4_K_M GGUF, `-ngl 99 --cpu-moe` | none (no Qwen4 MTP in llama-server) | 23.0-23.8 (A1) | 1264-1324 (A1) | not run | KL 0.0201 (median 0.0054), same top-1 94.5%, PPL 6.568 |
 
-Same client and prompts as A1, 2 rounds. Quality: pending (a llama.cpp CPU base of the Q4_K_M on
-40 chunks of 512 tokens of wikitext-2 test, then each engine that exposes logits scored against it).
+Same client and prompts as A1, 2 rounds each; the Strata and Basalt-drafter-off rows ran at a load
+of 3-5, Basalt's first round at 4, its second at 26-28 (another job), and the davros rows at
+3.5-43 (its own 48 threads raise it).
+Quality: the base is llama.cpp's CPU run of the same Q4_K_M on wikitext-2 test, 40 chunks of 512
+tokens, the second half of each scored (`llama-perplexity --kl-divergence-base`; PPL 6.553 +- 0.172).
+Every number in the column is against that base, so it measures distance from the Q4_K_M on the CPU,
+not from BF16: Basalt's NVFP4 is a different quantization of the BF16 model (its own figure against
+BF16 is chat KLD 0.097, `docs/precision/qwen4-35b-a3b.md:64-69`), and llama.cpp's GPU row differs from
+the base only in arithmetic. davros's `tools/kl_divergence` refuses Qwen4 (its CPU part runs only
+dense attention, `src/backend/cpu_backend.c:85`, row 5-233), so davros has perplexity on the same
+chunks only: 6.546 against the base's 6.553.
+
+Drafting is worth 1.7x to Basalt at one request (6.8 to 4.0 ms) and 1.2x to davros (79 to 66 ms).
+Basalt's NVFP4 pack without its drafter (6.8 ms) and Strata's Q4_K_M route without one (7.0 ms, A1)
+are close; Strata's own pack with MTP (8.7 ms) is slower than its GGUF route without (7.0 ms) on this
+card; this run does not explain why (Strata was not profiled).
 
 ## Proposed rows
 
@@ -158,6 +175,10 @@ Same client and prompts as A1, 2 rounds. Quality: pending (a llama.cpp CPU base 
   8-bit activations with integer dots.
 - davros CPU prompt processing on Qwen4-35B-A3B about 1.9x slower than llama.cpp's at 48 threads
   (A1 TTFT): profile the prompt path (QSA indexer, PLE gather, DeltaNet chunks).
+- `tools/kl_divergence` cannot make or score a Qwen4 KL (the CPU part's refusal, row 5-233): a
+  Qwen4 KL against llama.cpp needs it, or a CPU-only path in the tool.
+- Strata's own pack with MTP (8.7 ms a token) is slower than its GGUF route without drafts (7.0)
+  on this card: not davros's problem, noted for a later rerun with Strata's `strata bench run`.
 - `tools/bench_serve.py` waits the whole 600 s of `wait_health` after its server has exited: stop
   when the process is gone.
 - thor: a preflight in `thor-hold.sh` for load and other agents' processes.
@@ -170,4 +191,7 @@ Scripts are in `/scratch/davros/w9-rivals/` on werk and thor; raw results in its
 - Profiles: `prof-a2.sh` (davros), `prof-llama.sh` (llama.cpp), then `kern-window.sh
   ev/prof-a2/<engine>.sqlite <router kernel> 48`.
 - A1: `CONC=1 a1-serve.sh 3`, Strata's config `strata-a1.json`.
-- B: `b-serve.sh 2`, Strata's config `strata-b.json`.
+- B: `b-serve.sh 2`, then `b-serve.sh 2 strata-b basalt-nospec`; Strata's config `strata-b.json`
+  (its tokenizer made as its setup does: `strata_tokenizer.extract_hf(..., pre="qwen35")`,
+  `terminal/setup.py:11684-11695`).
+- Quality: `kl-qwen4.sh base`, then `basalt`, `llama` and `davros-ppl`.
