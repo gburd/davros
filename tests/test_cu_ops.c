@@ -47,6 +47,10 @@
  *      output is within float rounding of a double reference through its
  *      expert's dequantized Q4_K weights, and each row count 1..16 gives
  *      its entries the 16-row step's bits;
+ *   7b. the router (cu_moe_route) has the thread-per-row kernel's
+ *      (cu_moe_route_ref) picks and weights, bit for bit, for 8 to 512
+ *      experts, top 1 to 8, all three gatings, with and without a bias,
+ *      on logits with exact ties and with near ties;
  *   8. the norm and the SiLU-multiply with F16 outputs (cu_rmsnorm_h,
  *      cu_act_mul_h): the F16 has cu_f32_to_f16's bits of cu_rmsnorm's and
  *      cu_act_mul's F32, saturated at 65504, and the F32 they write (only
@@ -1180,6 +1184,61 @@ static void moe_parts(void) {
     free(wf); free(x); free(lg); free(out); free(all); free(wgt); free(wq);
 }
 
+/* Logits for route_parts: fill 0 uniform in [-2, 2), 1 on a grid of
+ * halves (exact ties, before and after a bias on a grid of quarters), 2
+ * that grid with some values one ulp up (logits that differ but can round
+ * to one probability). */
+static float route_logit(int fill) {
+    if (fill == 0) return 2.0f * frand();
+    float v = (float)(int)(4.0f * frand()) * 0.5f;
+    return fill == 2 && frand() > 0.0f ? nextafterf(v, 1e9f) : v;
+}
+
+/* Part 7b: cu_moe_route has cu_moe_route_ref's picks and weights, bit for
+ * bit, over expert counts, k, the three gatings, with and without a bias,
+ * renormalised or scaled, on logits with and without ties. */
+static void route_parts(void) {
+    enum { RR = 37, RNE = 512, RK = 8, NNE = 7 };
+    static const int nes[NNE] = {8, 32, 60, 64, 128, 256, 512}, ks[] = {1, 2, 4, 6, 8};
+    float *lg = (float *)malloc((size_t)RR * RNE * 4), bias[RNE];
+    float *lg_d = (float *)dev_copy(NULL, (size_t)RR * RNE * 4);
+    float *b_d = (float *)dev_copy(NULL, RNE * 4);
+    float *w_d = (float *)dev_copy(NULL, RR * RK * 4), *wr_d = (float *)dev_copy(NULL, RR * RK * 4);
+    int *p_d = (int *)dev_copy(NULL, RR * RK * 4), *pr_d = (int *)dev_copy(NULL, RR * RK * 4);
+    int ok = lg && lg_d && b_d && w_d && wr_d && p_d && pr_d, cases = 0, bad = 0;
+    TEST_ASSERT(ok, "router buffers on the device");
+    for (int fill = 0; ok && fill < 3; fill++) {
+        for (int i = 0; i < RR * RNE; i++) lg[i] = route_logit(fill);
+        for (int i = 0; i < RNE; i++)
+            bias[i] = fill ? (float)(int)(2.0f * frand()) * 0.25f : frand();
+        ok = cudaMemcpy(lg_d, lg, (size_t)RR * RNE * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(b_d, bias, RNE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        for (int c = 0; ok && c < NNE * 5 * 3 * 2 * 2; c++) {
+            const int ne = nes[c % NNE], k = ks[c / NNE % 5], gating = c / (NNE * 5) % 3;
+            const int with_bias = c / (NNE * 15) % 2, norm = c / (NNE * 30) % 2;
+            const float *b = with_bias ? b_d : NULL, scale = norm ? 0.0f : 2.5f;
+            int p[RR * RK], pr[RR * RK];
+            float w[RR * RK], wr[RR * RK];
+            ok = cu_moe_route(NULL, lg_d, b, p_d, w_d, RR, ne, k, gating, norm, scale) == 0 &&
+                 cu_moe_route_ref(NULL, lg_d, b, pr_d, wr_d, RR, ne, k, gating, norm, scale) == 0 &&
+                 cudaMemcpy(p, p_d, (size_t)RR * k * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                 cudaMemcpy(pr, pr_d, (size_t)RR * k * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                 cudaMemcpy(w, w_d, (size_t)RR * k * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                 cudaMemcpy(wr, wr_d, (size_t)RR * k * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            cases++;
+            bad += ok && (memcmp(p, pr, (size_t)RR * k * 4) != 0 ||
+                          memcmp(w, wr, (size_t)RR * k * 4) != 0);
+        }
+    }
+    printf("  router: %d cases of %d rows (ne 8..512, k 1..8, gating 0/1/2, bias, ties): "
+           "%d differ from the thread-per-row kernel\n", cases, RR, bad);
+    TEST_ASSERT(ok, "router steps ran");
+    TEST_ASSERT(ok && bad == 0,
+                "cu_moe_route has cu_moe_route_ref's picks and weights, bit for bit");
+    cudaFree(lg_d); cudaFree(b_d); cudaFree(w_d); cudaFree(wr_d); cudaFree(p_d); cudaFree(pr_d);
+    free(lg);
+}
+
 /* Part 8: the F16 outputs of cu_rmsnorm_h and cu_act_mul_h. */
 static void f16_out_parts(void) {
     enum { R = 5, N = 1000, R32 = 2 };
@@ -1527,6 +1586,7 @@ int main(void) {
     fgemv_parts();
     kq_parts();
     moe_parts();
+    route_parts();
     f16_out_parts();
     gpt_oss_parts();
     attn_parts(mask);

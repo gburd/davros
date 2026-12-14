@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-14. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-14: the CUDA MoE router a warp per row (row 5-240, wip/w9-moedec)
+
+- What: cu_moe_route's moe_route_kernel runs a warp per row (four rows a 128-thread block)
+  where it ran one thread per row: lane l holds experts l, l + 32, ... (NJ of them, a template
+  picked by the expert count), computes each probability once, and each of the k picks is a
+  warp argmax over the free experts. The softmax's sum still adds the experts in expert order,
+  ties still go to the lowest index, and the picks are taken on the probabilities, so the
+  picks and weights have the old kernel's bits for every gating (softmax, sigmoid, GPT-OSS's
+  softmax of the picks), bias, renormalisation and scale. The old kernel stays as
+  moe_route_ref_kernel (cu_moe_route_ref), the test's reference.
+- Why: at one row a step the old kernel ran the whole softmax and k passes over all experts,
+  an expf per expert per pass, in one thread: 191 us a layer on Qwen3-Coder-30B-A3B (128
+  experts, top 8), 9.2 of a 20.9 ms token (w9-rivals' nsys). Now 3.3 us, 0.16 ms a token
+  (llama.cpp's topk_moe_cuda: 0.15). Decode on an RTX PRO 4000: c1 55.2 -> 91.5 tok/s.
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_cu_ops.c (route_parts).
+
 ### 2026-12-14: Gemma 4 31B on CUDA (wip/w9-gemma4, row 5-221 stage 1)
 
 - What: cu_model takes the Vulkan commit's per-layer KV layout (`kv_ofs`, `pos_elems`) in its
@@ -70,7 +86,6 @@
   preemption timeout: proposed row), E2B/E4B, 26B-A4B.
 - Affected: src/gpu/vk_model.c, src/gpu/shaders/{attn,attn_gqa,attn_rows,attn_reduce,kv_store,
   qk_norm,rope,scale}.comp, include/gpu/vk_model.h, tests/test_vk_model.c, tests/test_vk_ops.c.
-
 ### 2026-12-14: Strata and Basalt, surveyed and measured on thor (wip/w9-rivals, row 1-48)
 
 - What: docs/research/llm-engines-survey.md 11.14-11.16 and two 6.2 columns (Strata v0.2.31,

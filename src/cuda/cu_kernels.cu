@@ -1375,9 +1375,11 @@ extern "C" int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t 
  * the row's ne logits, softmax (or sigmoid) over them, the top k by
  * probability (the lowest index wins a tie), optionally renormalised to
  * sum 1, then scaled. Gating 2 (GPT-OSS) picks by raw logit and softmaxes
- * the k picks, the largest first, as moe_route.comp. */
-__global__ void moe_route_kernel(const float *logits, const float *bias, int *pick, float *wgt,
-                                 int rows, int ne, int k, int gating, int norm, float scale) {
+ * the k picks, the largest first, as moe_route.comp. Every step runs in
+ * order in one thread: the bit reference of moe_route_kernel
+ * (cu_moe_route_ref, for the tests). */
+__global__ void moe_route_ref_kernel(const float *logits, const float *bias, int *pick, float *wgt,
+                                     int rows, int ne, int k, int gating, int norm, float scale) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const float *L = logits + (size_t)r * ne;
@@ -1417,6 +1419,101 @@ __global__ void moe_route_kernel(const float *logits, const float *bias, int *pi
     for (int i = 0; i < k; i++) {
         pick[(size_t)r * k + i] = sel[i];
         wgt[(size_t)r * k + i] = sw[i] / sum * sc;
+    }
+}
+
+/* Warp per row: moe_route_ref_kernel's picks and weights, bit for bit, in
+ * about 3 us where one thread a row took about 200 us for 128 experts and
+ * top 8 (RTX PRO 4000, row 5-240). Lane l holds the row's experts l, l +
+ * 32, ... (NJ of them, ne <= 32 NJ): their biased logits, then their
+ * probabilities, each computed once with the reference's expressions. The
+ * softmax's max is a warp max (exact in any order); its sum adds the
+ * experts in expert order, as the reference does, since a tree sum would
+ * round differently. Each of the k picks is a warp argmax over the
+ * probabilities not yet taken, the lowest index winning a tie, as the
+ * reference's strict > scan. The picks are made on the probabilities, not
+ * on the logits: two logits a few ulps apart can round to one probability,
+ * and then the reference takes the lower index. Lane i keeps pick i, so
+ * GPT-OSS's softmax of the picks and the weights' sums run over lanes in
+ * pick order, the reference's order. */
+template <int NJ>
+__global__ void __launch_bounds__(128)
+moe_route_kernel(const float *logits, const float *bias, int *pick, float *wgt, int rows, int ne,
+                 int k, int gating, int norm, float scale) {
+    const int lane = threadIdx.x & 31, r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    const float *L = logits + (size_t)r * ne;
+    float v[NJ];
+#pragma unroll
+    for (int j = 0; j < NJ; j++) {
+        const int e = lane + 32 * j;
+        v[j] = e < ne ? L[e] + (bias ? bias[e] : 0.0f) : 0.0f;
+    }
+
+    /* The probabilities in place of the logits. */
+    if (gating == 0) {
+        float mx = -3.402823e38f, z = 0.0f;
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+            if (lane + 32 * j < ne) mx = fmaxf(mx, v[j]);
+        mx = warp_max(mx);
+#pragma unroll
+        for (int j = 0; j < NJ; j++) {
+            if (lane + 32 * j < ne) v[j] = expf(v[j] - mx);
+#pragma unroll
+            for (int l = 0; l < 32; l++) {
+                const float t = CU_SHFL(v[j], l);
+                if (32 * j + l < ne) z += t;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+            if (lane + 32 * j < ne) v[j] = v[j] / z;
+    } else if (gating == 1) {
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+            if (lane + 32 * j < ne) v[j] = 1.0f / (1.0f + expf(-v[j]));
+    }
+
+    /* The k picks: each lane's best free expert, then the warp's. Every
+     * lane ends a pass with the same winner: the comparison is a total
+     * order. */
+    unsigned taken = 0;
+    int mine = -1;
+    float mw = 0.0f, top = 0.0f, sum = 0.0f;
+    for (int i = 0; i < k; i++) {
+        int best = -1;
+        float bv = -3.402823e38f;
+#pragma unroll
+        for (int j = 0; j < NJ; j++)
+            if (lane + 32 * j < ne && !(taken >> j & 1u) && v[j] > bv) {
+                bv = v[j];
+                best = lane + 32 * j;
+            }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = CU_SHFL_XOR(bv, o);
+            const int ob = CU_SHFL_XOR(best, o);
+            if (ov > bv || (ov == bv && ob < best)) { bv = ov; best = ob; }
+        }
+        if (best >= 0 && (best & 31) == lane) taken |= 1u << (best >> 5);
+        if (lane == i) { mine = best; mw = bv; }
+        if (i == 0) top = bv;
+        sum += bv;
+    }
+    if (gating == 2) {
+        const float e = lane < k ? expf(mw - top) : 0.0f;
+        sum = 0.0f;
+        for (int i = 0; i < k; i++) sum += CU_SHFL(e, i);
+        mw = e / sum;
+        sum = 0.0f;
+        for (int i = 0; i < k; i++) sum += CU_SHFL(mw, i);
+    }
+    sum = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+    const float sc = scale != 0.0f ? scale : 1.0f;
+    if (lane < k) {
+        pick[(size_t)r * k + lane] = mine;
+        wgt[(size_t)r * k + lane] = mw / sum * sc;
     }
 }
 
@@ -1530,9 +1627,27 @@ __global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, c
 extern "C" int cu_moe_route(void *st, const float *logits, const float *bias, int *pick, float *wgt,
                             int rows, int ne, int k, int gating, int norm, float scale) {
     if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE) return -1;
+    /* Four rows a block, a lane's experts the fewest that cover ne. */
+    const unsigned g = (unsigned)((rows + 3) / 4);
+#define ROUTE(NJ)                                                                       \
+    moe_route_kernel<NJ><<<g, 128, 0, ST(st)>>>(logits, bias, pick, wgt, rows, ne, k, gating, \
+                                                norm, scale)
+    if (ne <= 32) ROUTE(1);
+    else if (ne <= 64) ROUTE(2);
+    else if (ne <= 128) ROUTE(4);
+    else if (ne <= 256) ROUTE(8);
+    else ROUTE(16);
+#undef ROUTE
+    return LAUNCHED();
+}
+
+extern "C" int cu_moe_route_ref(void *st, const float *logits, const float *bias, int *pick,
+                                float *wgt, int rows, int ne, int k, int gating, int norm,
+                                float scale) {
+    if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE) return -1;
     unsigned g = (unsigned)((rows + 127) / 128);
-    moe_route_kernel<<<g, 128, 0, ST(st)>>>(logits, bias, pick, wgt, rows, ne, k, gating, norm,
-                                            scale);
+    moe_route_ref_kernel<<<g, 128, 0, ST(st)>>>(logits, bias, pick, wgt, rows, ne, k, gating, norm,
+                                                scale);
     return LAUNCHED();
 }
 

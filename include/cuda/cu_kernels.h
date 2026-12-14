@@ -160,6 +160,10 @@ int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t n, size_t n
  * k or ne out of range. */
 int cu_moe_route(void *st, const float *logits, const float *bias, int *pick, float *wgt, int rows,
                  int ne, int k, int gating, int norm, float scale);
+/* Tests: cu_moe_route one thread a row, every step in order: the bits
+ * cu_moe_route must give. */
+int cu_moe_route_ref(void *st, const float *logits, const float *bias, int *pick, float *wgt,
+                     int rows, int ne, int k, int gating, int norm, float scale);
 /* The entries pick [entries] grouped by expert in expert, then entry,
  * order: sorted entry i is entry er[i] of expert eid[i]; ofs[e] ..
  * ofs[e + 1] are expert e's (ofs: ne + 1 ints). */
