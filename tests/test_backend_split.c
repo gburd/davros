@@ -219,10 +219,11 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
 static Trace trace(const Placement *pl) { return trace_rows(pl, 0, NULL); }
 
 /* The CPU part's refusals, without a model: supported() takes a QK-norm
- * (wide-head) model and refuses routed experts, MLA and recurrent layers;
- * part_create refuses a wide-head range that cannot run alone: Gemma 4's
- * per-layer embeddings past layer 0, a layer reading the KV of a layer
- * before the range, and a slice of Gemma 3n's AltUp stack. */
+ * (wide-head) model and routed experts, and refuses MLA, recurrent layers
+ * and shared experts; part_create refuses a wide-head range that cannot
+ * run alone: Gemma 4's per-layer embeddings past layer 0, a layer reading
+ * the KV of a layer before the range, and a slice of Gemma 3n's AltUp
+ * stack. */
 static void test_cpu_refusals(void) {
     const DvBackendOps *cpu = dv_backend_cpu();
     Config c;
@@ -237,12 +238,16 @@ static void test_cpu_refusals(void) {
     mc.attn_head_dim = 64;
     TEST_ASSERT(cpu->supported(NULL, &c, &w, &mc) == NULL,
                 "CPU part: a QK-norm (wide-head) model runs");
-    static const struct { int moe, mla, lin; const char *what; } bad[] = {
-        { 1, 0, 0, "routed experts" }, { 0, 1, 0, "MLA" }, { 0, 0, 1, "linear attention" },
+    MoEConfig moe = mc;
+    moe.is_moe = true;
+    TEST_ASSERT(cpu->supported(NULL, &c, &w, &moe) == NULL, "CPU part: routed experts run");
+    static const struct { int shared, mla, lin; const char *what; } bad[] = {
+        { 1, 0, 0, "shared experts" }, { 0, 1, 0, "MLA" }, { 0, 0, 1, "linear attention" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         MoEConfig m = mc;
-        m.is_moe = bad[i].moe != 0;
+        m.is_moe = bad[i].shared != 0;
+        m.n_shared_experts = bad[i].shared;
         m.has_mla = bad[i].mla;
         m.has_linear_attn = bad[i].lin;
         char what[96];
@@ -1122,9 +1127,32 @@ int main(void) {
     printf("  split at layer %d of %d\n", k, M.config.n_layers);
     if (M.moe_config.is_moe) {
         char err[512] = "";
+        /* Routed experts in CPU parts (row 5-233 step 2), when the CPU's
+         * parts take the model: split against whole, the KV sizes and
+         * kv_io; then the MoE split on the GPU, and the CPU's first layers
+         * beside the GPU's last (experts on the GPU) where it runs them. */
+        const int parts = dv_backend_cpu()->supported(NULL, &M.config, &M.weights,
+                                                      &M.moe_config) == NULL;
+        if (parts) {
+            test_cpu_split(k);
+            test_kv_bytes(dv_backend_cpu(), 0, k, "--kv-type");
+            test_kv_bytes(dv_backend_cpu(), k, M.config.n_layers, "--kv-type");
+            test_kv_io(dv_backend_cpu(), k, 0.0, "CPU");
+        } else {
+            printf("  (the CPU's parts refuse this MoE model) CPU split skipped\n");
+        }
         const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
         if (!vk) printf("  (%s) MoE split skipped\n", err);
-        else test_moe_split(vk);
+        else {
+            test_moe_split(vk);
+            if (parts) {
+                tn_q8_0_f32_activations = 1;
+                setenv("DAVROS_VK_KV", "f32", 1);
+                test_split_text(vk, k);
+                unsetenv("DAVROS_VK_KV");
+                tn_q8_0_f32_activations = 0;
+            }
+        }
     } else if (dv_backend_cpu()->supported(NULL, &M.config, &M.weights, &M.moe_config)) {
         printf("  (model not batchable) skipped\n");
     } else {

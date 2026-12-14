@@ -29,12 +29,16 @@ struct DvPart {
      * which the GPU modules need (they keep the pointer). */
     const Config             *cfg_seen;
     Config                    cfg_then;
-    /* wide (spec->mc->has_qk_norm: Qwen3, Gemma 3 and 4, Phi-3, ...): the
-     * model's own cfg, w and mc, and the layers keep their indices (the
-     * wide-head attention reads per-layer shapes and norms by them). Else
-     * cfg's n_layers is l1 - l0 and w is weights_layer_view at l0. */
-    int                       wide;
-    MoEConfig                 mc;         /* wide: spec->mc's copy */
+    /* abs: the layers keep their own indices, with the model's weights and
+     * a copy of spec->mc (the wide-head attention reads per-layer shapes
+     * and norms by them, the routed experts their per-layer arrays). wide
+     * (mc->has_qk_norm: Qwen3, Gemma 3 and 4, ...): the model's own cfg,
+     * KV in the wide-head cache's buffers of the range; else (Mixtral)
+     * cfg's n_layers is l1, the generic cache holding layers 0 .. l1 - 1.
+     * Neither (dense): cfg's n_layers is l1 - l0 and w is
+     * weights_layer_view at l0. */
+    int                       abs, wide;
+    MoEConfig                 mc;
     Config                    cfg;
     TransformerWeights        w;
     DvPartSpec                spec;
@@ -89,9 +93,12 @@ static const char *cpu_supported(const DvDevice *d, const Config *cfg,
         return "the model does not run batched on the CPU";
     /* A part's slots hold KV for its own layers only: the generic cache and
      * the wide-head one (cpu_part_create) are indexed so; MLA's latent
-     * cache, recurrent state and routed experts are not yet. */
-    if (mc && (mc->is_moe || mc->has_mla || moe_is_recurrent(mc)))
-        return "MLA, recurrent layers and routed experts do not run in a CPU part yet";
+     * cache and recurrent state are not yet, and shared experts are not
+     * tested in a part (row 5-233 step 3). */
+    if (mc && (mc->has_mla || moe_is_recurrent(mc)))
+        return "MLA and recurrent layers do not run in a CPU part yet";
+    if (mc && mc->is_moe && (mc->n_shared_experts > 0 || w->moe_shared_gate))
+        return "shared experts do not run in a CPU part yet";
     return NULL;
 }
 
@@ -108,14 +115,15 @@ static size_t wide_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int 
     return floats * 2u * sizeof(float);
 }
 
-/* As cpu_part_create counts the slots' KV: the generic cache at --kv-type,
- * the wide-head one in F32. */
+/* As cpu_part_create counts the slots' KV: the generic cache at --kv-type
+ * (of layers 0 .. l1 - 1 for routed experts, whose layers keep their
+ * indices), the wide-head one in F32. */
 static size_t cpu_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
                                    int l0, int l1) {
     (void)d;
     if (mc && mc->has_qk_norm) return wide_kv_bytes_per_pos(cfg, mc, l0, l1);
     Config c = *cfg;
-    c.n_layers = l1 - l0;
+    c.n_layers = mc && mc->is_moe ? l1 : l1 - l0;
     return (size_t)kv_strategy_bytes_per_token(&c, NULL);
 }
 
@@ -163,15 +171,21 @@ static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const Transformer
     p->cfg = *cfg;
     p->last = spec->l1 == cfg->n_layers;
     p->wide = spec->mc && spec->mc->has_qk_norm;
+    p->abs = p->wide || (spec->mc && spec->mc->is_moe);
     const char *why = p->wide ? wide_range_why(cfg, w, spec->l0, spec->l1) : NULL;
     if (why) {
         set_err(err, err_cap, why);
         free(p);
         return NULL;
     }
-    if (p->wide) {
+    if (p->abs) {
         p->mc = *spec->mc;
         p->w = *w;
+        /* shortcut: a generic-cache MoE part (Mixtral) past layer 0 holds
+         * KV for layers 0 .. l0 - 1 it never runs; the CLI's CPU part
+         * starts at layer 0. Give kv_row a layer base when a later CPU part
+         * matters. */
+        if (!p->wide) p->cfg.n_layers = spec->l1;
     } else {
         p->cfg.n_layers = spec->l1 - spec->l0;
         weights_layer_view(&p->w, w, spec->l0);
@@ -232,7 +246,7 @@ static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
         p->row_state[r] = &p->slots[s->slot[r]];
     }
     unsigned long long t0 = now_ns();
-    TernaryError e = p->wide
+    TernaryError e = p->abs
         ? transformer_forward_layers(s->tokens, s->x, s->pos, p->row_state, s->n, p->spec.l0,
                                      p->spec.l1, p->last, s->want, &p->cfg, &p->w, &p->sb,
                                      &p->mc, p->d->tp, p->logits)
@@ -372,12 +386,13 @@ static int cpu_kv_read(DvPart *p, int slot, int p0, int p1, void *dst) {
     }
     const RunState *s = &p->slots[slot];
     const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
+    const int base = p->abs ? p->spec.l0 : 0;   /* the cache's index of the part's first layer */
     const size_t lay = (size_t)nh * hd, row = (size_t)hd * sizeof(float);
     float *out = (float *)dst;
     for (int pos = p0; pos < p1; pos++)
         for (int l = 0; l < nl; l++)
             for (int h = 0; h < nh; h++) {
-                const size_t r = kv_row(s, l, h, pos, nh) * (size_t)hd;
+                const size_t r = kv_row(s, l + base, h, pos, nh) * (size_t)hd;
                 float *k = out + ((size_t)(pos - p0) * nl + l) * 2 * lay + (size_t)h * hd;
                 memcpy(k, s->key_cache + r, row);
                 memcpy(k + lay, s->value_cache + r, row);
@@ -394,12 +409,13 @@ static int cpu_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     }
     RunState *s = &p->slots[slot];
     const int nh = io.n_kv_heads, hd = io.head_dim, nl = io.l1 - io.l0;
+    const int base = p->abs ? p->spec.l0 : 0;   /* the cache's index of the part's first layer */
     const size_t lay = (size_t)nh * hd, row = (size_t)hd * sizeof(float);
     const float *in = (const float *)src;
     for (int pos = p0; pos < p1; pos++)
         for (int l = 0; l < nl; l++)
             for (int h = 0; h < nh; h++) {
-                const size_t r = kv_row(s, l, h, pos, nh) * (size_t)hd;
+                const size_t r = kv_row(s, l + base, h, pos, nh) * (size_t)hd;
                 const float *k = in + ((size_t)(pos - p0) * nl + l) * 2 * lay + (size_t)h * hd;
                 memcpy(s->key_cache + r, k, row);
                 memcpy(s->value_cache + r, k + lay, row);

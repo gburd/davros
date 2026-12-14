@@ -10,8 +10,10 @@
  * the step and returns fence -1. Each slot has a RunState of its own whose
  * KV cache holds only the part's layers: the generic cache of l1 - l0
  * layers, or for a QK-norm model (Qwen3, Gemma 3 and 4) the wide-head
- * cache's buffers of the range's layers at their own indices. Routed
- * experts, MLA and recurrent layers are refused (supported() says why).
+ * cache's buffers of the range's layers at their own indices. A routed-
+ * expert model's layers keep their indices too (the generic cache of l1
+ * layers for Mixtral). Shared experts, MLA and recurrent layers are
+ * refused (supported() says why).
  */
 
 #include "backend/backend.h"

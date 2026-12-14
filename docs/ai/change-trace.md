@@ -12,8 +12,10 @@
   its slots hold the wide-head cache for [l0, l1) only (qwen3moe_run_state_alloc_layers). kv_io moves
   each own-KV layer's heads at its own width (Gemma 4); kv_bytes_per_pos counts the same. part_create
   refuses a range that cannot run alone: Gemma 4's per-layer embeddings past layer 0, a layer whose
-  KV source is before the range, a slice of Gemma 3n. supported() still refuses routed experts, MLA
-  and recurrent layers. device_note_kv_types names a wide-head CPU part's KV f32.
+  KV source is before the range, a slice of Gemma 3n. A routed-expert model without shared experts
+  (Qwen3-MoE, Mixtral) runs the same way, its layers at their own indices (a Mixtral part's generic
+  cache holds layers 0 .. l1 - 1; the CLI's CPU part starts at layer 0). supported() refuses shared
+  experts, MLA and recurrent layers. device_note_kv_types names a wide-head CPU part's KV f32.
 - Why: cpu_supported refused every QK-norm model, so --gpu-layers could not split Qwen3 or Gemma
   (Gemma 4 31B on an 8 GB card; w9-gemma4), auto served them on the CPU alone (5-153), and
   tools/kl_divergence had no CPU base for them.
@@ -33,6 +35,9 @@
   Gemma 3 1B) and on CUDA (RTX 3070 Ti: Qwen3-0.6B, Gemma 3 1B). kl_divergence --device cpu on
   Qwen3-0.6B: a base whose CPU rerun scores KLD 0; on Gemma 4 31B, chunk 1 0.358 against
   llama.cpp's CPU base (llama.cpp's own CPU 0.359 after 3 chunks).
+- Routed experts (step 2): test_backend_split on TinyMixtral (CPU split bits, KV sizes, kv_io, split
+  text 3/3) and Qwen3-MoE tiny (the same, text 2/3 + a near tie of 0.10); e2e_moe_split 29/0;
+  TinyMixtral --device vulkan --gpu-layers 6 on the UHD 630 gives the CPU server's reply.
 
 ### 2026-12-13: libxtc builds with its own configured flags (wip/w9-xtc1212)
 
