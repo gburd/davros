@@ -11,10 +11,10 @@ common reference. The survey of both engines is `docs/research/llm-engines-surve
   three others); Basalt loads only its `.basalt` packs; davros refuses Qwen3.5/3.6 and Qwen4 on
   Vulkan and CUDA (rows 5-215, 5-231). So the one identical-config GPU comparison is davros against
   llama.cpp (Table A2), and Qwen4-35B-A3B compares davros's CPU path with GPU engines (Table A1).
-- Table A2, Qwen3-Coder-30B-A3B Q4_K_M whole on the card: davros CUDA serves 0.38x, 0.49x and
-  0.57x llama.cpp's tokens per second at 1, 4 and 16 requests. Profiled: at one request, 9.2 of
-  davros's 20.9 ms a token are the MoE router, one GPU thread per row (llama.cpp: 0.15 ms), and 4.4
-  ms the routed experts' F32 GEMV (llama.cpp's integer MMVQ: 2.0 ms plus 0.7 ms of activation
+- Table A2, Qwen3-Coder-30B-A3B Q4_K_M whole on the card: davros CUDA serves 0.38x, 0.49x and 0.57x
+  llama.cpp's tokens per second at 1, 4 and 16 requests. Profiled: at one request, 9.2 of davros's
+  20.9 ms a token are the MoE router, one GPU thread per row (llama.cpp: 0.15 ms), and 4.4 ms the
+  routed experts' F32 GEMV (llama.cpp's integer MMVQ: 2.0 ms plus 0.7 ms of activation
   quantization). Row 5-240 takes both.
 - Table A1, Qwen4-35B-A3B Q4_K_M, one request: davros on the CPU decodes at 79 ms a token, 1.13x
   faster than llama.cpp on the same 48 cores (90 ms) and with its prompt about 1.9x slower; with the
@@ -26,8 +26,8 @@ common reference. The survey of both engines is `docs/research/llm-engines-surve
 
 ## Host and builds
 
-thor: 2 x 56-core Xeon (AVX-512, AMX; 224 threads, 2 NUMA nodes, 62 GB), RTX PRO 4000 Blackwell
-24 GB (sm_120) on node 0, driver 595.112.07, Linux 7.3.8, NixOS. Every run under
+thor: 2 x 56-core Xeon (AVX-512, AMX; 224 threads, 2 NUMA nodes, 62 GB), RTX PRO 4000 Blackwell 24
+GB (sm_120) on node 0, driver 595.112.07, Linux 7.3.8, NixOS. Every run under
 `/scratch/davros/aws/thor-hold.sh` (the owner's services stopped). Every engine built from source
 with gcc 14.4 and CUDA 13.0.88 (nixpkgs `cudaPackages_13_0`, under `/scratch`): thor's default nvcc
 13.2.51 is one Strata records as miscompiling sm_120 (`terminal/setup.py:7052-7054`).
@@ -41,8 +41,8 @@ with gcc 14.4 and CUDA 13.0.88 (nixpkgs `cudaPackages_13_0`, under `/scratch`): 
 
 Weights: the owner's GGUFs on thor (reflinked into `/scratch/davros/w9-rivals/models/`; nothing
 written to the service's directory), Strata's packs at `strata-engine/Qwen4-35B-A3B-Strata`
-`7075570a`, Basalt's at `jesdga/Qwen4-35B-A3B-Basalt` `fde27ca9`, and Unsloth's Qwen4 MTP sidecar
-at `unsloth/Qwen4-35B-A3B-GGUF` `3260a77d`.
+`7075570a`, Basalt's at `jesdga/Qwen4-35B-A3B-Basalt` `fde27ca9`, and Unsloth's Qwen4 MTP sidecar at
+`unsloth/Qwen4-35B-A3B-GGUF` `3260a77d`.
 
 Background on thor: other agents' jobs ran during several holds (a load of 15-90). Two A1 attempts
 were discarded for it; the measuring scripts wait for a load under 4 before they start and record
@@ -64,10 +64,10 @@ Strata cannot load this model (qwen3moe) and Basalt loads no GGUF, so this is da
 | Prompt cache | on in the KV, `--prompt-cache-mb 0`; no prompt repeats | on in the slots, `--cache-ram 0` |
 | Drafting | off | off |
 
-Client: `tools/bench_serve.py` (vLLM's `endpoint_request_func.py`, `/v1/completions`,
-`ignore_eos`), 512-word prompts (about 520 tokens), 128 output tokens, 16 requests per level, a
-fresh prompt set per level and round. A/A first (davros against itself, 2 rounds), then 6 rounds
-with the server order reversed on odd rounds. Load 2.4 at the start, 2.3 at the end.
+Client: `tools/bench_serve.py` (vLLM's `endpoint_request_func.py`, `/v1/completions`, `ignore_eos`),
+512-word prompts (about 520 tokens), 128 output tokens, 16 requests per level, a fresh prompt set
+per level and round. A/A first (davros against itself, 2 rounds), then 6 rounds with the server
+order reversed on odd rounds. Load 2.4 at the start, 2.3 at the end.
 
 | Requests | davros tok/s | llama.cpp tok/s | davros / llama.cpp, per round | TTFT p50 ms | TPOT p50 ms |
 |---|---|---|---|---|---|
@@ -75,9 +75,9 @@ with the server order reversed on odd rounds. Load 2.4 at the start, 2.3 at the 
 | 4 | 125.6 [123.3-127.7] | 254.7 [251.0-265.5] | 0.488 [0.481-0.497] | 618 / 343 | 27.3 / 13.1 |
 | 16 | 222.9 [220.9-224.4] | 390.7 [383.3-396.8] | 0.572 [0.557-0.582] | 2491 / 1239 | 50.8 / 30.5 |
 
-Medians over the 6 rounds, range in brackets. The A/A rounds differed by 3% at one request and
-under 0.5% at 4 and 16; every round of the A/B loses at every level. davros's GPU was busy 92-95% of
-the run, so the device's kernels are the bound.
+Medians over the 6 rounds, range in brackets. The A/A rounds differed by 3% at one request and under
+0.5% at 4 and 16; every round of the A/B loses at every level. davros's GPU was busy 92-95% of the
+run, so the device's kernels are the bound.
 
 ### Where the time goes (Nsight Systems)
 
@@ -117,12 +117,11 @@ gap a token and the experts about 2. Row 5-240 (w9-moedec) takes the router firs
 | KV | F32 (its CPU default) | f16 | f16 | int8 (its default) |
 | Drafting | off | off | off | none (`--spec 2` is required to start, `engine/src/program/generate.cpp:6254-6258`; no `--mtp`, `--suffix-draft 0`, `--lookup-max-t 0`; its log: drafts accepted 0 of 0) |
 
-Client: `rivals_chat.py` (streamed `/v1/chat/completions`, the only API all of them serve),
-256-word prompts (about 280 tokens), up to 128 tokens, thinking off (`enable_thinking: false`),
-temperature 0, 8 requests, one at a time, 3 rounds interleaved. One request only: the run at 4
-requests was not taken, as other jobs kept thor busy (the lead's fallback). The model ends some
-replies early with thinking off (1-5 of 8 a level in every engine), so the table compares TPOT and
-TTFT.
+Client: `rivals_chat.py` (streamed `/v1/chat/completions`, the only API all of them serve), 256-word
+prompts (about 280 tokens), up to 128 tokens, thinking off (`enable_thinking: false`), temperature
+0, 8 requests, one at a time, 3 rounds interleaved. One request only: the run at 4 requests was not
+taken, as other jobs kept thor busy (the lead's fallback). The model ends some replies early with
+thinking off (1-5 of 8 a level in every engine), so the table compares TPOT and TTFT.
 
 | | TPOT p50 ms, rounds | TTFT p50 ms, rounds | tok/s (median) |
 |---|---|---|---|
@@ -131,16 +130,15 @@ TTFT.
 | llama.cpp GPU + CPU experts | 23.0, 23.8, 22.9 | 1324, 1322, 1264 | 28.8 |
 | Strata | 7.0, 7.0, 7.0 | 218, 217, 204 | 113.1 |
 
-The like-for-like cell is davros against llama.cpp on the CPU: davros decodes 1.13x faster and
-reads the prompt about 1.9x slower (llama.cpp's log: 164 tok/s on 282 tokens; davros about 85).
-Load during these runs was 10-44: each CPU engine runs 48 spinning threads; other jobs added to it
-(the per-level loads are in the evidence). Each engine's three rounds agree within 5%.
+The like-for-like cell is davros against llama.cpp on the CPU: davros decodes 1.13x faster and reads
+the prompt about 1.9x slower (llama.cpp's log: 164 tok/s on 282 tokens; davros about 85). Load
+during these runs was 10-44: each CPU engine runs 48 spinning threads; other jobs added to it (the
+per-level loads are in the evidence). Each engine's three rounds agree within 5%.
 
 What davros needs to reach: llama.cpp's GPU run with experts on the CPU (3.4x faster decode) is
 davros's MoE split with Qwen4's layers on the card, and Strata's (11x) also needs the expert cache
-to hold every expert in 24 GB, which Strata's do: its log reads "expert cache 10240 slots, 16.88
-GiB of VRAM" (40 layers x 256 experts) beside the trunk. Both need
-Qwen4 on CUDA (5-231 after 5-215).
+to hold every expert in 24 GB, which Strata's do: its log reads "expert cache 10240 slots, 16.88 GiB
+of VRAM" (40 layers x 256 experts) beside the trunk. Both need Qwen4 on CUDA (5-231 after 5-215).
 
 ## Table B: each engine's own format and defaults (not an identical config)
 
@@ -153,34 +151,34 @@ Qwen4 on CUDA (5-231 after 5-215).
 | llama.cpp | the Q4_K_M GGUF, `-ngl 99 --cpu-moe` | none (no Qwen4 MTP in llama-server) | 23.0-23.8 (A1) | 1264-1324 (A1) | not run | KL 0.0201 (median 0.0054), same top-1 94.5%, PPL 6.568 |
 
 Same client and prompts as A1, 2 rounds each; the Strata and Basalt-drafter-off rows ran at a load
-of 3-5, Basalt's first round at 4, its second at 26-28 (another job), and the davros rows at
-3.5-43 (its own 48 threads raise it).
-Quality: the base is llama.cpp's CPU run of the same Q4_K_M on wikitext-2 test, 40 chunks of 512
-tokens, the second half of each scored (`llama-perplexity --kl-divergence-base`; PPL 6.553 +- 0.172).
-Every number in the column is against that base, so it measures distance from the Q4_K_M on the CPU,
-not from BF16: Basalt's NVFP4 is a different quantization of the BF16 model (its own figure against
-BF16 is chat KLD 0.097, `docs/precision/qwen4-35b-a3b.md:64-69`), and llama.cpp's GPU row differs from
-the base only in arithmetic. davros's `tools/kl_divergence` refused Qwen4 at `f3175a449` ("only dense attention models run
-batched on the CPU"); at `ee0f89e01` its CPU part still refuses Qwen4's recurrent layers and shared
-experts (`src/backend/cpu_backend.c:98-101`, row 5-233), so davros has perplexity on the same chunks
-only: 6.546 against the base's 6.553.
+of 3-5, Basalt's first round at 4, its second at 26-28 (another job), and the davros rows at 3.5-43
+(its own 48 threads raise it). Quality: the base is llama.cpp's CPU run of the same Q4_K_M on
+wikitext-2 test, 40 chunks of 512 tokens, the second half of each scored (`llama-perplexity
+--kl-divergence-base`; PPL 6.553 +- 0.172). Every number in the column is against that base, so it
+measures distance from the Q4_K_M on the CPU, not from BF16: Basalt's NVFP4 is a different
+quantization of the BF16 model (its own figure against BF16 is chat KLD 0.097,
+`docs/precision/qwen4-35b-a3b.md:64-69`), and llama.cpp's GPU row differs from the base only in
+arithmetic. davros's `tools/kl_divergence` refused Qwen4 at `f3175a449` ("only dense attention
+models run batched on the CPU"); at `ee0f89e01` its CPU part still refuses Qwen4's recurrent layers
+and shared experts (`src/backend/cpu_backend.c:98-101`, row 5-233), so davros has perplexity on the
+same chunks only: 6.546 against the base's 6.553.
 
 Drafting is worth 1.7x to Basalt at one request (6.8 to 4.0 ms) and 1.2x to davros (79 to 66 ms).
 Basalt's NVFP4 pack without its drafter (6.8 ms) and Strata's Q4_K_M route without one (7.0 ms, A1)
-are close; Strata's own pack with MTP (8.7 ms) is slower than its GGUF route without (7.0 ms) on this
-card; this run does not explain why (Strata was not profiled).
+are close; Strata's own pack with MTP (8.7 ms) is slower than its GGUF route without (7.0 ms) on
+this card; this run does not explain why (Strata was not profiled).
 
 ## Proposed rows
 
 - 5-240 (taken): davros CUDA MoE decode, the router on a warp per row and the routed experts on
   8-bit activations with integer dots.
-- davros CPU prompt processing on Qwen4-35B-A3B about 1.9x slower than llama.cpp's at 48 threads
-  (A1 TTFT): profile the prompt path (QSA indexer, PLE gather, DeltaNet chunks).
+- davros CPU prompt processing on Qwen4-35B-A3B about 1.9x slower than llama.cpp's at 48 threads (A1
+  TTFT): profile the prompt path (QSA indexer, PLE gather, DeltaNet chunks).
 - `tools/kl_divergence` cannot make or score a Qwen4 KL (the CPU part refuses recurrent layers and
-  shared experts, cpu_backend.c:98-101; row 5-233's later steps): a Qwen4 KL against llama.cpp
-  needs them, or a CPU-only path in the tool.
-- Strata's own pack with MTP (8.7 ms a token) is slower than its GGUF route without drafts (7.0)
-  on this card: not davros's problem, noted for a later rerun with Strata's `strata bench run`.
+  shared experts, cpu_backend.c:98-101; row 5-233's later steps): a Qwen4 KL against llama.cpp needs
+  them, or a CPU-only path in the tool.
+- Strata's own pack with MTP (8.7 ms a token) is slower than its GGUF route without drafts (7.0) on
+  this card: not davros's problem, noted for a later rerun with Strata's `strata bench run`.
 - `tools/bench_serve.py` waits the whole 600 s of `wait_health` after its server has exited: stop
   when the process is gone.
 - thor: a preflight in `thor-hold.sh` for load and other agents' processes.

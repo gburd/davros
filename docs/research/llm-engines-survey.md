@@ -1358,18 +1358,19 @@ engine (`engine/`) that runs one model per process; it is built to run mixture-o
   model shape (`engine/cmake/strata_geometry.cmake:1-12`). A Qwen3, Llama or Gemma GGUF is refused.
 - **Formats**: its own `.strata` packs (Qwen4-35B-A3B Compact, Balanced and Ultra,
   `README.md:36-38`), Unsloth's and ISTA-DASLab's GGUFs of those models read in place (a 40-block
-  trunk view made of byte slices of the file, `docs/QWEN4_35B.md:17-35`; `docs/UNSLOTH_Q4.md:85-100`),
-  NVFP4 routed experts (`docs/NVFP4.md:5-8`).
+  trunk view made of byte slices of the file, `docs/QWEN4_35B.md:17-35`;
+  `docs/UNSLOTH_Q4.md:85-100`), NVFP4 routed experts (`docs/NVFP4.md:5-8`).
 - **Placement (the core idea)**: the GPU holds attention and DeltaNet, routers, shared experts, the
-  head, the MTP layer, the hot part of the KV and an expert cache that fills the rest of VRAM with the
-  most-routed experts and adapts to the conversation; RAM holds every expert, and the CPU computes the
-  ones the GPU lacks at the same time as the GPU computes its own; the n-gram (PLE) table is read from
-  the SSD a few rows per token with unbuffered 4 KiB reads (`docs/DETAILS.md:1606-1613`;
-  `engine/include/strata/ngram/ple_reader.hpp:1-15`). The cache is sized from measured hit rates
-  (`engine/include/strata/core/expert_cache.hpp:3-21`). Prompt chunks up to 8,192 tokens stream the
-  next layer's experts over PCIe while attention runs (`docs/DETAILS.md:1618-1620`).
-- **CPU pool**: one worker per physical core of the GPU's socket, at most 32 by default; a NUMA split
-  of each expert's rows across two nodes (`docs/DETAILS.md:1394-1430`).
+  head, the MTP layer, the hot part of the KV and an expert cache that fills the rest of VRAM with
+  the most-routed experts and adapts to the conversation; RAM holds every expert, and the CPU
+  computes the ones the GPU lacks at the same time as the GPU computes its own; the n-gram (PLE)
+  table is read from the SSD a few rows per token with unbuffered 4 KiB reads
+  (`docs/DETAILS.md:1606-1613`; `engine/include/strata/ngram/ple_reader.hpp:1-15`). The cache is
+  sized from measured hit rates (`engine/include/strata/core/expert_cache.hpp:3-21`). Prompt chunks
+  up to 8,192 tokens stream the next layer's experts over PCIe while attention runs
+  (`docs/DETAILS.md:1618-1620`).
+- **CPU pool**: one worker per physical core of the GPU's socket, at most 32 by default; a NUMA
+  split of each expert's rows across two nodes (`docs/DETAILS.md:1394-1430`).
 - **Speculative decoding**: the model's MTP layer, prompt lookup and a suffix drafter
   (`docs/DETAILS.md:1614-1617`; `engine/src/spec/suffix_drafter.cpp`); DFlash2 opt-in for Qwen4 on
   NVIDIA (`docs/QWEN4_35B.md:297-305`); an Eagle-2 tree on Strix Halo only
@@ -1383,9 +1384,9 @@ engine (`engine/`) that runs one model per process; it is built to run mixture-o
   `k8v4`, and a streamed KV with only the read part in VRAM (`:250-254`); 1M context measured
   (`docs/QWEN4_35B.md:73-76`).
 - **API**: `/v1/chat/completions`, `/v1/messages`, `/v1/responses` (`docs/DETAILS.md:478-482`); no
-  `/v1/completions` or `/v1/embeddings` (grep of `terminal/serve/server.py`); `/v1/messages/count_tokens`
-  (`server.py:7920`); structured output is a JSON check after generation, not a grammar
-  (`terminal/serve/structured.py:1-8`); vision (`docs/QWEN4_35B.md:197`).
+  `/v1/completions` or `/v1/embeddings` (grep of `terminal/serve/server.py`);
+  `/v1/messages/count_tokens` (`server.py:7920`); structured output is a JSON check after
+  generation, not a grammar (`terminal/serve/structured.py:1-8`); vision (`docs/QWEN4_35B.md:197`).
 
 ### 11.15 Basalt 0.7.3 (`basalt@0.7.3`, 2026-12-10; added by row 1-48)
 
@@ -1393,35 +1394,39 @@ A C++/CUDA engine (`basalt`) behind a Python server (`serve/`) for NVIDIA Blackw
 
 - **Devices and OS**: Linux x86-64 (AVX2) and Windows x64 with an sm_120 card, and the sm_121
   integrated GPU of the DGX Spark and RTX Spark; CUDA 13 and cuBLAS (`README.md:20-26`); every path
-  but an sm_89 peer card is Blackwell-only (`docs/platforms.md:3-9`); CUDA 13.0 or newer is a configure
-  error otherwise (`CMakeLists.txt:76-78`). Several cards in `peer`, `split`, `tensor` or `pool` modes
-  (`docs/configuration/gpus.md:12-17`).
+  but an sm_89 peer card is Blackwell-only (`docs/platforms.md:3-9`); CUDA 13.0 or newer is a
+  configure error otherwise (`CMakeLists.txt:76-78`). Several cards in `peer`, `split`, `tensor` or
+  `pool` modes (`docs/configuration/gpus.md:12-17`).
 - **Models**: Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.6-35B-A3B,
   Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash (`README.md:3-4,87-98`).
 - **Formats**: one `.basalt` file per model (weights, tokenizer, drafters, vision, metadata;
   `docs/model-file.md:1-11`), converted from GGUF, NVFP4, FP8, BF16 or EXL3 checkpoints by
-  `tools/convert/convert.py` (its usage, `tools/convert/convert.py:1-25`); the Qwen4 release pack has NVFP4 routed experts rounded with
-  error feedback against expert input statistics, int8 dense rows and an IQ4_NL n-gram table
-  (`docs/models/qwen4-35b-a3b.md:16-20`); STQ-Trellis packs of 1.5-4 bpw (`README.md:102`).
+  `tools/convert/convert.py` (its usage, `tools/convert/convert.py:1-25`); the Qwen4 release pack
+  has NVFP4 routed experts rounded with error feedback against expert input statistics, int8 dense
+  rows and an IQ4_NL n-gram table (`docs/models/qwen4-35b-a3b.md:16-20`); STQ-Trellis packs of 1.5-4
+  bpw (`README.md:102`).
 - **Placement**: experts that do not fit VRAM in RAM (`README.md:3-5`), an expert cache of what fits
   after the weights, KV and reserve (`docs/configuration/index.md:146`), a RAM budget hottest first
-  (`:134`), the n-gram table read from the SSD or locked in RAM (`:143`); the adaptive tier that swaps
-  the most-routed experts into VRAM runs for Flash-Next only (`docs/configuration/adaptive.md:1-4`).
+  (`:134`), the n-gram table read from the SSD or locked in RAM (`:143`); the adaptive tier that
+  swaps the most-routed experts into VRAM runs for Flash-Next only
+  (`docs/configuration/adaptive.md:1-4`).
 - **Speculative decoding**: MTP, DFlash 2, DSpark, DFly2 and an assistant drafter per model
-  (`README.md:87-98`); on by default, exact unless `relaxed-drafting` (`docs/configuration/index.md:162-176`);
-  prompt lookup (`suffix-draft`, `:172`).
-- **Concurrency**: continuous batching after vLLM's v1 scheduler (FCFS, a 2048-token step, newest-first
-  preemption) with swap preemption to RAM instead of recompute, a long prompt that yields at chunk
-  boundaries to a short one, and bitwise batch invariance when every expert runs on one side
-  (`docs/architecture/continuous.md:48-65`); `--max-running N` slots up to 64 (`docs/running.md:12-21`).
-- **Prefix caching and KV**: three checkpoints per slot (`docs/running.md:31-35`), a conversation cache
-  in RAM and on disk (`:189-216`); KV `fp16`, `int8`, `nvfp4`, `q4_0`, `k8v4` for Qwen4 and a VRAM-resident
-  window with the rest pinned in RAM (`docs/configuration/index.md:121-122`); 1M context for Qwen4
-  (`README.md:92`).
+  (`README.md:87-98`); on by default, exact unless `relaxed-drafting`
+  (`docs/configuration/index.md:162-176`); prompt lookup (`suffix-draft`, `:172`).
+- **Concurrency**: continuous batching after vLLM's v1 scheduler (FCFS, a 2048-token step,
+  newest-first preemption) with swap preemption to RAM instead of recompute, a long prompt that
+  yields at chunk boundaries to a short one, and bitwise batch invariance when every expert runs on
+  one side (`docs/architecture/continuous.md:48-65`); `--max-running N` slots up to 64
+  (`docs/running.md:12-21`).
+- **Prefix caching and KV**: three checkpoints per slot (`docs/running.md:31-35`), a conversation
+  cache in RAM and on disk (`:189-216`); KV `fp16`, `int8`, `nvfp4`, `q4_0`, `k8v4` for Qwen4 and a
+  VRAM-resident window with the rest pinned in RAM (`docs/configuration/index.md:121-122`); 1M
+  context for Qwen4 (`README.md:92`).
 - **API**: `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`,
   `/v1/responses`, `/tokenize`, KoboldCpp's `/api/v1/generate` (`serve/handler.py:53-55`); no
-  embeddings (`:61-64`); JSON schema enforced by a grammar in the engine (`serve/api/structured.py:1`)
-  and GBNF on `/v1/completions` (`serve/handler.py:1392-1395`); vision and video (`README.md:106-110`).
+  embeddings (`:61-64`); JSON schema enforced by a grammar in the engine
+  (`serve/api/structured.py:1`) and GBNF on `/v1/completions` (`serve/handler.py:1392-1395`); vision
+  and video (`README.md:106-110`).
 
 ### 11.16 What Strata and Basalt do that davros does not, and the reverse
 
