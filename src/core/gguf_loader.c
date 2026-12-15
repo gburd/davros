@@ -4623,7 +4623,8 @@ static TernaryError ink_layer(const GGUFHeader *hdr, InklingWeights *ink, int l,
     F32(L->ffn_res_q, "ffn_res_query.weight", dim);
     NRM(L->ffn_norm, "ffn_norm.weight");
     F32(L->router, "ffn_gate_inp.weight", (size_t)ink->n_expert * dim);
-    if (gguf_find_tensor(hdr, NM("exp_probs_b.bias"))) F32(L->sel_bias, "exp_probs_b.bias", ink->n_expert);
+    if (gguf_find_tensor(hdr, NM("exp_probs_b.bias")))
+        F32(L->sel_bias, "exp_probs_b.bias", ink->n_expert);
     TRY(ink_experts(hdr, NM("ffn_gate_up_exps.weight"), dim, 2 * L->ff, ink->n_expert, &L->gate_up,
                     &L->gate_up_type));
     TRY(ink_experts(hdr, NM("ffn_down_exps.weight"), L->ff, dim, ink->n_expert, &L->down,
@@ -4642,11 +4643,14 @@ static TernaryError ink_layer(const GGUFHeader *hdr, InklingWeights *ink, int l,
             char sfx[64];
             snprintf(sfx, sizeof(sfx), "loop_%s_ctrl_down.weight", kind[c]);
             snprintf(nm, sizeof(nm), "blk.%d.%s", l, sfx);
-            if (!(L->ctrl[c].down = f32_exact(hdr, nm, (size_t)rk * 2 * dim))) return TN_ERR_INVALID_WEIGHTS;
+            if (!(L->ctrl[c].down = f32_exact(hdr, nm, (size_t)rk * 2 * dim)))
+                return TN_ERR_INVALID_WEIGHTS;
             snprintf(nm, sizeof(nm), "blk.%d.loop_%s_ctrl_gain.weight", l, kind[c]);
-            if (!(L->ctrl[c].gain = f32_exact(hdr, nm, (size_t)dim * rk))) return TN_ERR_INVALID_WEIGHTS;
+            if (!(L->ctrl[c].gain = f32_exact(hdr, nm, (size_t)dim * rk)))
+                return TN_ERR_INVALID_WEIGHTS;
             snprintf(nm, sizeof(nm), "blk.%d.loop_%s_ctrl_forget.weight", l, kind[c]);
-            if (!(L->ctrl[c].forget = f32_exact(hdr, nm, (size_t)dim * rk))) return TN_ERR_INVALID_WEIGHTS;
+            if (!(L->ctrl[c].forget = f32_exact(hdr, nm, (size_t)dim * rk)))
+                return TN_ERR_INVALID_WEIGHTS;
         }
         F32(L->msg_query, "loop_msg_query.weight", INK_CTRL_N * dim);
     }
@@ -4686,7 +4690,8 @@ static const char *ink_hparams(const GGUFHeader *hdr, InklingWeights *ink, const
     const GGUFMeta *vm = gguf_meta_find(hdr, MK("loop.varying"));
     if (vm && vm->val_type == GGUF_VAL_BOOL && vm->val.boolean)
         return "a loop trained for a varying pass count (loop.varying) is not implemented";
-    const int value_len = (int)gguf_meta_u32(hdr, MK("attention.value_length"), (uint32_t)ink->head_dim);
+    const int value_len = (int)gguf_meta_u32(hdr, MK("attention.value_length"),
+                                             (uint32_t)ink->head_dim);
 #undef MK
     if (ink->head_dim <= 0 || ink->head_dim > 1024 || value_len != ink->head_dim)
         return "attention.key_length must equal value_length (1..1024)";

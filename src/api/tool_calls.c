@@ -1014,7 +1014,8 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
              * with optional spaces). */
             jb_raw(&body, plain); jb_raw(&body, " \"<|content_invoke_tool_json|>{\" space ");
             jb_raw(&body, "\"\\\"name\\\"\" space \":\" space "); jb_raw(&body, nlit);
-            jb_raw(&body, " space \",\" space \"\\\"args\\\"\" space \":\" space "); jb_raw(&body, args);
+            jb_raw(&body, " space \",\" space \"\\\"args\\\"\" space \":\" space ");
+            jb_raw(&body, args);
             jb_raw(&body, " space \"}<|end_message|>\"");
             break;
         case TOOL_FMT_MISTRAL:
@@ -1109,7 +1110,8 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
                         : "\"<|message_model|>\"? tool-call";
         if (lazy && (excluding_rules(sg, "ik-text", IK_END) != 0 ||
                      schema_gbnf_rule(sg, "ik-block", "(\"<|content_thinking|>\" | "
-                                      "\"<|content_text|>\") ik-text-0 \"<|end_message|>\"") != 0)) {
+                                      "\"<|content_text|>\") ik-text-0 "
+                                      "\"<|end_message|>\"") != 0)) {
             set_err(err, err_size, "%s", schema_gbnf_error(sg));
             goto done;
         }
@@ -2838,7 +2840,8 @@ static int inkling_call(ToolStream *ts, int final) {
 static int inkling_body(ToolStream *ts, int final) {
     const char *e = ts->buf + ts->len;
     const char *end = find_in(ts->buf, e, IK_END);
-    size_t n = end ? (size_t)(end - ts->buf) : ts->len - (final ? 0 : partial_tail(ts->buf, ts->len, IK_END));
+    size_t n = end ? (size_t)(end - ts->buf)
+                   : ts->len - (final ? 0 : partial_tail(ts->buf, ts->len, IK_END));
     if (ts->hm_body == HM_BODY_REASON) put_reason(ts, ts->buf, n);
     else put_content(ts, ts->buf, n);
     if (end && ts->hm_body == HM_BODY_RAW) put_content(ts, IK_END, strlen(IK_END));
@@ -2890,7 +2893,8 @@ static int inkling_head(ToolStream *ts, int final) {
     /* Anything else is content up to the next header (a reply that drops
      * the markers). */
     const char *h = find_in(p + 1, e, IK_HEAD);
-    size_t n = h ? (size_t)(h - ts->buf) : ts->len - (final ? 0 : partial_tail(ts->buf, ts->len, IK_HEAD));
+    size_t n = h ? (size_t)(h - ts->buf)
+                 : ts->len - (final ? 0 : partial_tail(ts->buf, ts->len, IK_HEAD));
     if (n == 0) return 0;
     put_content(ts, ts->buf, n);
     buf_drop(ts, n);

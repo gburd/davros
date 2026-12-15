@@ -545,7 +545,10 @@ static TernaryError layer_visit(float *x, InkBlocks *B, int ip, int slot, const 
             const float *g = L->swa ? L->attn_norm : j == 0 ? L->q_norm : j == 1 ? L->k_norm
                                                                                  : L->v_norm;
             float *row = in[j] + (size_t)r * dim;
-            if (L->swa && !looped && j > 0) { memcpy(row, in[0] + (size_t)r * dim, dim * 4); continue; }
+            if (L->swa && !looped && j > 0) {
+                memcpy(row, in[0] + (size_t)r * dim, dim * 4);
+                continue;
+            }
             tn_rmsnorm(row, row, g, dim, ink->eps);
         }
     }
@@ -598,7 +601,8 @@ static TernaryError stack_wave(float *x, int n, const NemoRun *runs, int n_runs,
     InkCall C = { runs, row_run, n_runs, n, NULL, NULL };
     const int start = ink->loop_start, end = ink->loop_end;
     /* Step 1: the prelude. */
-    for (int il = 0; il < start && e == TN_OK; il++) e = layer_visit(x, &B, il, il, &S, &C, ink, tp);
+    for (int il = 0; il < start && e == TN_OK; il++)
+        e = layer_visit(x, &B, il, il, &S, &C, ink, tp);
     /* Step 2: the passes over the core, each from the prelude's output and
      * block list; a later pass reads the previous one's bank: its blocks
      * after the first core block, and its output. */
@@ -617,7 +621,8 @@ static TernaryError stack_wave(float *x, int n, const NemoRun *runs, int n_runs,
             C.bank_out = S.bank_out;
         }
         for (int ip = start; ip < end && e == TN_OK; ip++) {
-            const int slot = pass == 0 ? ip : ink->n_phys + (pass - 1) * (end - start) + (ip - start);
+            const int slot = pass == 0 ? ip
+                                       : ink->n_phys + (pass - 1) * (end - start) + (ip - start);
             e = layer_visit(x, &B, ip, slot, &S, &C, ink, tp);
         }
     }

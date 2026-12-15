@@ -611,8 +611,8 @@ static void test_inkling(void) {
                           NULL };
     const HmCase think = { IH "<|content_thinking|>I'm thinking" IE IH
                            "<|content_text|>Sunny." IE, "Sunny.", "I'm thinking", NULL, NULL };
-    const HmCase think_none = { think.text, "<|content_thinking|>I'm thinking" IE "Sunny.", "", NULL,
-                                NULL };
+    const HmCase think_none = { think.text, "<|content_thinking|>I'm thinking" IE "Sunny.", "",
+                                NULL, NULL };
     const HmCase call = { IH ICALL, "", "", "get_weather", A };
     const HmCase all = { IH "<|content_thinking|>I should call it" IE IH "<|content_text|>On it."
                          IE IH ICALL, "On it.", "I should call it", "get_weather", A };

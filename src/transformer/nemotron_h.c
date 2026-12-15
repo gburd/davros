@@ -357,7 +357,8 @@ static TernaryError routed_rows(float *tmp, const float *xn, int n_rows, int dim
     ro.weights_scale = F->w_scale;
     ro.sel_bias = F->sel_bias;
     for (int r = 0; r < n_rows; r++)
-        moe_router_select(lg + (size_t)r * ne, pick + (size_t)r * k, wgt + (size_t)r * k, ne, k, &ro);
+        moe_router_select(lg + (size_t)r * ne, pick + (size_t)r * k, wgt + (size_t)r * k, ne, k,
+                          &ro);
     const size_t gu = (size_t)F->hidden * gguf_row_bytes((GGUFType)F->gate_type, (size_t)dim);
     const size_t dn = (size_t)dim * gguf_row_bytes((GGUFType)F->down_type, (size_t)F->hidden);
     for (int e = 0; e < ne; e++) {

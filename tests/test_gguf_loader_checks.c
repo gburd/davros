@@ -5431,10 +5431,12 @@ static void ref_lfm2_ffn(GGUFHeader *h, int l, float *x) {
         for (int k = 0; k < LEK; k++) {
             const int e = pick[k];
             float ge[LEF], ue[LEF], de[LD];
-            ref_matvec(ge, xn, tdata(h, LN("ffn_gate_exps.weight")) + (size_t)e * LEF * LD, LD, LEF);
+            ref_matvec(ge, xn, tdata(h, LN("ffn_gate_exps.weight")) + (size_t)e * LEF * LD, LD,
+                       LEF);
             ref_matvec(ue, xn, tdata(h, LN("ffn_up_exps.weight")) + (size_t)e * LEF * LD, LD, LEF);
             for (int i = 0; i < LEF; i++) ge[i] = ge[i] / (1.0f + expf(-ge[i])) * ue[i];
-            ref_matvec(de, ge, tdata(h, LN("ffn_down_exps.weight")) + (size_t)e * LD * LEF, LEF, LD);
+            ref_matvec(de, ge, tdata(h, LN("ffn_down_exps.weight")) + (size_t)e * LD * LEF, LEF,
+                       LD);
             for (int i = 0; i < LD; i++) x[i] += p[e] / sum * 1.5f * de[i];
         }
         return;
@@ -5776,7 +5778,8 @@ static float ink_conv(const float *in, int stride, int t, int c, const float *w,
         acc += w[(size_t)c * IK + k] * win[k];
     }
     if (dyn)
-        for (int lag = 0; lag < IK; lag++) acc += dyn[(c / per_head) * IK + lag] * win[IK - 1 - lag];
+        for (int lag = 0; lag < IK; lag++)
+            acc += dyn[(c / per_head) * IK + lag] * win[IK - 1 - lag];
     return (win[IK - 1] + acc) / norm;
 }
 
@@ -5791,9 +5794,11 @@ static void ink_layer(GGUFHeader *h, int l, int n_pos, InkRef *S, float (*msg)[4
     static const uint8_t swa[IL] = { 1, 0, 1, 0, 1, 0, 1, 0 };
     char n[96];
 #define LN(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), n)
-    static float in[3][INK_MAXP][ID], q[INK_MAXP][IH * IHD], k[INK_MAXP][IKV * IHD], v[INK_MAXP][IKV * IHD];
+    static float in[3][INK_MAXP][ID], q[INK_MAXP][IH * IHD], k[INK_MAXP][IKV * IHD],
+        v[INK_MAXP][IKV * IHD];
     static float rr[INK_MAXP][IH * IR], sink[INK_MAXP][IH], gate[INK_MAXP][IH * IHD];
-    static float kc[INK_MAXP][IKV * IK], vc[INK_MAXP][IKV * IK], kk[INK_MAXP][IKV * IHD], vv[INK_MAXP][IKV * IHD];
+    static float kc[INK_MAXP][IKV * IK], vc[INK_MAXP][IKV * IK], kk[INK_MAXP][IKV * IHD],
+        vv[INK_MAXP][IKV * IHD];
     static float ao[INK_MAXP][IH * IHD], o[INK_MAXP][ID], oc[INK_MAXP][ID];
     const float K2 = sqrtf((float)((swa[l] ? 1 : 2) * IK + 1)), K1 = sqrtf((float)(IK + 1));
     for (int t = 0; t < n_pos; t++) {
@@ -5801,7 +5806,9 @@ static void ink_layer(GGUFHeader *h, int l, int n_pos, InkRef *S, float (*msg)[4
         for (int j = 0; j < S->nb; j++) memcpy(st[j], S->blocks[t][j], sizeof(st[j]));
         memcpy(st[S->nb], S->x[t], sizeof(st[0]));
         for (int j = 0; j < 3; j++) {
-            if (l > 0) ink_mix(in[j][t], st, S->nb + 1, tdata(h, LN("attn_res_query.weight")) + (swa[l] ? 0 : j) * ID);
+            if (l > 0)
+                ink_mix(in[j][t], st, S->nb + 1,
+                        tdata(h, LN("attn_res_query.weight")) + (swa[l] ? 0 : j) * ID);
             else memcpy(in[j][t], S->x[t], sizeof(in[j][t]));
             if (msg) ink_ctrl(h, l, j == 0 ? "q" : j == 1 ? "k" : "v", in[j][t], msg[t][j]);
             const char *g = swa[l] ? "attn_norm.weight" : j == 0 ? "attn_q_inp_norm.weight"
@@ -5822,8 +5829,10 @@ static void ink_layer(GGUFHeader *h, int l, int n_pos, InkRef *S, float (*msg)[4
     }
     for (int t = 0; t < n_pos; t++) {
         for (int c = 0; c < IKV * IHD; c++) {
-            kk[t][c] = ink_conv(&k[0][0], IKV * IHD, t, c, tdata(h, LN("attn_k_conv.weight")), swa[l] ? NULL : kc[t], IHD, K2);
-            vv[t][c] = ink_conv(&v[0][0], IKV * IHD, t, c, tdata(h, LN("attn_v_conv.weight")), swa[l] ? NULL : vc[t], IHD, K2);
+            kk[t][c] = ink_conv(&k[0][0], IKV * IHD, t, c, tdata(h, LN("attn_k_conv.weight")),
+                                swa[l] ? NULL : kc[t], IHD, K2);
+            vv[t][c] = ink_conv(&v[0][0], IKV * IHD, t, c, tdata(h, LN("attn_v_conv.weight")),
+                                swa[l] ? NULL : vc[t], IHD, K2);
         }
         const float p = (float)(t + 1) / 2.0f;
         const float tau = 1.0f + 0.5f * logf(p > 1.0f ? p : 1.0f);
@@ -5873,7 +5882,9 @@ static void ink_layer(GGUFHeader *h, int l, int n_pos, InkRef *S, float (*msg)[4
         ref_matvec(o[t], ao[t], tdata(h, LN("attn_output.weight")), IH * IHD, ID);
     }
     for (int t = 0; t < n_pos; t++)
-        for (int c = 0; c < ID; c++) oc[t][c] = ink_conv(&o[0][0], ID, t, c, tdata(h, LN("attn_post_conv.weight")), NULL, 1, K1);
+        for (int c = 0; c < ID; c++)
+            oc[t][c] = ink_conv(&o[0][0], ID, t, c, tdata(h, LN("attn_post_conv.weight")), NULL, 1,
+                                K1);
     /* The block's start, then the MoE. */
     const int push = l % IB == 0;
     static float mo[INK_MAXP][ID], moc[INK_MAXP][ID];
@@ -5893,7 +5904,10 @@ static void ink_layer(GGUFHeader *h, int l, int n_pos, InkRef *S, float (*msg)[4
         ink_rmsg(xn, xn, tdata(h, LN("ffn_norm.weight")), ID);
         float lg[IE], pr[IE], sel[IE];
         ref_matvec(lg, xn, tdata(h, LN("ffn_gate_inp.weight")), ID, IE);
-        for (int e = 0; e < IE; e++) { pr[e] = 1.0f / (1.0f + expf(-lg[e])); sel[e] = pr[e] + tdata(h, LN("exp_probs_b.bias"))[e]; }
+        for (int e = 0; e < IE; e++) {
+            pr[e] = 1.0f / (1.0f + expf(-lg[e]));
+            sel[e] = pr[e] + tdata(h, LN("exp_probs_b.bias"))[e];
+        }
         int pick[IEK];
         for (int kq = 0; kq < IEK; kq++) {
             int best = -1;
@@ -5915,13 +5929,16 @@ static void ink_layer(GGUFHeader *h, int l, int n_pos, InkRef *S, float (*msg)[4
             float g[2 * IF], hv[IF], dv[ID];
             ref_matvec(g, xn, gu, ID, 2 * IF);
             for (int i = 0; i < IF; i++)
-                hv[i] = 2.0f * tanhf(g[i] / 2.0f) / (1.0f + expf(-g[i])) * 3.0f * tanhf(g[IF + i] / 3.0f);
+                hv[i] = 2.0f * tanhf(g[i] / 2.0f) / (1.0f + expf(-g[i])) * 3.0f *
+                        tanhf(g[IF + i] / 3.0f);
             ref_matvec(dv, hv, dn, IF, ID);
             for (int i = 0; i < ID; i++) mo[t][i] += wgt * dv[i];
         }
     }
     for (int t = 0; t < n_pos; t++)
-        for (int c = 0; c < ID; c++) moc[t][c] = ink_conv(&mo[0][0], ID, t, c, tdata(h, LN("ffn_post_conv.weight")), NULL, 1, K1);
+        for (int c = 0; c < ID; c++)
+            moc[t][c] = ink_conv(&mo[0][0], ID, t, c, tdata(h, LN("ffn_post_conv.weight")), NULL, 1,
+                                 K1);
     for (int t = 0; t < n_pos; t++)
         for (int i = 0; i < ID; i++) S->x[t][i] += moc[t][i];
     S->nb += push;
@@ -5944,7 +5961,8 @@ static void ref_inkling(GGUFHeader *h, const int *tok, int n_pos, float (*logits
         if (pass > 0) {
             nbank = S.nb - pre.nb - 1;
             for (int t = 0; t < n_pos; t++) {
-                for (int j = 0; j < nbank; j++) memcpy(bank[t][j], S.blocks[t][pre.nb + 1 + j], sizeof(bank[t][j]));
+                for (int j = 0; j < nbank; j++)
+                    memcpy(bank[t][j], S.blocks[t][pre.nb + 1 + j], sizeof(bank[t][j]));
                 memcpy(bank_out[t], S.x[t], sizeof(bank_out[t]));
             }
             S = pre;
@@ -5957,7 +5975,8 @@ static void ref_inkling(GGUFHeader *h, const int *tok, int n_pos, float (*logits
                     float st[17][ID];
                     for (int j = 0; j < nbank; j++) memcpy(st[j], bank[t][j], sizeof(st[j]));
                     memcpy(st[nbank], bank_out[t], sizeof(st[0]));
-                    for (int c = 0; c < 4; c++) ink_mix(msg[t][c], st, nbank + 1, tdata(h, n) + c * ID);
+                    for (int c = 0; c < 4; c++)
+                        ink_mix(msg[t][c], st, nbank + 1, tdata(h, n) + c * ID);
                 }
             }
             ink_layer(h, l, n_pos, &S, pass > 0 ? msg : NULL);
@@ -5972,7 +5991,8 @@ static void ref_inkling(GGUFHeader *h, const int *tok, int n_pos, float (*logits
         ink_rmsg(xo, xo, tdata(h, "output_norm.weight"), ID);
         for (int v = 0; v < IV; v++) {
             full[v] = 0;
-            for (int i = 0; i < ID; i++) full[v] += bf16_round(tdata(h, "output.weight")[v * ID + i]) * xo[i];
+            for (int i = 0; i < ID; i++)
+                full[v] += bf16_round(tdata(h, "output.weight")[v * ID + i]) * xo[i];
             logits[t][v] = 4.0f * tanhf(full[v] / 4.0f);
         }
     }
@@ -5986,8 +6006,9 @@ static void test_inkling2(void) {
                 "inkling2_loop fixture loads, every tensor used");
     if (e != TN_OK) { unload(&L, h); return; }
     const InklingWeights *ink = L.w.nemo ? L.w.nemo->ink : NULL;
-    TEST_ASSERT(ink && ink->n_slots == INK_SLOTS && L.cfg.vocab_size == IV && L.cfg.final_softcap == 4.0f &&
-                    ink->layers[1].attn_res_q && !ink->layers[0].attn_res_q && ink->layers[2].ctrl[0].down,
+    TEST_ASSERT(ink && ink->n_slots == INK_SLOTS && L.cfg.vocab_size == IV &&
+                    L.cfg.final_softcap == 4.0f && ink->layers[1].attn_res_q &&
+                    !ink->layers[0].attn_res_q && ink->layers[2].ctrl[0].down,
                 "inkling2: 12 layer visits, the unpadded vocabulary, the loop's controllers");
     enum { NP = 7 };
     static const int tok[NP] = { 1, 4, 2, 5, 0, 3, 1 };
@@ -6002,15 +6023,19 @@ static void test_inkling2(void) {
     TEST_ASSERT(ok, "inkling2: a state");
     float dec[NP][IV], chunk[NP][IV], two[NP][IV], mx = 0, d1 = 0, d2 = 0, d3 = 0;
     for (int t = 0; ok && t < NP; t++)
-        memcpy(dec[t], transformer_forward(tok[t], t, &L.cfg, &L.w, &s, &L.mc, NULL), sizeof(dec[t]));
+        memcpy(dec[t], transformer_forward(tok[t], t, &L.cfg, &L.w, &s, &L.mc, NULL),
+               sizeof(dec[t]));
     /* The chunk on a 2-thread pool: the convs and mixes split by channel
      * and row. */
     ThreadPool *tp2 = threadpool_create(2);
     ok = ok && tp2 && transformer_forward_nemotron_rows_ex(tok, 0, NP, 1, &L.cfg, &L.w, &s, tp2,
                                                            &chunk[0][0]) == TN_OK;
     if (tp2) threadpool_destroy(tp2);
-    ok = ok && transformer_forward_nemotron_rows_ex(tok, 0, 3, 1, &L.cfg, &L.w, &s, NULL, &two[0][0]) == TN_OK &&
-         transformer_forward_nemotron_rows_ex(tok + 3, 3, NP - 3, 1, &L.cfg, &L.w, &s, NULL, &two[3][0]) == TN_OK;
+    ok = ok &&
+         transformer_forward_nemotron_rows_ex(tok, 0, 3, 1, &L.cfg, &L.w, &s, NULL, &two[0][0]) ==
+             TN_OK &&
+         transformer_forward_nemotron_rows_ex(tok + 3, 3, NP - 3, 1, &L.cfg, &L.w, &s, NULL,
+                                              &two[3][0]) == TN_OK;
     for (int t = 0; t < NP; t++)
         for (int v = 0; v < IV; v++) {
             mx = fmaxf(mx, fabsf(want[t][v]));
@@ -6020,7 +6045,8 @@ static void test_inkling2(void) {
         }
     char msg[200];
     snprintf(msg, sizeof(msg), "inkling2 decode, one chunk (2 threads) and 3 + 4 rows match the "
-             "reference at every position (%.3g, %.3g, %.3g of %.3g)", (double)d1, (double)d2, (double)d3, (double)mx);
+             "reference at every position (%.3g, %.3g, %.3g of %.3g)", (double)d1, (double)d2,
+             (double)d3, (double)mx);
     TEST_ASSERT(ok && mx > 0.5f && d1 <= 1e-4f * mx + 1e-5f && d2 <= 1e-4f * mx + 1e-5f &&
                     d3 <= 1e-4f * mx + 1e-5f, msg);
     /* Rows of two sequences in one call (A at positions 3-4 after its own
@@ -6032,13 +6058,13 @@ static void test_inkling2(void) {
         SpecBatchScratch sb;
         memset(&sb, 0, sizeof(sb));
         ok = spec_batch_scratch_alloc(&sb, &L.cfg, 4) == TN_OK &&
-             transformer_forward_nemotron_rows_ex(tok, 0, 3, 1, &L.cfg, &L.w, &s, NULL, &two[0][0]) ==
-                 TN_OK;
+             transformer_forward_nemotron_rows_ex(tok, 0, 3, 1, &L.cfg, &L.w, &s, NULL,
+                                                  &two[0][0]) == TN_OK;
         const int mt[4] = { tok[3], tok[4], tok[0], tok[1] }, mp[4] = { 3, 4, 0, 1 };
         RunState *ms[4] = { &s, &s, &s2, &s2 };
         float got[4][IV];
-        ok = ok && transformer_forward_multi_rows(mt, NULL, mp, ms, 4, 1, NULL, &L.cfg, &L.w, &sb, &L.mc,
-                                                  NULL, &got[0][0]) == TN_OK;
+        ok = ok && transformer_forward_multi_rows(mt, NULL, mp, ms, 4, 1, NULL, &L.cfg, &L.w, &sb,
+                                                  &L.mc, NULL, &got[0][0]) == TN_OK;
         float dm = 0;
         for (int v = 0; v < IV; v++) {
             dm = fmaxf(dm, fabsf(got[0][v] - want[3][v]));
@@ -6067,7 +6093,8 @@ static void test_inkling2(void) {
          nemotron_h_state_alloc(&b.nemo, L.w.nemo, &L.cfg, NL + 1, NL) == TN_OK;
     static float lc[NL][IV];
     float ld[IV], dl = 0;
-    ok = ok && transformer_forward_nemotron_rows_ex(lt, 0, NL, 1, &L.cfg, &L.w, &a, NULL, &lc[0][0]) == TN_OK;
+    ok = ok && transformer_forward_nemotron_rows_ex(lt, 0, NL, 1, &L.cfg, &L.w, &a, NULL,
+                                                    &lc[0][0]) == TN_OK;
     for (int t = 0; ok && t < NL; t++) {
         memcpy(ld, transformer_forward(lt[t], t, &L.cfg, &L.w, &b, &L.mc, NULL), sizeof(ld));
         for (int v = 0; t >= NL - 8 && v < IV; v++) dl = fmaxf(dl, fabsf(ld[v] - lc[t][v]));

@@ -1883,7 +1883,8 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
         return chat_job_lazy_grammar(cj, tmpl, err, err_size);
     const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
     int think = tmpl && (strstr(tmpl, "<think>") || strstr(tmpl, "<|channel>thought") ||
-                         strstr(tmpl, "<|START_THINKING|>") || strstr(tmpl, "<|content_thinking|>"));
+                         strstr(tmpl, "<|START_THINKING|>") ||
+                         strstr(tmpl, "<|content_thinking|>"));
     char *text = tool_grammar((ToolFormat)cj->tool_fmt, cj->tools_json, only,
                               req->parallel_tool_calls && !only, think, err, err_size);
     if (!text) return -1;
