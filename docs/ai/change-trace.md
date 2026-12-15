@@ -1,8 +1,27 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-14. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-15. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-15: Qwen4's per-row prompt steps on the pool (wip/w9-cpumoe, row 3-130)
+
+- What: qwen4.c's hc_mix() runs its per-row steps (the streams' RMSNorm, the low-rank scale,
+  injection copy and SiLU, the gate sigmoid and stream mean) and hc_combine() over the SIMD pool
+  by rows (q4_rows(): inline for one row). The packing of the low-rank rows stays serial, in row
+  order. qwen35_attention.c runs each row's gated norm inside q35_rows_delta_task, after the
+  v-head's recurrence, instead of a serial loop over rows and heads after the dispatch.
+- Why: a 280-row Qwen4-35B-A3B prompt step spent 1.5 s of its 2.7 s on the dispatching thread
+  alone (bench_pp's pool line), most of it in hc_mix's sigmoid (186 M expf a pass) while 47
+  threads spun (profile: /scratch/davros/w9-cpumoe/profile.md).
+- Tests: test_qwen4_hyper_connections_and_ngrams runs the live fixture's rows on a 3-thread pool
+  and checks them bit for bit against the inline rows; a row-offset plant in the norm, gate or
+  combine task fails it, and one in the delta task fails the qwen35moe and qwen4 rows checks.
+- Verified: thor, 48 threads on CPUs 0-47, bench_pp pp280 chunk 128, 6 interleaved rounds with
+  an A/A arm: 167-192 tok/s against master's 81-116 (B/A 1.66-2.07 every round, A/A 0.93-1.24);
+  the 280 rows' logits hash equal; tg16 unchanged.
+- Affected: src/transformer/qwen4.c, src/transformer/qwen35_attention.c,
+  tests/test_gguf_loader_checks.c.
 
 ### 2026-12-14: the Vulkan MoE router a workgroup per row (row 5-240, wip/w9-moedec)
 

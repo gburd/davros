@@ -591,9 +591,11 @@ typedef struct {
     int li;              /* the layer's linear index (q35_linear_index) */
     const int *rbj;      /* [n] each row's armed index (q35_rb_row), -1: none */
     const float *q_all, *qkv_all, *g_all, *beta_all;
+    const float *z_all;  /* [n][value_dim] the linear layer's gate projection */
     float *conv_all, *core_all, *out_all;
     const int *sel, *n_sel;   /* Qwen4's picked cells per row (qwen4_qsa_rows), or NULL */
     int sel_stride;
+    float eps;           /* the gated norm's */
 } Q35RowsArgs;
 
 /* Full attention, heads [start, end) of every row, rows in order: a head
@@ -630,21 +632,26 @@ static void q35_rows_conv_task(void *arg, int thread_id, int start, int end) {
 }
 
 /* Linear attention, v-heads [start, end) of every row's recurrence, rows
- * in order (a v-head's state is its own). */
+ * in order (a v-head's state is its own), then each row's gated norm of
+ * the head's output. */
 static void q35_rows_delta_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const Q35RowsArgs *a = (const Q35RowsArgs *)arg;
     const int ss = a->state_sz, nv = a->n_v_heads;
+    const float *norm = a->w->q35_ssm_norm[a->layer];
     for (int hv = start; hv < end; hv++)
         for (int k = 0; k < a->n; k++) {
             const float *S_in;
             float *S;
             q35_rb_states(a->states[k], a->layer, a->rbj[k], &S_in, &S);
             const size_t off = (size_t)hv * ss * ss;
+            const size_t o = (size_t)k * a->value_dim + (size_t)hv * ss;
             q35_delta_head(S + off, S_in + off, a->conv_all + (size_t)k * a->conv_dim, hv,
                            q35_head_repeat_index(a->mc, hv, a->n_k_heads), a->n_k_heads, ss,
                            a->g_all[(size_t)k * nv + hv], a->beta_all[(size_t)k * nv + hv],
-                           a->core_all + (size_t)k * a->value_dim + (size_t)hv * ss);
+                           a->core_all + o);
+            q35_gated_norm_head(a->core_all + o, a->z_all + o, norm, ss, a->eps,
+                                a->w->q4 != NULL);
         }
 }
 
@@ -765,7 +772,7 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
     a.states = states; a.pos_arr = pos_arr; a.w = w; a.mc = mc; a.layer = layer; a.n = n;
     a.n_k_heads = n_k_heads; a.n_v_heads = n_v_heads; a.state_sz = state_sz;
     a.conv_dim = conv_dim; a.conv_k = mc->ssm_conv_kernel; a.value_dim = value_dim;
-    a.qkv_all = qkv_all; a.g_all = g_all; a.beta_all = beta_all;
+    a.qkv_all = qkv_all; a.g_all = g_all; a.beta_all = beta_all; a.z_all = z_all; a.eps = eps;
     a.conv_all = conv_all; a.core_all = core_all;
     a.li = q35_linear_index(mc, layer); a.rbj = rbj;
     threadpool_dispatch_chunked(tp, q35_rows_conv_task, &a, conv_dim, 0);
@@ -779,14 +786,8 @@ static void q35_linear_rows(RunState *const *states, const int *pos_arr, SpecBat
     if (tp) threadpool_dispatch(tp, q35_rows_delta_task, &a, n_v_heads);
     else    q35_rows_delta_task(&a, 0, 0, n_v_heads);
 
-    /* Steps 7-8: the gated norm per row and v-head, the output projection
-     * over all rows, and the residual. */
-    for (int k = 0; k < n; k++)
-        for (int hv = 0; hv < n_v_heads; hv++) {
-            const size_t o = (size_t)k * value_dim + (size_t)hv * state_sz;
-            q35_gated_norm_head(core_all + o, z_all + o, w->q35_ssm_norm[layer], state_sz, eps,
-                                w->q4 != NULL);
-        }
+    /* Steps 7-8 (the gated norm ran with the recurrence): the output
+     * projection over all rows, and the residual. */
     tn_dense_matmul_dispatch_batch(sb->xb2, core_all, w->q35_ssm_out[layer],
                                    w->q35_ssm_type[4][layer], value_dim, dim, n, tp);
     q35_block_out(sb, w, dim, n);

@@ -3209,6 +3209,9 @@ static GGUFHeader *build_qwen4(int live) {
 /* Logits after each of tokens[0..n) (n <= 16) one at a time (rows 0) or
  * as one batched call (rows 1, every row's logits), positions 0..n-1,
  * twice from position 0 when twice. 0 when it did not run. */
+/* q4_logits' pool (NULL: everything inline). */
+static ThreadPool *g_q4_tp;
+
 static int q4_logits(Loaded *L, const int *tokens, int n, int rows, int twice, float *out) {
     RunState s;
     SpecBatchScratch sb;
@@ -3226,7 +3229,7 @@ static int q4_logits(Loaded *L, const int *tokens, int n, int rows, int twice, f
                 RunState *st[16];
                 for (int k = 0; k < n; k++) { pos[k] = k; st[k] = &s; }
                 ok = transformer_forward_multi_ex(tokens, pos, st, n, NULL, &L->cfg, &L->w, &sb,
-                                                  &L->mc, NULL, out) == TN_OK;
+                                                  &L->mc, g_q4_tp, out) == TN_OK;
                 continue;
             }
             for (int k = 0; k < n && ok; k++) {
@@ -3600,6 +3603,15 @@ static void test_qwen4_hyper_connections_and_ngrams(void) {
             TEST_ASSERT(ok2 && memcmp(again, one, sizeof(one)) == 0,
                         "a second sequence from position 0 repeats the first (n-gram state "
                         "cleared)");
+            /* The rows' per-row steps (the mixers, the combines, the
+             * DeltaNet's gated norm) on a pool: the same bits. */
+            float pooled[3 * V];
+            g_q4_tp = threadpool_create(3);
+            const int okp = g_q4_tp && q4_logits(&L, toks, 3, 1, 0, pooled);
+            threadpool_destroy(g_q4_tp);
+            g_q4_tp = NULL;
+            TEST_ASSERT(okp && memcmp(pooled, rows, sizeof(rows)) == 0,
+                        "live qwen4exp: rows on a 3-thread pool = rows inline, bit for bit");
             const float rd = q4_rollback_diff(&L);
             snprintf(msg, sizeof(msg), "live qwen4exp: draft rows settled at 0-3 kept leave "
                      "the state of the kept rows alone (layers and n-gram embedding; %.3g of "

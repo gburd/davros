@@ -107,6 +107,66 @@ typedef struct {
     float *xn, *lo, *gate;
 } MixBufs;
 
+/* fn over rows [0, n) on the pool, or inline for one row, so a decode
+ * step pays no dispatch. Each row's arithmetic is the same either way. */
+static void q4_rows(ThreadPool *tp, tn_task_fn fn, void *arg, int n) {
+    if (n > 1) threadpool_dispatch_chunked(tp, fn, arg, n, 0);
+    else fn(arg, 0, 0, n);
+}
+
+/* One mixer's per-row steps (hc_mix), handed to the pool by rows. */
+typedef struct {
+    float *out, *inject;
+    const float *res;
+    const Qwen4Mixer *m;
+    const MixBufs *b;
+    float eps;
+    int hc, dim, lr, n_down, has_inject;
+} MixArgs;
+
+/* Rows [start, end): each stream RMS-normed into xn. */
+static void mix_norm_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MixArgs *a = (const MixArgs *)arg;
+    const size_t wide = (size_t)a->hc * (size_t)a->dim;
+    for (int k = start; k < end; k++)
+        hc_norm(a->b->xn + (size_t)k * wide, a->res + (size_t)k * wide, a->m->norm, a->hc,
+                a->dim, a->eps);
+}
+
+/* Rows [start, end) of lo: divided by hc, the injection logits copied out,
+ * SiLU on the low-rank part in place (hc_mix packs the rows after). */
+static void mix_act_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MixArgs *a = (const MixArgs *)arg;
+    for (int k = start; k < end; k++) {
+        float *lo = a->b->lo + (size_t)k * a->n_down;
+        for (int i = 0; i < a->n_down; i++) lo[i] *= 1.0f / (float)a->hc;
+        if (a->has_inject)
+            memcpy(a->inject + (size_t)k * a->hc, lo + a->lr, (size_t)a->hc * sizeof(float));
+        for (int i = 0; i < a->lr; i++) lo[i] = lo[i] * sigmoidf(lo[i]);
+    }
+}
+
+/* Rows [start, end): out = the mean over streams of xn_s * sigmoid(gate_s). */
+static void mix_gate_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const MixArgs *a = (const MixArgs *)arg;
+    const size_t wide = (size_t)a->hc * (size_t)a->dim;
+    for (int k = start; k < end; k++) {
+        const float *xn = a->b->xn + (size_t)k * wide, *g = a->b->gate + (size_t)k * wide;
+        float *o = a->out + (size_t)k * a->dim;
+        for (int d = 0; d < a->dim; d++) {
+            float acc = 0.0f;
+            for (int s = 0; s < a->hc; s++) {
+                const size_t i = (size_t)s * a->dim + (size_t)d;
+                acc += xn[i] * sigmoidf(g[i]);
+            }
+            o[d] = acc * (1.0f / (float)a->hc);
+        }
+    }
+}
+
 /* One mixer over n rows of res [n][hc * dim]: out [n][dim] the block's
  * input, inject [n][hc] (when the mixer has injection rows) the scatter
  * logits. llama.cpp build_hc_mix: [lo | inject] = down(xn) / hc,
@@ -116,49 +176,44 @@ static void hc_mix(float *out, float *inject, const float *res, int n, const Qwe
                    ThreadPool *tp) {
     const int dim = cfg->dim, hc = q->hc, wide = hc * dim, lr = q->low_rank;
     const int n_down = lr + (has_inject ? hc : 0);
-    for (int k = 0; k < n; k++)
-        hc_norm(b->xn + (size_t)k * wide, res + (size_t)k * wide, m->norm, hc, dim,
-                cfg->rms_norm_eps);
+    MixArgs a = { out, inject, res, m, b, cfg->rms_norm_eps, hc, dim, lr, n_down, has_inject };
+    q4_rows(tp, mix_norm_task, &a, n);
     tn_dense_matmul_dispatch_batch(b->lo, b->xn, m->down, m->down_type, wide, n_down, n, tp);
-    for (int k = 0; k < n; k++) {
-        float *lo = b->lo + (size_t)k * n_down;
-        for (int i = 0; i < n_down; i++) lo[i] *= 1.0f / (float)hc;
-        if (has_inject) memcpy(inject + (size_t)k * hc, lo + lr, (size_t)hc * sizeof(float));
-    }
-    /* SiLU in place on the low-rank part; the up projection reads lr of
-     * every n_down values, so pack the rows first when there is an injection. */
-    for (int k = 0; k < n; k++) {
-        float *dst = b->lo + (size_t)k * lr;
-        if (has_inject) memmove(dst, b->lo + (size_t)k * n_down, (size_t)lr * sizeof(float));
-        for (int i = 0; i < lr; i++) dst[i] = dst[i] * sigmoidf(dst[i]);
-    }
+    q4_rows(tp, mix_act_task, &a, n);
+    /* The up projection reads lr of every n_down values: pack the rows, in
+     * row order (a row's packed place can overlap an earlier row's values). */
+    for (int k = 1; has_inject && k < n; k++)
+        memmove(b->lo + (size_t)k * lr, b->lo + (size_t)k * n_down, (size_t)lr * sizeof(float));
     tn_dense_matmul_dispatch_batch(b->gate, b->lo, m->up, m->up_type, lr, wide, n, tp);
-    for (int k = 0; k < n; k++) {
-        const float *xn = b->xn + (size_t)k * wide, *g = b->gate + (size_t)k * wide;
-        float *o = out + (size_t)k * dim;
-        for (int d = 0; d < dim; d++) {
-            float acc = 0.0f;
-            for (int s = 0; s < hc; s++) {
-                const size_t i = (size_t)s * dim + (size_t)d;
-                acc += xn[i] * sigmoidf(g[i]);
-            }
-            o[d] = acc * (1.0f / (float)hc);
-        }
-    }
+    q4_rows(tp, mix_gate_task, &a, n);
 }
 
 /* res_s += 2 sigmoid(inject_s) * block_out for every stream (llama.cpp
  * build_hc_combine with the identity comb). */
-static void hc_combine(float *res, const float *block_out, const float *inject, int n, int hc,
-                       int dim) {
-    for (int k = 0; k < n; k++) {
-        const float *b = block_out + (size_t)k * dim;
+typedef struct {
+    float *res;
+    const float *block_out, *inject;
+    int hc, dim;
+} CombineArgs;
+
+static void combine_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const CombineArgs *a = (const CombineArgs *)arg;
+    const int hc = a->hc, dim = a->dim;
+    for (int k = start; k < end; k++) {
+        const float *b = a->block_out + (size_t)k * dim;
         for (int s = 0; s < hc; s++) {
-            const float wgt = 2.0f * sigmoidf(inject[(size_t)k * hc + s]);
-            float *r = res + ((size_t)k * hc + s) * dim;
+            const float wgt = 2.0f * sigmoidf(a->inject[(size_t)k * hc + s]);
+            float *r = a->res + ((size_t)k * hc + s) * dim;
             for (int d = 0; d < dim; d++) r[d] += wgt * b[d];
         }
     }
+}
+
+static void hc_combine(float *res, const float *block_out, const float *inject, int n, int hc,
+                       int dim, ThreadPool *tp) {
+    CombineArgs a = { res, block_out, inject, hc, dim };
+    q4_rows(tp, combine_task, &a, n);
 }
 
 /* ctx[0] is the token, ctx[j] the token j back, cut to EOS at the first EOS
@@ -306,10 +361,10 @@ TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, cons
         hc_mix(sb->x, inject, res, n, &q->attn[l], 1, q, cfg, &mb, tp);
         TernaryError e = qwen35_attention_forward_rows(states, pos_arr, sb, w, cfg, mc, l, n, tp);
         if (e != TN_OK) return e;
-        hc_combine(res, sb->x, inject, n, hc, dim);
+        hc_combine(res, sb->x, inject, n, hc, dim, tp);
         hc_mix(sb->x, inject, res, n, &q->ffn[l], 1, q, cfg, &mb, tp);
         if (moe_ffn_forward_rows(sb, n, w, cfg, mc, l, tp) != 0) return TN_ERR_UNSUPPORTED;
-        hc_combine(res, sb->x, inject, n, hc, dim);
+        hc_combine(res, sb->x, inject, n, hc, dim, tp);
     }
 
     /* Step 4: the head's mixer is the output norm. */
@@ -368,10 +423,10 @@ TernaryError qwen4_mtp_rows(const int *tokens, const float *h_in, float *h_out,
     hc_mix(sb->x, inject, res, n, &q->attn[0], 1, q, cfg, &mb, tp);
     TernaryError e = qwen35_attention_forward_rows(states, pos_arr, sb, w, cfg, mc, 0, n, tp);
     if (e != TN_OK) return e;
-    hc_combine(res, sb->x, inject, n, hc, dim);
+    hc_combine(res, sb->x, inject, n, hc, dim, tp);
     hc_mix(sb->x, inject, res, n, &q->ffn[0], 1, q, cfg, &mb, tp);
     if (moe_ffn_forward_rows(sb, n, w, cfg, mc, 0, tp) != 0) return TN_ERR_UNSUPPORTED;
-    hc_combine(res, sb->x, inject, n, hc, dim);
+    hc_combine(res, sb->x, inject, n, hc, dim, tp);
     memcpy(h_out, res, nr * (size_t)wide * sizeof(float));
 
     /* Step 4: the head's mixer, as the trunk's. */
