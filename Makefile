@@ -708,15 +708,36 @@ build/math/simd_dispatch.o: src/math/simd_dispatch.c
 # The trellis encoder and decoder must too: the encoder matches
 # LookAtMyQuant's Viterbi and LDLQ bit for bit, and the decoder gives a row
 # the same bits at any batch size (speculation and --parallel rely on it), as
-# the IQ and K-quant prompt units (matmul_iq23, matmul_kq) must.
+# the IQ and K-quant prompt units (matmul_iq23, matmul_kq) must. So must the
+# routed experts' row dots and activation (matmul_q6k, transformer/moe_experts):
+# the MoE split's GPU expert cache reproduces their bits on the device, so a
+# pick's output does not depend on which side ran it (row 5-245). math/q6k_amx
+# reproduces matmul_q6k's row dot in its own unit, so it takes the same flag.
 # -std=c99 (make and CMake alike) already forbids contraction in gcc; clang
 # contracts within one expression (-ffp-contract=on) in any mode.
+# The kernel TUs among them get the flag from the kernel rules (NO_CONTRACT);
+# the others from the rule below. NB: not a target-specific CFLAGS +=, which
+# release and debug drop: they run this make with CFLAGS= on its command line.
+# check-contract shows each gets it.
 NO_FMA_CONTRACT_TUS := math/matmul_trellis quant/rht quant/trellis_enc quant/trellis_ldlq \
-                       quant/trellis quant/trellis_hessian math/matmul_iq23 math/matmul_kq
-build/quant/trellis.o build/quant/trellis_hessian.o: CFLAGS += -ffp-contract=off
-build/quant/kquant.o: src/quant/kquant.c
+                       quant/trellis quant/trellis_hessian math/matmul_iq23 math/matmul_kq \
+                       math/matmul_q6k math/q6k_amx quant/kquant transformer/moe_experts
+NO_CONTRACT_OBJS := $(addprefix build/,$(addsuffix .o,$(filter-out $(KERNEL_TUS),$(NO_FMA_CONTRACT_TUS))))
+$(NO_CONTRACT_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -ffp-contract=off -c -o $@ $<
+
+# Each NO_FMA_CONTRACT_TUS file is compiled with -ffp-contract=off under
+# make release's command-line CFLAGS: a dry run that takes each source as
+# new (-W) and libxtc as built (-o: else -n still runs its recursive make).
+# Nothing is built, so make test runs it first.
+check-contract:
+	@bad=0; for t in $(NO_FMA_CONTRACT_TUS); do \
+	    line=$$($(MAKE) --no-print-directory -n -o $(XTC_LIB) -W src/$$t.c \
+	            CFLAGS="$(CFLAGS_RELEASE)" build/$$t.o 2>/dev/null | grep -F "src/$$t.c"); \
+	    case "$$line" in *-ffp-contract=off*) ;; \
+	        *) echo "check-contract: build/$$t.o is not compiled with -ffp-contract=off"; bad=1;; esac; \
+	 done; [ $$bad = 0 ] && echo "check-contract: $(words $(NO_FMA_CONTRACT_TUS)) files ok"
 
 # Calibration decides which backends to benchmark from the same macros.
 build/core/calibration.o: src/core/calibration.c
@@ -929,7 +950,7 @@ test-packed: build/tests/test_packed_weights
 # release flags -- so only the test drivers ran under ASan/UBSan, never the
 # engine code they exercise. Sharing the `debug` variant means the usual
 # release -> test -> debug sequence still rebuilds only once.
-test:
+test: check-contract
 	$(call ensure_variant,debug)
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) $(SAN)" run-tests
@@ -1054,7 +1075,7 @@ $(DST_BUILD)/kvstore_bug%: tests/dst/kvstore.c $(DST_KV_SRCS) $(XTC_SIM_LIB) FOR
 	    $(foreach src,tests/dst/kvstore.c $(DST_KV_SRCS),$@.o.d/$(subst /,_,$(src)).o) \
 	    $(DST_KV_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
 
-.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval
+.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval check-contract
 FORCE_DST_OBJS:
 	@$(MAKE) --no-print-directory test-objs >/dev/null
 

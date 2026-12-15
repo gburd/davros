@@ -259,11 +259,15 @@ else()
     # matches LookAtMyQuant bit for bit and gives a row the same bits at any
     # batch size, as the IQ and K-quant prompt units (matmul_iq23.c,
     # matmul_kq.c) must too: no FMA contraction (clang contracts within an
-    # expression in C99 mode too). Applied per
+    # expression in C99 mode too). So must the routed experts' row dots and
+    # activation (matmul_q6k.c, moe_experts.c): the MoE split's GPU expert
+    # cache reproduces their bits (row 5-245); q6k_amx.c reproduces
+    # matmul_q6k.c's row dot, so it goes with it. Applied per
     # target below, so the dist build's per-file ISA options are kept.
     set(DAVROS_NO_FMA_CONTRACT_SRCS src/quant/kquant.c src/math/matmul_trellis.c src/quant/rht.c
         src/quant/trellis_enc.c src/quant/trellis_ldlq.c src/quant/trellis.c
-        src/quant/trellis_hessian.c src/math/matmul_iq23.c src/math/matmul_kq.c)
+        src/quant/trellis_hessian.c src/math/matmul_iq23.c src/math/matmul_kq.c
+        src/math/matmul_q6k.c src/math/q6k_amx.c src/transformer/moe_experts.c)
     set(CMAKE_C_FLAGS_DEBUG "-g -O0 -fsanitize=address -fsanitize=undefined")
     set(CMAKE_EXE_LINKER_FLAGS_DEBUG "-fsanitize=address -fsanitize=undefined")
     if(ENABLE_AVX2)
