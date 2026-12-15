@@ -40,6 +40,8 @@ void tn_quantize_q8_0_act(TnQ8_0ActBlock *out, const float *x, int n_blocks);
  * vnni selects the vpdpbusd path: callers pass tn_q8_0_act_vnni_ok()
  * evaluated on the main thread (0 = AVX2/NEON/scalar; otherwise which
  * encoding, EVEX or VEX, the CPU runs), never a value of their own. */
+#define TN_Q8A_VNNI_EVEX 1   /* tn_q8_0_act_vnni_ok(): AVX512-VNNI with VL */
+#define TN_Q8A_VNNI_VEX  2   /* tn_q8_0_act_vnni_ok(): AVX-VNNI */
 float tn_dot_q4_0_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 /* IQ4_NL (2026-12-02): block-exact, as tn_dot_q8_0_q8_0. */
 float tn_dot_iq4nl_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks);

@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-15: the VNNI form of the MXFP4 row dot (wip/w9-cpumoe, row 5-227)
+
+- What: transformer/mxfp4_dot.c's tn_dot_mxfp4_q8_0 takes the vnni value of
+  tn_q8_0_act_vnni_ok() (moe_experts.c passes its vq8) and runs a vpdpbusd form, EVEX or VEX
+  under its own target attribute as q8_0_act.c's kernels do; every form reads the E8M0 scale from
+  a 256-entry table. The encodings' values are now TN_Q8A_VNNI_EVEX and TN_Q8A_VNNI_VEX in
+  math/q8_0_act.h.
+- Why: a third of a GPT-OSS-20B decode step is this dot, one dependent chain per block
+  (/scratch/davros/w9-cpumoe/profile.md). The MXFP4 codes are at most 12 in magnitude, so maddubs
+  never saturates and vpdpbusd gives the same int32 lane sums: same bits.
+- Tests: test_moe_experts checks the host's VNNI form against the AVX2 form bit for bit over
+  rows whose blocks take every E8M0 byte.
+- Verified: floki (i7-12800H, AVX-VNNI), 12 threads on CPUs 0-11, bench_pp GPT-OSS-20B tg64, 6
+  interleaved rounds after an A/A (0.985-1.010): +0.5% to +5.2%, median +2.1%; the prompt's
+  logits hash equal. thor (12 threads on 6 cores and their SMT siblings, EVEX): +1.5% to +17%
+  (median +3.3%),
+  A/A 0.90-1.08. Microbench (one core beside a busy SMT sibling, Alder Lake build): 283 to 233
+  ns a 2880-wide row.
+- Affected: src/transformer/mxfp4_dot.c, include/transformer/mxfp4_dot.h,
+  src/transformer/moe_experts.c, src/math/q8_0_act.c, include/math/q8_0_act.h,
+  tests/test_moe_experts.c.
+
 ### 2026-12-15: LFM2.5-24B-A2B (lfm2moe) on the CPU (wip/w9-archs, row 5-192)
 
 - What: `lfm2moe` loads as LFM2 (the hybrid stack's short-conv and attention layers) with the

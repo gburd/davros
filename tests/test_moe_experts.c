@@ -553,8 +553,34 @@ static void test_gpt_oss_experts(void) {
         tn_dequant_mxfp4(wrow, g, GD);
         float want = 0.0f;
         for (int i = 0; i < GD; i++) want += wrow[i] * xq[i];
-        float got = tn_dot_mxfp4_q8_0(g, a, GD / 32);
+        float got = tn_dot_mxfp4_q8_0(g, a, GD / 32, tn_q8_0_act_vnni_ok());
         TEST_ASSERT(fabsf(got - want) <= 1e-4f * (fabsf(want) + 1.0f), "MXFP4 x Q8_0 dot = dequantized dot");
+    }
+
+    /* The VNNI form the host runs has the AVX2 form's bits, over rows whose
+     * blocks take every E8M0 byte (0 and 1 are subnormal scales) and codes
+     * of both signs. */
+    {
+        enum { NBK = 8 };
+        uint8_t row[NBK * TN_MXFP4_BYTES];
+        float x[NBK * 32];
+        TnQ8_0ActBlock a[NBK];
+        int same = 1;
+        const int vnni = tn_q8_0_act_vnni_ok();
+        for (int e0 = 0; e0 < 256; e0 += NBK) {
+            for (int i = 0; i < NBK * TN_MXFP4_BYTES; i++)
+                row[i] = (uint8_t)(unsigned)(rng_float(&r) * 256.0f);
+            for (int b = 0; b < NBK; b++) row[b * TN_MXFP4_BYTES] = (uint8_t)(e0 + b);
+            for (int i = 0; i < NBK * 32; i++) x[i] = rng_float(&r) * 8.0f - 4.0f;
+            tn_quantize_q8_0_act(a, x, NBK);
+            const float v0 = tn_dot_mxfp4_q8_0(row, a, NBK, 0);
+            const float v1 = tn_dot_mxfp4_q8_0(row, a, NBK, vnni);
+            same &= memcmp(&v0, &v1, sizeof(v0)) == 0;
+        }
+        char msg[120];
+        snprintf(msg, sizeof(msg), "MXFP4 dot: VNNI form %d = AVX2 form, bit for bit, every E8M0 "
+                 "scale", vnni);
+        TEST_ASSERT(same, msg);
     }
 
     TnMoEExpertJob ex[GE];

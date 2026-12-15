@@ -183,7 +183,8 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
     case GGUF_TYPE_Q5_0: return tn_dot_q5_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q5_1: return tn_dot_q5_1_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q8_0: return tn_dot_q8_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
-    case GGUF_TYPE_MXFP4: return tn_dot_mxfp4_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32);
+    case GGUF_TYPE_MXFP4:
+        return tn_dot_mxfp4_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     default:             return 0.0f;   /* unreachable: filtered by job_ok */
     }
 }

@@ -5,10 +5,21 @@
  * The AVX2 path is llama.cpp's ggml_vec_dot_mxfp4_q8_0: a 16-entry byte
  * shuffle turns the codes into int8 values, a signed byte multiply-add
  * against the activation, one float scale (E8M0 x Q8_0 d) per block.
+ *
+ * The VNNI path (2026-12-15, row 5-227) is the same per block with the
+ * byte products summed by vpdpbusd instead of maddubs + madd: the codes are
+ * at most 12 in magnitude, so the pair sums maddubs forms never saturate
+ * and both give the same int32 lane sums. The scale comes from a table of
+ * the 256 E8M0 values instead of a shift and a branch. Same bits as the
+ * AVX2 path. GPT-OSS-20B decode spends a third of its time here, one
+ * dependent chain per block. Built for Alder Lake and run on one core of a
+ * Sapphire Rapids beside a busy SMT sibling, a 2880-wide row read from L2
+ * took 283 ns in the AVX2 form and 233 in this one.
  */
 #include "transformer/mxfp4_dot.h"
 #include "math/matmul_nvfp4.h"
 #include "core/platform.h"
+#include <stdatomic.h>
 #include <string.h>
 
 #if TN_HAS_AVX2
@@ -22,6 +33,77 @@ float tn_e8m0_half_to_f32(uint8_t e) {
     memcpy(&f, &bits, sizeof(f));
     return f;
 }
+
+#if TN_HAS_AVX2
+/* tn_e8m0_half_to_f32(e) for every e, filled on first use (any thread:
+ * every writer stores the same values). */
+static float s_e8m0[256];
+static atomic_int s_e8m0_ready;
+
+static const float *e8m0_table(void) {
+    if (!atomic_load_explicit(&s_e8m0_ready, memory_order_acquire)) {
+        for (int e = 0; e < 256; e++) s_e8m0[e] = tn_e8m0_half_to_f32((uint8_t)e);
+        atomic_store_explicit(&s_e8m0_ready, 1, memory_order_release);
+    }
+    return s_e8m0;
+}
+
+static inline __m256i mxfp4_codes(const uint8_t *blk, __m128i values, __m128i m4) {
+    const __m128i q4 = _mm_loadu_si128((const __m128i *)(blk + 1));
+    return _mm256_set_m128i(_mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q4, 4), m4)),
+                            _mm_shuffle_epi8(values, _mm_and_si128(q4, m4)));
+}
+
+static inline float mxfp4_hsum8(__m256 acc) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
+}
+
+/* The VNNI forms, one per encoding (EVEX: AVX512-VNNI with VL; VEX:
+ * AVX-VNNI), each under its own target attribute as in math/q8_0_act.c, so
+ * a build whose -march has neither still carries them. They differ only in
+ * the dpbusd intrinsic. */
+#  if (defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && __GNUC__ >= 11)
+#    define MXFP4_VNNI 1
+__attribute__((target("avx512vnni,avx512vl,avx2,fma")))
+static float dot_mxfp4_evex(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
+    const float *e8 = e8m0_table();
+    const __m128i values = _mm_loadu_si128((const __m128i *)tn_kvalues_fp4);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_MXFP4_BYTES;
+        const __m256i qw = mxfp4_codes(blk, values, m4);
+        const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
+        const __m256i p32 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_sign_epi8(qw, qw),
+                                                _mm256_sign_epi8(qa, qw));
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(e8[blk[0]] * a[b].d), _mm256_cvtepi32_ps(p32), acc);
+    }
+    return mxfp4_hsum8(acc);
+}
+
+__attribute__((target("avxvnni,avx2,fma")))
+static float dot_mxfp4_vex(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
+    const float *e8 = e8m0_table();
+    const __m128i values = _mm_loadu_si128((const __m128i *)tn_kvalues_fp4);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_MXFP4_BYTES;
+        const __m256i qw = mxfp4_codes(blk, values, m4);
+        const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
+        const __m256i p32 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(),
+                                                    _mm256_sign_epi8(qw, qw),
+                                                    _mm256_sign_epi8(qa, qw));
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(e8[blk[0]] * a[b].d), _mm256_cvtepi32_ps(p32), acc);
+    }
+    return mxfp4_hsum8(acc);
+}
+#  else
+#    define MXFP4_VNNI 0
+#  endif
+#endif
 
 void tn_dequant_mxfp4(float *out, const void *data, size_t n_elems) {
     const uint8_t *p = (const uint8_t *)data;
@@ -37,27 +119,31 @@ void tn_dequant_mxfp4(float *out, const void *data, size_t n_elems) {
     }
 }
 
-float tn_dot_mxfp4_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
+float tn_dot_mxfp4_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb, int vnni) {
 #if TN_HAS_AVX2
+#  if MXFP4_VNNI
+    if (vnni == TN_Q8A_VNNI_EVEX) return dot_mxfp4_evex(row, a, nb);
+    if (vnni == TN_Q8A_VNNI_VEX)  return dot_mxfp4_vex(row, a, nb);
+#  else
+    (void)vnni;
+#  endif
+    const float *e8 = e8m0_table();
     const __m128i values = _mm_loadu_si128((const __m128i *)tn_kvalues_fp4);
     const __m128i m4 = _mm_set1_epi8(0x0F);
     __m256 acc = _mm256_setzero_ps();
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * TN_MXFP4_BYTES;
-        const __m128i q4 = _mm_loadu_si128((const __m128i *)(blk + 1));
-        const __m256i qw = _mm256_set_m128i(
-            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q4, 4), m4)),
-            _mm_shuffle_epi8(values, _mm_and_si128(q4, m4)));
+        const __m256i qw = mxfp4_codes(blk, values, m4);
         const __m256i qa = _mm256_loadu_si256((const __m256i *)a[b].qs);
-        const __m256i p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(qw, qw), _mm256_sign_epi8(qa, qw));
+        const __m256i p16 = _mm256_maddubs_epi16(_mm256_sign_epi8(qw, qw),
+                                                 _mm256_sign_epi8(qa, qw));
         const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
-        const __m256 sc = _mm256_set1_ps(tn_e8m0_half_to_f32(blk[0]) * a[b].d);
+        const __m256 sc = _mm256_set1_ps(e8[blk[0]] * a[b].d);
         acc = _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(p32), acc);
     }
-    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
+    return mxfp4_hsum8(acc);
 #else
+    (void)vnni;
     float sum = 0.0f;
     for (int b = 0; b < nb; b++) {
         const uint8_t *blk = row + (size_t)b * TN_MXFP4_BYTES;

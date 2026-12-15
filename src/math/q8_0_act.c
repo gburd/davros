@@ -70,8 +70,8 @@
 #else
 #  define Q8A_TARGET(isa) __attribute__((target(isa)))
 #endif
-#define Q8A_VNNI_EVEX 1
-#define Q8A_VNNI_VEX  2
+#define Q8A_VNNI_EVEX TN_Q8A_VNNI_EVEX
+#define Q8A_VNNI_VEX  TN_Q8A_VNNI_VEX
 #define Q8A_RVV       3   /* RISC-V vectors (matmul_rvv.c) */
 
 /* Bytes ahead of each row that the four-row GEMV (q8_0_rows4) prefetches:
