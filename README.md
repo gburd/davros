@@ -105,7 +105,7 @@ Tested end to end:
 | LFM2 | GGUF; CPU |
 | RWKV-6, RWKV-7 (RWKV's own tokenizer) | GGUF; CPU, one request at a time |
 | Qwen3.5-MoE (Qwen3.5-35B-A3B), Qwen3-Next (80B-A3B) | Q2_K GGUF; CPU |
-| Qwen4-35B-A3B (Qwen3.8-Flash-Next: same arch, not run) | Q4_K_M GGUF; CPU; context set by `--ctx-size` and the memory sizer |
+| Qwen4-35B-A3B (Qwen3.8-Flash-Next: same arch, not run) | Q4_K_M GGUF; CPU, CUDA (whole on one GPU); context set by `--ctx-size` and the memory sizer |
 | Phi-3.5-mini, Phi-4-mini | Q4_K_M GGUF (pass `--ctx-size 4096` or less for LongRoPE's short factors) |
 | GPT-OSS 20B | MXFP4 GGUF |
 | bge-small-en-v1.5, nomic-embed-text-v1.5, Qwen3-Embedding-0.6B, bge-m3 | F16 / Q8_0 GGUF, for `/v1/embeddings` and `--embed` |
@@ -170,7 +170,8 @@ template; davros replaces it at load with the model card's.
 - A CUDA backend (`--device cuda`, built with `make CUDA=1 CUDA_ARCH=sm_NN`, or
   `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
   12 toolkit since CUDA 13 builds 7.5 and later), also a module
-  (`davros-cuda.so`): the same models as Vulkan, cuBLAS for batched steps, and `--cpu-moe`
+  (`davros-cuda.so`): the same models as Vulkan and Qwen4 (whole on one GPU), cuBLAS for
+  batched steps, and `--cpu-moe`
 - `--isolate-engine` (Linux, macOS, the BSDs) runs the GPU module in a child process that the
   server restarts after a driver crash or a hung step
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,

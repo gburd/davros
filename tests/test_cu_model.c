@@ -2148,6 +2148,10 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
  * step of every size up to that bound has the bits of an 8-row step. */
 static void moe_same_rows(CuDev *d, const LoadedModel *M) {
     enum { R = 32 };
+    if (M->weights.q4) {
+        printf("  (a Qwen4 part holds every layer) the headless MoE part skipped\n");
+        return;
+    }
     const Config *c = &M->config;
     const int dim = c->dim;
     const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
@@ -2311,9 +2315,13 @@ static void recurrent_slots(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         if (e > worst) worst = e;
         same &= argmax(last + (size_t)s * V, V) == argmax(cl, V);
     }
+    /* A MoE model's CPU experts round their activations to 8 bits (part 18's
+     * SPLIT_MAX_REL, no argmax: a near tie may part); the planted state bugs
+     * sit at 0.2 to 0.7. */
+    const int moe = M->moe_config.is_moe;
     printf("  recurrent slots: 4 slots interleaved, a 5-row chunked prompt, a reused slot: "
            "worst relative L2 %.2e vs the CPU, argmax %s\n", worst, same ? "same" : "differs");
-    TEST_ASSERT(ok && worst < GEMM_MAX_REL && same,
+    TEST_ASSERT(ok && worst < (moe ? SPLIT_MAX_REL : GEMM_MAX_REL) && (same || moe),
                 "each slot's state is its own: interleaved, chunked and reused slots match the "
                 "CPU");
     free(gl);
@@ -2842,7 +2850,7 @@ static void supported_refusals(void) {
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
         "sliding layers' own RoPE base with a partial rotary width", "an attention soft-cap",
-        "hyper-connections (Qwen4)",
+        "hyper-connections without Gated DeltaNet or routed experts",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
         if (what[i][0] == '-') continue;   /* runs on the device now */
@@ -2974,6 +2982,8 @@ int main(void) {
         moe_device(d, &M, tp);
         /* Part 9b on the experts (row 5-181), where they run on the device. */
         if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) mixed_invariance(d, &M);
+        /* Part 21 on a recurrent MoE model (Qwen4). */
+        if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) recurrent_slots(d, &M, tp);
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
     }

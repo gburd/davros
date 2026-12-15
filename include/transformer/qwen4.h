@@ -104,8 +104,30 @@ typedef struct Qwen4Weights {
 void qwen4_weights_free(Qwen4Weights *q);
 
 /* The n-gram embedding's table rows of token tok (n_heads of them) after
- * the tokens prev[0] (the one before), prev[1], ...; -1 for none. */
-void qwen4_ngram_rows(uint64_t *rows, int tok, const int *prev, const Qwen4Weights *q);
+ * the tokens prev[0] (the one before), prev[1], ...; -1 for none. ctx[0]
+ * is the token, ctx[j] the token j back, cut to EOS at the first EOS or
+ * missing predecessor (llama.cpp set_input). Inline: the GPU modules hash
+ * the rows on the host side of a step too. */
+static inline void qwen4_ngram_rows(uint64_t *rows, int tok, const int *prev,
+                                    const Qwen4Weights *q) {
+    int64_t ctx[Q4_MAX_NGRAM];
+    ctx[0] = tok;
+    int cut = 0;
+    for (int j = 1; j < q->ngram; j++) {
+        const int t = cut ? -1 : prev[j - 1];
+        cut = cut || t < 0 || t == q->eos;
+        ctx[j] = cut ? q->eos : t;
+    }
+    for (int n = 2; n <= q->ngram; n++) {
+        uint64_t mixed = (uint64_t)ctx[0] * q->mult[0];
+        for (int j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * q->mult[j];
+        const int base = (n - 2) * q->per_gram;
+        for (int g = 0; g < q->per_gram; g++) {
+            const int h = base + g;
+            rows[h] = mixed % q->head_vocab[h] + q->head_off[h];
+        }
+    }
+}
 
 /* The rows' hidden states through layers [0, n_layers) and the head's
  * mixer: sb->x [n][dim] holds the rows' embeddings on entry and the head's

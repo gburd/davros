@@ -316,6 +316,33 @@ int cu_q35_delta(void *st, const float *xc, const float *z, const float *beta,
  * mode 0 copies each head's Q into q [rows][nq][hd]; mode 1 multiplies
  * q (attention's output by then) by sigmoid(gate), element by element. */
 int cu_q35_gate(void *st, const float *qg, float *q, int rows, int nq, int hd, int mode);
+
+/* Qwen4's hyper-connections (transformer/qwen4.h, qwen4.c's hc_* and
+ * ple_apply): each row holds hc residual streams of dim floats, res
+ * [rows][hc][dim]. cu_hc_norm: each stream RMS-normed by its own gamma
+ * ([hc][dim]) into out (may be x). cu_hc_act: the mixer's down output lo
+ * [rows][lr + ni] over hc, its lr low-rank values SiLU'd into lr_out
+ * [rows][lr] and its ni injection logits into inject [rows][ni].
+ * cu_hc_mix: out [rows][dim] = (1 / hc) sum_s xn_s * sigmoid(gate_s).
+ * cu_hc_combine: res_s += 2 sigmoid(inject_s) * y, or with inject NULL
+ * res_s = y (the embedding into every stream). */
+int cu_hc_norm(void *st, const float *x, const float *gamma, float *out, int rows, int hc, int dim,
+               float eps);
+int cu_hc_act(void *st, const float *lo, float *lr_out, float *inject, int rows, int lr, int ni,
+              int hc);
+int cu_hc_mix(void *st, const float *xn, const float *gate, float *out, int rows, int hc, int dim);
+int cu_hc_combine(void *st, float *res, const float *y, const float *inject, int rows, int hc,
+                  int dim);
+/* The n-gram embedding's gate: per (row, stream), key [rows][hc][dim]
+ * and res's streams normed (nk, nq; key in place), g = sigmoid(sign(d)
+ * sqrt(|d|)) of their dot d over sqrt(dim), gv's stream = val [rows][dim]
+ * * g. cu_ple_conv: res += gv + silu(the dilated causal conv of cn, each
+ * slot's history hist [slot][(k - 1) dil + 1][c] a ring keyed by position),
+ * rows in step order (ord), as cu_q35_conv; a position before 0 reads 0. */
+int cu_ple_gate(void *st, float *key, const float *res, const float *val, const float *nk,
+                const float *nq, float *gv, int rows, int hc, int dim, float eps);
+int cu_ple_conv(void *st, float *res, const float *gv, const float *cn, float *hist, const float *w,
+                const int *pos, const int *slot, const int *ord, int rows, int c, int k, int dil);
 /* ids[r] = sample_argmax of row r of logits (n values, rows pitch
  * floats apart), its tie rule included: the first index of the largest
  * value, a NaN never chosen unless logits[0] is (row 5-193). */

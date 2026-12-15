@@ -257,6 +257,24 @@
   experts, top 8), 9.2 of a 20.9 ms token (w9-rivals' nsys). Now 3.3 us, 0.16 ms a token
   (llama.cpp's topk_moe_cuda: 0.15). Decode on an RTX PRO 4000: c1 55.2 -> 91.5 tok/s.
 - Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_cu_ops.c (route_parts).
+### 2026-12-15: Qwen4 on CUDA (wip/w9-qwen4gpu, row 5-231's second commit)
+
+- What: Qwen4 (`qwen4exp`) runs whole on one CUDA part. cu_kernels.cu gains the hyper-connection
+  kernels (cu_hc_norm, cu_hc_act, cu_hc_mix, cu_hc_combine) and the n-gram embedding's
+  (cu_ple_gate, cu_ple_conv with a per-slot history ring of (k - 1) x ngram + 1 rows). The
+  n-gram table (10.7 GiB of IQ4_NL for Qwen4-35B) stays on the host: stage_meta hashes and decodes
+  each row's n-gram rows and sends them in the step's meta ([R][ple_w] after ord), so no ABI
+  change. upload_q4 takes the mixers (2 x n_layers + 1). Each Qwen4 block writes into a zeroed x
+  that hc_combine folds into the streams; the head gathers the streams' res. q4_unsupported
+  refuses the MoE split, the MTP block and a part that does not hold every layer.
+  qwen4_ngram_rows moved to qwen4.h as a static inline for the module.
+- Why: row 5-231 (Qwen4 on the GPU).
+- Caveats: whole on one GPU only; Vulkan, the MoE split and MTP drafts are later rows. This
+  commit alone caps the context at 2051 (the indexer's dense budget); the next commit lifts it.
+- Verified: see the commit message.
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  include/transformer/qwen4.h, src/transformer/qwen4.c, tests/test_cu_model.c.
+
 ### 2026-12-15: Qwen3.5/3.6 on CUDA (wip/w9-qwen4gpu, row 5-231's first commit)
 
 - What: dense Qwen3.5/3.6 runs on a CUDA part, as on Vulkan (5-215), with the same state layout:

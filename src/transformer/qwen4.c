@@ -216,28 +216,6 @@ static void hc_combine(float *res, const float *block_out, const float *inject, 
     q4_rows(tp, combine_task, &a, n);
 }
 
-/* ctx[0] is the token, ctx[j] the token j back, cut to EOS at the first EOS
- * or missing predecessor (llama.cpp set_input). */
-void qwen4_ngram_rows(uint64_t *rows, int tok, const int *prev, const Qwen4Weights *q) {
-    int64_t ctx[Q4_MAX_NGRAM];
-    ctx[0] = tok;
-    int cut = 0;
-    for (int j = 1; j < q->ngram; j++) {
-        const int t = cut ? -1 : prev[j - 1];
-        cut = cut || t < 0 || t == q->eos;
-        ctx[j] = cut ? q->eos : t;
-    }
-    for (int n = 2; n <= q->ngram; n++) {
-        uint64_t mixed = (uint64_t)ctx[0] * q->mult[0];
-        for (int j = 1; j < n; j++) mixed ^= (uint64_t)ctx[j] * q->mult[j];
-        const int base = (n - 2) * q->per_gram;
-        for (int g = 0; g < q->per_gram; g++) {
-            const int h = base + g;
-            rows[h] = mixed % q->head_vocab[h] + q->head_off[h];
-        }
-    }
-}
-
 /* The n-gram embedding at its layer, on n rows of res. The rows of one
  * state come in position order, so each reads its predecessors and conv
  * history from that state and leaves them for the next. */

@@ -2843,6 +2843,172 @@ extern "C" int cu_q35_gate(void *st, const float *qg, float *q, int rows, int nq
     return LAUNCHED();
 }
 
+/* ── Qwen4's hyper-connections and n-gram embedding (row 5-231) ───────── */
+
+static __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+/* A block per (row, stream): out's stream s = rmsnorm(x's stream s) by
+ * gamma's stream s (qwen4.c hc_norm). out may be x. */
+__global__ void hc_norm_kernel(const float *x, const float *gamma, float *out, int hc, int dim,
+                               float eps) {
+    const size_t o = (size_t)blockIdx.x * dim;   /* block = row * hc + stream */
+    const float *g = gamma + (size_t)(blockIdx.x % hc) * dim;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += x[o + i] * x[o + i];
+    ss = block_sum(ss);
+    const float sc = 1.0f / sqrtf(ss / (float)dim + eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) out[o + i] = x[o + i] * sc * g[i];
+}
+
+extern "C" int cu_hc_norm(void *st, const float *x, const float *gamma, float *out, int rows,
+                          int hc, int dim, float eps) {
+    if (rows <= 0) return 0;
+    hc_norm_kernel<<<(unsigned)(rows * hc), 256, 0, ST(st)>>>(x, gamma, out, hc, dim, eps);
+    return LAUNCHED();
+}
+
+/* A thread per (row, value) of lo [rows][lr + ni]: the down projection's
+ * output over hc; the ni injection logits into inject [rows][ni], the lr
+ * low-rank values SiLU'd into lr_out [rows][lr]. */
+__global__ void hc_act_kernel(const float *lo, float *lr_out, float *inject, int rows, int lr,
+                              int ni, float inv_hc) {
+    const int w = lr + ni;
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)rows * w) return;
+    const size_t r = t / w;
+    const int i = (int)(t % w);
+    const float v = lo[t] * inv_hc;
+    if (i < lr) lr_out[r * lr + i] = v * sigm(v);
+    else inject[r * ni + (i - lr)] = v;
+}
+
+extern "C" int cu_hc_act(void *st, const float *lo, float *lr_out, float *inject, int rows, int lr,
+                         int ni, int hc) {
+    const size_t n = (size_t)rows * (lr + ni);
+    if (n == 0) return 0;
+    hc_act_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(lo, lr_out, inject, rows, lr,
+                                                                  ni, 1.0f / (float)hc);
+    return LAUNCHED();
+}
+
+/* out[r][d] = (1 / hc) sum_s xn[r][s][d] sigmoid(gate[r][s][d]), streams in
+ * order (qwen4.c hc_mix). */
+__global__ void hc_mix_kernel(const float *xn, const float *gate, float *out, int rows, int hc,
+                              int dim) {
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)rows * dim) return;
+    const size_t r = t / dim, d = t % dim, row = r * (size_t)hc * dim;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; s++) {
+        const size_t o = row + (size_t)s * dim + d;
+        acc += xn[o] * sigm(gate[o]);
+    }
+    out[t] = acc * (1.0f / (float)hc);
+}
+
+extern "C" int cu_hc_mix(void *st, const float *xn, const float *gate, float *out, int rows, int hc,
+                         int dim) {
+    const size_t n = (size_t)rows * dim;
+    if (n == 0) return 0;
+    hc_mix_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(xn, gate, out, rows, hc, dim);
+    return LAUNCHED();
+}
+
+/* res[r][s][d] += 2 sigmoid(inject[r][s]) y[r][d] (qwen4.c hc_combine);
+ * inject NULL: res[r][s][d] = y[r][d] (the embedding into every stream). */
+__global__ void hc_combine_kernel(float *res, const float *y, const float *inject, int rows, int hc,
+                                  int dim) {
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)rows * hc * dim) return;
+    const size_t r = t / ((size_t)hc * dim), s = t / dim % hc, d = t % dim;
+    const float v = y[r * dim + d];
+    if (!inject) res[t] = v;
+    else res[t] += 2.0f * sigm(inject[r * hc + s]) * v;
+}
+
+extern "C" int cu_hc_combine(void *st, float *res, const float *y, const float *inject, int rows,
+                             int hc, int dim) {
+    const size_t n = (size_t)rows * hc * dim;
+    if (n == 0) return 0;
+    hc_combine_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(res, y, inject, rows, hc,
+                                                                      dim);
+    return LAUNCHED();
+}
+
+/* A block per (row, stream) of the n-gram embedding's gate (qwen4.c
+ * ple_apply step 3): key's and res's streams normed (by nk and nq), their
+ * dot over sqrt(dim), g = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), gv's
+ * stream = v g. key is normed in place. */
+__global__ void ple_gate_kernel(float *key, const float *res, const float *val, const float *nk,
+                                const float *nq, float *gv, int hc, int dim, float eps) {
+    const size_t row = blockIdx.x / hc, o = (size_t)blockIdx.x * dim;
+    const size_t gs = (size_t)(blockIdx.x % hc) * dim;
+    float sk = 0.0f, sq = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        sk += key[o + i] * key[o + i];
+        sq += res[o + i] * res[o + i];
+    }
+    sk = block_sum(sk);
+    sq = block_sum(sq);
+    const float ck = 1.0f / sqrtf(sk / (float)dim + eps), cq = 1.0f / sqrtf(sq / (float)dim + eps);
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float kn = key[o + i] * ck * nk[gs + i];
+        key[o + i] = kn;
+        dot += kn * (res[o + i] * cq * nq[gs + i]);
+    }
+    dot = block_sum(dot) / sqrtf((float)dim);
+    const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+    const float g = sigm(dot > 0.0f ? mag : (dot < 0.0f ? -mag : 0.0f));
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) gv[o + i] = val[row * dim + i] * g;
+}
+
+extern "C" int cu_ple_gate(void *st, float *key, const float *res, const float *val,
+                           const float *nk, const float *nq, float *gv, int rows, int hc, int dim,
+                           float eps) {
+    if (rows <= 0) return 0;
+    ple_gate_kernel<<<(unsigned)(rows * hc), 256, 0, ST(st)>>>(key, res, val, nk, nq, gv, hc, dim,
+                                                              eps);
+    return LAUNCHED();
+}
+
+/* A thread per channel c of hc * dim walks the step's rows in step order
+ * (ord): res[r][c] += gv[r][c] + silu(w[c][k-1] cn[r][c] + sum_j w[c][j]
+ * hist(pos - (k - 1 - j) dil)), then hist(pos) = cn[r][c]. The history is
+ * a ring of (k - 1) dil + 1 rows a slot keyed by position (hist [slot][kh
+ * + 1][C], row pos % (kh + 1)), so writing pos keeps pos - kh; a position
+ * before 0 reads 0, so a sequence needs no reset, and a row run again
+ * (no later position run since) reads what it read the first time. */
+__global__ void ple_conv_kernel(float *res, const float *gv, const float *cn, float *hist,
+                                const float *w, const int *pos, const int *slot,
+                                const int *ord, int rows, int C, int K, int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int kr = (K - 1) * dil + 1;
+    for (int k = 0; k < rows; k++) {
+        const int r = ord[k], p = pos[r];
+        float *hs = hist + (size_t)slot[r] * kr * C;
+        const size_t o = (size_t)r * C + c;
+        float acc = w[(size_t)c * K + K - 1] * cn[o];
+        for (int j = 0; j < K - 1; j++) {
+            const int q = p - (K - 1 - j) * dil;
+            if (q >= 0) acc += w[(size_t)c * K + j] * hs[(size_t)(q % kr) * C + c];
+        }
+        res[o] += gv[o] + acc * sigm(acc);
+        hs[(size_t)(p % kr) * C + c] = cn[o];
+    }
+}
+
+extern "C" int cu_ple_conv(void *st, float *res, const float *gv, const float *cn, float *hist,
+                           const float *w, const int *pos, const int *slot, const int *ord,
+                           int rows, int c, int k, int dil) {
+    if (rows <= 0) return 0;
+    if (k < 2 || dil < 1) return -1;
+    ple_conv_kernel<<<(unsigned)((c + 255) / 256), 256, 0, ST(st)>>>(res, gv, cn, hist, w, pos,
+                                                                    slot, ord, rows, c, k, dil);
+    return LAUNCHED();
+}
+
 /* Greedy sampling on the device (row 5-193): block r writes ids[r], the
  * index sample_argmax (sampling/argmax.c) picks from row r of logits:
  * the first index of the largest value, a NaN never chosen unless
