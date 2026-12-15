@@ -36,6 +36,8 @@ typedef struct {
     DvHostFfn                 ffn;      /* what DvPartSpec.host_ffn points at */
     unsigned char            *layers;   /* [n_layers] ffn.layers */
     unsigned char            *partial_ok;   /* [n_layers] ffn.partial_ok */
+    int                      *pick;     /* [max_rows][top_k] run_cached's routing */
+    float                    *wgt;      /* [max_rows][top_k] its weights */
     const Config             *cfg;
     const TransformerWeights *w;
     const MoEConfig          *mc;

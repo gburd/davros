@@ -102,4 +102,45 @@ int moe_experts_forward(float *out, const float *x,
                         const TnMoEExpertJob *jobs, int n_jobs,
                         int dim, int act_type, ThreadPool *tp);
 
+/*
+ * moe_experts_forward_rows with some picks' outputs computed elsewhere (the
+ * MoE split's GPU cache, row 5-245). A pick whose expert e has ext_of[e]
+ * set is not run here. Once the rows' Q8_K activations are in xq (each row
+ * dim / 256 TnQ8KActBlock, written by this call), the call lists those
+ * picks (expert ascending, then row) and calls launch(arg, xq, n_ext,
+ * expert, row), which starts the other side on them; it runs the other
+ * picks on the pool, then calls wait(arg), which returns their down
+ * outputs ([n_ext][dim] in the list's order, before the weight and
+ * b_down). Every row's sum is then taken pick by pick in pick order with
+ * the external outputs in their places: out gets the bits
+ * moe_experts_forward_rows gives when the external outputs equal the
+ * executor's own. dim must be a multiple of 256. Returns 0, or -1 (out
+ * unchanged) on bad arguments, allocation failure, an external expert
+ * whose gate or up type does not read Q8_K activations, a launch that
+ * returns non-zero, or a NULL from wait; wait is called whenever launch
+ * returned 0. NB: launch and wait run inside the call and must not call
+ * the executor on the same thread (moe_experts_forward_rows and its kin,
+ * moe_expert_reference): its scratch is per thread.
+ */
+typedef struct {
+    const unsigned char *ext_of;   /* [n_experts] 1: the expert's picks are external */
+    int  (*launch)(void *arg, const void *xq, size_t xq_row, int n_ext, const int *expert,
+                   const int *row);
+    const float *(*wait)(void *arg);
+    void        *arg;
+} TnMoEExternal;
+int moe_experts_forward_rows_ext(const TnMoERows *rows, int dim, int act_type, ThreadPool *tp,
+                                 const TnMoEExternal *ext);
+
+/*
+ * One expert's down output for n rows of x (normed, [n][dim]) with the
+ * kernels moe_experts_forward_rows runs a single pick on: y [n][dim]
+ * (before the weight and b_down), and the rows' Q8_K activations in xq
+ * ([n][dim / 256] TnQ8KActBlock). The reference for a device that
+ * reproduces this arithmetic. Returns 0, or -1 on bad arguments or an
+ * expert whose gate/up type does not read Q8_K activations.
+ */
+int moe_expert_reference(const TnMoEExpertJob *job, const float *x, int n, int dim, int act_type,
+                         void *xq, float *y);
+
 #endif /* TN_MOE_EXPERTS_H */

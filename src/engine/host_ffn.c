@@ -57,6 +57,60 @@ static int host_ffn_run_partial(void *ud, int layer, float *x, int n, const unsi
     return 0;
 }
 
+/* DvHostFfn.run_cached (ABI 26): host_ffn_run with on_dev's experts run
+ * on the device (dev) while the host runs the others, and every pick
+ * summed here in pick order (moe_ffn_forward_rows_ext), so x gets
+ * host_ffn_run's bits when the device's arithmetic is the host's. */
+typedef struct {
+    const DvHostDev *dev;
+    const int       *pick;   /* the rows' picks (h->pick), for DvHostRoute.pick */
+} CachedRun;
+
+static int cached_launch(void *arg, const void *xq, size_t xq_row, int n_ext, const int *expert,
+                         const int *row) {
+    const CachedRun *c = (const CachedRun *)arg;
+    DvHostRoute dv = { xq, xq_row, n_ext, expert, row, c->pick };
+    return c->dev->launch(c->dev->arg, &dv);
+}
+
+static const float *cached_wait(void *arg) {
+    const CachedRun *c = (const CachedRun *)arg;
+    return c->dev->wait(c->dev->arg);
+}
+
+static int host_ffn_run_cached(void *ud, int layer, float *x, int n, const unsigned char *on_dev,
+                               const DvHostDev *dev) {
+    HostFfn *h = (HostFfn *)ud;
+    if (n < 1 || n > h->max_rows || layer < 0 || layer >= h->cfg->n_layers || !h->layers[layer] ||
+        !on_dev || !dev || !dev->launch || !dev->wait)
+        return -1;
+    int64_t t0 = xtc_clock_mono();
+    size_t bytes = (size_t)n * (size_t)h->cfg->dim * sizeof(float);
+    memcpy(h->sb.x, x, bytes);
+    /* The picks go to the device with the rows (its hit counts): written
+     * by the routing, before the launch. */
+    CachedRun c = { dev, h->pick };
+    const TnMoEExternal ext = { on_dev, cached_launch, cached_wait, &c };
+    if (moe_ffn_forward_rows_ext(&h->sb, n, h->w, h->cfg, h->mc, layer, h->tp, &ext, h->pick,
+                                 h->wgt) != 0) {
+        DLOG_ERROR("[moe-split] the host's part of layer {}'s FFN with the device's experts "
+                   "failed", layer);
+        return -1;
+    }
+    memcpy(x, h->sb.x, bytes);
+    h->calls++;
+    atomic_fetch_add(&h->busy_ns, (long long)(xtc_clock_mono() - t0));
+    return 0;
+}
+
+/* DvHostFfn.expert_ref: moe_ffn_expert_reference on the layer. */
+static int host_ffn_expert_ref(void *ud, int layer, int expert, const float *x, int n, void *xq,
+                               float *y) {
+    HostFfn *h = (HostFfn *)ud;
+    if (layer < 0 || layer >= h->cfg->n_layers || !h->partial_ok[layer]) return -1;
+    return moe_ffn_expert_reference(h->w, h->cfg, h->mc, layer, expert, x, n, xq, y);
+}
+
 /* DvHostFfn.par: fn over [0, n) on the SIMD pool, one chunk per item
  * (the device's copies are a layer's experts, a few MB each). */
 typedef struct { void (*fn)(void *, int, int); void *arg; } ParJob;
@@ -133,9 +187,13 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     h->max_rows = max_rows;
     h->layers = (unsigned char *)calloc((size_t)cfg->n_layers, 1);
     h->partial_ok = (unsigned char *)calloc((size_t)cfg->n_layers, 1);
+    const size_t picks = (size_t)max_rows * (size_t)(mc->num_experts_per_tok > 0
+                                                     ? mc->num_experts_per_tok : 1);
+    h->pick = (int *)malloc(picks * sizeof(int));
+    h->wgt = (float *)malloc(picks * sizeof(float));
     /* The one-row RunState is ffn_forward_batch's fallback scratch (a
      * layer whose experts have no fused kernel): no KV is read. */
-    if (!h->layers || !h->partial_ok || spec_batch_scratch_alloc(&h->sb, cfg, max_rows) != TN_OK ||
+    if (!h->layers || !h->partial_ok || !h->pick || !h->wgt || spec_batch_scratch_alloc(&h->sb, cfg, max_rows) != TN_OK ||
         run_state_alloc_ex(&h->rs, cfg, 1, true) != TN_OK) {
         host_ffn_free(h);
         return -1;
@@ -157,6 +215,8 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     h->ffn.groups_rows = &h->groups_rows;
     h->ffn.run_partial = host_ffn_run_partial;
     h->ffn.partial_ok = h->partial_ok;
+    h->ffn.run_cached = host_ffn_run_cached;
+    h->ffn.expert_ref = host_ffn_expert_ref;
     if (moe_stream_cache(w)) {
         h->ffn.expert_get = host_ffn_expert_get;
         h->ffn.expert_put = host_ffn_expert_put;
@@ -180,6 +240,8 @@ void host_ffn_free(HostFfn *h) {
     if (!h) return;
     free(h->layers);
     free(h->partial_ok);
+    free(h->pick);
+    free(h->wgt);
     spec_batch_scratch_free(&h->sb);
     if (h->cfg) run_state_free(&h->rs);
     memset(h, 0, sizeof(*h));

@@ -57,6 +57,10 @@ typedef struct {
     int *use_pos;        /* [n_uses] the use's place in use_of (its row of dd) */
     int *row_use;        /* [n_rows][n_pick] use of each pick, or -1 */
     int *gemm;           /* [n_experts] 1: the expert runs as GEMMs (moe_expert_gemm) */
+    const unsigned char *ext;   /* [n_experts] 1: computed elsewhere (TnMoEExternal), or NULL */
+    const float *ext_y;  /* [n_ext][dim] their outputs, in the external list's order */
+    int *ext_at;         /* [n_uses] by use_of place: the use's row of ext_y (external only) */
+    int phase;           /* phase2_task: 0 dots and sum, 1 dots only, 2 sum only */
     float *g, *u;        /* hidden vectors, gate and up, grouped by expert */
     float *dd;           /* [n_uses][dim] down dots, grouped by expert */
     float *xg;           /* [max uses of a GEMM expert][dim] its x rows */
@@ -359,6 +363,7 @@ static void act_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     const MoEPlan *m = (const MoEPlan *)arg;
     for (int us = start; us < end; us++) {
+        if (m->ext && m->ext[m->use_exp[us]]) continue;
         const TnMoEExpertJob *jb = m->r->experts + m->use_exp[us];
         float *h = m->g + m->use_off[us];
         float *u = m->u + m->use_off[us];
@@ -420,9 +425,10 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
     const MoEPlan *m = (const MoEPlan *)arg;
     const TnMoERows *r = m->r;
     const size_t dim = (size_t)m->dim;
-    if (r->n_rows == 1) { phase2_one_row(m, start, end); return; }
-    for (int a = 0; a < m->n_act; a++) {
+    if (r->n_rows == 1 && !m->ext) { phase2_one_row(m, start, end); return; }
+    for (int a = 0; m->phase != 2 && a < m->n_act; a++) {
         if (m->gemm[m->act[a]]) continue;   /* its down dots are in dd already */
+        if (m->ext && m->ext[m->act[a]]) continue;   /* the other side's (ext_y) */
         const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
         const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
@@ -447,13 +453,15 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
             }
         }
     }
-    for (int k = 0; k < r->n_rows; k++) {
+    for (int k = 0; m->phase != 1 && k < r->n_rows; k++) {
         float *out = r->out + (size_t)k * r->out_stride;
         for (int p = 0; p < r->n_pick; p++) {
             const int us = m->row_use[(size_t)k * (size_t)r->n_pick + (size_t)p];
             if (us < 0) continue;
             const float wgt = r->weight[(size_t)k * (size_t)r->n_pick + (size_t)p];
-            const float *d = m->dd + (size_t)m->use_pos[us] * dim;
+            const float *d = m->ext && m->ext[m->use_exp[us]]
+                             ? m->ext_y + (size_t)m->ext_at[m->use_pos[us]] * dim
+                             : m->dd + (size_t)m->use_pos[us] * dim;
             const float *bd = r->experts[m->use_exp[us]].b_down;
             if (bd) for (int o = start; o < end; o++) out[o] += wgt * (d[o] + bd[o]);
             else    for (int o = start; o < end; o++) out[o] += wgt * d[o];
@@ -524,9 +532,10 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
         if (!fill[e]) continue;
         const int a = m->n_act++;
         m->act[a] = e;
-        m->gemm[e] = r->n_rows > 1 && expert_gemm_ok(&r->experts[e], fill[e]);
+        const int ext = m->ext && m->ext[e];   /* no phase-1 rows: the other side runs it */
+        m->gemm[e] = !ext && r->n_rows > 1 && expert_gemm_ok(&r->experts[e], fill[e]);
         if (m->gemm[e] && fill[e] > gemm_max) gemm_max = fill[e];
-        if (!m->gemm[e]) rows += r->experts[e].hdim;
+        if (!m->gemm[e] && !ext) rows += r->experts[e].hdim;
         if (rows > INT_MAX) return -1;
         m->act_first[a + 1] = (int)rows;
         m->act_uses[a + 1] = m->act_uses[a] + fill[e];
@@ -559,7 +568,8 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
     m->g  = (float *)tn_thread_buf(&s_g_buf, floats * sizeof(float));
     m->u  = (float *)tn_thread_buf(&s_u_buf, floats * sizeof(float));
     m->hq = (unsigned char *)tn_thread_buf(&s_hq_buf, hq_total ? hq_total : 1);
-    m->dd = (float *)tn_thread_buf(&s_dd_buf, (r->n_rows > 1 && m->n_uses ? (size_t)m->n_uses : 1) *
+    m->dd = (float *)tn_thread_buf(&s_dd_buf, ((r->n_rows > 1 || m->ext) && m->n_uses
+                                               ? (size_t)m->n_uses : 1) *
                                               (size_t)dim * sizeof(float));
     m->xg = (float *)tn_thread_buf(&s_xg_buf, (size_t)(gemm_max ? gemm_max : 1) * (size_t)dim *
                                               sizeof(float));
@@ -622,6 +632,7 @@ static int gemm_pass(MoEPlan *m, int pass, ThreadPool *tp) {
 static void imatrix_rows(const MoEPlan *m) {
     const TnMoERows *r = m->r;
     for (int us = 0; us < m->n_uses; us++) {
+        if (m->ext && m->ext[m->use_exp[us]]) continue;   /* run elsewhere: no hidden vector here */
         const TnMoEExpertJob *jb = r->experts + m->use_exp[us];
         const float *x = r->x + (size_t)m->use_row[us] * r->x_stride;
         if (jb->w_gate) tn_imatrix_hook((const tn_i8 *)jb->w_gate, x, m->dim, 1);
@@ -630,11 +641,41 @@ static void imatrix_rows(const MoEPlan *m) {
     }
 }
 
+/* moe_experts_forward_rows_ext's hand-off: the external experts' uses in
+ * use_of order (expert ascending, then row) as the lists launch gets, and
+ * each one's row of the outputs (ext_at, by use_of place). The rows' Q8_K
+ * activations are in m->xk. 0, or -1 (launch not called) for an external
+ * expert this side cannot hand off: gate/up not on Q8_K activations. */
+static TN_THREAD_LOCAL TnThreadBuf s_ext_buf;   /* ext_at, then the two lists */
+
+static int ext_launch(MoEPlan *m, const TnMoEExternal *ext) {
+    const size_t nu = m->n_uses ? (size_t)m->n_uses : 1;
+    int *ib = (int *)tn_thread_buf(&s_ext_buf, 3 * nu * sizeof(int));
+    if (!ib) return -1;
+    m->ext_at = ib;
+    int *expert = ib + nu, *row = ib + 2 * nu, n_ext = 0;
+    for (int i = 0; i < m->n_uses; i++) {
+        const int us = m->use_of[i], e = m->use_exp[us];
+        if (!m->ext[e]) continue;
+        const TnMoEExpertJob *jb = m->r->experts + e;
+        if ((jb->w_gate && !is_kquant(jb->gate_type)) || !is_kquant(jb->up_type)) return -1;
+        m->ext_at[i] = n_ext;
+        expert[n_ext] = e;
+        row[n_ext++] = m->use_row[us];
+    }
+    const size_t xq_row = (size_t)(m->dim / 256) * sizeof(TnQ8KActBlock);
+    return ext->launch(ext->arg, m->xk, xq_row, n_ext, expert, row);
+}
+
+/* moe_experts_forward_rows, with ext (NULL: none) naming the experts
+ * another side runs (moe_experts_forward_rows_ext); situ_b and situ_lb are
+ * act_type 4's betas (Inkling 2), 0 otherwise. */
 static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b, float situ_lb,
-                        ThreadPool *tp) {
+                        ThreadPool *tp, const TnMoEExternal *ext) {
     if (!r || !r->out || !r->x || !r->experts || !r->pick || !r->weight || r->n_rows <= 0 ||
         r->n_pick <= 0 || r->n_experts <= 0 || dim <= 0)
         return -1;
+    if (ext && (!ext->ext_of || !ext->launch || !ext->wait || dim % 256)) return -1;
     MoEPlan m;
     memset(&m, 0, sizeof(m));
     m.r = r;
@@ -642,8 +683,9 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
     m.act_type = act_type;
     m.situ_b = situ_b;
     m.situ_lb = situ_lb;
+    m.ext = ext ? ext->ext_of : NULL;
     if (plan_build(&m, r, dim) != 0) return -1;
-    if (m.n_uses == 0) return 0;
+    if (m.n_uses == 0 && !ext) return 0;
 
     /* Quantize every x row once per format an active gate/up matrix reads. */
     int need_k = 0, need_0 = 0;
@@ -660,30 +702,75 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
     }
     m.vq4 = tn_q4k_vnni_ok();
     m.vq8 = tn_q8_0_act_vnni_ok();
+    if (ext && ext_launch(&m, ext) != 0) return -1;   /* launch not called, or it failed */
 
     /* NB: a GEMM failure after phase 1 leaves out unchanged (only phase 2
-     * writes it), so the caller's fallback still sees the original rows. */
+     * writes it), so the caller's fallback still sees the original rows.
+     * With ext, wait is called on every path after a launch. */
     if (m.act_first[m.n_act] > 0)
         threadpool_dispatch_chunked(tp, phase1_task, &m, m.act_first[m.n_act], 0);
-    if (gemm_pass(&m, 0, tp) != 0) return -1;
-    /* A one-row step's few uses (top-k + shared) stay on this thread: a
-     * dispatch would cost more than the work (~11K elements per layer). */
-    if (m.n_uses >= MOE_ACT_DISPATCH_USES) threadpool_dispatch_chunked(tp, act_task, &m, m.n_uses, 1);
-    else                                   act_task(&m, 0, 0, m.n_uses);
-    if (tn_imatrix_hook) imatrix_rows(&m);
-    if (gemm_pass(&m, 1, tp) != 0) return -1;
+    int rc = gemm_pass(&m, 0, tp);
+    if (rc == 0) {
+        /* A one-row step's few uses (top-k + shared) stay on this thread: a
+         * dispatch would cost more than the work (~11K elements per layer). */
+        if (m.n_uses >= MOE_ACT_DISPATCH_USES)
+            threadpool_dispatch_chunked(tp, act_task, &m, m.n_uses, 1);
+        else
+            act_task(&m, 0, 0, m.n_uses);
+        if (tn_imatrix_hook) imatrix_rows(&m);
+        rc = gemm_pass(&m, 1, tp);
+    }
+    if (!ext) {
+        if (rc == 0) threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);
+        return rc;
+    }
+    /* The other side's outputs join the sum: this side's down dots first,
+     * then the wait, then every row's sum in pick order. */
+    if (rc == 0) {
+        m.phase = 1;
+        threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);
+    }
+    m.ext_y = ext->wait(ext->arg);
+    if (rc != 0 || !m.ext_y) return -1;
+    m.phase = 2;
     threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);
     return 0;
 }
 
 int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPool *tp) {
-    return forward_rows(r, dim, act_type, 0.0f, 0.0f, tp);
+    return forward_rows(r, dim, act_type, 0.0f, 0.0f, tp, NULL);
 }
 
 int moe_experts_forward_rows_situ(const TnMoERows *r, int dim, float beta, float linear_beta,
                                   ThreadPool *tp) {
     if (!(beta > 0.0f) || !(linear_beta >= 0.0f)) return -1;
-    return forward_rows(r, dim, 4, beta, linear_beta, tp);
+    return forward_rows(r, dim, 4, beta, linear_beta, tp, NULL);
+}
+
+int moe_experts_forward_rows_ext(const TnMoERows *r, int dim, int act_type, ThreadPool *tp,
+                                 const TnMoEExternal *ext) {
+    if (!ext) return -1;
+    return forward_rows(r, dim, act_type, 0.0f, 0.0f, tp, ext);
+}
+
+int moe_expert_reference(const TnMoEExpertJob *job, const float *x, int n, int dim, int act_type,
+                         void *xq, float *y) {
+    if (!job || !x || n <= 0 || dim <= 0 || dim % 256 || !xq || !y) return -1;
+    if ((job->w_gate && !is_kquant(job->gate_type)) || !is_kquant(job->up_type)) return -1;
+    /* Each row alone as a one-pick row of weight 1: 0 + 1 * d is d, the
+     * expert's own output, and its activations are the ones forward_rows
+     * hands an external side (m->xk, tn_quantize_q8k per row). */
+    const int p0 = 0;
+    const float w1 = 1.0f;
+    for (int k = 0; k < n; k++) {
+        const float *xk = x + (size_t)k * (size_t)dim;
+        float *yk = y + (size_t)k * (size_t)dim;
+        tn_quantize_q8k((TnQ8KActBlock *)xq + (size_t)k * (size_t)(dim / 256), xk, dim / 256);
+        memset(yk, 0, (size_t)dim * sizeof(float));
+        TnMoERows r1 = { yk, xk, (size_t)dim, (size_t)dim, 1, job, 1, &p0, &w1, 1 };
+        if (forward_rows(&r1, dim, act_type, 0.0f, 0.0f, NULL, NULL) != 0) return -1;
+    }
+    return 0;
 }
 
 int moe_experts_forward(float *out, const float *x,

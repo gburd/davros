@@ -7,6 +7,7 @@
 #include "core/weights.h"
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
+#include "transformer/moe_experts.h"
 #include <stdint.h>
 
 /**
@@ -47,6 +48,25 @@ int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeig
 int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
                                  const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
                                  const unsigned char *skip, int *picks, float *weights);
+
+/*
+ * moe_ffn_forward_rows with the picks of the experts ext->ext_of names run
+ * by another side and summed here (moe_experts_forward_rows_ext: x gets
+ * the bits moe_ffn_forward_rows gives when the other side's outputs equal
+ * the CPU's), for the MoE split's GPU cache with the host's bits (row
+ * 5-245). picks and weights as moe_ffn_forward_rows_partial's. Returns 0,
+ * or -1 with sb->x unchanged (also for Llama 4's weight-before-FFN
+ * experts, which it does not take).
+ */
+int moe_ffn_forward_rows_ext(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                             const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
+                             const TnMoEExternal *ext, int *picks, float *weights);
+
+/* Expert `expert` of layer for n normed rows x: moe_expert_reference on the
+ * layer's own expert table (its down bias left out). 0, or -1 when the
+ * layer runs no batched experts or the expert's types read no Q8_K. */
+int moe_ffn_expert_reference(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                             int layer, int expert, const float *x, int n, void *xq, float *y);
 
 /* 1 when moe_ffn_forward_rows_partial runs layer (the batched rows path,
  * the only one that reports picks), 0 when the layer has no fused kernels

@@ -410,11 +410,6 @@ static int rows_weight_before_ffn(float *out, const float *x, int n_rows,
     return 0;
 }
 
-int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
-                         const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp) {
-    return moe_ffn_forward_rows_partial(sb, n_rows, w, cfg, mc, layer, tp, NULL, NULL, NULL);
-}
-
 int moe_ffn_rows_partial_ok(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
                             int layer) {
     TnMoEExpertJob *experts = (TnMoEExpertJob *)malloc((size_t)(mc->num_experts + 1) *
@@ -424,11 +419,17 @@ int moe_ffn_rows_partial_ok(const TransformerWeights *w, const Config *cfg, cons
     return ok;
 }
 
-int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
-                                 const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
-                                 const unsigned char *skip, int *picks, float *weights) {
+/* moe_ffn_forward_rows_partial and _ext: skip's picks left out of the
+ * sum, or ext's run by another side and summed here (at most one of the
+ * two; both NULL: every pick here). */
+static int forward_rows_impl(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                             const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
+                             const unsigned char *skip, int *picks, float *weights,
+                             const TnMoEExternal *ext) {
     const int dim = cfg->dim, ne = mc->num_experts, top_k = mc->num_experts_per_tok;
     if (n_rows <= 0 || ne <= 0 || ne > MOE_MAX_EXPERTS || top_k <= 0 || top_k > ne) return -1;
+    /* Llama 4 scales each pick's input by its weight: no external picks. */
+    if (ext && mc->weight_before_ffn) return -1;
 
     if (layer == mc->first_k_dense_replace) mapped_file_fault_check();   /* once a pass */
 
@@ -482,7 +483,8 @@ int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const Transfo
             /* An expert the caller runs elsewhere: out of range here, so
              * the experts below skip it (moe_experts_forward_rows). */
             if (skip && pk[i] >= 0 && pk[i] < ne && skip[pk[i]]) pk[i] = -1 - pk[i];
-            if (pk[i] >= 0 && pk[i] < ne) used[pk[i]] = 1;
+            /* An external pick's weights are never read here. */
+            if (pk[i] >= 0 && pk[i] < ne && !(ext && ext->ext_of[pk[i]])) used[pk[i]] = 1;
         }
     }
     if (t_step) tn_step_timing_add(TN_STEP_15_MOE_ROUTING, tn_step_timing_now_ns() - t_step);
@@ -517,7 +519,18 @@ int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const Transfo
     } else {
         TnMoERows r = { sb->xb2, sb->xb, (size_t)dim, (size_t)dim, n_rows, experts, n_experts,
                         pick, wgt, n_pick };
-        frc = moe_experts_forward_rows(&r, dim, cfg->act_type, tp);
+        if (ext) {
+            /* The executor's table has the shared expert after the routed
+             * ones: it always runs here. */
+            unsigned char ext_of[MOE_MAX_EXPERTS + 1];
+            memcpy(ext_of, ext->ext_of, (size_t)ne);
+            ext_of[ne] = 0;
+            TnMoEExternal e2 = *ext;
+            e2.ext_of = ext_of;
+            frc = moe_experts_forward_rows_ext(&r, dim, cfg->act_type, tp, &e2);
+        } else {
+            frc = moe_experts_forward_rows(&r, dim, cfg->act_type, tp);
+        }
     }
     if (moe_stream_cache(w)) expert_cache_release(moe_stream_cache(w), refs, n_used);
     if (frc != 0) return -1;
@@ -534,6 +547,39 @@ int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const Transfo
     if (w->q4) memcpy(sb->x, sb->xb2, nr * (size_t)dim * sizeof(float));
     else tn_vec_add(sb->x, sb->x, sb->xb2, n_rows * dim);
     return 0;
+}
+
+int moe_ffn_forward_rows(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                         const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp) {
+    return forward_rows_impl(sb, n_rows, w, cfg, mc, layer, tp, NULL, NULL, NULL, NULL);
+}
+
+int moe_ffn_forward_rows_partial(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                                 const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
+                                 const unsigned char *skip, int *picks, float *weights) {
+    return forward_rows_impl(sb, n_rows, w, cfg, mc, layer, tp, skip, picks, weights, NULL);
+}
+
+int moe_ffn_forward_rows_ext(SpecBatchScratch *sb, int n_rows, const TransformerWeights *w,
+                             const Config *cfg, const MoEConfig *mc, int layer, ThreadPool *tp,
+                             const TnMoEExternal *ext, int *picks, float *weights) {
+    if (!ext || !ext->ext_of) return -1;
+    return forward_rows_impl(sb, n_rows, w, cfg, mc, layer, tp, NULL, picks, weights, ext);
+}
+
+int moe_ffn_expert_reference(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
+                             int layer, int expert, const float *x, int n, void *xq, float *y) {
+    if (expert < 0 || expert >= mc->num_experts || mc->weight_before_ffn) return -1;
+    TnMoEExpertJob *experts = (TnMoEExpertJob *)malloc((size_t)(mc->num_experts + 1) *
+                                                       sizeof(TnMoEExpertJob));
+    int rc = -1;
+    if (experts && rows_expert_table(experts, w, cfg, mc, layer) > 0) {
+        TnMoEExpertJob job = experts[expert];
+        job.b_down = NULL;   /* the output before the down bias, as the device gives it */
+        rc = moe_expert_reference(&job, x, n, cfg->dim, cfg->act_type, xq, y);
+    }
+    free(experts);
+    return rc;
 }
 
 /* Gate/up expert type of one layer. 2026-11-10: the batched Q4_K branch,

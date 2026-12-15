@@ -74,7 +74,8 @@ static float fp16_to_f32(uint16_t h) {
 /* random block of `bytes` with an fp16 scale (and optional fp16 min) */
 static void fill_legacy(uint8_t *blk, int type, unsigned long long *r) {
     int bytes = type == GGUF_TYPE_Q5_0 ? 22 : type == GGUF_TYPE_Q5_1 ? 24 : 34;
-    for (int i = 0; i < bytes; i++) blk[i] = (uint8_t)(rng_float(r) * 256.0f);
+    /* rng_float can return 1.0f (its 31-bit integer rounds up as a float). */
+    for (int i = 0; i < bytes; i++) blk[i] = (uint8_t)((unsigned)(rng_float(r) * 256.0f) & 255u);
     uint16_t d = f32_to_fp16(0.002f + rng_float(r) * 0.02f);
     memcpy(blk, &d, 2);
     if (type == GGUF_TYPE_Q5_1) { uint16_t m = f32_to_fp16(-0.05f + rng_float(r) * 0.1f); memcpy(blk + 2, &m, 2); }
@@ -518,6 +519,133 @@ static void test_rows_partial(void) {
     threadpool_destroy(tp);
 }
 
+/* The MoE split's cache with the host's bits (row 5-245): some experts'
+ * picks run "elsewhere" (moe_expert_reference: the arithmetic a device
+ * reproduces), handed back through TnMoEExternal and summed by the
+ * executor. moe_ffn_forward_rows_ext gives the bits of moe_ffn_forward_rows
+ * for 1 and 6 rows, Q5_0 and Q6_K down, with and without a shared expert;
+ * the launch gets the rows' Q8_K activations (the reference's) and the
+ * external picks grouped by expert, rows ascending; a wrong external
+ * output changes exactly the row of that pick. The references are made
+ * before the calls: launch and wait must not run the executor. */
+typedef struct {
+    const float *ref;      /* [N][NEXP][DIM] each row's output of each expert */
+    const unsigned char *xq_ref;   /* [N] rows of the reference's Q8_K activations */
+    float *y;              /* [N * TOPK][DIM] what wait returns */
+    int n_launch, n_wait, n_ext, bad, flip;
+} ExtRun;
+
+static int ext_test_launch(void *arg, const void *xq, size_t xq_row, int n_ext, const int *expert,
+                           const int *row) {
+    ExtRun *x = (ExtRun *)arg;
+    x->n_launch++;
+    x->n_ext = n_ext;
+    x->bad |= xq_row != sizeof(TnQ8KActBlock) * (DIM / 256);
+    for (int i = 0; i < n_ext; i++) {
+        if (i > 0 && (expert[i] < expert[i - 1] ||
+                      (expert[i] == expert[i - 1] && row[i] <= row[i - 1])))
+            x->bad |= 2;
+        if (memcmp((const char *)xq + (size_t)row[i] * xq_row, x->xq_ref + (size_t)row[i] * xq_row,
+                   xq_row) != 0)
+            x->bad |= 4;
+        memcpy(x->y + (size_t)i * DIM, x->ref + ((size_t)row[i] * NEXP + (size_t)expert[i]) * DIM,
+               sizeof(float) * DIM);
+    }
+    if (x->flip && n_ext > 0) x->y[0] += 1.0f;
+    return 0;
+}
+
+static const float *ext_test_wait(void *arg) {
+    ExtRun *x = (ExtRun *)arg;
+    x->n_wait++;
+    return x->y;
+}
+
+/* A launch that records nothing and a wait of zeros: one call of it leaves
+ * the normed rows in the scratch's xb, which the references are made from. */
+static int ext_nop_launch(void *arg, const void *xq, size_t xq_row, int n_ext, const int *expert,
+                          const int *row) {
+    (void)arg; (void)xq; (void)xq_row; (void)n_ext; (void)expert; (void)row;
+    return 0;
+}
+
+static const float *ext_zero_wait(void *arg) { return (const float *)arg; }
+
+static void test_rows_external(void) {
+    unsigned long long r; rng_seed(&r, 523);
+    ThreadPool *tp = threadpool_create(3);
+    enum { N = 6 };
+    const size_t xq_row = sizeof(TnQ8KActBlock) * (DIM / 256);
+    for (int kind = 0; kind < 3; kind++) {
+        /* kind 0: Q4_K/Q5_0 with a shared expert; 1: the same without; 2: Q6_K down. */
+        RowsModel m;
+        rows_model_build(&m, kind == 0, kind == 2 ? 2 : 0, &r);
+        SpecBatchScratch a, b;
+        float *x0 = (float *)malloc(sizeof(float) * N * DIM);
+        float *y = (float *)calloc((size_t)N * TOPK * DIM, sizeof(float));
+        float *ref = (float *)malloc(sizeof(float) * N * NEXP * DIM);
+        unsigned char *xq_ref = (unsigned char *)malloc(xq_row * N);
+        int ok = spec_batch_scratch_alloc(&a, &m.cfg, N) == TN_OK &&
+                 spec_batch_scratch_alloc(&b, &m.cfg, N) == TN_OK && x0 && y && ref && xq_ref;
+        for (int i = 0; ok && i < N * DIM; i++) x0[i] = rng_float(&r) * 2.0f - 1.0f;
+        unsigned char ext_of[NEXP];
+        for (int e = 0; e < NEXP; e++) ext_of[e] = (unsigned char)(e % 3 == 1);
+        for (int n = 1; ok && n <= N; n += N - 1) {
+            int pick[N * TOPK];
+            float wgt[N * TOPK];
+            /* The normed rows (b.xb after a call), then every row's output
+             * of every expert on the reference's kernels. */
+            memcpy(b.x, x0, sizeof(float) * (size_t)n * DIM);
+            const TnMoEExternal nop = { ext_of, ext_nop_launch, ext_zero_wait, y };
+            ok = moe_ffn_forward_rows_ext(&b, n, &m.w, &m.cfg, &m.mc, 0, tp, &nop, pick, wgt) == 0;
+            for (int e = 0; ok && e < NEXP; e++) {
+                TnMoEExpertJob job = { (const uint8_t *)m.w.moe_w1[0][e],
+                                       (const uint8_t *)m.w.moe_w3[0][e],
+                                       (const uint8_t *)m.w.moe_w2[0][e], m.w.expert_w13_quant_type,
+                                       m.w.expert_w13_quant_type, m.w.expert_w2_quant_type,
+                                       m.mc.expert_hidden_dim, 1.0f, NULL, NULL, NULL };
+                for (int k = 0; ok && k < n; k++)
+                    ok = moe_expert_reference(&job, b.xb + (size_t)k * DIM, 1, DIM, 0,
+                                              xq_ref + (size_t)k * xq_row,
+                                              ref + ((size_t)k * NEXP + (size_t)e) * DIM) == 0;
+            }
+            memcpy(a.x, x0, sizeof(float) * (size_t)n * DIM);
+            memcpy(b.x, x0, sizeof(float) * (size_t)n * DIM);
+            ExtRun xr = { ref, xq_ref, y, 0, 0, 0, 0, 0 };
+            const TnMoEExternal ext = { ext_of, ext_test_launch, ext_test_wait, &xr };
+            ok = ok && moe_ffn_forward_rows(&a, n, &m.w, &m.cfg, &m.mc, 0, tp) == 0 &&
+                 moe_ffn_forward_rows_ext(&b, n, &m.w, &m.cfg, &m.mc, 0, tp, &ext, pick, wgt) == 0;
+            int want = 0;
+            for (int i = 0; ok && i < n * TOPK; i++) want += ext_of[pick[i]];
+            printf("  kind %d, %d rows: %d of %d picks external\n", kind, n, xr.n_ext, n * TOPK);
+            TEST_ASSERT(ok && xr.n_launch == 1 && xr.n_wait == 1 && xr.n_ext == want && want > 0 &&
+                        xr.bad == 0, "one launch and one wait, the external picks in order, the "
+                        "host's activations");
+            TEST_ASSERT(ok && memcmp(a.x, b.x, sizeof(float) * (size_t)n * DIM) == 0,
+                        "external picks summed by the host: the bits of moe_ffn_forward_rows");
+            /* A wrong external output (the planted mismatch) moves exactly
+             * the row of the first external pick. */
+            memcpy(b.x, x0, sizeof(float) * (size_t)n * DIM);
+            xr.flip = 1;
+            ok = ok && moe_ffn_forward_rows_ext(&b, n, &m.w, &m.cfg, &m.mc, 0, tp, &ext, pick,
+                                                wgt) == 0;
+            int moved = 0;
+            for (int k = 0; ok && k < n; k++)
+                moved += memcmp(a.x + (size_t)k * DIM, b.x + (size_t)k * DIM,
+                                sizeof(float) * DIM) != 0;
+            TEST_ASSERT(ok && moved == 1, "a wrong external output changes one row");
+        }
+        spec_batch_scratch_free(&a);
+        spec_batch_scratch_free(&b);
+        free(x0);
+        free(y);
+        free(ref);
+        free(xq_ref);
+        rows_model_free(&m);
+    }
+    threadpool_destroy(tp);
+}
+
 /* GPT-OSS experts: MXFP4 gate/up/down with biases and the clamped SwiGLU,
  * one row and three rows, against an F32 reference of the dequantized
  * weights (llama.cpp's graph: up/gate + bias, swiglu_oai, down + bias, times
@@ -943,6 +1071,7 @@ int main(void) {
     RUN_TEST(test_fused_matches_legacy);
     RUN_TEST(test_router_opts);
     RUN_TEST(test_ffn_rows_match_single);
+    RUN_TEST(test_rows_external);
     RUN_TEST(test_rows_partial);
     RUN_TEST(test_gpt_oss_experts);
     RUN_TEST(test_kq_experts);

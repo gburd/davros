@@ -89,7 +89,11 @@
  * end_ids, so a module of an older ABI never sees a 2 (nor reads a mask)
  * and returns every wanted row's logits. */
 #define DV_ABI_END_IDS 24
-#define DV_BACKEND_ABI DV_ABI_END_IDS
+/* The ABI that added DvHostFfn.run_cached, expert_ref and cache_why (row
+ * 5-245: the GPU's expert cache with the host's bits, overlapped with the
+ * host's experts): a module of an older ABI never reads them. */
+#define DV_ABI_HOST_FFN_ROUTE 26
+#define DV_BACKEND_ABI DV_ABI_HOST_FFN_ROUTE
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -199,6 +203,36 @@ typedef struct {
     uint64_t (*device_cache_bytes)(void);
 } DvHost;
 
+/* What DvHostFfn.run_cached gives the device for one host layer's step
+ * (ABI 26): the rows' activations in the host's own format and the picks
+ * the device runs, all in host memory the host owns until the call
+ * returns.
+ *   xq: n_rows rows of the normed input, each xq_row bytes, as the host's
+ *       experts read it (K-quant experts: dim / 256 blocks of
+ *       TnQ8KActBlock, 292 bytes: f32 scale, 256 int8 codes, 16 int16
+ *       block sums).
+ *   expert, row: [n_dev] the device's picks, grouped by expert in
+ *       ascending order, rows ascending within an expert.
+ * The device writes pick i's down-projection output, before the routing
+ * weight (and before GPT-OSS's down bias), to y + i * dim. */
+typedef struct DvHostRoute {
+    const void *xq;
+    size_t      xq_row;
+    int         n_dev;
+    const int  *expert, *row;
+    const int  *pick;   /* [n_rows][top_k] every row's picks, for the device's hit counts */
+} DvHostRoute;
+
+/* The device's half of DvHostFfn.run_cached (ABI 26): launch starts the
+ * device's picks (0, or -1 to fail the step); wait returns their outputs
+ * ([n_dev][dim], host memory valid until the next launch), or NULL on a
+ * device error. */
+typedef struct DvHostDev {
+    int          (*launch)(void *arg, const DvHostRoute *dv);
+    const float *(*wait)(void *arg);
+    void          *arg;
+} DvHostDev;
+
 /* The MoE split (docs/design/moe-split.md): the host runs the
  * FFN of some layers, the device the rest of the part. For each layer l
  * of the part with layers[l] set, the device runs l's attention (its
@@ -257,6 +291,34 @@ typedef struct {
      * measured it (0: one group), so the host caches measurements and
      * never a tuning override (DAVROS_VK_MOE_GROUPS) in their place. */
     int   *groups_rows;
+    /* The cache with the host's bits (ABI 26, row 5-245). run_cached(ud,
+     * l, x, n, on_dev, dev) is run for layer l with the experts e with
+     * on_dev[e] set run on the device, and the device's outputs summed by
+     * the host: after routing, the host calls dev->launch(dev->arg, &dv)
+     * (DvHostRoute: the rows' activations as the host's experts read them,
+     * and the device's picks), which queues the device's picks; the host
+     * runs the other picks on its threads, calls dev->wait(dev->arg) for
+     * the device's outputs, and adds every pick's output into x in pick
+     * order with the residual. So the device's picks run while the host
+     * runs its own, and x gets run's bits wherever an expert ran, if the
+     * device's arithmetic is the host's (expert_ref). launch is called
+     * once a call (n_dev may be 0) and wait after it.
+     *
+     * expert_ref(ud, l, e, x, n, xq, y): the host's arithmetic for one
+     * expert, for the device's check at create: x [n][dim] (normed rows)
+     * into xq as run_cached gives them (dv.xq_row bytes a row), and expert
+     * e's output for each row into y [n][dim], on the kernels its picks
+     * run on. Returns 0, or -1 when layer l has no such path. NULL (an
+     * older host): no cache with the host's bits. */
+    int  (*run_cached)(void *ud, int layer, float *x, int n, const unsigned char *on_dev,
+                       const DvHostDev *dev);
+    int  (*expert_ref)(void *ud, int layer, int expert, const float *x, int n, void *xq,
+                       float *y);
+    /* NULL, or where part_create writes why the device made no cache with
+     * the host's bits though asked (a string it owns for the part's life;
+     * NULL when it made one): the check at create, or a weight type it has
+     * no kernels for. The host reports it (/v1/config). */
+    const char **cache_why;
 } DvHostFfn;
 
 /* The layer range a DvPart holds and the batch shape it serves. */
