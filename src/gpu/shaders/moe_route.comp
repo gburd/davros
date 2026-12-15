@@ -1,11 +1,23 @@
 #version 450
-// The router of a MoE layer after its logits (2026-11-19), one invocation
-// per row, as moe_router_select does it on the CPU: softmax (or sigmoid)
-// over the row's ne logits, the top k by probability (the lowest index
-// wins a tie), then optionally renormalised to sum 1 and scaled. Writes
-// pick [rows][k] (expert ids) and wgt [rows][k]. GPT-OSS (2026-12-09): bias adds a
-// per-expert logit bias first (0: none), and gating 2 picks the top k by raw logit and
-// softmaxes the k picks (llama.cpp's SOFTMAX_WEIGHT; moe_router.c in the same order).
+// The router of a MoE layer after its logits (2026-11-19; a workgroup per row
+// from 2026-12-14, row 5-240), as moe_router_select does it on the CPU:
+// softmax (or sigmoid) over the row's ne logits, the top k by probability
+// (the lowest index wins a tie), then optionally renormalised to sum 1 and
+// scaled. Writes pick [rows][k] (expert ids) and wgt [rows][k]. GPT-OSS
+// (2026-12-09): bias adds a per-expert logit bias first (0: none), and gating
+// 2 picks the top k by raw logit and softmaxes the k picks (llama.cpp's
+// SOFTMAX_WEIGHT; moe_router.c in the same order).
+//
+// Every output has moe_route_ref.comp's bits (one invocation per row, which
+// ran k passes over all experts with an exp per expert per pass). Each
+// probability is computed once with the reference's expressions; the
+// softmax's max is a workgroup max (exact in any order) and its sum adds the
+// experts in expert order in one invocation, as the reference does. The
+// picks are the experts ranked below k by (probability descending, index
+// ascending), which is the order the reference's strict > scans take them
+// in; an expert the reference could never pick (not above -FLT_MAX, or NaN)
+// gets no rank, and a pick no expert fills keeps the reference's -1 and
+// -FLT_MAX.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(push_constant, scalar) uniform P {
@@ -15,37 +27,58 @@ layout(push_constant, scalar) uniform P {
     uint64_t bias;                    // [ne] logit bias, 0 = none
 } p;
 #define MAXK 16
+#define MAXE 512                      // vk_model.c's MOE_MAXE
+shared float pv[MAXE];                // the row's probabilities (gating 2: its biased logits)
+shared int ps[MAXK];                  // the picks in pick order
+shared float pw[MAXK];
+shared float zs;
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
     if (r >= p.rows) return;
     F32Buf L = F32Buf(p.logits + uint64_t(r) * p.ne * 4u);
     // The bias load reads a valid address either way, then selects (attn.comp's llvmpipe fault).
     F32Buf B = F32Buf(p.bias != 0ul ? p.bias : p.logits + uint64_t(r) * p.ne * 4u);
     float bs = p.bias != 0ul ? 1.0 : 0.0;
-    float mx = -3.402823e38, z = 0.0;
-    if (p.gating == 0u) {
-        for (uint e = 0; e < p.ne; e++) mx = max(mx, L.v[e] + bs * B.v[e]);
-        for (uint e = 0; e < p.ne; e++) z += exp(L.v[e] + bs * B.v[e] - mx);
+    float mx = -3.402823e38;
+    for (uint e = t; e < p.ne; e += LOCAL) {
+        float le = L.v[e] + bs * B.v[e];
+        pv[e] = le;
+        mx = max(mx, le);
     }
-    uint sel[MAXK];
+    if (p.gating == 0u) {
+        mx = wg_max(mx);
+        for (uint e = t; e < p.ne; e += LOCAL) pv[e] = exp(pv[e] - mx);
+        barrier();
+        if (t == 0u) {
+            float z = 0.0;
+            for (uint e = 0; e < p.ne; e++) z += pv[e];
+            zs = z;
+        }
+        barrier();
+        float z = zs;
+        for (uint e = t; e < p.ne; e += LOCAL) pv[e] = pv[e] / z;
+    } else if (p.gating == 1u) {
+        for (uint e = t; e < p.ne; e += LOCAL) pv[e] = 1.0 / (1.0 + exp(-pv[e]));
+    }
+    if (t < MAXK) { ps[t] = -1; pw[t] = -3.402823e38; }
+    barrier();
+    // Each expert's rank: the experts that come before it in pick order.
+    for (uint e = t; e < p.ne; e += LOCAL) {
+        float v = pv[e];
+        if (!(v > -3.402823e38)) continue;
+        uint rank = 0u;
+        for (uint f = 0u; f < p.ne && rank < p.k; f++) {
+            float u = pv[f];
+            if (u > v || (u == v && f < e)) rank++;
+        }
+        if (rank < p.k) { ps[rank] = int(e); pw[rank] = v; }
+    }
+    barrier();
+    if (t != 0u) return;
     float sw[MAXK];
     float sum = 0.0;
-    for (uint i = 0; i < p.k; i++) {
-        int best = -1;
-        float bv = -3.402823e38;
-        for (uint e = 0; e < p.ne; e++) {
-            bool taken = false;
-            for (uint j = 0; j < i; j++) taken = taken || sel[j] == e;
-            float le = L.v[e] + bs * B.v[e];
-            float v = p.gating == 1u ? 1.0 / (1.0 + exp(-le)) : p.gating == 2u ? le
-                                                               : exp(le - mx) / z;
-            if (!taken && v > bv) { bv = v; best = int(e); }
-        }
-        sel[i] = uint(best);
-        sw[i] = bv;
-        sum += bv;
-    }
-    if (p.gating == 2u) {   // softmax of the picks' logits, the largest first in sel order
+    for (uint i = 0; i < p.k; i++) { sw[i] = pw[i]; sum += sw[i]; }
+    if (p.gating == 2u) {   // softmax of the picks' logits, the largest first in pick order
         float m2 = sw[0];
         sum = 0.0;
         for (uint i = 0; i < p.k; i++) { sw[i] = exp(sw[i] - m2); sum += sw[i]; }
@@ -56,7 +89,7 @@ void main() {
     if (p.norm != 0u) sum = max(sum, 6.103515625e-5); else sum = 1.0;
     float sc = p.scale != 0.0 ? p.scale : 1.0;
     for (uint i = 0; i < p.k; i++) {
-        I32Buf(p.pick).v[r * p.k + i] = int(sel[i]);
+        I32Buf(p.pick).v[r * p.k + i] = ps[i];
         F32Buf(p.wgt).v[r * p.k + i] = sw[i] / sum * sc;
     }
 }

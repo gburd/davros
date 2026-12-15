@@ -2970,7 +2970,7 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     PMoeRoute pr = { vk_buf_addr(m->rlog), vk_buf_addr(m->pick), vk_buf_addr(m->wgt), (uint32_t)n,
                      (uint32_t)m->ne, (uint32_t)k, (uint32_t)m->gating, (uint32_t)m->norm_topk,
                      m->wscale, y->rb };
-    vk_dispatch(m->vk, m->p_moe_route, &pr, (uint32_t)(n + LOCAL - 1) / LOCAL, 1, 1);
+    vk_dispatch(m->vk, m->p_moe_route, &pr, (uint32_t)n, 1, 1);   /* a workgroup per row */
     vk_barrier(m->vk);
     moe_sort_rec(m, vk_buf_addr(m->pick), E, m->ne, k);
     vk_barrier(m->vk);

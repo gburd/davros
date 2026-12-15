@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-14. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-14: the Vulkan MoE router a workgroup per row (row 5-240, wip/w9-moedec)
+
+- What: moe_route.comp runs a workgroup per row (vk_model.c dispatches n workgroups) where one
+  invocation ran a row: the row's probabilities go to shared memory, computed once with the old
+  expressions (the softmax's max a workgroup max, its sum in expert order in one invocation),
+  and each expert's rank in (probability descending, index ascending) order is counted against
+  the others; the first k ranks are the picks the old k strict-> scans took, so the picks and
+  weights keep their bits. The old shader stays as moe_route_ref.comp, test_vk_ops' reference.
+- Why: the CUDA router's case (row 5-240): one invocation ran k passes over every expert with an
+  exp per expert per pass. On thor's NVIDIA Vulkan driver, Qwen3-Coder-30B-A3B decodes at c1
+  35.1 -> 45.8 tok/s.
+- Affected: src/gpu/shaders/moe_route.comp, moe_route_ref.comp (new), src/gpu/vk_model.c,
+  tests/test_vk_ops.c (test_moe_route; test_gpt_oss_moe dispatches a workgroup a row).
+
 ### 2026-12-14: CUDA K-quant experts on 8-bit activations at decode (row 5-240, wip/w9-moedec)
 
 - What: moe_rows' GEMV branch runs Q4_K and Q6_K experts on cu_moe_gemv_kq8 (8-bit activations

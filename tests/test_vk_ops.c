@@ -570,7 +570,7 @@ static void test_gpt_oss_moe(VkCtx *vk) {
                     vk_buf_addr(bi) + sizeof(eid), E, D, (uint32_t)scatter };
         PSilu c = { vk_buf_addr(bg), vk_buf_addr(bu), N, 3 };
         vk_begin(vk);
-        vk_dispatch(vk, pr, &a, 1, 1, 1);
+        vk_dispatch(vk, pr, &a, R, 1, 1);   /* a workgroup per row */
         vk_dispatch(vk, pb, &b, (E * D + 63) / 64, 1, 1);
         vk_dispatch(vk, ps, &c, (N + 63) / 64, 1, 1);
         ok = vk_submit_wait(vk) == 0 && vk_download(vk, bp, 0, pick, sizeof(pick)) == 0 &&
@@ -619,6 +619,73 @@ static void test_gpt_oss_moe(VkCtx *vk) {
     VkBuf *bf[] = { bl, bbias, bp, bw, beb, by, bi, bg, bu };
     for (size_t i = 0; i < sizeof(bf) / sizeof(bf[0]); i++) vk_buf_free(vk, bf[i]);
     vk_pipe_free(vk, pr); vk_pipe_free(vk, pb); vk_pipe_free(vk, ps);
+}
+
+/* moe_route.comp (a workgroup per row, row 5-240) against moe_route_ref.comp (one invocation per
+ * row): the same picks and weights, bit for bit, on 9 rows for 8 to 512 experts, top 1 to 8, the
+ * three gatings, with and without a bias, renormalised or scaled, on uniform logits, on a grid of
+ * halves (exact ties) and on that grid with some values one ulp up (near ties); at workgroups of
+ * 64 and 256 (vk_model.c's LOCAL). */
+static float route_logit(int fill) {
+    if (fill == 0) return 2.0f * frand();
+    float v = (float)(int)(4.0f * frand()) * 0.5f;
+    return fill == 2 && frand() > 0.0f ? nextafterf(v, 1e9f) : v;
+}
+
+static void test_moe_route(VkCtx *vk) {
+    typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
+                     uint64_t bias; } PRoute;
+    enum { R = 9, NE = 512, K = 8, NNE = 7 };
+    static const int nes[NNE] = { 8, 32, 60, 64, 128, 256, 512 }, ks[] = { 1, 2, 4, 6, 8 };
+    const uint32_t l1[1] = { 64 }, l4[1] = { 256 };
+    VkPipe *ref = vk_pipe_new(vk, VKS_MOE_ROUTE_REF, VKS_MOE_ROUTE_REF_LEN, sizeof(PRoute), l1, 1);
+    VkPipe *pr[2] = { vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, sizeof(PRoute), l1, 1),
+                      vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, sizeof(PRoute), l4, 1) };
+    float *lg = (float *)malloc((size_t)R * NE * 4), bias[NE];
+    VkBuf *bl = vk_buf_new(vk, (size_t)R * NE * 4, 0), *bb = vk_buf_new(vk, NE * 4, 0);
+    VkBuf *bp = vk_buf_new(vk, 3 * R * K * 4, 0), *bw = vk_buf_new(vk, 3 * R * K * 4, 0);
+    int ok = ref && pr[0] && pr[1] && lg && bl && bb && bp && bw, cases = 0, bad = 0;
+    TEST_ASSERT(ok, "moe_route and moe_route_ref pipelines and buffers");
+    for (int fill = 0; ok && fill < 3; fill++) {
+        for (int i = 0; i < R * NE; i++) lg[i] = route_logit(fill);
+        for (int i = 0; i < NE; i++)
+            bias[i] = fill ? (float)(int)(2.0f * frand()) * 0.25f : frand();
+        vk_upload(vk, bl, 0, lg, (size_t)R * NE * 4);
+        vk_upload(vk, bb, 0, bias, sizeof(bias));
+        for (int c = 0; ok && c < NNE * 5 * 3 * 2 * 2; c++) {
+            const int ne = nes[c % NNE], k = ks[c / NNE % 5], gating = c / (NNE * 5) % 3;
+            const int with_bias = c / (NNE * 15) % 2, norm = c / (NNE * 30) % 2;
+            const uint64_t b = with_bias ? vk_buf_addr(bb) : 0;
+            const size_t part = (size_t)R * K * 4;
+            int p[3][R * K];
+            float w[3][R * K];
+            vk_begin(vk);
+            for (int v = 0; v < 3; v++) {
+                PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp) + v * part,
+                             vk_buf_addr(bw) + v * part, R, (uint32_t)ne, (uint32_t)k,
+                             (uint32_t)gating, (uint32_t)norm, norm ? 0.0f : 2.5f, b };
+                if (v == 0) vk_dispatch(vk, ref, &a, (R + 63) / 64, 1, 1);
+                else vk_dispatch(vk, pr[v - 1], &a, R, 1, 1);
+            }
+            ok = vk_submit_wait(vk) == 0;
+            for (int v = 0; ok && v < 3; v++)
+                ok = vk_download(vk, bp, v * part, p[v], (size_t)R * k * 4) == 0 &&
+                     vk_download(vk, bw, v * part, w[v], (size_t)R * k * 4) == 0;
+            int differ = 0;
+            for (int v = 1; ok && v < 3; v++)
+                differ |= memcmp(p[v], p[0], (size_t)R * k * 4) != 0 ||
+                          memcmp(w[v], w[0], (size_t)R * k * 4) != 0;
+            cases++;
+            bad += differ;
+        }
+    }
+    printf("  moe_route: %d cases of %d rows (ne 8..512, k 1..8, gating 0/1/2, bias, ties) at "
+           "workgroups of 64 and 256: %d differ from moe_route_ref\n", cases, R, bad);
+    TEST_ASSERT(ok, "moe_route steps ran");
+    TEST_ASSERT(ok && bad == 0, "moe_route has moe_route_ref's picks and weights, bit for bit");
+    vk_buf_free(vk, bl); vk_buf_free(vk, bb); vk_buf_free(vk, bp); vk_buf_free(vk, bw);
+    vk_pipe_free(vk, ref); vk_pipe_free(vk, pr[0]); vk_pipe_free(vk, pr[1]);
+    free(lg);
 }
 
 /* RoPE (rope.comp) against the CPU's (math/rope.c, apply_rope_ex) on one random
@@ -1893,6 +1960,7 @@ int main(void) {
     test_moe_mv(vk);
     test_moe_sort_tiles(vk);
     test_gpt_oss_moe(vk);
+    test_moe_route(vk);
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);
