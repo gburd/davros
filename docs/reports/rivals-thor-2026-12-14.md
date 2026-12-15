@@ -17,7 +17,10 @@ common reference. The survey of both engines is `docs/research/llm-engines-surve
   routed experts' F32 GEMV (llama.cpp's integer MMVQ: 2.0 ms plus 0.7 ms of activation
   quantization). Row 5-240 takes both.
 - Table A1, Qwen4-35B-A3B Q4_K_M, one request: davros on the CPU decodes at 79 ms a token, 1.13x
-  faster than llama.cpp on the same 48 cores (90 ms) and with its prompt about 1.9x slower; with the
+  faster than llama.cpp on the same 48 cores (90 ms). The first A1 run's llama.cpp "CPU" row was
+  not CPU-only for the prompt (`-ngl 0` still offloads ops to the card; corrected below): with
+  `-dev none`, llama.cpp reads the prompt in 2815-3106 ms, against master davros's 2527-2847 ms;
+  row 3-130's change takes davros to 1486-1502 ms. With the
   GPU, llama.cpp (attention on the card, experts on the CPU) reaches 23 ms and Strata (an expert
   cache filling the card) 7.0 ms. That 11x is the missing feature (5-231), not a kernel race.
 - Table B, each engine's own pack and defaults: Basalt's NVFP4 pack with its DFlash 2 drafter
@@ -111,7 +114,7 @@ gap a token and the experts about 2. Row 5-240 (w9-moedec) takes the router firs
 | | davros | llama.cpp CPU | llama.cpp GPU + CPU experts | Strata |
 |---|---|---|---|---|
 | Weights | Qwen4-35B-A3B-Q4_K_M (3 shards, the owner's) | same | same | the same tensors: Strata's trunk view of the shards merged by `llama-gguf-split` (all 882 tensors byte-identical, checked), and its pack of them (`docs/QWEN4_35B.md:17-35`; 122 small tensors rounded to BF16 by `--compat-bf16`, every expert and the n-gram table unchanged) |
-| Device | CPU only: davros does not run qwen4exp on a GPU yet (5-231) | CPU (`-ngl 0`) | `-ngl 99 --cpu-moe -fa on` | the card (attention, the n-gram embedding, and an expert cache of 10,240 slots = every expert of the model) and 47 CPU workers |
+| Device | CPU only: davros does not run qwen4exp on a GPU yet (5-231) | CPU (`-ngl 0 -dev none`; the first run's `-ngl 0` alone used the card, see below) | `-ngl 99 --cpu-moe -fa on` | the card (attention, the n-gram embedding, and an expert cache of 10,240 slots = every expert of the model) and 47 CPU workers |
 | Host threads | 48, taskset 0-47 (node 0, one a core) | 48, same | 48, same | 47 pool workers on 1-47, host thread on 0 (its log), `STRATA_NUMA_POOL=0` |
 | Slots, context | `--parallel 4 --ctx-size 4096` | `-np 4 -c 16384` | same | `"parallel": 4`, `--max-context 16384` |
 | KV | F32 (its CPU default) | f16 | f16 | int8 (its default) |
@@ -126,13 +129,40 @@ thinking off (1-5 of 8 a level in every engine), so the table compares TPOT and 
 | | TPOT p50 ms, rounds | TTFT p50 ms, rounds | tok/s (median) |
 |---|---|---|---|
 | davros (CPU) | 79.1, 81.2, 77.1 | 3409, 3216, 3178 | 9.4 |
-| llama.cpp CPU | 90.9, 90.6, 88.3 | 1880, 1772, 1835 | 9.3 |
+| llama.cpp `-ngl 0` (not CPU-only: op offload to the card) | 90.9, 90.6, 88.3 | 1880, 1772, 1835 | 9.3 |
 | llama.cpp GPU + CPU experts | 23.0, 23.8, 22.9 | 1324, 1322, 1264 | 28.8 |
 | Strata | 7.0, 7.0, 7.0 | 218, 217, 204 | 113.1 |
 
-The like-for-like cell is davros against llama.cpp on the CPU: davros decodes 1.13x faster and reads
-the prompt about 1.9x slower (llama.cpp's log: 164 tok/s on 282 tokens; davros about 85). Load
-during these runs was 10-44: each CPU engine runs 48 spinning threads; other jobs added to it (the
+The llama.cpp row above is not a CPU-only number. `-ngl 0` puts no layer on the card, but
+llama.cpp's CUDA build still offloads large-batch operations on host weights to it (op offload,
+`--no-op-offload`: ops of at least 32 rows, `ggml-cuda.cu:194` and `4717`, so a prompt step's
+matmuls go and a decode step's do not). Rechecked on
+2026-12-15 with the same flags and prompts: nvidia-smi sampled every 200 ms during three
+~280-token requests read a busy card in 42 of 69 samples with 598 MiB in use, and the prompts took
+1761-1962 ms, as in this table (thor:/scratch/davros/w9-cpumoe/ev/chunks2). So the 1.9x prompt gap
+measured davros's CPU against llama.cpp's CPU plus the card. Decode steps stay under the 32-row
+floor, so the TPOT comparison stands.
+
+The corrected cell, run on 2026-12-15 at the same config (48 threads on CPUs 0-47, `--parallel 4
+--ctx-size 4096` against `-np 4 -c 16384`, rivals_chat.py, c1, 8 requests, 3 rounds rotated), with
+llama.cpp at `-ngl 0 -dev none` and two davros trees: master `13c95f9ce` and row 3-130's
+`3406314fd`, which runs Qwen4's per-row prompt steps (the hyper-connection mixers, their combines
+and the Gated DeltaNet's gated norm) on every thread, same bits (thor:/scratch/davros/w9-cpumoe/
+ev/a1ab):
+
+| | TPOT p50 ms, rounds | TTFT p50 ms, rounds | tok/s |
+|---|---|---|---|
+| davros master `13c95f9ce` | 67.8, 67.8, 67.8 | 2847, 2527, 2631 | 10.7-11.1 |
+| davros `3406314fd` (row 3-130) | 66.9, 67.8, 66.3 | 1494, 1502, 1486 | 12.3-12.6 |
+| llama.cpp `-ngl 0 -dev none` | 89.7, 91.4, 90.8 | 3024, 2815, 3106 | 8.3-8.6 |
+
+On the CPU alone, master davros reads the prompt about 1.1x faster than llama.cpp and `3406314fd`
+about 2x faster; davros decodes 1.3x faster. These davros TPOTs are below the first run's 77-81
+ms (`f3175a449` then, `13c95f9ce` now; host load 30-47 here against 10-44); compare within a run.
+
+In the first run, davros decoded 1.13x faster than llama.cpp; the 1.9x slower prompt it recorded
+(llama.cpp's log: 164 tok/s on 282 tokens; davros about 85) is the card-assisted figure above. Load
+during those runs was 10-44: each CPU engine runs 48 spinning threads; other jobs added to it (the
 per-level loads are in the evidence). Each engine's three rounds agree within 5%.
 
 What davros needs to reach: llama.cpp's GPU run with experts on the CPU (3.4x faster decode) is
@@ -172,8 +202,11 @@ this card; this run does not explain why (Strata was not profiled).
 
 - 5-240 (taken): davros CUDA MoE decode, the router on a warp per row and the routed experts on
   8-bit activations with integer dots.
-- davros CPU prompt processing on Qwen4-35B-A3B about 1.9x slower than llama.cpp's at 48 threads (A1
-  TTFT): profile the prompt path (QSA indexer, PLE gather, DeltaNet chunks).
+- davros CPU prompt processing on Qwen4-35B-A3B (row 3-130). Filed as about 1.9x slower than
+  llama.cpp's at 48 threads; that llama.cpp figure used the card (op offload, above). On the CPU
+  alone, master davros is about 1.1x faster, and `3406314fd` (the per-row prompt steps on every
+  thread) about 2x. Every llama.cpp CPU-only run takes `-dev none` (or an empty
+  `CUDA_VISIBLE_DEVICES`) and an nvidia-smi check during the run.
 - `tools/kl_divergence` cannot make or score a Qwen4 KL (the CPU part refuses recurrent layers and
   shared experts, cpu_backend.c:98-101; row 5-233's later steps): a Qwen4 KL against llama.cpp needs
   them, or a CPU-only path in the tool.
@@ -190,7 +223,11 @@ Scripts are in `/scratch/davros/w9-rivals/` on werk and thor; raw results in its
 - A2: `a2-serve.sh aa 2; a2-serve.sh ab 6` (bench_serve.py, the flags above).
 - Profiles: `prof-a2.sh` (davros), `prof-llama.sh` (llama.cpp), then `kern-window.sh
   ev/prof-a2/<engine>.sqlite <router kernel> 48`.
-- A1: `CONC=1 a1-serve.sh 3`, Strata's config `strata-a1.json`.
+- A1: `CONC=1 a1-serve.sh 3`, Strata's config `strata-a1.json`. The CPU-only re-run (2026-12-15):
+  `/scratch/davros/w9-cpumoe/a1ab.sh 3` on thor (llama.cpp `-ngl 0 -dev none`, results in
+  `/scratch/davros/w9-cpumoe/ev/a1ab`); the op-offload check: `chunks2.sh`'s second half (A1's flags
+  with nvidia-smi sampled during the requests, `ev/chunks2`), and `ab2.sh`'s (the same with
+  `-dev none`, `ev/smi-devnone`).
 - B: `b-serve.sh 2`, then `b-serve.sh 2 strata-b basalt-nospec`; Strata's config `strata-b.json`
   (its tokenizer made as its setup does: `strata_tokenizer.extract_hf(..., pre="qwen35")`,
   `terminal/setup.py:11684-11695`).
