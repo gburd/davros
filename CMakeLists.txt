@@ -473,6 +473,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/mamba2.c
     src/transformer/latent_moe.c
     src/transformer/nemotron_h.c
+    src/transformer/inkling2.c
     src/transformer/rwkv6.c
     src/transformer/rwkv7.c
     src/transformer/mxfp4_dot.c

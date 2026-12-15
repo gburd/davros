@@ -79,6 +79,13 @@
  *                          <|/tool_call|> (the model's output; its card shows only the
  *                          prompt side: the tools in the system message between <|tool|>
  *                          and <|/tool|>)
+ *   TOOL_FMT_INKLING       Inkling 2: the reply is message blocks, each
+ *                          <|message_model|>, a kind and <|end_message|>:
+ *                          <|content_thinking|> (reasoning), <|content_text|> (content)
+ *                          or N<|content_invoke_tool_json|>{"name": N, "args": {...}}
+ *                          (a call); the markers are dropped and the thinking goes to
+ *                          the reasoning (keep_reasoning), else it stays in the content
+ *                          with its markers
  *
  * A template that names none of these markers gets TOOL_FMT_HERMES when its
  * vocabulary has the <tool_call> token, likewise for <|python_tag|> and
@@ -121,7 +128,8 @@ typedef enum {
     TOOL_FMT_GIGACHAT31,
     TOOL_FMT_DSML,
     TOOL_FMT_DSML4,
-    TOOL_FMT_PHI4
+    TOOL_FMT_PHI4,
+    TOOL_FMT_INKLING
 } ToolFormat;
 
 ToolFormat tool_format_detect(const char *chat_template, const Tokenizer *tok);
@@ -222,9 +230,11 @@ typedef struct {
     int        oom;
     struct JsonValue *tools;   /* the offered tools (TOOL_FMT_QWEN_XML, _GLM, _MINIMAX), or NULL */
     /* TOOL_FMT_HARMONY with keep_reasoning: analysis messages go here
-     * instead of into content (reasoning_format deepseek). */
+     * instead of into content (reasoning_format deepseek); so do
+     * TOOL_FMT_INKLING's thinking blocks. */
     int        keep_reasoning;
-    int        calls_off;      /* _HARMONY, _COMMAND_R7B with no tools offered: calls are content */
+    int        calls_off;      /* _HARMONY, _COMMAND_R7B, _INKLING with no tools offered: calls
+                                * are content */
     int        bare_calls;     /* _QWEN_XML: tool_template_bare_calls() */
     int        hm_body;        /* in a message's body: its side (tool_calls.c), or 0 */
     char      *reason;
@@ -243,7 +253,7 @@ void tool_stream_feed(ToolStream *ts, const char *text, size_t n);
 void tool_stream_finish(ToolStream *ts);
 /* Takes the content ready to send (heap, NULL when none); clears it. */
 char *tool_stream_take_content(ToolStream *ts);
-/* The same for the reasoning (TOOL_FMT_HARMONY with keep_reasoning). */
+/* The same for the reasoning (TOOL_FMT_HARMONY or _INKLING with keep_reasoning). */
 char *tool_stream_take_reasoning(ToolStream *ts);
 void tool_stream_free(ToolStream *ts);
 

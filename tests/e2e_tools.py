@@ -33,6 +33,7 @@ Prints one "[PASS]"/"[FAIL]" line per check and exits 1 on any failure.
 import json
 import os
 import sys
+import urllib.request
 
 import jsonschema
 import openai
@@ -45,7 +46,22 @@ n_pass = 0
 n_fail = 0
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 THINK = {"chat_template_kwargs": {"enable_thinking": True}}
-TAGS = ("<think>", "</think>", "<|channel>", "<channel|>")
+TAGS = ("<think>", "</think>", "<|channel>", "<channel|>", "<|content_thinking|>", "<|end_message|>")
+
+
+def inkling_no_think():
+    """Inkling 2's template reads an effort, not enable_thinking ("none" still thinks
+    briefly). When the server's template (/v1/config) is Inkling's (it names
+    <|content_invoke_tool_json|>), NO_THINK carries effort "none" too; other
+    templates (GPT-OSS's, DeepSeek V4's) read reasoning_effort differently, so it is
+    not sent to them."""
+    try:
+        with urllib.request.urlopen(BASE + "/config", timeout=10) as r:
+            tmpl = (json.load(r).get("chat_template") or {}).get("text", "")
+    except Exception:  # noqa: BLE001
+        return
+    if isinstance(tmpl, str) and "<|content_invoke_tool_json|>" in tmpl:
+        NO_THINK["chat_template_kwargs"]["reasoning_effort"] = "none"
 
 
 def check(ok, label, detail=""):
@@ -201,7 +217,8 @@ def tool_checks():
         # auto: Qwen3 answers in text; Llama-3.2-1B calls the tool again, as
         # llama-server --jinja does on the same 283-token prompt (2026-11-16).
         # Either way the reply must be well formed.
-        r3 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER], max_tokens=80,
+        # 300 tokens: Inkling 2 thinks before it answers even at effort none.
+        r3 = client.chat.completions.create(model="m", messages=follow, tools=[WEATHER], max_tokens=300,
                                             temperature=0, seed=SEED, extra_body=NO_THINK)
         m3 = r3.choices[0].message
         if m3.tool_calls:
@@ -286,7 +303,7 @@ def tool_checks():
 
     # none: no tools offered, plain text.
     r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER], tool_choice="none",
-                                       max_tokens=40, temperature=0, seed=SEED, extra_body=NO_THINK)
+                                       max_tokens=300, temperature=0, seed=SEED, extra_body=NO_THINK)
     check(not r.choices[0].message.tool_calls and r.choices[0].message.content,
           "tool_choice none: a text answer", repr(r.choices[0].message))
 
@@ -362,14 +379,16 @@ def reasoning_checks():
     r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
                                        seed=SEED, extra_body={"reasoning_format": "none", **think})
     m2 = r.choices[0].message
-    check(m2.content.startswith(("<think>", "<|channel>thought")) and
+    check(m2.content.startswith(("<think>", "<|channel>thought", "<|content_thinking|>")) and
           not getattr(m2, "reasoning_content", None),
           "reasoning_format none: the block stays in the content", repr(m2))
     r = client.chat.completions.create(model="m", messages=ask, max_tokens=100, temperature=0, seed=SEED,
-                                       extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+                                       extra_body=NO_THINK)
     m3 = r.choices[0].message
-    check(not getattr(m3, "reasoning_content", None) and m3.content and "5" in m3.content,
-          "enable_thinking false: no reasoning, an answer", repr(m3))
+    # Inkling 2 has no switch that turns thinking off: its effort "none" thinks briefly.
+    inkling = m2.content.startswith("<|content_thinking|>")
+    check((inkling or not getattr(m3, "reasoning_content", None)) and m3.content and "5" in m3.content,
+          "enable_thinking false (Inkling 2: effort none): an answer", repr(m3))
     if m2.content.startswith("<think>"):   # the budget writes "</think>" (gen_session.c)
         r = client.chat.completions.create(model="m", messages=ask, max_tokens=300, temperature=0,
                                            seed=SEED,
@@ -542,6 +561,7 @@ def cohere_checks():
 
 def main():
     what = sys.argv[1:] or ["schema", "tools"]
+    inkling_no_think()
     if "schema" in what:
         print("=== response_format json_schema ===")
         schema_checks()

@@ -1883,7 +1883,7 @@ static int chat_job_tool_grammar(ChatJob *cj, char *err, size_t err_size) {
         return chat_job_lazy_grammar(cj, tmpl, err, err_size);
     const char *only = req->tool_choice == TOOL_CHOICE_NAMED ? req->tool_choice_name : NULL;
     int think = tmpl && (strstr(tmpl, "<think>") || strstr(tmpl, "<|channel>thought") ||
-                         strstr(tmpl, "<|START_THINKING|>"));
+                         strstr(tmpl, "<|START_THINKING|>") || strstr(tmpl, "<|content_thinking|>"));
     char *text = tool_grammar((ToolFormat)cj->tool_fmt, cj->tools_json, only,
                               req->parallel_tool_calls && !only, think, err, err_size);
     if (!text) return -1;
@@ -2698,9 +2698,12 @@ static void chat_out_choice_done(ChatOut *o, int idx) {
          * through that turn's tool_calls, which a replayed turn has not.
          * Nor harmony's: its template refuses channel text in a content and
          * finds a tool result's function from the turn's tool_calls. Nor
-         * Command-R7B's: its template wraps a content in <|START_RESPONSE|>. */
+         * Command-R7B's: its template wraps a content in <|START_RESPONSE|>.
+         * Nor Inkling 2's: its template writes each content in its own
+         * block markers. */
         if (ch->ts->n_calls > 0 && !ch->raw_over && ch->raw.buf && ch->ts->fmt != TOOL_FMT_GEMMA4 &&
-            ch->ts->fmt != TOOL_FMT_HARMONY && ch->ts->fmt != TOOL_FMT_COMMAND_R7B)
+            ch->ts->fmt != TOOL_FMT_HARMONY && ch->ts->fmt != TOOL_FMT_COMMAND_R7B &&
+            ch->ts->fmt != TOOL_FMT_INKLING)
             tool_replay_put(o->c->owner, ch->raw.buf, ch->tcontent.buf ? ch->tcontent.buf : "", ch->ts->calls,
                             ch->ts->n_calls);
     }
@@ -3633,7 +3636,9 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
      * Command-R7B wraps every answer in <|START_RESPONSE|> markers, which its
      * stream drops; its thinking block goes through the ReasonSplit first. */
     ToolFormat own = completions ? (ToolFormat)0 : tool_format_detect(tmpl, NULL);
-    int harmony = own == TOOL_FMT_HARMONY;
+    /* Inkling 2 writes every reply in message blocks, which its stream
+     * splits as harmony's does (thinking to reasoning, text to content). */
+    int harmony = own == TOOL_FMT_HARMONY || own == TOOL_FMT_INKLING;
     int tool_fmt = harmony || own == TOOL_FMT_COMMAND_R7B ? (int)own : cj->tool_fmt;
     for (int i = 0; i < o->n; i++) {
         o->ch[i].lp.stride = 1 + cj->job.gp.top_logprobs;

@@ -2,6 +2,7 @@
 #include "core/f16.h"
 #include "transformer/mamba.h"
 #include "transformer/nemotron_h.h"
+#include "transformer/inkling2.h"
 #include "transformer/rwkv7.h"
 #include "transformer/rwkv6.h"
 #include "transformer/gemma4.h"
@@ -595,7 +596,7 @@ static const char *const k_supported_archs[] = {
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma3n", "gemma4", "phi2", "phi3", "phimoe",
     "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
-    "command-r", "cohere2",
+    "command-r", "cohere2", "inkling2_loop",
     "bert", "nomic-bert", "modern-bert", "neo-bert", "eurobert", "bitnet*", NULL
 };
 
@@ -615,12 +616,14 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
  * Falcon-H1 (falcon-h1: both mixers in parallel, then a dense FFN) and
  * Jamba (jamba: a Mamba-1 or attention mixer, then a dense FFN) and LFM2
  * (lfm2: a short convolution or attention, then a dense FFN) and Zamba2
- * (zamba2: Mamba-2 layers, some after a shared transformer block). */
+ * (zamba2: Mamba-2 layers, some after a shared transformer block) and
+ * Inkling 2 (inkling2_loop, transformer/inkling2.h: its own layers, the
+ * stack's state and plumbing). */
 static int arch_is_nemo_stack(const char *arch) {
     return strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "mamba2") == 0 ||
            strcmp(arch, "granitehybrid") == 0 || strcmp(arch, "falcon-h1") == 0 ||
            strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0 ||
-           strcmp(arch, "zamba2") == 0;
+           strcmp(arch, "zamba2") == 0 || inkling2_arch(arch);
 }
 
 /* Gemma 1, 2 and 3: the generic loader, post-norms on Gemma 2 and 3, and
@@ -764,7 +767,7 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "phimoe") != 0 && strcmp(arch, "minimax-m2") != 0 &&
         strcmp(arch, "qwen2moe") != 0 && strcmp(arch, "jamba") != 0 &&
         strcmp(arch, "qwen35moe") != 0 && strcmp(arch, "qwen3next") != 0 &&
-        strcmp(arch, "qwen4exp") != 0 &&
+        strcmp(arch, "qwen4exp") != 0 && strcmp(arch, "inkling2_loop") != 0 &&
         strcmp(arch, "gemma4") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
@@ -1265,7 +1268,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * RunState gets the widest of them. The hybrid stack keeps its own
      * per-layer view (transformer/nemotron_h.h). */
     if (strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "granitehybrid") == 0 ||
-        strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0 || strcmp(arch, "zamba2") == 0) {
+        strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0 || strcmp(arch, "zamba2") == 0 ||
+        inkling2_arch(arch)) {
+        /* Inkling 2: head_count is per layer too. */
+        if (inkling2_arch(arch)) cfg->n_heads = meta_array_max(hdr, head_key);
         cfg->hidden_dim = meta_array_max(hdr, ffn_key);
         cfg->n_kv_heads = meta_array_max(hdr, kv_head_key);
         if (cfg->hidden_dim <= 0) {
@@ -1341,7 +1347,8 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
 
     if (strcmp(arch, "nemotron_h_moe") != 0 && strcmp(arch, "granitehybrid") != 0 &&
-        strcmp(arch, "jamba") != 0 && strcmp(arch, "lfm2") != 0 && strcmp(arch, "zamba2") != 0)
+        strcmp(arch, "jamba") != 0 && strcmp(arch, "lfm2") != 0 && strcmp(arch, "zamba2") != 0 &&
+        !inkling2_arch(arch))
         cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
     if ((strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0 ||
          strcmp(arch, "rwkv7") == 0 || strcmp(arch, "rwkv6") == 0) && cfg->n_kv_heads <= 0)
@@ -1426,6 +1433,23 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * (transformers modeling_phimoe.py nn.LayerNorm); llama.cpp's phi3.cpp
      * runs RMSNorm plus the bias. */
     if (strcmp(hdr->arch, "phimoe") == 0) cfg->layer_norm = 1;
+    /* Inkling 2: the tables are padded past the vocabulary; only the
+     * tokenizer's vocab_size_unpadded rows are read (llama.cpp drops the
+     * padded logits). Then the final soft cap. */
+    if (inkling2_arch(hdr->arch)) {
+        char k[128];
+        snprintf(k, sizeof(k), "%s.vocab_size_unpadded", hdr->arch);
+        const int unp = (int)gguf_meta_u32(hdr, k, 0);
+        if (unp <= 0 || unp > cfg->vocab_size) {
+            fprintf(stderr, "[gguf_loader] inkling2_loop: vocab_size_unpadded %d must be in "
+                            "1..vocab_size %d\n", unp, cfg->vocab_size);
+            return TN_ERR_INVALID_CONFIG;
+        }
+        cfg->vocab_size = unp;
+        snprintf(k, sizeof(k), "%s.final_logit_softcapping", hdr->arch);
+        cfg->final_softcap = gguf_meta_f32(hdr, k, 0.0f);
+        if (!(cfg->final_softcap >= 0.0f)) return TN_ERR_INVALID_CONFIG;
+    }
     if (strcmp(hdr->arch, "gpt-oss") == 0) {
         /* llama.cpp openai-moe.cpp: every other layer, from layer 0, slides
          * over attention.sliding_window positions; experts use the clamped
@@ -1669,6 +1693,27 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
  * with llama.cpp's per-arch defaults (see MoEConfig). An unsupported gating
  * function falls back to the default with a warning instead of silently
  * misrouting. */
+/* Inkling 2's full-attention layer visits: the full layers outside the
+ * loop core once, those inside it loop.count times. */
+static int inkling2_full_visits(const GGUFHeader *hdr) {
+    char k[128];
+    snprintf(k, sizeof(k), "%s.attention.sliding_window_pattern", hdr->arch);
+    GGUFValType et;
+    const uint8_t *pat = (const uint8_t *)gguf_meta_array_data(hdr, k, &et);
+    if (!pat || et != GGUF_VAL_BOOL) return 0;
+    const uint64_t n = gguf_meta_array_count(hdr, k);
+    snprintf(k, sizeof(k), "%s.loop.start", hdr->arch);
+    const uint64_t a = gguf_meta_u32(hdr, k, 0);
+    snprintf(k, sizeof(k), "%s.loop.end", hdr->arch);
+    const uint64_t b = gguf_meta_u32(hdr, k, 0);
+    snprintf(k, sizeof(k), "%s.loop.count", hdr->arch);
+    const int passes = (int)gguf_meta_u32(hdr, k, 1);
+    int full = 0;
+    for (uint64_t l = 0; l < n; l++)
+        if (!pat[l]) full += l >= a && l < b ? passes : 1;
+    return full;
+}
+
 static void moe_config_read_gating(MoEConfig *mc, const GGUFHeader *hdr,
                                    int default_gating, int default_norm) {
     char k[128];
@@ -2169,6 +2214,9 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         const int nl = (int)gguf_meta_u32(hdr, MK2("block_count"), 0);
         for (int l = 0; l < nl; l++)
             mc->n_attn_layers += meta_array_at(hdr, MK2("attention.head_count_kv"), l) > 0;
+        /* Inkling 2: a position's KV is that of its full-attention layer
+         * visits (the sliding ones keep a fixed ring). */
+        if (inkling2_arch(hdr->arch)) mc->n_attn_layers = inkling2_full_visits(hdr);
         mc->is_nemotron_h = 1;
 #undef MK2
         return TN_OK;
@@ -4456,6 +4504,243 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
     return TN_OK;
 }
 
+/* ── Inkling 2 (inkling2_loop, transformer/inkling2.h), 2026-12-15 ─────
+ * Keys and tensors as llama.cpp's inkling2.cpp and inkling2-loop.cpp
+ * load_arch_hparams / load_arch_tensors (1579b02). */
+
+/* A routed-expert tensor [cols, rows, n_expert] whose type the expert
+ * executor runs. */
+static TernaryError ink_experts(const GGUFHeader *hdr, const char *name, int cols, int rows,
+                                int n_expert, const uint8_t **out, int *type) {
+    const GGUFTensor *t = gguf_find_tensor(hdr, name);
+    if (!t || !tensor_has_data(t)) {
+        fprintf(stderr, "[gguf_loader] missing tensor '%s'\n", name);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (t->n_dims != 3 || t->dims[0] != (uint64_t)cols || t->dims[1] != (uint64_t)rows ||
+        t->dims[2] != (uint64_t)n_expert) {
+        fprintf(stderr, "[gguf_loader] tensor '%s' does not have shape [%d, %d, %d]\n", name, cols,
+                rows, n_expert);
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    if (!moe_experts_type_ok((int)t->type, cols)) {
+        fprintf(stderr, "[gguf_loader] inkling2_loop: experts '%s' of type %s are not supported\n",
+                name, gguf_type_name(t->type));
+        return TN_ERR_UNSUPPORTED;
+    }
+    *out = (const uint8_t *)t->data;
+    *type = (int)t->type;
+    return TN_OK;
+}
+
+/* A projection rows x cols through tensor_typed, into *w and *type. */
+static TernaryError ink_proj(const GGUFHeader *hdr, GGUFWeightStore *store, const char *name,
+                             int rows, int cols, const uint8_t **w, int *type) {
+    tn_i8 *p = NULL;
+    TernaryError e = load_proj_typed(hdr, store, name, rows, cols, &p, type);
+    *w = (const uint8_t *)p;
+    return e;
+}
+
+/* Layer l's tensors (l < n_phys). */
+static TernaryError ink_layer(const GGUFHeader *hdr, InklingWeights *ink, int l,
+                              GGUFWeightStore *store) {
+    InkLayer *L = &ink->layers[l];
+    const int dim = ink->dim, hd = ink->head_dim, K = ink->l_cache;
+    const int qd = L->n_heads * hd, kvd = L->n_kv_heads * hd;
+    char nm[128];
+#define NM(suffix) (snprintf(nm, sizeof(nm), "blk.%d." suffix, l), nm)
+#define TRY(x) do { TernaryError te_ = (x); if (te_ != TN_OK) return te_; } while (0)
+#define F32(dst, suffix, n) do { if (!((dst) = f32_exact(hdr, NM(suffix), (size_t)(n)))) \
+                                     return TN_ERR_INVALID_WEIGHTS; } while (0)
+#define NRM(dst, suffix) do { if (!((dst) = norm_to_f32(hdr, NM(suffix), (size_t)dim, store))) \
+                                  return TN_ERR_INVALID_WEIGHTS; } while (0)
+    TRY(ink_proj(hdr, store, NM("attn_q.weight"), qd, dim, &L->wq, &L->wq_type));
+    TRY(ink_proj(hdr, store, NM("attn_k.weight"), kvd, dim, &L->wk, &L->wk_type));
+    TRY(ink_proj(hdr, store, NM("attn_v.weight"), kvd, dim, &L->wv, &L->wv_type));
+    TRY(ink_proj(hdr, store, NM("attn_output.weight"), dim, qd, &L->wo, &L->wo_type));
+    TRY(ink_proj(hdr, store, NM("attn_gate.weight"), qd, dim, &L->wgate, &L->wgate_type));
+    TRY(ink_proj(hdr, store, NM("attn_rel.weight"), L->n_heads * ink->n_rel, dim, &L->wrel,
+                 &L->wrel_type));
+    TRY(ink_proj(hdr, store, NM("attn_sink_proj.weight"), L->n_heads, dim, &L->wsink,
+                 &L->wsink_type));
+    F32(L->q_clip, "attn_q_clip.weight", qd);
+    F32(L->rel_bias, "attn_rel_bias.weight", (size_t)L->extent * ink->n_rel);
+    F32(L->rel_clip, "attn_rel_clip.weight", L->n_heads * ink->n_rel);
+    F32(L->k_conv, "attn_k_conv.weight", kvd * K);
+    F32(L->v_conv, "attn_v_conv.weight", kvd * K);
+    F32(L->attn_conv, "attn_post_conv.weight", dim * K);
+    F32(L->ffn_conv, "ffn_post_conv.weight", dim * K);
+    if (L->swa) {
+        NRM(L->attn_norm, "attn_norm.weight");
+    } else {
+        NRM(L->q_norm, "attn_q_inp_norm.weight");
+        NRM(L->k_norm, "attn_k_inp_norm.weight");
+        NRM(L->v_norm, "attn_v_inp_norm.weight");
+        TRY(ink_proj(hdr, store, NM("attn_k_conv_proj.weight"), L->n_kv_heads * K, dim, &L->wkc,
+                     &L->wkc_type));
+        TRY(ink_proj(hdr, store, NM("attn_v_conv_proj.weight"), L->n_kv_heads * K, dim, &L->wvc,
+                     &L->wvc_type));
+    }
+    if (l > 0) F32(L->attn_res_q, "attn_res_query.weight", (L->swa ? 1 : 3) * dim);
+    F32(L->ffn_res_q, "ffn_res_query.weight", dim);
+    NRM(L->ffn_norm, "ffn_norm.weight");
+    F32(L->router, "ffn_gate_inp.weight", (size_t)ink->n_expert * dim);
+    if (gguf_find_tensor(hdr, NM("exp_probs_b.bias"))) F32(L->sel_bias, "exp_probs_b.bias", ink->n_expert);
+    TRY(ink_experts(hdr, NM("ffn_gate_up_exps.weight"), dim, 2 * L->ff, ink->n_expert, &L->gate_up,
+                    &L->gate_up_type));
+    TRY(ink_experts(hdr, NM("ffn_down_exps.weight"), L->ff, dim, ink->n_expert, &L->down,
+                    &L->down_type));
+    if (gguf_find_tensor(hdr, NM("ffn_gate_up_exps.scale")) ||
+        gguf_find_tensor(hdr, NM("ffn_down_exps.scale"))) {
+        fprintf(stderr, "[gguf_loader] inkling2_loop: per-expert scales (NVFP4 experts) are not "
+                        "supported\n");
+        return TN_ERR_UNSUPPORTED;
+    }
+    /* The loop's controllers on the core layers. */
+    if (ink->n_passes > 1 && l >= ink->loop_start && l < ink->loop_end) {
+        static const char *const kind[INK_CTRL_N] = { "q", "k", "v", "ffn" };
+        const int rk = ink->gate_rank;
+        for (int c = 0; c < INK_CTRL_N; c++) {
+            char sfx[64];
+            snprintf(sfx, sizeof(sfx), "loop_%s_ctrl_down.weight", kind[c]);
+            snprintf(nm, sizeof(nm), "blk.%d.%s", l, sfx);
+            if (!(L->ctrl[c].down = f32_exact(hdr, nm, (size_t)rk * 2 * dim))) return TN_ERR_INVALID_WEIGHTS;
+            snprintf(nm, sizeof(nm), "blk.%d.loop_%s_ctrl_gain.weight", l, kind[c]);
+            if (!(L->ctrl[c].gain = f32_exact(hdr, nm, (size_t)dim * rk))) return TN_ERR_INVALID_WEIGHTS;
+            snprintf(nm, sizeof(nm), "blk.%d.loop_%s_ctrl_forget.weight", l, kind[c]);
+            if (!(L->ctrl[c].forget = f32_exact(hdr, nm, (size_t)dim * rk))) return TN_ERR_INVALID_WEIGHTS;
+        }
+        F32(L->msg_query, "loop_msg_query.weight", INK_CTRL_N * dim);
+    }
+#undef NRM
+#undef F32
+#undef TRY
+#undef NM
+    return TN_OK;
+}
+
+/* The scalar keys; 0 or a message. */
+static const char *ink_hparams(const GGUFHeader *hdr, InklingWeights *ink, const Config *cfg) {
+    char k[128];
+#define MK(suffix) (snprintf(k, sizeof(k), "%s." suffix, hdr->arch), k)
+    ink->n_phys = cfg->n_layers;
+    ink->dim = cfg->dim;
+    ink->head_dim = (int)gguf_meta_u32(hdr, MK("attention.key_length"), 0);
+    ink->n_expert = (int)gguf_meta_u32(hdr, MK("expert_count"), 0);
+    ink->top_k = (int)gguf_meta_u32(hdr, MK("expert_used_count"), 0);
+    ink->n_rel = (int)gguf_meta_u32(hdr, MK("attention.relative_length"), 0);
+    const int extent = (int)gguf_meta_u32(hdr, MK("attention.relative_extent"), 0);
+    ink->n_swa = (int)gguf_meta_u32(hdr, MK("attention.sliding_window"), 0);
+    ink->block = (int)gguf_meta_u32(hdr, MK("attn_res.block_size"), 0);
+    ink->l_cache = (int)gguf_meta_u32(hdr, MK("shortconv.l_cache"), 0);
+    ink->eps = cfg->rms_norm_eps;
+    ink->qk_clip = gguf_meta_f32(hdr, MK("attention.qk_clip"), 0.0f);
+    ink->rel_clip = gguf_meta_f32(hdr, MK("attention.relative_clip"), 0.0f);
+    ink->tau_floor = (float)gguf_meta_u32(hdr, MK("attention.log_scale_floor"), 0);
+    ink->tau_alpha = gguf_meta_f32(hdr, MK("attention.log_scale_alpha"), -1.0f);
+    ink->situ_beta = gguf_meta_f32(hdr, MK("activation.situ_beta"), 0.0f);
+    ink->situ_lbeta = gguf_meta_f32(hdr, MK("activation.situ_linear_beta"), -1.0f);
+    ink->w_scale = gguf_meta_f32(hdr, MK("expert_weights_scale"), 1.0f);
+    ink->loop_start = (int)gguf_meta_u32(hdr, MK("loop.start"), 0);
+    ink->loop_end = (int)gguf_meta_u32(hdr, MK("loop.end"), 0);
+    ink->n_passes = (int)gguf_meta_u32(hdr, MK("loop.count"), 0);
+    ink->gate_rank = (int)gguf_meta_u32(hdr, MK("loop.gate_rank"), 0);
+    const GGUFMeta *vm = gguf_meta_find(hdr, MK("loop.varying"));
+    if (vm && vm->val_type == GGUF_VAL_BOOL && vm->val.boolean)
+        return "a loop trained for a varying pass count (loop.varying) is not implemented";
+    const int value_len = (int)gguf_meta_u32(hdr, MK("attention.value_length"), (uint32_t)ink->head_dim);
+#undef MK
+    if (ink->head_dim <= 0 || ink->head_dim > 1024 || value_len != ink->head_dim)
+        return "attention.key_length must equal value_length (1..1024)";
+    if (ink->n_expert <= 0 || ink->n_expert > MOE_MAX_EXPERTS || ink->top_k <= 0 ||
+        ink->top_k > ink->n_expert)
+        return "expert_count / expert_used_count out of range";
+    if (ink->n_rel <= 0 || ink->n_rel > 256 || extent <= 0 || ink->n_swa <= 0 || ink->block <= 0 ||
+        ink->l_cache < 2 || ink->l_cache > INK_MAX_CONV)
+        return "relative_length, relative_extent, sliding_window, attn_res.block_size or "
+               "shortconv.l_cache out of range";
+    if (!(ink->qk_clip > 0.0f) || !(ink->rel_clip > 0.0f) || !(ink->situ_beta > 0.0f) ||
+        !(ink->situ_lbeta >= 0.0f) || !(ink->tau_floor > 0.0f) || !(ink->tau_alpha >= 0.0f) ||
+        !isfinite(ink->qk_clip) || !isfinite(ink->rel_clip) || !isfinite(ink->w_scale))
+        return "clip, SITU or log-scale parameters out of range";
+    if (ink->n_passes < 2 || ink->gate_rank <= 0 || ink->loop_start <= 0 ||
+        ink->loop_start >= ink->loop_end || ink->loop_end > ink->n_phys ||
+        ink->loop_start % ink->block || ink->loop_end % ink->block)
+        return "the loop core (loop.start, loop.end, loop.count, loop.gate_rank) is invalid";
+    ink->n_slots = ink->n_phys + (ink->n_passes - 1) * (ink->loop_end - ink->loop_start);
+    if (ink->n_slots > INK_MAX_SLOTS || ink->n_phys / ink->block + 2 > INK_MAX_SLOTS)
+        return "too many layer visits";
+    ink->layers = (InkLayer *)calloc((size_t)ink->n_phys, sizeof(InkLayer));
+    ink->slot_layer = (int *)calloc((size_t)ink->n_slots, sizeof(int));
+    ink->slot_full = (int *)calloc((size_t)ink->n_slots, sizeof(int));
+    if (!ink->layers || !ink->slot_layer || !ink->slot_full) return "out of memory";
+    /* Per layer: heads, the sliding pattern and the expert width. */
+    GGUFValType et;
+    char ka[128];
+    snprintf(ka, sizeof(ka), "%s.attention.sliding_window_pattern", hdr->arch);
+    const uint8_t *pat = (const uint8_t *)gguf_meta_array_data(hdr, ka, &et);
+    if (!pat || et != GGUF_VAL_BOOL || gguf_meta_array_count(hdr, ka) != (uint64_t)ink->n_phys)
+        return "attention.sliding_window_pattern must be a bool per layer";
+    char kh[128], kk[128], kf[128];
+    snprintf(kh, sizeof(kh), "%s.attention.head_count", hdr->arch);
+    snprintf(kk, sizeof(kk), "%s.attention.head_count_kv", hdr->arch);
+    snprintf(kf, sizeof(kf), "%s.expert_feed_forward_length", hdr->arch);
+    for (int l = 0; l < ink->n_phys; l++) {
+        InkLayer *L = &ink->layers[l];
+        L->swa = pat[l] != 0;
+        L->extent = L->swa ? ink->n_swa : extent;
+        L->n_heads = meta_array_at(hdr, kh, l);
+        L->n_kv_heads = meta_array_at(hdr, kk, l);
+        L->ff = meta_array_at(hdr, kf, l);
+        if (L->n_heads <= 0 || L->n_kv_heads <= 0 || L->n_heads % L->n_kv_heads ||
+            L->ff <= 0 || (long long)L->n_heads * ink->head_dim > MAMBA2_MAX_WIDTH)
+            return "per-layer head counts or expert widths out of range";
+        const int kvd = L->n_kv_heads * ink->head_dim;
+        if (kvd > ink->kv_max) ink->kv_max = kvd;
+    }
+    ink->conv_ch = 2 * ink->kv_max + 2 * ink->dim;
+    for (int s = 0, full = 0; s < ink->n_slots; s++) {
+        const int span = ink->loop_end - ink->loop_start;
+        ink->slot_layer[s] = s < ink->n_phys ? s : ink->loop_start + (s - ink->n_phys) % span;
+        ink->slot_full[s] = full;
+        full += !ink->layers[ink->slot_layer[s]].swa;
+        ink->n_full = full;
+    }
+    return NULL;
+}
+
+static TernaryError weights_from_gguf_inkling2(TransformerWeights *w, const Config *cfg,
+                                               const GGUFHeader *hdr, GGUFWeightStore *store) {
+    NemotronHWeights *nw = (NemotronHWeights *)calloc(1, sizeof(*nw));
+    InklingWeights *ink = (InklingWeights *)calloc(1, sizeof(*ink));
+    if (!nw || !ink) { free(nw); free(ink); return TN_ERR_OOM; }
+    w->nemo = nw;   /* owned by w from here on (weights_free_pointers) */
+    nw->ink = ink;
+    nw->n_layers = cfg->n_layers;
+    /* Step 1: the keys and the per-layer shapes. */
+    const char *why = ink_hparams(hdr, ink, cfg);
+    if (why) {
+        fprintf(stderr, "[gguf_loader] inkling2_loop: %s\n", why);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    nw->n_heads = cfg->n_heads;
+    nw->n_kv_heads = cfg->n_kv_heads;
+    nw->head_dim = ink->head_dim;
+    /* Step 2: every layer's tensors, then the stack-wide ones. */
+    for (int l = 0; l < ink->n_phys; l++) {
+        TernaryError e = ink_layer(hdr, ink, l, store);
+        if (e != TN_OK) return e;
+    }
+    ink->res_query = f32_exact(hdr, "output_res_query.weight", (size_t)cfg->dim);
+    ink->tok_norm = norm_to_f32(hdr, "token_embd_norm.weight", (size_t)cfg->dim, store);
+    w->rms_final_weight = norm_to_f32(hdr, "output_norm.weight", (size_t)cfg->dim, store);
+    if (!ink->res_query || !ink->tok_norm || !w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
+    /* Step 3: the embedding and the head over the unpadded vocabulary (the
+     * padded rows of both tables are never read). */
+    return load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
+}
+
 static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Config *cfg,
                                                  const GGUFHeader *hdr, const MoEConfig *mc,
                                                  GGUFWeightStore *store) {
@@ -5367,6 +5652,7 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
         return TN_OK;
     }
 
+    if (inkling2_arch(hdr->arch)) return weights_from_gguf_inkling2(w, cfg, hdr, store);
     if (arch_is_nemo_stack(hdr->arch)) {
         MoEConfig mc;
         TernaryError e = moe_config_from_gguf(&mc, hdr);

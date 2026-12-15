@@ -84,6 +84,12 @@ typedef struct {
  * thread may call it: the scratch is per calling thread. */
 int moe_experts_forward_rows(const TnMoERows *rows, int dim, int act_type, ThreadPool *tp);
 
+/* moe_experts_forward_rows with Inkling 2's SITU activation on gated jobs:
+ * h = beta tanh(g / beta) sigmoid(g) * lb tanh(u / lb) (u bare when lb is
+ * 0). Returns -1 also for beta <= 0 or lb < 0. */
+int moe_experts_forward_rows_situ(const TnMoERows *rows, int dim, float beta, float linear_beta,
+                                  ThreadPool *tp);
+
 /*
  * One row: out[0..dim) += sum_j jobs[j].weight * down_j( act(gate_j x) * (up_j x) ).
  * act_type: 0 = SiLU, 1 = ReLU², 2 = GELU (tanh), 3 = GPT-OSS's clamped SwiGLU (Config.act_type).

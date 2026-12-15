@@ -4,6 +4,42 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-15: Inkling 2 Mini on the CPU (wip/w9-archs, row 5-192)
+
+- What: transformer/inkling2.{h,c} runs `inkling2_loop` as llama.cpp 1579b02's inkling2.cpp and
+  inkling2-loop.cpp build it: relative-position attention (no RoPE: a learned bias over clipped
+  relative queries, per-query sink logits, log-scaled positions on full layers, q/k L2 clips, V
+  RMS norm, a sigmoid output gate), causal short convs with residuals (K and V, with
+  input-dependent taps on full layers; attention and expert outputs), block attention residuals
+  (softmax depth mixes of RMS-normed block states), 128 experts top 8 (sigmoid with selection
+  bias, p / sum x 8, SITU activation on a merged gate_up), and the loop: layers [6, 18) three
+  times, later passes gated by controllers that mix the previous pass's bank. Each of the 48
+  layer visits has its own KV and conv state. It hangs off the hybrid stack
+  (`NemotronHWeights.ink`, the state in `NemotronHState`), so the CLI, the server's batched rows
+  over several sequences, perplexity and the GPU refusals take it as they take Nemotron-H.
+  Sliding slots keep a ring of window + 64 rows; a call's runs go through in waves of 64 rows.
+  Tool format TOOL_FMT_INKLING (api/tool_calls.c): message blocks, thinking to
+  reasoning_content (or kept with its markers under reasoning_format none), calls from
+  `NAME<|content_invoke_tool_json|>{"name","args"}`; required/named and lazy grammars.
+- Why: the most-downloaded text architecture davros refused (4.2% of the top-200 GGUF
+  downloads on 2026-12-15; row 5-192).
+- Tests: test_gguf_loader_checks test_inkling2 (8-layer fixture, loop core [2, 6) x 2, every
+  piece live) against a scalar reference written from llama.cpp's graph: decode, one chunk on a
+  2-thread pool, 3 + 4 rows, two sequences in one call, a 140-row chunk (3 waves, ring wrapped).
+  22 plants (mix norm, block start, sink, relative bias, window, tau, q clip, V norm, gate,
+  dynamic taps, conv history, FFN conv, weight norm, controllers, bank, prelude, head mix, ring,
+  SITU) each fail it. test_tool_calls test_inkling plus grammar, lazy and detection cases on the
+  model's own template; 5 plants each fail.
+- Verified: thor (2 x 56-core Xeon, AVX-512), ggml-org Inkling-2-Mini-IQ4_NL: KL to llama.cpp's
+  CPU base (F32 KV, -fa off, no repack) on 40 chat-wrapped chunks of 512: davros 0.00284, same
+  top 97.8%, against llama.cpp's own default CPU run 0.00303 (paired bootstrap -1.9e-4
+  [-4.9e-4, +6.6e-5], not resolved); PPL 6.790 against llama.cpp's 6.799. Greedy on 3 chat
+  prompts x 48 tokens: 2 equal llama.cpp's text, the haiku parts at character 127.
+- Affected: src/transformer/inkling2.c, include/transformer/inkling2.h,
+  src/transformer/nemotron_h.c, include/transformer/nemotron_h.h, src/core/gguf_loader.c,
+  src/transformer/moe_experts.c (SITU), src/tokenizer/pretokenize.c, src/api/tool_calls.c,
+  src/api/http_server.c, tests/test_gguf_loader_checks.c, tests/test_tool_calls.c,
+  tests/e2e_tools.py, tests/assets/tool_templates/.
 ### 2026-12-15: an eager CUDA step's rows embedded under their copy, and only the logits the host reads copied back (wip/w9-l4lat, rows 5-198, 5-219, 5-220)
 
 - What: cu_model's stage_meta defers an eagerly launched step's embeddings on the first part

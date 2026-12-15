@@ -19,6 +19,7 @@
 #include "transformer/qwen3moe_attention.h"
 #include "transformer/qwen35_attention.h"
 #include "transformer/qwen4.h"
+#include "transformer/inkling2.h"
 #include "transformer/qwen4_qsa.h"
 #include "transformer/nextn.h"
 #include "transformer/moe_router.h"
@@ -70,7 +71,7 @@ static int D = 8;   /* 32 for the Q8_0 test (32-element blocks) */
 #define FF  16
 #define V   6
 
-#define MAX_BUFS 160
+#define MAX_BUFS 512
 static void *g_bufs[MAX_BUFS];
 static int   g_nbufs;
 
@@ -5485,6 +5486,498 @@ static void test_lfm2(void) {
     D = saved;
 }
 
+/* ── Inkling 2 (inkling2_loop, transformer/inkling2.h) ─────────────────
+ * An 8-layer fixture with every piece live: sliding (window IW) and full
+ * layers alternating, blocks of 2, the loop core [2, 6) (two blocks, so a
+ * later pass's bank holds one) run twice, 4
+ * experts top 2 with a selection bias, a padded vocabulary (IVP rows, IV
+ * of them real) and the soft cap. ref_inkling recomputes every position
+ * from scratch as llama.cpp's inkling2.cpp graph does. */
+static void meta_arch_bool_array(GGUFHeader *h, const char *suffix, const uint8_t *v, int n);
+enum { ID = 32, IHD = 8, IH = 4, IKV = 2, IR = 4, IX = 6, IW = 3, IB = 2, IK = 3, IE = 4,
+       IEK = 2, IF = 32, IL = 8, IV = 6, IVP = 8, IRK = 4, ILS = 2, ILE = 6, INP = 2 };
+#define INK_SLOTS (IL + (INP - 1) * (ILE - ILS))
+
+/* tensor_f32 with values a * sin(0.7 i + salt) + bias. */
+static void ink_t(GGUFHeader *h, const char *name, uint64_t ne0, uint64_t ne1, float a, float bias,
+                  int salt) {
+    tensor_f32(h, name, ne0, ne1);
+    GGUFTensor *t = &h->tensors[h->n_tensors - 1];
+    float *d = (float *)t->data;
+    for (uint64_t k = 0; k < ne0 * (ne1 ? ne1 : 1); k++)
+        d[k] = bias + a * sinf(0.7f * (float)k + 0.37f * (float)salt);
+}
+
+static GGUFHeader *build_inkling(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "inkling2_loop");
+    static const int32_t heads[IL] = { IH, IH, IH, IH, IH, IH, IH, IH };
+    static const int32_t kvh[IL] = { IKV, IKV, IKV, IKV, IKV, IKV, IKV, IKV };
+    static const int32_t ff[IL] = { IF, IF, IF, IF, IF, IF, IF, IF };
+    static const uint8_t swa[IL] = { 1, 0, 1, 0, 1, 0, 1, 0 };
+    meta_arch_u32(h, "embedding_length", ID);
+    meta_arch_u32(h, "block_count", IL);
+    meta_arch_i32_array(h, "attention.head_count", heads, IL);
+    meta_arch_i32_array(h, "attention.head_count_kv", kvh, IL);
+    meta_arch_u32(h, "feed_forward_length", IF);
+    meta_arch_i32_array(h, "expert_feed_forward_length", ff, IL);
+    meta_arch_u32(h, "attention.key_length", IHD);
+    meta_arch_u32(h, "attention.value_length", IHD);
+    meta_arch_u32(h, "expert_count", IE);
+    meta_arch_u32(h, "expert_used_count", IEK);
+    meta_arch_u32(h, "vocab_size", IVP);
+    meta_arch_u32(h, "vocab_size_unpadded", IV);
+    meta_arch_u32(h, "attention.relative_length", IR);
+    meta_arch_u32(h, "attention.relative_extent", IX);
+    meta_arch_u32(h, "attention.sliding_window", IW);
+    meta_arch_bool_array(h, "attention.sliding_window_pattern", swa, IL);
+    meta_arch_u32(h, "attn_res.block_size", IB);
+    meta_arch_u32(h, "shortconv.l_cache", IK);
+    meta_arch_u32(h, "attention.log_scale_floor", 2);
+    meta_arch_u32(h, "loop.start", ILS);
+    meta_arch_u32(h, "loop.end", ILE);
+    meta_arch_u32(h, "loop.count", INP);
+    meta_arch_u32(h, "loop.gate_rank", IRK);
+    meta_f32(h, "attention.layer_norm_rms_epsilon", 1e-6f);
+    meta_f32(h, "attention.qk_clip", 2.5f);
+    meta_f32(h, "attention.relative_clip", 1.5f);
+    meta_f32(h, "attention.log_scale_alpha", 0.5f);
+    meta_f32(h, "activation.situ_beta", 2.0f);
+    meta_f32(h, "activation.situ_linear_beta", 3.0f);
+    meta_f32(h, "expert_weights_scale", 2.0f);
+    meta_f32(h, "final_logit_softcapping", 4.0f);
+    int salt = 1;
+    ink_t(h, "token_embd.weight", ID, IVP, 1.0f, 0.0f, salt++);
+    ink_t(h, "token_embd_norm.weight", ID, 0, 0.3f, 1.0f, salt++);
+    ink_t(h, "output.weight", ID, IVP, 0.5f, 0.0f, salt++);
+    ink_t(h, "output_norm.weight", ID, 0, 0.3f, 1.0f, salt++);
+    ink_t(h, "output_res_query.weight", ID, 0, 2.0f, 0.0f, salt++);
+    for (int l = 0; l < IL; l++) {
+        char n[96];
+#define IT(suffix, a0, a1, amp, bias) (snprintf(n, sizeof(n), "blk.%d." suffix, l), \
+                                       ink_t(h, n, a0, a1, amp, bias, salt++))
+        const int ext = swa[l] ? IW : IX;
+        IT("attn_q.weight", ID, IH * IHD, 0.4f, 0.0f);
+        IT("attn_k.weight", ID, IKV * IHD, 0.4f, 0.0f);
+        IT("attn_v.weight", ID, IKV * IHD, 0.4f, 0.0f);
+        IT("attn_output.weight", IH * IHD, ID, 0.3f, 0.0f);
+        IT("attn_gate.weight", ID, IH * IHD, 0.5f, 0.0f);
+        IT("attn_q_clip.weight", IHD, IH, 0.5f, 1.0f);
+        IT("attn_sink_proj.weight", ID, IH, 0.5f, 0.0f);
+        IT("attn_rel.weight", ID, IR * IH, 0.5f, 0.0f);
+        IT("attn_rel_bias.weight", IR, ext, 1.0f, 0.0f);
+        IT("attn_rel_clip.weight", IR, IH, 0.5f, 1.0f);
+        IT("attn_k_conv.weight", IK, IKV * IHD, 0.6f, 0.0f);
+        IT("attn_v_conv.weight", IK, IKV * IHD, 0.6f, 0.0f);
+        IT("attn_post_conv.weight", IK, ID, 0.6f, 0.0f);
+        IT("ffn_post_conv.weight", IK, ID, 0.6f, 0.0f);
+        if (swa[l]) {
+            IT("attn_norm.weight", ID, 0, 0.3f, 1.0f);
+        } else {
+            IT("attn_q_inp_norm.weight", ID, 0, 0.3f, 1.0f);
+            IT("attn_k_inp_norm.weight", ID, 0, 0.3f, 1.0f);
+            IT("attn_v_inp_norm.weight", ID, 0, 0.3f, 1.0f);
+            IT("attn_k_conv_proj.weight", ID, IK * IKV, 0.3f, 0.0f);
+            IT("attn_v_conv_proj.weight", ID, IK * IKV, 0.3f, 0.0f);
+        }
+        if (l > 0) IT("attn_res_query.weight", ID, swa[l] ? 0 : 3, 2.0f, 0.0f);
+        IT("ffn_res_query.weight", ID, 0, 2.0f, 0.0f);
+        IT("ffn_norm.weight", ID, 0, 0.3f, 1.0f);
+        IT("ffn_gate_inp.weight", ID, IE, 1.0f, 0.0f);
+        IT("exp_probs_b.bias", IE, 0, 0.5f, 0.0f);
+        snprintf(n, sizeof(n), "blk.%d.ffn_gate_up_exps.weight", l);
+        tensor_f32_3d(h, n, ID, 2 * IF, IE);
+        snprintf(n, sizeof(n), "blk.%d.ffn_down_exps.weight", l);
+        tensor_f32_3d(h, n, IF, ID, IE);
+        if (l >= ILS && l < ILE) {
+            static const char *const kind[4] = { "q", "k", "v", "ffn" };
+            for (int c = 0; c < 4; c++) {
+                char sfx[64];
+                snprintf(sfx, sizeof(sfx), "blk.%d.loop_%s_ctrl_down.weight", l, kind[c]);
+                ink_t(h, sfx, 2 * ID, IRK, 0.5f, 0.0f, salt++);
+                snprintf(sfx, sizeof(sfx), "blk.%d.loop_%s_ctrl_gain.weight", l, kind[c]);
+                ink_t(h, sfx, IRK, ID, 0.8f, 0.0f, salt++);
+                snprintf(sfx, sizeof(sfx), "blk.%d.loop_%s_ctrl_forget.weight", l, kind[c]);
+                ink_t(h, sfx, IRK, ID, 0.8f, 0.0f, salt++);
+            }
+            IT("loop_msg_query.weight", ID, 4, 2.0f, 0.0f);
+        }
+#undef IT
+    }
+    return h;
+}
+
+/* ── the reference (scalar, every position recomputed) ── */
+
+static float ink_rms0(float *o, const float *x, int n) {
+    double ss = 0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    const float sc = 1.0f / sqrtf((float)(ss / n) + 1e-6f);
+    for (int i = 0; i < n; i++) o[i] = x[i] * sc;
+    return sc;
+}
+
+static void ink_rmsg(float *o, const float *x, const float *g, int n) {
+    ink_rms0(o, x, n);
+    for (int i = 0; i < n; i++) o[i] *= g[i];
+}
+
+static void ink_clip(float *x, const float *g, int n, float t) {
+    if (g) for (int i = 0; i < n; i++) x[i] *= g[i];
+    double ss = 0;
+    for (int i = 0; i < n; i++) ss += (double)x[i] * x[i];
+    const float nr = sqrtf((float)ss), sc = t / (nr > t ? nr : t);
+    for (int i = 0; i < n; i++) x[i] *= sc;
+}
+
+/* The mix of states[0..ns) (raw, normed here) with query q. */
+static void ink_mix(float *o, float (*st)[ID], int ns, const float *q) {
+    float nst[16][ID], sc[16], mx = -INFINITY, sum = 0;
+    for (int j = 0; j < ns; j++) {
+        ink_rms0(nst[j], st[j], ID);
+        sc[j] = 0;
+        for (int i = 0; i < ID; i++) sc[j] += nst[j][i] * q[i];
+        sc[j] /= sqrtf((float)ID);
+        if (sc[j] > mx) mx = sc[j];
+    }
+    for (int j = 0; j < ns; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+    for (int i = 0; i < ID; i++) {
+        o[i] = 0;
+        for (int j = 0; j < ns; j++) o[i] += sc[j] / sum * nst[j][i];
+    }
+}
+
+/* One controller: x += tanh(gain g) m - tanh(forget g) x. */
+static void ink_ctrl(GGUFHeader *h, int l, const char *kind, float *x, const float *m) {
+    char n[96];
+    float cat[2 * ID], g[IRK], ga[ID], fo[ID];
+    ink_rms0(cat, x, ID);
+    ink_rms0(cat + ID, m, ID);
+    snprintf(n, sizeof(n), "blk.%d.loop_%s_ctrl_down.weight", l, kind);
+    ref_matvec(g, cat, tdata(h, n), 2 * ID, IRK);
+    snprintf(n, sizeof(n), "blk.%d.loop_%s_ctrl_gain.weight", l, kind);
+    ref_matvec(ga, g, tdata(h, n), IRK, ID);
+    snprintf(n, sizeof(n), "blk.%d.loop_%s_ctrl_forget.weight", l, kind);
+    ref_matvec(fo, g, tdata(h, n), IRK, ID);
+    for (int i = 0; i < ID; i++) x[i] = x[i] - tanhf(fo[i]) * x[i] + tanhf(ga[i]) * m[i];
+}
+
+/* The causal conv with a residual of channel c over in[0..t] (rows of
+ * stride), taps K, optional dynamic taps dyn[t][head][K]. */
+static float ink_conv(const float *in, int stride, int t, int c, const float *w, const float *dyn,
+                      int per_head, float norm) {
+    float acc = 0, win[IK];
+    for (int k = 0; k < IK; k++) {
+        const int tt = t - (IK - 1) + k;
+        win[k] = tt >= 0 ? in[(size_t)tt * stride + c] : 0.0f;
+        acc += w[(size_t)c * IK + k] * win[k];
+    }
+    if (dyn)
+        for (int lag = 0; lag < IK; lag++) acc += dyn[(c / per_head) * IK + lag] * win[IK - 1 - lag];
+    return (win[IK - 1] + acc) / norm;
+}
+
+enum { INK_MAXP = 8 };
+typedef struct {
+    float x[INK_MAXP][ID];                /* the stream */
+    float blocks[INK_MAXP][16][ID];       /* raw block states */
+    int nb;
+} InkRef;
+
+static void ink_layer(GGUFHeader *h, int l, int n_pos, InkRef *S, float (*msg)[4][ID]) {
+    static const uint8_t swa[IL] = { 1, 0, 1, 0, 1, 0, 1, 0 };
+    char n[96];
+#define LN(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), n)
+    static float in[3][INK_MAXP][ID], q[INK_MAXP][IH * IHD], k[INK_MAXP][IKV * IHD], v[INK_MAXP][IKV * IHD];
+    static float rr[INK_MAXP][IH * IR], sink[INK_MAXP][IH], gate[INK_MAXP][IH * IHD];
+    static float kc[INK_MAXP][IKV * IK], vc[INK_MAXP][IKV * IK], kk[INK_MAXP][IKV * IHD], vv[INK_MAXP][IKV * IHD];
+    static float ao[INK_MAXP][IH * IHD], o[INK_MAXP][ID], oc[INK_MAXP][ID];
+    const float K2 = sqrtf((float)((swa[l] ? 1 : 2) * IK + 1)), K1 = sqrtf((float)(IK + 1));
+    for (int t = 0; t < n_pos; t++) {
+        float st[17][ID];
+        for (int j = 0; j < S->nb; j++) memcpy(st[j], S->blocks[t][j], sizeof(st[j]));
+        memcpy(st[S->nb], S->x[t], sizeof(st[0]));
+        for (int j = 0; j < 3; j++) {
+            if (l > 0) ink_mix(in[j][t], st, S->nb + 1, tdata(h, LN("attn_res_query.weight")) + (swa[l] ? 0 : j) * ID);
+            else memcpy(in[j][t], S->x[t], sizeof(in[j][t]));
+            if (msg) ink_ctrl(h, l, j == 0 ? "q" : j == 1 ? "k" : "v", in[j][t], msg[t][j]);
+            const char *g = swa[l] ? "attn_norm.weight" : j == 0 ? "attn_q_inp_norm.weight"
+                          : j == 1 ? "attn_k_inp_norm.weight" : "attn_v_inp_norm.weight";
+            snprintf(n, sizeof(n), "blk.%d.%s", l, g);
+            ink_rmsg(in[j][t], in[j][t], tdata(h, n), ID);
+        }
+        ref_matvec(q[t], in[0][t], tdata(h, LN("attn_q.weight")), ID, IH * IHD);
+        ref_matvec(k[t], in[1][t], tdata(h, LN("attn_k.weight")), ID, IKV * IHD);
+        ref_matvec(v[t], in[2][t], tdata(h, LN("attn_v.weight")), ID, IKV * IHD);
+        ref_matvec(rr[t], in[0][t], tdata(h, LN("attn_rel.weight")), ID, IH * IR);
+        ref_matvec(sink[t], in[0][t], tdata(h, LN("attn_sink_proj.weight")), ID, IH);
+        ref_matvec(gate[t], in[0][t], tdata(h, LN("attn_gate.weight")), ID, IH * IHD);
+        if (!swa[l]) {
+            ref_matvec(kc[t], in[1][t], tdata(h, LN("attn_k_conv_proj.weight")), ID, IKV * IK);
+            ref_matvec(vc[t], in[2][t], tdata(h, LN("attn_v_conv_proj.weight")), ID, IKV * IK);
+        }
+    }
+    for (int t = 0; t < n_pos; t++) {
+        for (int c = 0; c < IKV * IHD; c++) {
+            kk[t][c] = ink_conv(&k[0][0], IKV * IHD, t, c, tdata(h, LN("attn_k_conv.weight")), swa[l] ? NULL : kc[t], IHD, K2);
+            vv[t][c] = ink_conv(&v[0][0], IKV * IHD, t, c, tdata(h, LN("attn_v_conv.weight")), swa[l] ? NULL : vc[t], IHD, K2);
+        }
+        const float p = (float)(t + 1) / 2.0f;
+        const float tau = 1.0f + 0.5f * logf(p > 1.0f ? p : 1.0f);
+        for (int hh = 0; hh < IH; hh++) {
+            ink_clip(q[t] + hh * IHD, tdata(h, LN("attn_q_clip.weight")) + hh * IHD, IHD, 2.5f);
+            ink_clip(rr[t] + hh * IR, tdata(h, LN("attn_rel_clip.weight")) + hh * IR, IR, 1.5f);
+            if (!swa[l]) {
+                for (int i = 0; i < IHD; i++) q[t][hh * IHD + i] *= tau;
+                for (int i = 0; i < IR; i++) rr[t][hh * IR + i] *= tau;
+            }
+        }
+        for (int hh = 0; hh < IKV; hh++) {
+            ink_clip(kk[t] + hh * IHD, NULL, IHD, 2.5f);
+            float tmp[IHD];
+            double ss = 0;
+            for (int i = 0; i < IHD; i++) ss += (double)vv[t][hh * IHD + i] * vv[t][hh * IHD + i];
+            const float sc = 1.0f / sqrtf((float)(ss / IHD) + 1e-6f);
+            for (int i = 0; i < IHD; i++) tmp[i] = vv[t][hh * IHD + i] * sc;
+            memcpy(vv[t] + hh * IHD, tmp, sizeof(tmp));
+        }
+    }
+    const int ext = swa[l] ? IW : IX;
+    for (int t = 0; t < n_pos; t++) {
+        for (int hh = 0; hh < IH; hh++) {
+            const int kh = hh / (IH / IKV);
+            const int lo = swa[l] && t - IW + 1 > 0 ? t - IW + 1 : 0;
+            float sc[INK_MAXP], mx = 0.0f, sum = 1.0f;   /* the zero-logit sink */
+            for (int j = lo; j <= t; j++) {
+                float s = 0;
+                for (int i = 0; i < IHD; i++) s += q[t][hh * IHD + i] * kk[j][kh * IHD + i];
+                s = s / sqrtf((float)IHD) - sink[t][hh];
+                const int d = t - j;
+                if (d < ext)
+                    for (int i = 0; i < IR; i++)
+                        s += tdata(h, LN("attn_rel_bias.weight"))[d * IR + i] * rr[t][hh * IR + i];
+                sc[j] = s;
+                if (s > mx) mx = s;
+            }
+            sum = expf(0.0f - mx);
+            for (int j = lo; j <= t; j++) { sc[j] = expf(sc[j] - mx); sum += sc[j]; }
+            for (int i = 0; i < IHD; i++) {
+                float a = 0;
+                for (int j = lo; j <= t; j++) a += sc[j] * vv[j][kh * IHD + i];
+                ao[t][hh * IHD + i] = a / sum / (1.0f + expf(-gate[t][hh * IHD + i]));
+            }
+        }
+        ref_matvec(o[t], ao[t], tdata(h, LN("attn_output.weight")), IH * IHD, ID);
+    }
+    for (int t = 0; t < n_pos; t++)
+        for (int c = 0; c < ID; c++) oc[t][c] = ink_conv(&o[0][0], ID, t, c, tdata(h, LN("attn_post_conv.weight")), NULL, 1, K1);
+    /* The block's start, then the MoE. */
+    const int push = l % IB == 0;
+    static float mo[INK_MAXP][ID], moc[INK_MAXP][ID];
+    for (int t = 0; t < n_pos; t++) {
+        if (push) {
+            memcpy(S->blocks[t][S->nb], S->x[t], sizeof(S->x[t]));
+            memcpy(S->x[t], oc[t], sizeof(oc[t]));
+        } else {
+            for (int i = 0; i < ID; i++) S->x[t][i] += oc[t][i];
+        }
+        float st[17][ID], xn[ID];
+        const int nb = S->nb + push;
+        for (int j = 0; j < nb; j++) memcpy(st[j], S->blocks[t][j], sizeof(st[j]));
+        memcpy(st[nb], S->x[t], sizeof(st[0]));
+        ink_mix(xn, st, nb + 1, tdata(h, LN("ffn_res_query.weight")));
+        if (msg) ink_ctrl(h, l, "ffn", xn, msg[t][3]);
+        ink_rmsg(xn, xn, tdata(h, LN("ffn_norm.weight")), ID);
+        float lg[IE], pr[IE], sel[IE];
+        ref_matvec(lg, xn, tdata(h, LN("ffn_gate_inp.weight")), ID, IE);
+        for (int e = 0; e < IE; e++) { pr[e] = 1.0f / (1.0f + expf(-lg[e])); sel[e] = pr[e] + tdata(h, LN("exp_probs_b.bias"))[e]; }
+        int pick[IEK];
+        for (int kq = 0; kq < IEK; kq++) {
+            int best = -1;
+            for (int e = 0; e < IE; e++) {
+                int used = 0;
+                for (int j = 0; j < kq; j++) used |= pick[j] == e;
+                if (!used && (best < 0 || sel[e] > sel[best])) best = e;
+            }
+            pick[kq] = best;
+        }
+        float wsum = 0;
+        for (int kq = 0; kq < IEK; kq++) wsum += pr[pick[kq]];
+        memset(mo[t], 0, sizeof(mo[t]));
+        for (int kq = 0; kq < IEK; kq++) {
+            const int e = pick[kq];
+            const float wgt = pr[e] / (wsum + 1e-20f) * 2.0f;
+            const float *gu = tdata(h, LN("ffn_gate_up_exps.weight")) + (size_t)e * 2 * IF * ID;
+            const float *dn = tdata(h, LN("ffn_down_exps.weight")) + (size_t)e * ID * IF;
+            float g[2 * IF], hv[IF], dv[ID];
+            ref_matvec(g, xn, gu, ID, 2 * IF);
+            for (int i = 0; i < IF; i++)
+                hv[i] = 2.0f * tanhf(g[i] / 2.0f) / (1.0f + expf(-g[i])) * 3.0f * tanhf(g[IF + i] / 3.0f);
+            ref_matvec(dv, hv, dn, IF, ID);
+            for (int i = 0; i < ID; i++) mo[t][i] += wgt * dv[i];
+        }
+    }
+    for (int t = 0; t < n_pos; t++)
+        for (int c = 0; c < ID; c++) moc[t][c] = ink_conv(&mo[0][0], ID, t, c, tdata(h, LN("ffn_post_conv.weight")), NULL, 1, K1);
+    for (int t = 0; t < n_pos; t++)
+        for (int i = 0; i < ID; i++) S->x[t][i] += moc[t][i];
+    S->nb += push;
+#undef LN
+}
+
+/* Logits [n_pos][IV] of tokens tok[0..n_pos) from position 0. */
+static void ref_inkling(GGUFHeader *h, const int *tok, int n_pos, float (*logits)[IV]) {
+    static InkRef S, pre;
+    static float bank[INK_MAXP][16][ID], bank_out[INK_MAXP][ID], msg[INK_MAXP][4][ID];
+    memset(&S, 0, sizeof(S));
+    /* The loader keeps the F32 embedding and widens the head to BF16. */
+    for (int t = 0; t < n_pos; t++)
+        ink_rmsg(S.x[t], tdata(h, "token_embd.weight") + (size_t)tok[t] * ID,
+                 tdata(h, "token_embd_norm.weight"), ID);
+    for (int l = 0; l < ILS; l++) ink_layer(h, l, n_pos, &S, NULL);
+    pre = S;
+    int nbank = 0;
+    for (int pass = 0; pass < INP; pass++) {
+        if (pass > 0) {
+            nbank = S.nb - pre.nb - 1;
+            for (int t = 0; t < n_pos; t++) {
+                for (int j = 0; j < nbank; j++) memcpy(bank[t][j], S.blocks[t][pre.nb + 1 + j], sizeof(bank[t][j]));
+                memcpy(bank_out[t], S.x[t], sizeof(bank_out[t]));
+            }
+            S = pre;
+        }
+        for (int l = ILS; l < ILE; l++) {
+            if (pass > 0) {
+                char n[96];
+                snprintf(n, sizeof(n), "blk.%d.loop_msg_query.weight", l);
+                for (int t = 0; t < n_pos; t++) {
+                    float st[17][ID];
+                    for (int j = 0; j < nbank; j++) memcpy(st[j], bank[t][j], sizeof(st[j]));
+                    memcpy(st[nbank], bank_out[t], sizeof(st[0]));
+                    for (int c = 0; c < 4; c++) ink_mix(msg[t][c], st, nbank + 1, tdata(h, n) + c * ID);
+                }
+            }
+            ink_layer(h, l, n_pos, &S, pass > 0 ? msg : NULL);
+        }
+    }
+    for (int l = ILE; l < IL; l++) ink_layer(h, l, n_pos, &S, NULL);
+    for (int t = 0; t < n_pos; t++) {
+        float st[17][ID], xo[ID], full[IVP];
+        for (int j = 0; j < S.nb; j++) memcpy(st[j], S.blocks[t][j], sizeof(st[j]));
+        memcpy(st[S.nb], S.x[t], sizeof(st[0]));
+        ink_mix(xo, st, S.nb + 1, tdata(h, "output_res_query.weight"));
+        ink_rmsg(xo, xo, tdata(h, "output_norm.weight"), ID);
+        for (int v = 0; v < IV; v++) {
+            full[v] = 0;
+            for (int i = 0; i < ID; i++) full[v] += bf16_round(tdata(h, "output.weight")[v * ID + i]) * xo[i];
+            logits[t][v] = 4.0f * tanhf(full[v] / 4.0f);
+        }
+    }
+}
+
+static void test_inkling2(void) {
+    GGUFHeader *h = build_inkling();
+    Loaded L;
+    TernaryError e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "inkling2_loop fixture loads, every tensor used");
+    if (e != TN_OK) { unload(&L, h); return; }
+    const InklingWeights *ink = L.w.nemo ? L.w.nemo->ink : NULL;
+    TEST_ASSERT(ink && ink->n_slots == INK_SLOTS && L.cfg.vocab_size == IV && L.cfg.final_softcap == 4.0f &&
+                    ink->layers[1].attn_res_q && !ink->layers[0].attn_res_q && ink->layers[2].ctrl[0].down,
+                "inkling2: 12 layer visits, the unpadded vocabulary, the loop's controllers");
+    enum { NP = 7 };
+    static const int tok[NP] = { 1, 4, 2, 5, 0, 3, 1 };
+    float want[NP][IV];
+    ref_inkling(h, tok, NP, want);
+    /* Decode one position at a time, then the same as one prompt chunk of
+     * all rows, and as chunks of 3 + 4 rows. */
+    RunState s;
+    L.cfg.seq_len = NP + 1;
+    int ok = run_state_alloc_ex(&s, &L.cfg, NP + 1, 1) == TN_OK &&
+             nemotron_h_state_alloc(&s.nemo, L.w.nemo, &L.cfg, NP + 1, NP) == TN_OK;
+    TEST_ASSERT(ok, "inkling2: a state");
+    float dec[NP][IV], chunk[NP][IV], two[NP][IV], mx = 0, d1 = 0, d2 = 0, d3 = 0;
+    for (int t = 0; ok && t < NP; t++)
+        memcpy(dec[t], transformer_forward(tok[t], t, &L.cfg, &L.w, &s, &L.mc, NULL), sizeof(dec[t]));
+    /* The chunk on a 2-thread pool: the convs and mixes split by channel
+     * and row. */
+    ThreadPool *tp2 = threadpool_create(2);
+    ok = ok && tp2 && transformer_forward_nemotron_rows_ex(tok, 0, NP, 1, &L.cfg, &L.w, &s, tp2,
+                                                           &chunk[0][0]) == TN_OK;
+    if (tp2) threadpool_destroy(tp2);
+    ok = ok && transformer_forward_nemotron_rows_ex(tok, 0, 3, 1, &L.cfg, &L.w, &s, NULL, &two[0][0]) == TN_OK &&
+         transformer_forward_nemotron_rows_ex(tok + 3, 3, NP - 3, 1, &L.cfg, &L.w, &s, NULL, &two[3][0]) == TN_OK;
+    for (int t = 0; t < NP; t++)
+        for (int v = 0; v < IV; v++) {
+            mx = fmaxf(mx, fabsf(want[t][v]));
+            d1 = fmaxf(d1, fabsf(dec[t][v] - want[t][v]));
+            d2 = fmaxf(d2, fabsf(chunk[t][v] - want[t][v]));
+            d3 = fmaxf(d3, fabsf(two[t][v] - want[t][v]));
+        }
+    char msg[200];
+    snprintf(msg, sizeof(msg), "inkling2 decode, one chunk (2 threads) and 3 + 4 rows match the "
+             "reference at every position (%.3g, %.3g, %.3g of %.3g)", (double)d1, (double)d2, (double)d3, (double)mx);
+    TEST_ASSERT(ok && mx > 0.5f && d1 <= 1e-4f * mx + 1e-5f && d2 <= 1e-4f * mx + 1e-5f &&
+                    d3 <= 1e-4f * mx + 1e-5f, msg);
+    /* Rows of two sequences in one call (A at positions 3-4 after its own
+     * prompt, B from 0) give each its own bits. */
+    RunState s2;
+    ok = ok && run_state_alloc_ex(&s2, &L.cfg, NP + 1, 1) == TN_OK &&
+         nemotron_h_state_alloc(&s2.nemo, L.w.nemo, &L.cfg, NP + 1, NP) == TN_OK;
+    if (ok) {
+        SpecBatchScratch sb;
+        memset(&sb, 0, sizeof(sb));
+        ok = spec_batch_scratch_alloc(&sb, &L.cfg, 4) == TN_OK &&
+             transformer_forward_nemotron_rows_ex(tok, 0, 3, 1, &L.cfg, &L.w, &s, NULL, &two[0][0]) ==
+                 TN_OK;
+        const int mt[4] = { tok[3], tok[4], tok[0], tok[1] }, mp[4] = { 3, 4, 0, 1 };
+        RunState *ms[4] = { &s, &s, &s2, &s2 };
+        float got[4][IV];
+        ok = ok && transformer_forward_multi_rows(mt, NULL, mp, ms, 4, 1, NULL, &L.cfg, &L.w, &sb, &L.mc,
+                                                  NULL, &got[0][0]) == TN_OK;
+        float dm = 0;
+        for (int v = 0; v < IV; v++) {
+            dm = fmaxf(dm, fabsf(got[0][v] - want[3][v]));
+            dm = fmaxf(dm, fabsf(got[1][v] - want[4][v]));
+            dm = fmaxf(dm, fabsf(got[2][v] - want[0][v]));
+            dm = fmaxf(dm, fabsf(got[3][v] - want[1][v]));
+        }
+        snprintf(msg, sizeof(msg), "inkling2 rows of two sequences in one call match the reference "
+                 "(%.3g)", (double)dm);
+        TEST_ASSERT(ok && dm <= 1e-4f * mx + 1e-5f, msg);
+        spec_batch_scratch_free(&sb);
+        run_state_free(&s2);
+    }
+    run_state_free(&s);
+    /* A run past the sliding ring and the 64-row waves: 140 positions in
+     * one chunk, then one at a time, each the same as the other at the
+     * last positions. */
+    enum { NL = 140 };
+    static int lt[NL];
+    for (int t = 0; t < NL; t++) lt[t] = (t * 7 + 3) % IV;
+    RunState a, b;
+    L.cfg.seq_len = NL + 1;
+    ok = run_state_alloc_ex(&a, &L.cfg, NL + 1, 1) == TN_OK &&
+         nemotron_h_state_alloc(&a.nemo, L.w.nemo, &L.cfg, NL + 1, NL) == TN_OK &&
+         run_state_alloc_ex(&b, &L.cfg, NL + 1, 1) == TN_OK &&
+         nemotron_h_state_alloc(&b.nemo, L.w.nemo, &L.cfg, NL + 1, NL) == TN_OK;
+    static float lc[NL][IV];
+    float ld[IV], dl = 0;
+    ok = ok && transformer_forward_nemotron_rows_ex(lt, 0, NL, 1, &L.cfg, &L.w, &a, NULL, &lc[0][0]) == TN_OK;
+    for (int t = 0; ok && t < NL; t++) {
+        memcpy(ld, transformer_forward(lt[t], t, &L.cfg, &L.w, &b, &L.mc, NULL), sizeof(ld));
+        for (int v = 0; t >= NL - 8 && v < IV; v++) dl = fmaxf(dl, fabsf(ld[v] - lc[t][v]));
+    }
+    snprintf(msg, sizeof(msg), "inkling2: a 140-row chunk (3 waves, the ring wrapped) == decoding "
+             "it (%.3g)", (double)dl);
+    TEST_ASSERT(ok && dl <= 1e-4f * mx + 1e-5f, msg);
+    run_state_free(&a);
+    run_state_free(&b);
+    unload(&L, h);
+}
+
 /* RWKV-7 (rwkv7, llama.cpp rwkv7.cpp): 2 layers, dim RD, heads of RHS,
  * LoRA ranks RR, FFN RF. */
 enum { RD = 16, RHS = 8, RR = 4, RF = 32 };
@@ -8840,6 +9333,7 @@ int main(void) {
     RUN_TEST(test_zamba2);
     RUN_TEST(test_jamba);
     RUN_TEST(test_lfm2);
+    RUN_TEST(test_inkling2);
     RUN_TEST(test_rwkv7);
     RUN_TEST(test_rwkv6);
     RUN_TEST(test_gemma_matches_reference);

@@ -63,8 +63,17 @@ static const char *const LF_CLOSE = "<|tool_call_end|>";
 /* Phi-4-mini's list of calls: Granite's <|tool_call|> opens it, this closes it. */
 static const char *const PH_CLOSE = "<|/tool_call|>";
 
+/* Inkling 2's message blocks (TOOL_FMT_INKLING, llama.cpp common/parsers/inkling.cpp). */
+static const char *const IK_HEAD = "<|message_model|>";
+static const char *const IK_THINK = "<|content_thinking|>";
+static const char *const IK_TEXT = "<|content_text|>";
+static const char *const IK_CALL = "<|content_invoke_tool_json|>";
+static const char *const IK_END = "<|end_message|>";
+static const char *const IK_STOP = "<|content_model_end_sampling|>";
+
 ToolFormat tool_format_detect(const char *tmpl, const Tokenizer *tok) {
     if (tmpl && strstr(tmpl, "<|channel|>") && strstr(tmpl, "<|message|>")) return TOOL_FMT_HARMONY;
+    if (tmpl && strstr(tmpl, IK_CALL) && strstr(tmpl, IK_HEAD)) return TOOL_FMT_INKLING;
     if (tmpl && strstr(tmpl, DS_CALLS)) return TOOL_FMT_DEEPSEEK;
     /* V3.2 and V4 build their DSML markers from a variable (dsml_token). */
     if (tmpl && strstr(tmpl, "｜DSML｜"))
@@ -131,6 +140,7 @@ const char *tool_format_name(ToolFormat f) {
     case TOOL_FMT_COMMAND_R7B:  return "command-r7b";
     case TOOL_FMT_GRANITE:      return "granite";
     case TOOL_FMT_LFM2:         return "lfm2";
+    case TOOL_FMT_INKLING:      return "inkling";
     case TOOL_FMT_LLAMA4:       return "llama4";
     case TOOL_FMT_MINIMAX:      return "minimax-m2";
     case TOOL_FMT_GIGACHAT:     return "gigachat";
@@ -998,6 +1008,15 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
             }
             jb_raw(&body, " \")\"");
             break;
+        case TOOL_FMT_INKLING:
+            /* The name, its marker, then {"name": N, "args": {...}} and the
+             * block's end (inkling.cpp:128-130, the template's compact form
+             * with optional spaces). */
+            jb_raw(&body, plain); jb_raw(&body, " \"<|content_invoke_tool_json|>{\" space ");
+            jb_raw(&body, "\"\\\"name\\\"\" space \":\" space "); jb_raw(&body, nlit);
+            jb_raw(&body, " space \",\" space \"\\\"args\\\"\" space \":\" space "); jb_raw(&body, args);
+            jb_raw(&body, " space \"}<|end_message|>\"");
+            break;
         case TOOL_FMT_MISTRAL:
         case TOOL_FMT_GRANITE:
         case TOOL_FMT_PHI4:
@@ -1081,6 +1100,19 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
         break;
     case TOOL_FMT_MISTRAL_ARGS:
         root = parallel ? "tool-call+" : "tool-call";
+        break;
+    case TOOL_FMT_INKLING:
+        /* The reply's first header is in the prompt; each further call has
+         * its own (inkling.cpp:141). Lazy: from the call's marker on. */
+        root = lazy ? "\"<|message_model|>\" (tool-call | ik-block)"
+             : parallel ? "\"<|message_model|>\"? tool-call (\"<|message_model|>\" tool-call)*"
+                        : "\"<|message_model|>\"? tool-call";
+        if (lazy && (excluding_rules(sg, "ik-text", IK_END) != 0 ||
+                     schema_gbnf_rule(sg, "ik-block", "(\"<|content_thinking|>\" | "
+                                      "\"<|content_text|>\") ik-text-0 \"<|end_message|>\"") != 0)) {
+            set_err(err, err_size, "%s", schema_gbnf_error(sg));
+            goto done;
+        }
         break;
     case TOOL_FMT_GEMMA4:
         root = parallel ? "tool-call+" : "tool-call";
@@ -1207,6 +1239,9 @@ static char *grammar_text(ToolFormat f, const char *tools_json, const char *only
     if (think) {
         const char *block = f == TOOL_FMT_GEMMA4
             ? "\"<|channel>thought\" ([^<] | \"<\" [^c])* \"<channel|>\""
+            : f == TOOL_FMT_INKLING
+            ? "\"<|message_model|>\"? \"<|content_thinking|>\" ([^<] | \"<\" [^|])* "
+              "\"<|end_message|>\" \"<|message_model|>\""
             : f == TOOL_FMT_COMMAND_R7B
             ? "\"<|START_THINKING|>\" ([^<] | \"<\" [^|])* \"<|END_THINKING|>\""
             : "\"<think>\" ([^<] | \"<\" [^/])* \"</think>\" space";
@@ -2764,8 +2799,121 @@ static void harmony_step(ToolStream *ts, int final) {
     }
 }
 
+/* Inkling 2's reply (step() for TOOL_FMT_INKLING): message blocks, each
+ * [<|message_model|>] then a kind marker and a body to <|end_message|>.
+ * The reply's first block has its header in the prompt (llama.cpp's
+ * inkling.cpp writes it), so a block may start at its kind. Thinking goes
+ * to the reasoning with keep_reasoning, else into the content with its
+ * markers; text to the content; a call (N<|content_invoke_tool_json|>
+ * {"name": N, "args": {...}}) to the calls unless calls_off. Text outside
+ * any block (a model that drops the markers) is content as it is. The
+ * stream keeps its place in hm_body: 0 between blocks, an HM_BODY_* inside
+ * one, TS_CALL mode inside a call. */
+static int inkling_call(ToolStream *ts, int final) {
+    const char *e = ts->buf + ts->len;
+    const char *end = find_in(ts->buf, e, IK_END);
+    if (!end && !final) return 0;
+    const char *body_end = end ? end : e;
+    const char *m = find_in(ts->buf, body_end, IK_CALL);
+    int ok = 0;
+    if (m && !ts->calls_off) {
+        const char *s = m + strlen(IK_CALL);
+        JsonValue *v = json_value_parse(s, (size_t)(body_end - s), NULL, NULL, 0);
+        const JsonValue *name = json_value_get(v, "name");
+        const JsonValue *args = json_value_get(v, "args");
+        ok = v && v->type == JV_OBJ && name && name->type == JV_STR && name->len > 0 &&
+             (!args || args->type == JV_OBJ) &&
+             add_call(ts, name->s, name->len, args, NULL);
+        json_value_free(v);
+    }
+    const size_t used = end ? (size_t)(end - ts->buf) + strlen(IK_END) : ts->len;
+    if (!ok) put_content(ts, ts->buf, used);   /* malformed or calls off: as content */
+    buf_drop(ts, used);
+    ts->mode = TS_TEXT;
+    return 1;
+}
+
+/* A block's body up to <|end_message|> (held back while the tail may be
+ * its start), to its side; returns 1 at the block's end. */
+static int inkling_body(ToolStream *ts, int final) {
+    const char *e = ts->buf + ts->len;
+    const char *end = find_in(ts->buf, e, IK_END);
+    size_t n = end ? (size_t)(end - ts->buf) : ts->len - (final ? 0 : partial_tail(ts->buf, ts->len, IK_END));
+    if (ts->hm_body == HM_BODY_REASON) put_reason(ts, ts->buf, n);
+    else put_content(ts, ts->buf, n);
+    if (end && ts->hm_body == HM_BODY_RAW) put_content(ts, IK_END, strlen(IK_END));
+    buf_drop(ts, n + (end ? strlen(IK_END) : 0));
+    if (end) ts->hm_body = 0;
+    return end != NULL;
+}
+
+/* Between blocks: a header (dropped), then the block's kind. Returns 1
+ * when it moved on, 0 when it needs more text. */
+static int inkling_head(ToolStream *ts, int final) {
+    const char *p = ts->buf, *e = ts->buf + ts->len;
+    if (eat(&p, e, IK_HEAD)) { buf_drop(ts, (size_t)(p - ts->buf)); return 1; }
+    static const char *const marks[] = { "<|message_model|>", "<|content_thinking|>",
+                                         "<|content_text|>", "<|content_model_end_sampling|>" };
+    /* A tail that may still become a marker waits. */
+    for (size_t k = 0; !final && k < sizeof(marks) / sizeof(marks[0]); k++) {
+        const size_t m = strlen(marks[k]);
+        if ((size_t)(e - p) < m && memcmp(p, marks[k], (size_t)(e - p)) == 0) return 0;
+    }
+    if (eat(&p, e, IK_STOP)) { buf_drop(ts, (size_t)(p - ts->buf)); return 1; }
+    if (eat(&p, e, IK_THINK)) {
+        /* Without reasoning extraction the block stays in the content with
+         * its markers, as llama.cpp's inkling.cpp keeps it (and as a
+         * <think> block stays in a Qwen reply). */
+        if (ts->keep_reasoning) {
+            ts->hm_body = HM_BODY_REASON;
+            buf_drop(ts, (size_t)(p - ts->buf));
+        } else {
+            ts->hm_body = HM_BODY_RAW;
+            put_content(ts, IK_THINK, strlen(IK_THINK));
+            buf_drop(ts, (size_t)(p - ts->buf));
+        }
+        return 1;
+    }
+    if (eat(&p, e, IK_TEXT)) {
+        ts->hm_body = HM_BODY_CONTENT;
+        buf_drop(ts, (size_t)(p - ts->buf));
+        return 1;
+    }
+    /* A call: the tool's name (name characters only), then its marker. */
+    const char *q = p;
+    while (q < e && (isalnum((unsigned char)*q) || *q == '_' || *q == '-' || *q == '.')) q++;
+    const char *qe = q;
+    if (q > p && eat(&qe, e, IK_CALL)) { ts->mode = TS_CALL; return 1; }
+    if (!final && (size_t)(q - p) <= TOOL_MAX_NAME &&
+        (q == e || ((size_t)(e - q) < strlen(IK_CALL) && memcmp(q, IK_CALL, (size_t)(e - q)) == 0)))
+        return 0;   /* the name or its marker may still be coming */
+    /* Anything else is content up to the next header (a reply that drops
+     * the markers). */
+    const char *h = find_in(p + 1, e, IK_HEAD);
+    size_t n = h ? (size_t)(h - ts->buf) : ts->len - (final ? 0 : partial_tail(ts->buf, ts->len, IK_HEAD));
+    if (n == 0) return 0;
+    put_content(ts, ts->buf, n);
+    buf_drop(ts, n);
+    return 1;
+}
+
+static void inkling_step(ToolStream *ts, int final) {
+    for (int guard = 0; guard < TOOL_MAX_CALLS * 8 && !ts->oom && ts->len > 0; guard++) {
+        if (ts->mode == TS_CALL && ts->len > TOOL_MAX_PENDING) {
+            put_content(ts, ts->buf, ts->len);
+            buf_drop(ts, ts->len);
+            ts->mode = TS_TEXT;
+            return;
+        }
+        const int more = ts->mode == TS_CALL ? inkling_call(ts, final)
+                       : ts->hm_body ? inkling_body(ts, final) : inkling_head(ts, final);
+        if (!more) return;
+    }
+}
+
 static void step(ToolStream *ts, int final) {
     if (ts->fmt == TOOL_FMT_HARMONY) { harmony_step(ts, final); return; }
+    if (ts->fmt == TOOL_FMT_INKLING) { inkling_step(ts, final); return; }
     for (int guard = 0; guard < TOOL_MAX_CALLS * 4 && !ts->oom; guard++) {
         if (ts->mode == TS_DONE) {
             put_content(ts, ts->buf, ts->len);
@@ -2950,6 +3098,14 @@ GbnfTrigger tool_grammar_trigger(ToolFormat f, const char *tmpl) {
     case TOOL_FMT_GRANITE:
     case TOOL_FMT_PHI4: t.word = GR_TAG; break;
     case TOOL_FMT_LFM2: t.word = LF_OPEN; break;
+    case TOOL_FMT_INKLING:
+        /* Every block after the reply's first starts with the header, and
+         * the lazy grammar takes any block there (only a call is
+         * constrained). shortcut: a call in the reply's first block (its
+         * header is in the prompt) samples unconstrained under auto and is
+         * still parsed; arm at the reply's start too if a model needs it. */
+        t.word = IK_HEAD;
+        return t;
     case TOOL_FMT_MINIMAX: t.word = MM_XML.open; break;
     case TOOL_FMT_DSML: t.word = DS32_XML.open; break;
     case TOOL_FMT_DSML4: t.word = DS4_XML.open; break;

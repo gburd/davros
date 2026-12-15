@@ -275,10 +275,12 @@ typedef struct {
     const char *text, *content, *reason, *name, *args;
 } HmCase;
 
+static ToolFormat s_three_way = TOOL_FMT_HARMONY;   /* check_harmony's format */
+
 static void check_harmony(const HmCase *c, int keep, int calls_off, size_t step,
                           const char *label) {
     ToolStream ts;
-    tool_stream_init(&ts, TOOL_FMT_HARMONY, 7);
+    tool_stream_init(&ts, s_three_way, 7);
     ts.keep_reasoning = keep;
     ts.calls_off = calls_off;
     char content[2048] = "", reason[2048] = "";
@@ -593,6 +595,55 @@ static void test_gigachat(void) {
         "are not JSON");
     check_all_steps(TOOL_FMT_GIGACHAT, "Sunny, 21 C.", "Sunny, 21 C.", NULL, 0, "gigachat: "
         "plain text");
+}
+
+/* Inkling 2's message blocks, as its template writes them (the reply's
+ * first header is in the prompt) and llama.cpp's inkling.cpp reads them;
+ * the cases of llama.cpp's test-chat.cpp (6010-6070). */
+static void test_inkling(void) {
+#define IH "<|message_model|>"
+#define IE "<|end_message|>"
+#define ICALL "get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":" \
+              "{\"location\":\"Paris\",\"unit\":\"celsius\"}}" IE
+    static const char *A = "{\"location\":\"Paris\",\"unit\":\"celsius\"}";
+    const HmCase text = { IH "<|content_text|>Hello, world!\nWhat's up?" IE
+                          "<|content_model_end_sampling|>", "Hello, world!\nWhat's up?", "", NULL,
+                          NULL };
+    const HmCase think = { IH "<|content_thinking|>I'm thinking" IE IH
+                           "<|content_text|>Sunny." IE, "Sunny.", "I'm thinking", NULL, NULL };
+    const HmCase think_none = { think.text, "<|content_thinking|>I'm thinking" IE "Sunny.", "", NULL,
+                                NULL };
+    const HmCase call = { IH ICALL, "", "", "get_weather", A };
+    const HmCase all = { IH "<|content_thinking|>I should call it" IE IH "<|content_text|>On it."
+                         IE IH ICALL, "On it.", "I should call it", "get_weather", A };
+    const HmCase cut = { IH "<|content_thinking|>I was still thinking", "",
+                         "I was still thinking", NULL, NULL };
+    const HmCase bare = { "<|content_text|>No header." IE, "No header.", "", NULL, NULL };
+    const HmCase off = { IH ICALL, "get_weather<|content_invoke_tool_json|>{\"name\":"
+                         "\"get_weather\",\"args\":{\"location\":\"Paris\",\"unit\":"
+                         "\"celsius\"}}" IE, "", NULL, NULL };
+    const HmCase bad = { IH "get_weather<|content_invoke_tool_json|>{\"name\":1}" IE,
+                         "get_weather<|content_invoke_tool_json|>{\"name\":1}" IE, "", NULL,
+                         NULL };
+    const HmCase list = { IH "get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\","
+                          "\"args\":[1]}" IE, "get_weather<|content_invoke_tool_json|>{\"name\":"
+                          "\"get_weather\",\"args\":[1]}" IE, "", NULL, NULL };
+    s_three_way = TOOL_FMT_INKLING;
+    check_harmony_steps(&text, 1, 0, "inkling: a text block, then the end of sampling");
+    check_harmony_steps(&think, 1, 0, "inkling: thinking to reasoning, then text");
+    check_harmony_steps(&think_none, 0, 0, "inkling: thinking stays in the content, its markers "
+                        "with it, without reasoning extraction");
+    check_harmony_steps(&call, 1, 0, "inkling: a call");
+    check_harmony_steps(&all, 1, 0, "inkling: thinking, text, then a call");
+    check_harmony_steps(&cut, 1, 0, "inkling: cut off in thinking");
+    check_harmony_steps(&bare, 1, 0, "inkling: a block without its header");
+    check_harmony_steps(&off, 1, 1, "inkling: no tools offered, a call is content");
+    check_harmony_steps(&bad, 1, 0, "inkling: a malformed call is content");
+    check_harmony_steps(&list, 1, 0, "inkling: arguments that are not an object are content");
+    s_three_way = TOOL_FMT_HARMONY;
+#undef ICALL
+#undef IE
+#undef IH
 }
 
 /* DeepSeek V3.2 and V4's DSML, as their templates write a call
@@ -910,6 +961,10 @@ static void test_grammars(void) {
           "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_time\">\n<｜DSML｜parameter "
           "name=\"tz\" string=\"true\">CET</｜DSML｜parameter>\n</｜DSML｜invoke>\n"
           "</｜DSML｜tool_calls>" },
+        { TOOL_FMT_INKLING, "get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\","
+          "\"args\":{\"location\":\"Paris\"}}<|end_message|>", "<|message_model|>get_time"
+          "<|content_invoke_tool_json|>{\"name\": \"get_time\", \"args\": {\"tz\": \"CET\"}}"
+          "<|end_message|>" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *any = tool_grammar(cases[i].f, TOOLS, NULL, 0, 0, err, sizeof(err));
@@ -945,6 +1000,16 @@ static void test_grammars(void) {
                                        "{\"tool_call_id\": \"1\", \"tool_name\": \"get_time\", "
                                        "\"parameters\": {\"tz\": \"CET\"}}]<|END_ACTION|>") == 1,
                 "command-r7b: its thinking block and parallel calls");
+    free(par);
+    par = tool_grammar(TOOL_FMT_INKLING, TOOLS, NULL, 1, 1, err, sizeof(err));
+    TEST_ASSERT(par && grammar_matches(par, "<|message_model|><|content_thinking|>Weather, then "
+                                       "time.<|end_message|><|message_model|>get_weather"
+                                       "<|content_invoke_tool_json|>{\"name\":\"get_weather\","
+                                       "\"args\":{\"location\":\"Paris\"}}<|end_message|>"
+                                       "<|message_model|>get_time<|content_invoke_tool_json|>"
+                                       "{\"name\":\"get_time\",\"args\":{\"tz\":\"CET\"}}"
+                                       "<|end_message|>") == 1,
+                "inkling: its thinking block and parallel calls");
     free(par);
     test_qwen_xml_grammar();
     /* Harmony: analysis first, the recipient in either header; the call
@@ -1156,6 +1221,10 @@ static void test_lazy_grammars(void) {
         { TOOL_FMT_DSML4, "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_time\">\n"
           "<｜DSML｜parameter name=\"tz\" string=\"true\">CET</｜DSML｜parameter>\n"
           "</｜DSML｜invoke>\n</｜DSML｜tool_calls>", 1 },
+        /* Every block after the first arms; a text block stays free. */
+        { TOOL_FMT_INKLING, "<|content_thinking|>The time.<|end_message|><|message_model|>"
+          "get_time<|content_invoke_tool_json|>{\"name\":\"get_time\",\"args\":{\"tz\":"
+          "\"CET\"}}<|end_message|><|message_model|><|content_text|>Done.<|end_message|>", 2 },
     };
     static const size_t steps[] = { 1, 3, 7 };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -1451,6 +1520,7 @@ static void test_detect(void) {
         { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V4.jinja", TOOL_FMT_DSML4 },
         { "tests/assets/chat_templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja", TOOL_FMT_DSML4 },
         { "tests/assets/tool_templates/Phi-4-mini-instruct.jinja", TOOL_FMT_PHI4 },
+        { "tests/assets/tool_templates/Inkling-2-Mini.jinja", TOOL_FMT_INKLING },
     };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
         FILE *f = fopen(fam[i].file, "rb");
@@ -1483,6 +1553,7 @@ int main(void) {
     RUN_TEST(test_minimax);
     RUN_TEST(test_gigachat);
     RUN_TEST(test_dsml);
+    RUN_TEST(test_inkling);
     RUN_TEST(test_ids_and_json);
     RUN_TEST(test_normalize);
     RUN_TEST(test_grammars);

@@ -11,6 +11,7 @@
  */
 
 #include "transformer/nemotron_h.h"
+#include "transformer/inkling2.h"
 #include "core/weights.h"
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
@@ -28,17 +29,21 @@ int nemotron_h_arch(const char *arch) {
 
 void nemotron_h_weights_free(NemotronHWeights *nw) {
     if (!nw) return;
+    inkling2_weights_free(nw->ink);
     free(nw->layers);
     free(nw->rope_freq);
     free(nw);
 }
 
 static long long kv_floats(const NemotronHWeights *nw, int max_seq) {
+    if (nw->ink) return inkling2_kv_floats(nw->ink, max_seq);
     return (long long)nw->n_attn * nw->n_kv_heads * max_seq * nw->head_dim;
 }
 
-/* LFM2's short-conv state: the last conv_len - 1 inputs of every channel. */
+/* LFM2's short-conv state: the last conv_len - 1 inputs of every channel;
+ * Inkling 2's conv histories. */
 static long long sconv_floats(const NemotronHWeights *nw, int dim) {
+    if (nw->ink) return inkling2_conv_floats(nw->ink);
     return nw->n_conv > 0 ? (long long)nw->n_conv * dim * (nw->conv_len - 1) : 0;
 }
 
@@ -75,7 +80,10 @@ TernaryError nemotron_h_state_alloc(NemotronHState **out, const NemotronHWeights
     st->max_seq = max_seq;
     st->max_rows = max_rows;
     st->dim = cfg->dim;
-    st->n_attn = nw->n_attn;
+    /* Inkling 2's KV is not [n_attn][kv_heads][max_seq][hd]: none to
+     * commit or release by that layout (run_state.c). shortcut: Inkling's
+     * KV pages stay committed, until a kv layout hook exists. */
+    st->n_attn = nw->ink ? 0 : nw->n_attn;
     st->n_kv_heads = nw->n_kv_heads;
     st->head_dim = nw->head_dim;
     const long long R = max_rows, qd = (long long)nw->n_heads * nw->head_dim;
@@ -106,12 +114,6 @@ TernaryError nemotron_h_state_alloc(NemotronHState **out, const NemotronHWeights
 
 /* ── runs of rows ────────────────────────────────────────────────────── */
 
-/* Rows [r0, r0 + n) of one call belong to sequence st, at positions
- * pos .. pos + n - 1. A one-sequence call is one run. */
-typedef struct {
-    int r0, n, pos;
-    NemotronHState *st;
-} NemoRun;
 
 /* A call's [rows][...] scratch: a one-sequence call uses its state's,
  * a call over several sequences per-thread buffers. */
@@ -421,6 +423,12 @@ static void state_reset(const NemotronHWeights *nw, NemotronHState *st) {
 static TernaryError stack_runs(float *x, int n_rows, const NemoRun *runs, int n_runs,
                                const NemoScratch *sc, const NemotronHWeights *nw,
                                const Config *cfg, ThreadPool *tp) {
+    if (nw->ink) {
+        TernaryError ie = inkling2_stack(x, n_rows, runs, n_runs, nw->ink, tp);
+        if (ie != TN_OK) return ie;
+        for (int ri = 0; ri < n_runs; ri++) runs[ri].st->pos = runs[ri].pos + runs[ri].n;
+        return TN_OK;
+    }
     const int dim = cfg->dim;
     const size_t row_n = (size_t)n_rows * (size_t)dim;
     const long long conv_len = mamba2_conv_state_len(&nw->ssm);

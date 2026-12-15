@@ -45,6 +45,7 @@ static TN_THREAD_LOCAL TnThreadBuf s_kq_buf;           /* xk_of, hk_of          
 typedef struct {
     const TnMoERows *r;
     int dim, act_type, vq4, vq8;
+    float situ_b, situ_lb;   /* act_type 4: Inkling 2's SITU betas */
     int n_uses, n_act;
     int *act;            /* [n_act] active experts */
     int *act_first;      /* [n_act + 1] phase-1 item where act[a]'s rows start */
@@ -332,6 +333,17 @@ static void swiglu_oai(float *h, const float *u, int n) {
     }
 }
 
+/* Inkling 2's expert activation (llama.cpp build_moe_ffn LLM_FFN_SITU):
+ * h = b tanh(g / b) sigmoid(g) * lb tanh(u / lb), the up factor bare when
+ * lb is 0. */
+static void situ(float *h, const float *u, int n, float b, float lb) {
+    for (int i = 0; i < n; i++) {
+        const float g = h[i];
+        const float up = lb > 0.0f ? lb * tanhf(u[i] / lb) : u[i];
+        h[i] = b * tanhf(g / b) / (1.0f + expf(-g)) * up;
+    }
+}
+
 /* GELU with the tanh approximation (Gemma 4's experts, act_type 2), as
  * ffn.c's ffn_activate. */
 static void gelu_tanh(float *x, int n) {
@@ -355,6 +367,8 @@ static void act_task(void *arg, int thread_id, int start, int end) {
         if (jb->b_up && !jb->w_gate) tn_vec_add(h, h, jb->b_up, jb->hdim);
         if (m->act_type == 3 && jb->w_gate) {
             swiglu_oai(h, u, jb->hdim);
+        } else if (m->act_type == 4 && jb->w_gate) {
+            situ(h, u, jb->hdim, m->situ_b, m->situ_lb);
         } else {
             if (m->act_type == 1)      tn_relu2(h, jb->hdim);
             else if (m->act_type == 2) gelu_tanh(h, jb->hdim);
@@ -615,7 +629,8 @@ static void imatrix_rows(const MoEPlan *m) {
     }
 }
 
-int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPool *tp) {
+static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b, float situ_lb,
+                        ThreadPool *tp) {
     if (!r || !r->out || !r->x || !r->experts || !r->pick || !r->weight || r->n_rows <= 0 ||
         r->n_pick <= 0 || r->n_experts <= 0 || dim <= 0)
         return -1;
@@ -624,6 +639,8 @@ int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPo
     m.r = r;
     m.dim = dim;
     m.act_type = act_type;
+    m.situ_b = situ_b;
+    m.situ_lb = situ_lb;
     if (plan_build(&m, r, dim) != 0) return -1;
     if (m.n_uses == 0) return 0;
 
@@ -656,6 +673,16 @@ int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPo
     if (gemm_pass(&m, 1, tp) != 0) return -1;
     threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);
     return 0;
+}
+
+int moe_experts_forward_rows(const TnMoERows *r, int dim, int act_type, ThreadPool *tp) {
+    return forward_rows(r, dim, act_type, 0.0f, 0.0f, tp);
+}
+
+int moe_experts_forward_rows_situ(const TnMoERows *r, int dim, float beta, float linear_beta,
+                                  ThreadPool *tp) {
+    if (!(beta > 0.0f) || !(linear_beta >= 0.0f)) return -1;
+    return forward_rows(r, dim, 4, beta, linear_beta, tp);
 }
 
 int moe_experts_forward(float *out, const float *x,

@@ -150,6 +150,9 @@ typedef struct NemotronHWeights {
     int zamba_hidden;          /* Zamba2: the shared block's FFN width; 0 elsewhere */
     int lora_rank;             /* Zamba2: the adapters' rank */
     NemoLayer *layers;         /* [n_layers] */
+    /* Inkling 2 (transformer/inkling2.h): its own layers, run on this
+     * stack's state; layers is NULL then. */
+    struct InklingWeights *ink;
 } NemotronHWeights;
 
 typedef struct NemotronHState {
@@ -163,6 +166,13 @@ typedef struct NemotronHState {
     int max_rows, dim;
     int n_attn, n_kv_heads, head_dim;   /* the layout of k and v */
 } NemotronHState;
+
+/* Rows [r0, r0 + n) of one call belong to sequence st, at positions
+ * pos .. pos + n - 1. A one-sequence call is one run. */
+typedef struct NemoRun {
+    int r0, n, pos;
+    NemotronHState *st;
+} NemoRun;
 
 /* 1 for the arch this module loads. */
 int nemotron_h_arch(const char *arch);

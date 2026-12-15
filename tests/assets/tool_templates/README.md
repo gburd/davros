@@ -20,3 +20,7 @@ Chat templates of tool-calling model families that llama.cpp's corpus
   `cfbefacb99257ffa30c83adab238a50856ac3083`, MIT (Copyright Microsoft Corporation;
   https://huggingface.co/microsoft/Phi-4-mini-instruct/blob/main/LICENSE). The same text as the
   `tokenizer.chat_template` of bartowski's microsoft_Phi-4-mini-instruct-Q4_K_M.gguf.
+- `Inkling-2-Mini.jinja`: `chat_template.jinja` of https://huggingface.co/thinkingmachines/Inkling-2-Mini
+  at revision `5703cc202c340ac1bfcaa761345d5fd4cfc1d21c`, Apache-2.0 (Copyright Thinking Machines
+  Lab; http://www.apache.org/licenses/LICENSE-2.0). The same text as the `tokenizer.chat_template`
+  of ggml-org's Inkling-2-Mini-IQ4_NL.gguf.
