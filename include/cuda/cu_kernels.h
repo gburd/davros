@@ -343,6 +343,30 @@ int cu_ple_gate(void *st, float *key, const float *res, const float *val, const 
                 const float *nq, float *gv, int rows, int hc, int dim, float eps);
 int cu_ple_conv(void *st, float *res, const float *gv, const float *cn, float *hist, const float *w,
                 const int *pos, const int *slot, const int *ord, int rows, int c, int k, int dil);
+/* Qwen4's sparse attention indexer (transformer/qwen4_qsa.h). cu_qsa_store:
+ * each row's raw key kraw [rows][d] into raw [slot][max_seq][d] at its
+ * position, then each block of ratio cells a row completes pooled into
+ * pooled [slot][max_seq / ratio + 1][d] (the mean of its raw keys, RMS-normed
+ * by kn, NEOX-rotated over rot dims at its first cell, freq [rot / 2]).
+ * cu_qsa_pick: per row, its (pos + 1) / ratio complete blocks scored by its
+ * normed, rotated query heads q [rows][nh][d] (sum of relu(q_h . pooled_b) /
+ * sqrt(d)) into score [rows][max_seq / ratio + 1]; past n_top blocks the
+ * n_top best (ties to the earlier block), their cells and the tail cells
+ * into sel [rows][stride] ascending, the count into nsel (0: none, dense).
+ * cu_attention_sel: the rows with nsel > 0 attend to their cells only (a
+ * block per row and query head), into out [rows][nq][hd] over the dense
+ * attention's rows; K and V as cu_attention reads them. hd 64, 128 or 256,
+ * stride * 4 bytes at most 40 KiB. */
+int cu_qsa_store(void *st, const float *kraw, float *raw, float *pooled, const float *kn,
+                 const float *freq, const int *pos, const int *slot, int rows, int d, int ratio,
+                 int max_seq, int rot, float eps);
+int cu_qsa_pick(void *st, const float *q, const float *pooled, const int *pos, const int *slot,
+                float *score, int *sel, int *nsel, int rows, int nh, int d, int ratio, int n_top,
+                int max_seq, int stride);
+int cu_attention_sel(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
+                     const int *slot, const int *sel, const int *nsel, float *out, int rows, int nq,
+                     int nk, int hd, int max_seq, int kv_ofs, int pos_elems, int stride,
+                     float scale);
 /* ids[r] = sample_argmax of row r of logits (n values, rows pitch
  * floats apart), its tie rule included: the first index of the largest
  * value, a NaN never chosen unless logits[0] is (row 5-193). */

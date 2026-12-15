@@ -102,6 +102,9 @@
  *      bits of the same step on part 18's all-device part (the same
  *      kernels on the same expert layout), and a 1-row step calls the
  *      host once per host layer.
+ *  22. with a Qwen4 model whose indexer budget a 90-token prompt passes:
+ *      the sparse attention's logits against the CPU's, and the device's
+ *      picks (top_k cells and the tail, ascending);
  *  21. with a recurrent model (Qwen3.5's Gated DeltaNet: cu_q35_conv's
  *      history, cu_q35_delta's state): four slots interleaved, slot 0 a
  *      prompt in 5-row chunks beside one-row steps of slots 1-3, then
@@ -2329,6 +2332,80 @@ static void recurrent_slots(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     cu_model_free(g);
 }
 
+/* Part 22 (row 5-231's QSA commit): Qwen4's sparse attention past the
+ * indexer's budget (a model whose top_k is small, e.g. the tiny qwen4exp
+ * made with top_k 32: sparse from position 35). P tokens in 7-row steps,
+ * then 4 one-row steps, slot 1, every row wanting logits, so every row
+ * takes the decode rows' kernels. A pick is discrete: with the prompt
+ * rows' kernels (F16 inputs, the expert GEMM among them) the dense rows
+ * stay 3e-3 from the CPU, but on the tiny model's random weights that
+ * flips near-tie blocks and the sparse rows land 2e-2 to 4e-2 away
+ * (test_cu_ops's qsa_parts checks the picks on equal inputs, the real
+ * model's KL the prompt rows). Each step's last row's logits against the
+ * CPU fed the same tokens (qwen4_qsa on its side), and the last step's
+ * picks: top_k cells and the tail, ascending and visible. A pick off by
+ * one block, the tail dropped
+ * or a pooled key rotated at the wrong cell moves the logits past
+ * GEMM_MAX_REL (0.2 to 0.3 on the tiny model). */
+static void qsa_sparse(CuDev *d, LoadedModel *M, ThreadPool *tp) {
+    enum { P = 90, C = 7 };
+    const MoEConfig *mc = &M->moe_config;
+    if (!M->weights.q4 || mc->qsa_ratio <= 0 || (mc->qsa_top_k / mc->qsa_ratio + 1) *
+                                                         mc->qsa_ratio > P - 10) {
+        printf("  (no indexer whose budget a %d-token prompt passes) part 22 skipped\n", P);
+        return;
+    }
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, mc, 0, M->config.n_layers, 2, 128, 16,
+                                 err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (sparse attention)");
+    if (!g) { printf("  %s\n", err); return; }
+    cu_model_set_q8_activations(g, 0);
+    float *gl = (float *)malloc((size_t)C * V * sizeof(float));
+    int tok[P + 4];
+    for (int p = 0; p < P + 4; p++) tok[p] = 1 + (53 * p + 11) % 9000;
+    double worst = 0, dense = 0;
+    int ok = gl != NULL, same = 1;
+    M->state->current_pos = 0;
+    const float *cl = NULL;
+    const int from = (mc->qsa_top_k / mc->qsa_ratio + 1) * mc->qsa_ratio;
+    for (int p0 = 0; ok && p0 < P + 4;) {
+        const int c = p0 < P ? (P - p0 < C ? P - p0 : C) : 1;
+        int ps[C], sl[C];
+        unsigned char wt[C];
+        for (int i = 0; i < c; i++) { ps[i] = p0 + i; sl[i] = 1; wt[i] = 1; }
+        ok = fwd(g, &tok[p0], ps, sl, wt, c, gl) == 0;
+        if (ok) memmove(gl, gl + (size_t)(c - 1) * V, (size_t)V * sizeof(float));
+        for (int i = 0; ok && i < c; i++) cl = cpu_step(M, tp, tok[p0 + i], p0 + i);
+        const int last = p0 + c - 1;
+        if (ok && last >= from) {
+            const double e = rel_l2(gl, cl, V);
+            if (e > worst) worst = e;
+            same &= argmax(gl, V) == argmax(cl, V);
+        } else if (ok) {
+            const double e = rel_l2(gl, cl, V);   /* below the budget: the dense attention's */
+            if (e > dense) dense = e;
+        }
+        p0 += c;
+    }
+    int sel[1 << 12], nsel[1] = { 0 }, stride = 0, order = 1;
+    ok = ok && cu_model_qsa_sel(g, 1, sel, nsel, &stride) == 0 && stride <= (int)(sizeof(sel) / 4);
+    const int pos = P + 3, tail = (pos + 1) % mc->qsa_ratio;
+    for (int i = 1; ok && i < nsel[0]; i++) order &= sel[i] > sel[i - 1] && sel[i] <= pos;
+    printf("  sparse attention past the budget (top_k %d, ratio %d, positions to %d): worst "
+           "relative L2 %.2e vs the CPU (below the budget %.2e), argmax %s; the last row picked "
+           "%d cells\n", mc->qsa_top_k, mc->qsa_ratio, pos, worst, dense,
+           same ? "same" : "differs", nsel[0]);
+
+    TEST_ASSERT(ok, "gpu steps (sparse attention)");
+    TEST_ASSERT(nsel[0] == mc->qsa_top_k + tail && order,
+                "the last row picks top_k cells and its tail, ascending and visible");
+    TEST_ASSERT(worst < GEMM_MAX_REL && same, "sparse attention matches the CPU past the budget");
+    free(gl);
+    cu_model_free(g);
+}
+
 /* Part 18: a MoE model on the device alone, its routed experts on the
  * expert kernels (row 5-18): cu_model_fixed_bytes plus the KV covers the
  * part as in part 12 (without copies); 8 single rows of slot 0 against the
@@ -2982,8 +3059,11 @@ int main(void) {
         moe_device(d, &M, tp);
         /* Part 9b on the experts (row 5-181), where they run on the device. */
         if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) mixed_invariance(d, &M);
-        /* Part 21 on a recurrent MoE model (Qwen4). */
-        if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) recurrent_slots(d, &M, tp);
+        /* Parts 21 and 22 on a recurrent MoE model (Qwen4). */
+        if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) {
+            recurrent_slots(d, &M, tp);
+            qsa_sparse(d, &M, tp);
+        }
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
     }

@@ -257,6 +257,27 @@
   experts, top 8), 9.2 of a 20.9 ms token (w9-rivals' nsys). Now 3.3 us, 0.16 ms a token
   (llama.cpp's topk_moe_cuda: 0.15). Decode on an RTX PRO 4000: c1 55.2 -> 91.5 tok/s.
 - Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_cu_ops.c (route_parts).
+### 2026-12-15: Qwen4's sparse-attention indexer on CUDA (wip/w9-qwen4gpu, row 5-231's third commit)
+
+- What: cu_kernels.cu gains cu_qsa_store (each row's raw indexer key into its slot's keys; a row
+  that completes a block pools the block: mean, RMSNorm by k_norm, NEOX rotation over
+  attn_rope_dim at the block's first cell), cu_qsa_pick (each row's block scores, the sum over
+  heads of relu(q . k) / sqrt(qsa_dim); the top_k / ratio blocks by an order-preserving bisection,
+  ties to the earlier block, plus the incomplete tail, ascending; 0 while every block fits) and
+  cu_attention_sel (attention over a row's picked cells, over the dense output, for rows with
+  picks). record_qsa() runs them after the dense attention of each full layer. The keys and the
+  pooled keys are per slot in the part's arena, counted per position by
+  cu_model_kv_bytes_per_pos. The 2051-cell context cap of the previous commit is gone.
+  cu_model_qsa_sel() reads the last layer's picks for the tests.
+- Why: the 2051 cap was the same limit the CPU removed in row 5-203; the lead made it part of
+  row 5-231's done.
+- Caveats: picks follow the CPU's qwen4_qsa_pick exactly on equal inputs (test_cu_ops qsa_parts,
+  and on Qwen4-35B's own queries and pooled keys at 3000 tokens); on the model's own drift about
+  2% of the cells differ, as llama.cpp's GPU arm does (KL 0.0162 against its 0.0139 at 4096).
+- Verified: see the commit message.
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  include/cuda/cu_model.h, tests/test_cu_model.c, tests/test_cu_ops.c.
+
 ### 2026-12-15: Qwen4 on CUDA (wip/w9-qwen4gpu, row 5-231's second commit)
 
 - What: Qwen4 (`qwen4exp`) runs whole on one CUDA part. cu_kernels.cu gains the hyper-connection

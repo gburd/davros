@@ -124,6 +124,10 @@ int cu_model_kv_q8(const CuModel *m);
  * 0, or -1 (also for a tensor-parallel rank, which holds some heads only). */
 int cu_model_kv_info(const CuModel *m, int *q8, size_t *bytes_per_pos);
 int cu_model_kv_shape(const CuModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim);
+/* Tests: the last step's picked cells of Qwen4's last indexer layer, rows
+ * [0, rows) in the device's row order (sel [rows][*stride], nsel [rows], 0:
+ * the row attended densely). 0, or -1 without an indexer. */
+int cu_model_qsa_sel(const CuModel *m, int rows, int *sel, int *nsel, int *stride);
 int cu_model_kv_read(CuModel *m, int slot, int p0, int p1, void *dst);
 int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src);
 /* The device memory cu_model_create(l0, l1, ..., max_seq, max_rows) takes

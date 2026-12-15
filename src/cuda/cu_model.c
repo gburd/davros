@@ -514,6 +514,12 @@ typedef struct {
     int       lin, li;
     CuW       lqkv, lz, la, lb, lout;
     float    *lconv, *lssm_a, *ldtb, *lnorm;
+    /* Qwen4's sparse attention indexer of a full layer (qsa set; qi its
+     * index among the part's indexer layers): the key and query
+     * projections and their norms (qwen4_qsa.h). */
+    int       qsa, qi;
+    CuW       xk, xq;
+    float    *xkn, *xqn;
 } CuLayer;
 
 /* The tokens a Qwen4 part keeps per slot for the n-gram hash: the last
@@ -522,11 +528,11 @@ typedef struct {
 
 /* A layer's projections, in CuLayer order (those it does not hold have no
  * weights: q and tr NULL). */
-#define CU_LAYER_WS 15
+#define CU_LAYER_WS 17
 static void layer_ws(CuLayer *y, CuW **ws) {
     CuW *t[CU_LAYER_WS] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
                             &y->ex.sh1, &y->ex.sh3, &y->ex.sh2, &y->lqkv, &y->lz, &y->la,
-                            &y->lb, &y->lout };
+                            &y->lb, &y->lout, &y->xk, &y->xq };
     memcpy(ws, t, sizeof(t));
 }
 
@@ -606,6 +612,14 @@ struct CuModel {
     float *ple_nk, *ple_nq, *ple_nc, *ple_conv, *ple_hist;
     float *res, *xn, *lo, *lrb, *gate, *inj, *pkey, *pval, *pgv, *pcn;
     int *q4_tok;
+    /* Qwen4's indexer (qsa_layers > 0): its shape, each slot's raw keys
+     * [indexer layer][slot][max_seq][qsa_d] and pooled keys [indexer layer]
+     * [slot][max_seq / ratio + 1][qsa_d], the step's raw keys and queries,
+     * the rows' block scores [R][max_seq / ratio + 1], picked cells [R]
+     * [qsa_stride] and their counts [R] (0: dense). */
+    int qsa_layers, qsa_d, qsa_h, qsa_ratio, qsa_top, qsa_stride, qsa_rot;
+    float *qsa_raw, *qsa_pool, *qsa_kr, *qsa_q, *qsa_score, *qsa_freq;
+    int *qsa_sel, *qsa_nsel;
     int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
     int attn_rows_min;            /* shortest run for cu_attention_rows (0: never) */
     int n_blocks, n_rest;         /* this step: run blocks, rows left to cu_attention (meta) */
@@ -996,15 +1010,6 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
 
 static int cls_type(const TransformerWeights *w);
 
-/* The most positions a Qwen4 part attends to densely: while a row's
- * visible cells fit the indexer's budget (qwen4_qsa_pick: (pos + 1) / ratio
- * blocks <= top_k / ratio), every cell is picked and the attention is the
- * dense one. INT_MAX: no indexer. */
-static int q4_dense_ctx(const TransformerWeights *w, const MoEConfig *mc) {
-    if (!w->q4 || !w->q4->qsa || !mc || mc->qsa_ratio <= 0) return INT_MAX;
-    return (mc->qsa_top_k / mc->qsa_ratio + 1) * mc->qsa_ratio - 1;
-}
-
 /* A weight type upload_weight takes (no trellis), for Qwen4's mixers and n-gram projections. */
 static int plain_type_ok(int t) {
     const int wt = map_type(t);
@@ -1035,6 +1040,17 @@ static const char *q4_unsupported(const Config *cfg, const TransformerWeights *w
         if (!plain_type_ok(q->key_type) || !plain_type_ok(q->value_type) || emb % 32 ||
             q->conv_k > 8)
             return "an n-gram embedding the " CU_API " module does not read";
+    }
+    for (int l = 0; q->qsa && mc->qsa_ratio > 0 && l < cfg->n_layers; l++) {
+        const Qwen4Indexer *ix = &q->qsa[l];
+        if (!q35_layer_is_full_attn(mc, l)) continue;
+        if (!ix->k_proj) return "a full layer without its sparse attention indexer";
+        /* qsa_pool_kernel's key in 512 floats of shared memory; the picked cells' scores in
+         * 40 KiB (cu_attention_sel); the decode attention's head widths. */
+        if (mc->qsa_dim > 512 || mc->qsa_dim % 32 || (mc->qsa_top_k + mc->qsa_ratio) * 4 > 40960 ||
+            mc->qsa_top_k % mc->qsa_ratio || !plain_type_ok(ix->k_type) ||
+            !plain_type_ok(ix->q_type) || mc->attn_head_dim % 64 || mc->attn_head_dim > 256)
+            return "a sparse attention indexer the " CU_API " module does not take";
     }
     return NULL;
 }
@@ -1807,7 +1823,8 @@ void cu_model_free(CuModel *m) {
     free_w(&m->cls);
     free(m->L);
     free(m->lt);
-    void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v, m->st_dev };
+    void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v, m->st_dev,
+                   m->qsa_raw, m->qsa_pool };
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     for (int b = 0; b < 2; b++) {
         cudaFreeHost(m->st_host[b]);
@@ -1982,6 +1999,18 @@ static int upload_q4(CuModel *m) {
             upload_weight(m, &m->q4_mix_up[i], x->up, x->up_type, m->lr, m->wide) != 0)
             return -1;
     }
+    /* The indexers of the part's full layers, in layer order. */
+    for (int i = 0; m->qsa_layers > 0 && i < m->n_layers; i++) {
+        CuLayer *y = &m->L[i];
+        const Qwen4Indexer *ix = &q->qsa[m->l0 + i];
+        if (!y->qsa) continue;
+        if (upload_weight(m, &y->xk, ix->k_proj, ix->k_type, m->dim, m->qsa_d) != 0 ||
+            upload_weight(m, &y->xq, ix->q_proj, ix->q_type, m->dim, m->qsa_h * m->qsa_d) != 0)
+            return -1;
+        y->xkn = (float *)dev_upload(m, ix->k_norm, (size_t)m->qsa_d * 4);
+        y->xqn = (float *)dev_upload(m, ix->q_norm, (size_t)m->qsa_d * 4);
+        if (!y->xkn || !y->xqn) return -1;
+    }
     if (m->ple < 0) return 0;
     if (upload_weight(m, &m->ple_key, q->key, q->key_type, m->ple_w, m->wide) != 0 ||
         upload_weight(m, &m->ple_val, q->value, q->value_type, m->ple_w, m->dim) != 0)
@@ -2142,6 +2171,21 @@ static int alloc_buffers(CuModel *m) {
             if (!m->pkey || !m->pval || !m->pgv || !m->pcn || !m->ple_hist || !m->q4_tok)
                 return -1;
         }
+        if (m->qsa_layers > 0) {
+            /* The indexer's keys a slot and layer, and the step's rows' scratch. */
+            const size_t S = (size_t)m->n_slots, L = (size_t)m->qsa_layers, d = (size_t)m->qsa_d;
+            const size_t nb = (size_t)m->max_seq / m->qsa_ratio + 1;
+            m->qsa_raw = (float *)dev_alloc(m, L * S * (size_t)m->max_seq * d * 4);
+            m->qsa_pool = (float *)dev_alloc(m, L * S * nb * d * 4);
+            m->qsa_kr = (float *)dev_take(m, R * d * 4);
+            m->qsa_q = (float *)dev_take(m, R * (size_t)m->qsa_h * d * 4);
+            m->qsa_score = (float *)dev_take(m, R * nb * 4);
+            m->qsa_sel = (int *)dev_take(m, R * (size_t)m->qsa_stride * 4);
+            m->qsa_nsel = (int *)dev_take(m, R * 4);
+            if (!m->qsa_raw || !m->qsa_pool || !m->qsa_kr || !m->qsa_q || !m->qsa_score ||
+                !m->qsa_sel || !m->qsa_nsel)
+                return -1;
+        }
     }
     size_t wide = hid > dim ? hid : dim;
     if (qd > wide) wide = qd;
@@ -2263,6 +2307,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
                           const unsigned char *host, int stream, size_t *tmp);
 static int st_setup(CuModel *m, const MoEConfig *mc);
 static void hc_setup(CuModel *m, const MoEConfig *mc);
+static int qsa_layer_count(const MoEConfig *mc, int l0, int l1);
 
 /* The dims of a head RoPE rotates: Phi-3's rope_dim or Qwen3.5's attn_rope_dim, else the
  * whole head (hd). */
@@ -2336,16 +2381,6 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (!why && w->q4 && (l0 != 0 || l1 != cfg->n_layers))
         why = "a Qwen4 part holds every layer (the hc streams and the n-gram embedding do not "
               "cross parts yet)";
-    if (!why && max_seq > q4_dense_ctx(w, mc)) {
-        /* shortcut: the indexer's sparse picks are not on the device yet (row 5-231's next
-         * commit), so a part attends densely and its context stops where Qwen4 would start
-         * picking blocks. */
-        if (err && err_cap)
-            snprintf(err, err_cap, "Qwen4's sparse attention indexer is not on the " CU_API
-                     " path yet: a context of %d positions passes its dense budget; use "
-                     "--ctx-size %d or less", max_seq, q4_dense_ctx(w, mc));
-        return NULL;
-    }
     for (int l = l0; !why && tp && l < l1; l++) {
         if (device_moe(mc, NULL, l)) why = "tensor parallel does not split routed experts yet";
         else if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
@@ -2404,6 +2439,13 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         m->q4_hc = w->q4->hc; m->lr = w->q4->low_rank; m->wide = m->q4_hc * m->dim;
         m->ple = w->q4->ple_layer;
         m->ple_w = m->ple >= 0 ? w->q4->n_heads * w->q4->row_dim : 0;
+        m->qsa_layers = w->q4->qsa ? qsa_layer_count(mc, l0, l1) : 0;
+        if (m->qsa_layers > 0) {
+            m->qsa_d = mc->qsa_dim; m->qsa_h = mc->qsa_heads; m->qsa_ratio = mc->qsa_ratio;
+            m->qsa_top = mc->qsa_top_k / mc->qsa_ratio;
+            m->qsa_stride = mc->qsa_top_k + mc->qsa_ratio - 1;
+            m->qsa_rot = mc->attn_rope_dim;
+        }
     }
     m->kv_q8 = cu_kv_q8(m->hd);
     if (!tp) {
@@ -2444,10 +2486,12 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         FAIL("out of device memory uploading the weights");
     }
     m->device_bytes = alloc_cost(m->arena_cap);
-    for (int i = 0, nl = 0; i < m->n_layers; i++) {
+    for (int i = 0, nl = 0, nq_ = 0; i < m->n_layers; i++) {
         CuLayer *y = &m->L[i];
         y->lin = m->q35 && !q35_layer_is_full_attn(mc, l0 + i);
         if (y->lin) y->li = nl++;
+        y->qsa = m->qsa_layers > 0 && !y->lin;
+        if (y->qsa) y->qi = nq_++;
         if (upload_layer(m, y, mc, l0 + i) != 0) FAIL("out of device memory uploading the weights");
     }
     if (m->q4 && upload_q4(m) != 0) FAIL("out of device memory uploading the weights");
@@ -2468,6 +2512,11 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     g_host->rope_freqs(fr, m->rope.rot, cfg->rope_theta, ff, cfg->rope_n_freq_factors);
     m->freq = (float *)dev_upload(m, fr, (size_t)(m->rope.rot / 2) * 4);
     free(fr);
+    /* Qwen4's indexer rotates its queries and pooled keys with the attention's
+     * table (the CPU's q35_rope_freq over attn_rope_dim). */
+    m->qsa_freq = m->freq;
+    if (m->qsa_layers > 0 && m->qsa_rot != m->rope.rot) FAIL("an indexer rotary width the "
+                                                            "attention's table does not cover");
     if (w->rope_freq_swa) {
         m->freq_swa = (float *)dev_upload(m, w->rope_freq_swa,
                                           (size_t)(swa_width(cfg, mc) / 2) * 4);
@@ -2510,10 +2559,30 @@ void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *
     *copies_want = m ? m->copies_want : 0;
 }
 
+/* Qwen4's indexer layers among [l0, l1): the full layers where the model
+ * has an indexer (mc->qsa_ratio set: the loader gives every full layer one,
+ * as the CPU's kv_strategy counts them), else 0. */
+static int qsa_layer_count(const MoEConfig *mc, int l0, int l1) {
+    if (!mc || mc->qsa_ratio <= 0 || !mc->has_linear_attn) return 0;
+    int n = 0;
+    for (int l = l0; l < l1; l++) n += q35_layer_is_full_attn(mc, l);
+    return n;
+}
+
+/* The bytes a position adds to a part's indexer keys: a raw key, and a
+ * pooled key per ratio positions, a layer (alloc_buffers' qsa_raw and
+ * qsa_pool, whose one block more a slot is in fixed_bytes). */
+static size_t qsa_bytes_per_pos(const MoEConfig *mc, int layers) {
+    if (layers == 0) return 0;
+    const size_t key = (size_t)mc->qsa_dim * 4;
+    return (size_t)layers * (key + (key + (size_t)mc->qsa_ratio - 1) / (size_t)mc->qsa_ratio);
+}
+
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
     const PartShape ps = part_shape(cfg, mc, l0, l1);
-    return (size_t)2 * ps.pos_elems * kv_sixteenths(ps.q8_hd) / 16;
+    return (size_t)2 * ps.pos_elems * kv_sixteenths(ps.q8_hd) / 16 +
+           qsa_bytes_per_pos(mc, qsa_layer_count(mc, l0, l1));
 }
 
 /* A projection's device bytes as upload_weight_tr stores it (0 for a type
@@ -2703,6 +2772,21 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         if (map_type(x->down_type) != CU_WT_F16 && q4w * nd * 2 > *tmp) *tmp = q4w * nd * 2;
         if (map_type(x->up_type) != CU_WT_F16 && q4w * q4lr * 2 > *tmp) *tmp = q4w * q4lr * 2;
     }
+    for (int l = l0; q4 && q4->qsa && l < l1; l++) {
+        if (qsa_layer_count(mc, l, l + 1) == 0) continue;
+        const Qwen4Indexer *ix = &q4->qsa[l];
+        const int qd_ = mc->qsa_dim, qh = mc->qsa_heads;
+        const size_t bk = weight_bytes(ix->k_proj, ix->k_type, (int)dim, qd_);
+        const size_t bq = weight_bytes(ix->q_proj, ix->q_type, (int)dim, qh * qd_);
+        if (bk == 0 || bq == 0) return 0;
+        PIECE(bk);
+        PIECE(bq);
+        if (map_type(ix->k_type) != CU_WT_F16 && dim * qd_ * 2 > *tmp) *tmp = dim * qd_ * 2;
+        if (map_type(ix->q_type) != CU_WT_F16 && dim * qh * qd_ * 2 > *tmp)
+            *tmp = dim * qh * qd_ * 2;
+        PIECE((size_t)qd_ * 4);
+        PIECE((size_t)qd_ * 4);
+    }
     if (ple_w) {
         const size_t bk = weight_bytes(q4->key, q4->key_type, (int)ple_w, (int)q4w);
         const size_t bv = weight_bytes(q4->value, q4->value_type, (int)ple_w, (int)dim);
@@ -2754,6 +2838,14 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(R * q4w * 4);
             PIECE(R * q4w * 4);
             PIECE((size_t)n_slots * kr * q4w * 4);
+        }
+        if (qsa_layer_count(mc, l0, l1) > 0) {   /* alloc_buffers' indexer scratch */
+            const size_t d = (size_t)mc->qsa_dim, nb = (size_t)max_seq / mc->qsa_ratio + 1;
+            PIECE(R * d * 4);
+            PIECE(R * (size_t)mc->qsa_heads * d * 4);
+            PIECE(R * nb * 4);
+            PIECE(R * (size_t)(mc->qsa_top_k + mc->qsa_ratio - 1) * 4);
+            PIECE(R * 4);
         }
         if (q4w > wide) wide = q4w;
         if (ple_w > wide) wide = ple_w;
@@ -2813,7 +2905,19 @@ static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const 
     if (arena == 0) return 0;
     const int kv_allocs = cu_kv_q8(head_width(cfg, mc)) ? 4 : 2;
     const size_t st = stream ? alloc_cost(st_biggest(cfg, w, mc, l0, l1, hl)) : 0;
-    return alloc_cost(arena) + alloc_cost(tmp) + (size_t)kv_allocs * CU_ALLOC_GRAIN + st;
+    /* Qwen4's indexer keys: alloc_buffers' two allocations at their alloc_cost, less the
+     * per-position bytes the KV count adds for them (cu_model_kv_bytes_per_pos). */
+    size_t qsa = 0;
+    const int ql = w->q4 ? qsa_layer_count(mc, l0, l1) : 0;
+    if (ql > 0) {
+        const size_t S = (size_t)n_slots, d = (size_t)mc->qsa_dim * 4;
+        const size_t nb = (size_t)max_seq / (size_t)mc->qsa_ratio + 1;
+        const size_t raw = (size_t)ql * S * (size_t)max_seq * d, pool = (size_t)ql * S * nb * d;
+        const size_t per_pos = S * (size_t)max_seq * qsa_bytes_per_pos(mc, ql);
+        const size_t held = alloc_cost(raw) + alloc_cost(pool);
+        qsa = held > per_pos ? held - per_pos : 0;
+    }
+    return alloc_cost(arena) + alloc_cost(tmp) + (size_t)kv_allocs * CU_ALLOC_GRAIN + st + qsa;
 }
 
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -3378,6 +3482,34 @@ static void record_linear(CuModel *m, int l, int n) {
     mm(m, &y->lout, m->score, m->x, n, 1);
 }
 
+/* Qwen4's indexer on full layer y (qwen4_qsa_rows): every row's raw key into
+ * its slot's keys, the blocks the rows complete pooled, then each row's
+ * queries normed and rotated, its blocks scored and picked (cu_qsa_pick:
+ * none while the row's blocks fit the budget), and the rows with picks
+ * attend to those cells only (cu_attention_sel over m->att's dense rows).
+ * xb holds the block's input (the mixer's output). */
+static void record_qsa(CuModel *m, const CuLayer *y, int n, float scale) {
+    void *st = (void *)m->dev->stream;
+    const int R = m->max_rows, d = m->qsa_d, S = m->n_slots;
+    const int *pos = (const int *)(m->meta_d + (size_t)R * m->dim * 4), *slot = pos + R;
+    const size_t nb = (size_t)m->max_seq / m->qsa_ratio + 1;
+    float *raw = m->qsa_raw + (size_t)y->qi * S * m->max_seq * d;
+    float *pool = m->qsa_pool + (size_t)y->qi * S * nb * d;
+    const float eps = m->cfg->rms_norm_eps;
+    mm(m, &y->xk, m->xb, m->qsa_kr, n, 0);
+    CHK(cu_qsa_store(st, m->qsa_kr, raw, pool, y->xkn, m->qsa_freq, pos, slot, n, d,
+                     m->qsa_ratio, m->max_seq, m->qsa_rot, eps));
+    mm(m, &y->xq, m->xb, m->qsa_q, n, 0);
+    CuRope rq = { 1, m->qsa_rot, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    CHK(cu_qk_norm(st, m->qsa_q, NULL, NULL, y->xqn, NULL, n, m->qsa_h, 0, 0, d, eps));
+    CHK(cu_rope(st, m->qsa_q, NULL, pos, m->qsa_freq, n, m->qsa_h, 0, d, &rq));
+    CHK(cu_qsa_pick(st, m->qsa_q, pool, pos, slot, m->qsa_score, m->qsa_sel, m->qsa_nsel, n,
+                    m->qsa_h, d, m->qsa_ratio, m->qsa_top, m->max_seq, m->qsa_stride));
+    CHK(cu_attention_sel(st, m->q, m->kc, m->vc, m->kv_q8 ? &m->kv_sc : NULL, slot, m->qsa_sel,
+                         m->qsa_nsel, m->att, n, m->nq, y->nk, y->hd, m->max_seq, y->kv_ofs,
+                         m->pos_elems, m->qsa_stride, scale));
+}
+
 static void record_attn(CuModel *m, int l, int n) {
     if (m->L[l].lin) {
         record_linear(m, l, n);
@@ -3430,6 +3562,9 @@ static void record_attn(CuModel *m, int l, int n) {
     CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, part, m->n_rest, m->nq,
                      nk, hd, m->max_seq, y->kv_ofs, m->pos_elems, scale, m->n_split,
                      m->attn_chunk, rmap, &ao));
+    /* Qwen4's sparse attention: rows past the indexer's budget attend to their
+     * picked cells only, over the dense output just written. */
+    if (y->qsa) record_qsa(m, y, n, scale);
     if (m->q35) CHK(cu_q35_gate(st, m->qg, m->att, n, m->nq, hd, 1));
     if (y->post_att) {
         post_norm(m, &y->wo, m->att, y->post_att, y->bo, n);
@@ -5287,6 +5422,17 @@ int cu_model_forward(CuModel *m, const DvStep *s, float *out) {
  * buffer, reordered here. A tensor-parallel rank holds some heads only:
  * shortcut: no kv_io there (-1); gather the ranks when 5-114 moves a
  * tensor-parallel slot. */
+
+int cu_model_qsa_sel(const CuModel *m, int rows, int *sel, int *nsel, int *stride) {
+    if (!m || m->qsa_layers == 0 || rows < 1 || rows > m->max_rows) return -1;
+    *stride = m->qsa_stride;
+    if (cudaStreamSynchronize(m->dev->stream) != cudaSuccess ||
+        cudaMemcpy(nsel, m->qsa_nsel, (size_t)rows * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(sel, m->qsa_sel, (size_t)rows * m->qsa_stride * 4, cudaMemcpyDeviceToHost) !=
+            cudaSuccess)
+        return -1;
+    return 0;
+}
 
 int cu_model_kv_info(const CuModel *m, int *q8, size_t *bytes_per_pos) {
     /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. */

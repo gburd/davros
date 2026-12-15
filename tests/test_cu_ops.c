@@ -53,6 +53,9 @@
  *      (cu_moe_route_ref) picks and weights, bit for bit, for 8 to 512
  *      experts, top 1 to 8, all three gatings, with and without a bias,
  *      on logits with exact ties and with near ties;
+ *  7c. Qwen4's sparse attention indexer (cu_qsa_store, cu_qsa_pick) against
+ *      qwen4_qsa: the picked cells of every row of 2 slots x 300 positions
+ *      in steps of 1 to 7 rows, and the pooled keys;
  *   8. the norm and the SiLU-multiply with F16 outputs (cu_rmsnorm_h,
  *      cu_act_mul_h): the F16 has cu_f32_to_f16's bits of cu_rmsnorm's and
  *      cu_act_mul's F32, saturated at 65504, and the F32 they write (only
@@ -76,6 +79,7 @@
 #include "math/simd_dispatch.h"
 #include "sampling/sampling.h"
 #include "transformer/mxfp4_dot.h"
+#include "transformer/qwen4_qsa.h"
 #include "cuda/cu_compat.h"
 #include "cuda/cu_kernels.h"
 
@@ -1270,6 +1274,112 @@ static float route_logit(int fill) {
     return fill == 2 && frand() > 0.0f ? nextafterf(v, 1e9f) : v;
 }
 
+/* Qwen4's indexer on the device (cu_qsa_store, cu_qsa_pick) against the
+ * CPU's (qwen4_qsa_store, qwen4_qsa_pick): 2 slots of 300 positions, keys
+ * of 128, 4 query heads, blocks of 4, a budget of 64 cells (sparse from
+ * position 67). The positions run in steps of 1 to 7 rows of both slots;
+ * after each, every row's picks against the CPU's (the device's dot sums
+ * in another order, so a near tie may swap two blocks: at most 1% of the
+ * rows), and the pooled keys within float rounding of the CPU's. */
+static void qsa_parts(void) {
+    enum { S = 2, P = 300, D = 128, H = 4, RT = 4, TOPK = 64, NB = P / RT + 1, MR = 16 };
+    const int stride = TOPK + RT - 1;
+    MoEConfig mc;
+    Config cfg;
+    memset(&mc, 0, sizeof(mc));
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_layers = 4;
+    mc.has_linear_attn = 1; mc.full_attention_interval = 4; mc.attn_rope_dim = 64;
+    mc.qsa_heads = H; mc.qsa_dim = D; mc.qsa_top_k = TOPK; mc.qsa_ratio = RT;
+    static float freq[32], kn[D], scratch[2 * NB + 8];
+    rope_precompute_freqs(freq, 64, 1e7f);
+    for (int i = 0; i < D; i++) kn[i] = 1.0f + 0.01f * (float)(i % 7);
+    Qwen4Indexer ix;
+    memset(&ix, 0, sizeof(ix));
+    ix.k_norm = kn;
+    RunState st[S];
+    for (int s = 0; s < S; s++) {
+        memset(&st[s], 0, sizeof(st[s]));
+        st[s].max_seq_len = P;
+        st[s].q35_rope_freq = freq;
+        st[s].q4_qsa = (float *)calloc(qwen4_qsa_floats(&cfg, &mc, P), sizeof(float));
+    }
+    float *kr = (float *)malloc((size_t)MR * D * 4), *q = (float *)malloc((size_t)MR * H * D * 4);
+    float *kr_d = (float *)dev_copy(NULL, (size_t)MR * D * 4);
+    float *q_d = (float *)dev_copy(NULL, (size_t)MR * H * D * 4);
+    float *raw_d = (float *)dev_copy(NULL, (size_t)S * P * D * 4);
+    float *pool_d = (float *)dev_copy(NULL, (size_t)S * NB * D * 4);
+    float *kn_d = (float *)dev_copy(kn, sizeof(kn)), *fr_d = (float *)dev_copy(freq, sizeof(freq));
+    float *sc_d = (float *)dev_copy(NULL, (size_t)MR * NB * 4);
+    int *pos_d = (int *)dev_copy(NULL, MR * 4), *slot_d = (int *)dev_copy(NULL, MR * 4);
+    int *sel_d = (int *)dev_copy(NULL, (size_t)MR * stride * 4);
+    int *ns_d = (int *)dev_copy(NULL, MR * 4);
+    int *sel = (int *)malloc((size_t)MR * stride * 4), ns[MR], ref[256];
+    int ok = kr && q && sel && kr_d && q_d && raw_d && pool_d && kn_d && fr_d && sc_d && pos_d &&
+             slot_d && sel_d && ns_d;
+    uint32_t rs = 0x2468aceu;
+    int rows_all = 0, same = 0, sparse = 0;
+    for (int p0 = 0, step = 0; ok && p0 < P; step++) {
+        const int c = 1 + step % 7 < P - p0 ? 1 + step % 7 : P - p0;
+        int pos[MR], slot[MR], n = 0;
+        for (int s = 0; s < S; s++)
+            for (int i = 0; i < c; i++, n++) { pos[n] = p0 + i; slot[n] = s; }
+        for (int i = 0; i < n * D; i++) {
+            rs = rs * 1664525u + 1013904223u;
+            kr[i] = (float)(rs >> 8) / (float)(1u << 23) - 1.0f;
+        }
+        for (int i = 0; i < n * H * D; i++) {
+            rs = rs * 1664525u + 1013904223u;
+            q[i] = ((float)(rs >> 8) / (float)(1u << 23) - 1.0f) * 0.2f;
+        }
+        for (int r = 0; r < n; r++)
+            qwen4_qsa_store(&st[slot[r]], &mc, &ix, 3, kr + (size_t)r * D, pos[r], 1e-6f);
+        ok = cudaMemcpy(kr_d, kr, (size_t)n * D * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(q_d, q, (size_t)n * H * D * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(pos_d, pos, (size_t)n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(slot_d, slot, (size_t)n * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cu_qsa_store(NULL, kr_d, raw_d, pool_d, kn_d, fr_d, pos_d, slot_d, n, D, RT, P, 64,
+                          1e-6f) == 0 &&
+             cu_qsa_pick(NULL, q_d, pool_d, pos_d, slot_d, sc_d, sel_d, ns_d, n, H, D, RT,
+                         TOPK / RT, P, stride) == 0 &&
+             cudaMemcpy(ns, ns_d, (size_t)n * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(sel, sel_d, (size_t)n * stride * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int r = 0; ok && r < n; r++) {
+            const int nc = qwen4_qsa_pick(&st[slot[r]], &mc, 3, q + (size_t)r * H * D, pos[r],
+                                          scratch, ref);
+            rows_all++;
+            sparse += nc > 0;
+            same += nc == ns[r] && memcmp(ref, sel + (size_t)r * stride, (size_t)nc * 4) == 0;
+        }
+        p0 += c;
+    }
+    /* The pooled keys against the CPU's (qwen4_qsa.c: they follow the raw keys). */
+    double worst = 0;
+    float *pool = (float *)malloc((size_t)S * NB * D * 4);
+    ok = ok && pool &&
+         cudaMemcpy(pool, pool_d, (size_t)S * NB * D * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (int s = 0; ok && s < S; s++)
+        for (int b = 0; b < P / RT; b++) {
+            const float *cp = st[s].q4_qsa + (size_t)P * D + (size_t)b * D;
+            const float *gp = pool + ((size_t)s * NB + b) * D;
+            for (int i = 0; i < D; i++) {
+                const double e = fabs((double)cp[i] - gp[i]);
+                if (e > worst) worst = e;
+            }
+        }
+    printf("  indexer, 2 slots x 300 positions in steps of 1-7 rows: %d/%d rows pick the CPU's "
+           "cells (%d sparse); pooled keys within %.1e\n", same, rows_all, sparse, worst);
+    TEST_ASSERT(ok, "indexer steps on the device");
+    TEST_ASSERT(sparse > 0 && same >= rows_all - rows_all / 100,
+                "the device's indexer picks the CPU's cells (but near ties)");
+    TEST_ASSERT(worst < 1e-5, "the device's pooled keys are the CPU's");
+    for (int s = 0; s < S; s++) free(st[s].q4_qsa);
+    free(kr); free(q); free(sel); free(pool);
+    cudaFree(kr_d); cudaFree(q_d); cudaFree(raw_d); cudaFree(pool_d); cudaFree(kn_d);
+    cudaFree(fr_d); cudaFree(sc_d); cudaFree(pos_d); cudaFree(slot_d); cudaFree(sel_d);
+    cudaFree(ns_d);
+}
+
 /* Part 7b: cu_moe_route has cu_moe_route_ref's picks and weights, bit for
  * bit, over expert counts, k, the three gatings, with and without a bias,
  * renormalised or scaled, on logits with and without ties. */
@@ -1663,6 +1773,7 @@ int main(void) {
     kq_parts();
     moe_parts();
     route_parts();
+    qsa_parts();
     f16_out_parts();
     gpt_oss_parts();
     attn_parts(mask);

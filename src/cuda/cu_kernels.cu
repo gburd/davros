@@ -3009,6 +3009,247 @@ extern "C" int cu_ple_conv(void *st, float *res, const float *gv, const float *c
     return LAUNCHED();
 }
 
+/* ── Qwen4's sparse attention indexer (transformer/qwen4_qsa.h) ────────── */
+
+#define QSA_THREADS 256
+
+/* The raw keys kraw [rows][d] into each row's slot's keys raw [slot][max_seq][d]
+ * at its position (a block per row). */
+__global__ void qsa_raw_kernel(const float *kraw, float *raw, const int *pos, const int *slot,
+                               int d, int max_seq) {
+    const int r = blockIdx.x;
+    float *rw = raw + ((size_t)slot[r] * max_seq + (size_t)pos[r]) * d;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) rw[i] = kraw[(size_t)r * d + i];
+}
+
+/* A block per row whose position completes a block of ratio cells: that
+ * block's pooled key [slot][max_seq / ratio + 1][d], the mean of its raw
+ * keys in member order (qwen4_qsa_store: the sum, then times 1 / ratio),
+ * RMS-normed by kn, NEOX-rotated over rot dims at the block's first cell.
+ * It runs after qsa_raw_kernel's launch, so the step's own raw keys are in. */
+__global__ void qsa_pool_kernel(const float *raw, float *pooled, const float *kn,
+                                const float *freq, const int *pos, const int *slot, int d,
+                                int ratio, int max_seq, int rot, float eps) {
+    __shared__ float pk[512];
+    const int r = blockIdx.x, p = pos[r], t = threadIdx.x;
+    if ((p + 1) % ratio != 0) return;
+    const size_t nb = (size_t)max_seq / ratio + 1;
+    const float *rw = raw + (size_t)slot[r] * max_seq * d;
+    const int first = p - ratio + 1;
+    for (int i = t; i < d; i += blockDim.x) {
+        float s = rw[(size_t)first * d + i];
+        for (int c = 1; c < ratio; c++) s += rw[(size_t)(first + c) * d + i];
+        pk[i] = s * (1.0f / (float)ratio);
+    }
+    float ss = 0.0f;
+    for (int i = t; i < d; i += blockDim.x) ss += pk[i] * pk[i];
+    ss = block_sum(ss);
+    const float sc = 1.0f / sqrtf(ss / (float)d + eps);
+    __syncthreads();
+    for (int i = t; i < d; i += blockDim.x) pk[i] = pk[i] * sc * kn[i];
+    __syncthreads();
+    float *po = pooled + ((size_t)slot[r] * nb + (size_t)(p / ratio)) * d;
+    const int half_ = rot / 2;
+    for (int i = t; i < d; i += blockDim.x) {
+        float v = pk[i];
+        if (i < rot) {
+            const int j = i < half_ ? i : i - half_;
+            const float th = (float)first * freq[j], c = cosf(th), s = sinf(th);
+            v = i < half_ ? pk[j] * c - pk[j + half_] * s : pk[j] * s + pk[j + half_] * c;
+        }
+        po[i] = v;
+    }
+}
+
+extern "C" int cu_qsa_store(void *st, const float *kraw, float *raw, float *pooled, const float *kn,
+                            const float *freq, const int *pos, const int *slot, int rows, int d,
+                            int ratio, int max_seq, int rot, float eps) {
+    if (rows <= 0) return 0;
+    if (d > 512 || ratio < 1 || rot > d) return -1;
+    qsa_raw_kernel<<<(unsigned)rows, 128, 0, ST(st)>>>(kraw, raw, pos, slot, d, max_seq);
+    qsa_pool_kernel<<<(unsigned)rows, 128, 0, ST(st)>>>(raw, pooled, kn, freq, pos, slot, d, ratio,
+                                                       max_seq, rot, eps);
+    return LAUNCHED();
+}
+
+/* A block per row: the row's visible complete blocks nv = (pos + 1) /
+ * ratio scored against its normed, rotated query heads q [rows][nh][d]
+ * (qwen4_qsa_pick: sum over heads of relu(q_h . pooled_b) times 1 /
+ * sqrt(d), each dot in index order), and when nv passes the budget n_top
+ * the n_top best blocks (every block above the n_top-th score, then
+ * blocks at it, earliest first), each expanded to its ratio cells in
+ * block order, then the tail (the newest (pos + 1) % ratio cells), into
+ * sel [rows][stride], their count into nsel (0: dense, every cell). The
+ * n_top-th score: a binary search over the scores' order-preserving
+ * integer keys, so the count of scores above it and the cut are exact. */
+__global__ void __launch_bounds__(QSA_THREADS) qsa_pick_kernel(
+    const float *q, const float *pooled, const int *pos, const int *slot, float *score, int *sel,
+    int *nsel, int nh, int d, int ratio, int n_top, int max_seq, int stride) {
+    __shared__ int cnt[QSA_THREADS / 32];
+    __shared__ unsigned cut_k;
+    __shared__ int above;
+    const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int p = pos[r], nv = (p + 1) / ratio;
+    if (nv <= n_top) {
+        if (t == 0) nsel[r] = 0;
+        return;
+    }
+    const size_t nb = (size_t)max_seq / ratio + 1;
+    const float *pb = pooled + (size_t)slot[r] * nb * d;
+    const float *qr = q + (size_t)r * nh * d, wsc = 1.0f / sqrtf((float)d);
+    float *sc = score + (size_t)r * nb;
+    /* Step 1: each block's score, a warp a block (the CPU's tn_vec_dot is a
+     * SIMD sum too: a score may differ from it in its last bits, so a pick
+     * may part from the CPU's only at a near tie). */
+    for (int b = w; b < nv; b += QSA_THREADS / 32) {
+        float s = 0.0f;
+        for (int h = 0; h < nh; h++) {
+            float qk = 0.0f;
+            for (int i = lane; i < d; i += 32) qk += qr[(size_t)h * d + i] * pb[(size_t)b * d + i];
+            qk = warp_sum(qk);
+            s += (qk > 0.0f ? qk : 0.0f) * wsc;
+        }
+        if (lane == 0) sc[b] = s;
+    }
+    __syncthreads();
+    /* Step 2: the n_top-th largest score's key by bisection over 32 bits. */
+    unsigned lo = 0, hi = 0xffffffffu;
+    while (lo < hi) {
+        const unsigned mid = lo + (hi - lo) / 2 + 1;
+        int c = 0;
+        for (int b = t; b < nv; b += QSA_THREADS) {
+            const unsigned u = __float_as_uint(sc[b]);
+            const unsigned key = u & 0x80000000u ? ~u : u | 0x80000000u;
+            c += key >= mid;
+        }
+        for (int o = 16; o > 0; o >>= 1) c += CU_SHFL_XOR(c, o);
+        if (lane == 0) cnt[w] = c;
+        __syncthreads();
+        int tot = 0;
+        for (int i = 0; i < QSA_THREADS / 32; i++) tot += cnt[i];
+        __syncthreads();
+        if (tot >= n_top) lo = mid;
+        else hi = mid - 1;
+    }
+    if (t == 0) {
+        cut_k = lo;
+        int a = 0;
+        for (int b = 0; b < nv; b++) {
+            const unsigned u = __float_as_uint(sc[b]);
+            a += (u & 0x80000000u ? ~u : u | 0x80000000u) > lo;
+        }
+        above = a;
+    }
+    __syncthreads();
+    /* Step 3, one thread (block order): the picks' cells, then the tail. */
+    if (t != 0) return;
+    int ties = n_top - above, n = 0;
+    int *sr = sel + (size_t)r * stride;
+    for (int b = 0; b < nv; b++) {
+        const unsigned u = __float_as_uint(sc[b]);
+        const unsigned key = u & 0x80000000u ? ~u : u | 0x80000000u;
+        if (key < cut_k || (key == cut_k && ties-- <= 0)) continue;
+        for (int i = 0; i < ratio; i++) sr[n++] = b * ratio + i;
+    }
+    for (int c = nv * ratio; c <= p; c++) sr[n++] = c;
+    nsel[r] = n;
+}
+
+extern "C" int cu_qsa_pick(void *st, const float *q, const float *pooled, const int *pos,
+                           const int *slot, float *score, int *sel, int *nsel, int rows, int nh,
+                           int d, int ratio, int n_top, int max_seq, int stride) {
+    if (rows <= 0) return 0;
+    qsa_pick_kernel<<<(unsigned)rows, QSA_THREADS, 0, ST(st)>>>(q, pooled, pos, slot, score, sel,
+                                                               nsel, nh, d, ratio, n_top, max_seq,
+                                                               stride);
+    return LAUNCHED();
+}
+
+/* Attention of the rows with picks (nsel[r] > 0) over their cells only (a
+ * block per (row, query head), the cells' scores, softmax, weighted sum of
+ * V, as q35_full_head's sparse branch), written over out's rows; the rows
+ * with nsel 0 keep the dense attention's output. K and V in the cache's
+ * layout (F16, or 8-bit codes and scales). */
+template <int HD, bool Q8>
+__global__ void __launch_bounds__(128) attn_sel_kernel(
+    const float *q, const void *kc, const void *vc, const __half *ksc, const __half *vsc,
+    const int *slot, const int *sel, const int *nsel, float *out, int nq, int nk, int max_seq,
+    int kv_ofs, int pos_elems, int stride, float scale) {
+    const int r = blockIdx.x, h = blockIdx.y, t = threadIdx.x, ns = nsel[r];
+    if (ns <= 0) return;
+    extern __shared__ float att[];   /* [stride]: the cells' scores, then weights */
+    __shared__ float qs[HD];
+    __shared__ float red[4];
+    const int kvh = h / (nq / nk);
+    for (int i = t; i < HD; i += blockDim.x) qs[i] = q[((size_t)r * nq + h) * HD + i];
+    __syncthreads();
+    const size_t base = ((size_t)slot[r] * pos_elems + kv_ofs + (size_t)kvh * HD) * (size_t)max_seq;
+    const int *sr = sel + (size_t)r * stride;
+    /* Scores: a thread a cell. */
+    float mx = -3.402823e38f;
+    for (int c = t; c < ns; c += blockDim.x) {
+        const size_t kr = base + (size_t)sr[c] * HD;
+        float s = 0.0f;
+        for (int e = 0; e < HD; e += 8) {
+            float4 a, b;
+            kv_load8<Q8>(kc, ksc, kr + e, a, b);
+            s += a.x * qs[e] + a.y * qs[e + 1] + a.z * qs[e + 2] + a.w * qs[e + 3] +
+                 b.x * qs[e + 4] + b.y * qs[e + 5] + b.z * qs[e + 6] + b.w * qs[e + 7];
+        }
+        s *= scale;
+        att[c] = s;
+        mx = fmaxf(mx, s);
+    }
+    mx = warp_max(mx);
+    if ((t & 31) == 0) red[t >> 5] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    __syncthreads();
+    float z = 0.0f;
+    for (int c = t; c < ns; c += blockDim.x) {
+        const float e = expf(att[c] - mx);
+        att[c] = e;
+        z += e;
+    }
+    z = block_sum(z);
+    __syncthreads();
+    /* Values: a thread a dim (HD up to 256: 2 dims a thread at 128 threads). */
+    for (int i = t; i < HD; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int c = 0; c < ns; c++) {
+            const size_t o = base + (size_t)sr[c] * HD + i;
+            const float v = Q8 ? (float)((const int8_t *)vc)[o] * __half2float(vsc[o / 32])
+                               : __half2float(((const __half *)vc)[o]);
+            acc += att[c] * v;
+        }
+        out[((size_t)r * nq + h) * HD + i] = acc / z;
+    }
+}
+
+extern "C" int cu_attention_sel(void *st, const float *q, const void *kc, const void *vc,
+                                const CuKvScales *sc, const int *slot, const int *sel,
+                                const int *nsel, float *out, int rows, int nq, int nk, int hd,
+                                int max_seq, int kv_ofs, int pos_elems, int stride, float scale) {
+    if (rows <= 0) return 0;
+    if ((size_t)stride * 4 > 40 * 1024) return -1;   /* the cells' scores in shared memory */
+    const dim3 g((unsigned)rows, (unsigned)nq);
+    const size_t shm = (size_t)stride * 4;
+    const __half *ks = sc ? (const __half *)sc->k : NULL, *vs = sc ? (const __half *)sc->v : NULL;
+#define SEL_LAUNCH(H)                                                                           \
+    do {                                                                                        \
+        if (sc) attn_sel_kernel<H, true><<<g, 128, shm, ST(st)>>>(q, kc, vc, ks, vs, slot,   \
+                    sel, nsel, out, nq, nk, max_seq, kv_ofs, pos_elems, stride, scale);         \
+        else attn_sel_kernel<H, false><<<g, 128, shm, ST(st)>>>(q, kc, vc, ks, vs, slot,     \
+                    sel, nsel, out, nq, nk, max_seq, kv_ofs, pos_elems, stride, scale);         \
+    } while (0)
+    if (hd == 64) SEL_LAUNCH(64);
+    else if (hd == 128) SEL_LAUNCH(128);
+    else if (hd == 256) SEL_LAUNCH(256);
+    else return -1;
+#undef SEL_LAUNCH
+    return LAUNCHED();
+}
+
 /* Greedy sampling on the device (row 5-193): block r writes ids[r], the
  * index sample_argmax (sampling/argmax.c) picks from row r of logits:
  * the first index of the largest value, a NaN never chosen unless
