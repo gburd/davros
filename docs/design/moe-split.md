@@ -64,7 +64,7 @@ estimated, not measured). It pays only if the CPU's experts overlap the GPU's at
 5. **The planner**: a MoE model whose dense part (attention, router, shared experts, embedding,
    classifier) plus KV fits the GPU takes the MoE split; `--cpu-moe` / `--n-cpu-moe N` (llama.cpp
    names) force it and keep the experts of the first N layers on the CPU. The hot-expert GPU
-   cache (expert-hit counters exist: `count_expert_hit`, moe_ffn.c) is a later step.
+   cache (`--moe-cache-mib`) is in its own section below.
 
 ## Expected numbers
 
@@ -104,3 +104,24 @@ attention and the dense parts off the CPU and run them while the CPU works.
 - e2e: TinyMixtral-4x248M Q8_0 (fits Q8_0 on the GPU path) split on floki, replies equal to the
   CPU server's; Mixtral-8x7B Q4_K_M c1/c4/c16 split against CPU alone and llama.cpp
   `--cpu-moe`.
+
+## The hot-expert cache (`--moe-cache-mib N|auto`, rows 5-17, 5-245)
+
+With every expert layer on the host, `--moe-cache-mib` gives the GPU N MiB (auto: what is left
+after the weights and the full context's KV) of the most-picked routed experts. Each host layer
+gets an even share of slots. A step routes every row on the host; the picks of cached experts
+run on the GPU while the CPU runs the others, and the host adds every pick in pick order.
+
+- CUDA (row 5-245): the GPU runs its picks with kernels that reproduce the host's arithmetic on
+  the host's own Q8_K activations (`src/cuda/cu_hotexp.cu`), so the results are the uncached
+  split's bit for bit, whichever experts are cached. At create the part runs one expert on both
+  sides and compares every output; a mismatch (a host whose SiLU or Q4_K dot this file does not
+  reproduce, NEON or RVV) refuses the cache, logged and in `/v1/config` as
+  `"moe_cache": "refused (...)"`. Q4_K gate and up with Q4_K or Q6_K down only: MXFP4 (GPT-OSS)
+  and other types get no cache layer.
+- Slots start with experts 0..n-1 and move to the hottest at step boundaries: hits halve every
+  64 steps, a swap needs twice the coldest slot's hits, at most 16 swaps a step.
+- Vulkan (row 5-17): its cached picks run on the GPU's own kernels and their sum in another
+  order, so results depend on which experts are cached (`[KNOWN] row 5-250`).
+- `/v1/config` `features.placement`: `moe_cache_mib` (the size) and `moe_cache` (`"exact"`, the
+  Vulkan `[KNOWN]` text, `"refused (why)"`, or null when none was asked).

@@ -68,8 +68,10 @@ static const DavrosCfgKey g_schema[] = {
       "count per device: n1,n2,...; the flag is also --n-gpu-layers and -ngl)", NULL, 0, 0, 0 },
     { "gpu-attention",   DAVROS_CFG_STRING, "hardware", "GPU attention kernel", "head|gqa", 0, 0, 0 },
     { "moe-cache-mib",   DAVROS_CFG_STRING, "hardware",
-      "With the MoE split on Vulkan: MiB of the GPU for its most used routed experts (a number, "
-      "or auto: what is left after the weights and the KV); 0, the default: none", NULL, 0, 0, 0 },
+      "With the MoE split on CUDA or Vulkan: MiB of the GPU for its most used routed experts (a "
+      "number, or auto: what is left after the weights and the KV); 0, the default: none. On "
+      "CUDA the results are the uncached split's (Q4_K and Q6_K experts; MXFP4 gets none yet); "
+      "on Vulkan they depend on which experts were cached ([KNOWN] row 5-250)", NULL, 0, 0, 0 },
     { "override-tensor", DAVROS_CFG_LIST,   "hardware",
       "With a GPU --device and a MoE model: PATTERN=TARGET,... (llama.cpp's -ot): GGUF tensors "
       "matching the regular expression go to CPU or the device; CPU takes whole layers' routed "

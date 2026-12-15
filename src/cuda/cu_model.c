@@ -606,6 +606,23 @@ struct CuModel {
     unsigned char *st_host[2];
     cudaEvent_t st_ev[2];
     size_t st_bytes;
+    /* The MoE split's cache of hot experts with the host's bits (row
+     * 5-245, DvHostFfn.run_cached): part layer i keeps hc[i].n of its
+     * experts in hc[i].w (gate, up, down at strides s13, s13, s2, GGUF's
+     * own blocks), and runs a step's picks of them on cu_hx_experts while
+     * the host runs the rest. NULL: no such cache. */
+    struct CuHotLayer *hc;
+    int hc_poly;              /* the host's SiLU: 1 its AVX-512 polynomial, 0 glibc's expf */
+    int hc_steps;             /* steps since create, for the hit counts' decay */
+    unsigned long long hc_picks, hc_dev;   /* picks the cache layers saw, and ran here */
+    void *hc_in;              /* device: a step's Q8_K rows, slots, rows; then g, u, hq, y */
+    unsigned char *hc_host;   /* pinned: the same lists in, y out */
+    cudaEvent_t hc_ev;        /* the device's picks are back in hc_host */
+    size_t hc_xq, hc_lists, hc_y;   /* byte offsets in hc_in / hc_host */
+    float *hc_g, *hc_u, *hc_yd;
+    void *hc_hq;
+    const char *hc_why;       /* why the part made no cache though asked */
+    int hc_rows;              /* the rows of the layer run_cached is running */
     int failed;               /* a launch failed while queueing the step */
     /* Device memory the part holds: each allocation (the arena, kc, vc,
      * wtmp, each F16 copy) at its cost in whole granules (alloc_cost). */
@@ -1603,6 +1620,8 @@ static void free_w(CuW *o) {
     free(o->tr);
 }
 
+static void hc_free(CuModel *m);
+
 void cu_model_free(CuModel *m) {
     if (!m) return;
     cudaSetDevice(m->dev->index);
@@ -1623,6 +1642,7 @@ void cu_model_free(CuModel *m) {
         if (m->st_ev[b]) cudaEventDestroy(m->st_ev[b]);
     }
     free(m->st_lay);
+    hc_free(m);
     cudaFreeHost(m->tp_err_h);
     cudaFreeHost(m->hx_h);
     cudaFreeHost(m->meta_h);
@@ -1965,6 +1985,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
                           int l0, int l1, int max_seq, int max_rows, int rank, int n,
                           const unsigned char *host, int stream, size_t *tmp);
 static int st_setup(CuModel *m, const MoEConfig *mc);
+static void hc_setup(CuModel *m, const MoEConfig *mc);
 
 /* The dims of a head RoPE rotates: Phi-3's rope_dim, else the whole head. */
 static int rope_rot(const Config *cfg, int hd) {
@@ -2134,6 +2155,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     /* Before the copies, which take half of what is left: the set's
      * buffer is counted in the part's fixed bytes (part_layout). */
     if (stream) *host->stream_rows = st_setup(m, mc);
+    hc_setup(m, mc);
     make_f16_copies(m);
 #if !defined(DAVROS_HIP)
     lt_plans(m);
@@ -2155,6 +2177,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
 }
 
 size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0; }
+
+unsigned long long cu_model_hc_device_picks(const CuModel *m) { return m ? m->hc_dev : 0; }
 size_t cu_model_arena_unused(const CuModel *m) { return m ? m->arena_cap - m->arena_used : 0; }
 
 void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want) {
@@ -3200,6 +3224,372 @@ static void record_step(CuModel *m, int n, int nw) {
     record_out(m, n, nw);
 }
 
+/* ── The MoE split's expert cache with the host's bits (row 5-245) ──────────
+ *
+ * Each host layer the host runs in part (DvHostFfn.partial_ok) with Q4_K gate
+ * and up and Q4_K or Q6_K down gets hc[i].n slots of its experts in their
+ * GGUF bytes, the host's cache_bytes split evenly. A step's host layer with
+ * slots runs through DvHostFfn.run_cached: the host routes and quantizes
+ * the rows, hc_launch copies its Q8_K rows and the list of cached picks in,
+ * runs them (cu_hx_experts, the host's arithmetic) and copies the outputs
+ * out, the host runs its own picks meanwhile, then hc_wait waits and the
+ * host sums all picks. So the cache changes no bit: the result is the
+ * uncached split's (the bits check at create holds the kernels to that).
+ *
+ * Slots change only at a step's start (hc_refill), on the stream before the
+ * step's first segment: the step before has ended (one in flight), so no
+ * queued kernel reads a slot as it changes. Hits are counted from the
+ * routing the host reports, halved every HC_DECAY_STEPS steps; a swap needs
+ * HC_SWAP_MARGIN times the cold slot's hits, at most HC_REFILL_MAX a step. */
+#define HC_DECAY_STEPS 64
+#define HC_SWAP_MARGIN 2.0f
+#define HC_REFILL_MAX 16
+#define HC_CHECK_ROWS 3
+
+typedef struct CuHotLayer {
+    int n;                    /* slots (0: no cache for this layer) */
+    int q6;                   /* down is Q6_K (else Q4_K) */
+    size_t s13, s2;           /* a slot's gate (and up) bytes, and down's */
+    unsigned char *w1, *w3, *w2;   /* device: [n] slots each */
+    int *slot_of;             /* [ne] expert -> slot, -1 */
+    int *ex_of;               /* [n] slot -> expert, -1: empty */
+    unsigned char *on_dev;    /* [ne] slot_of >= 0 (DvHostFfn.run_cached's) */
+    float *hits;              /* [ne] decayed pick counts */
+} CuHotLayer;
+
+/* A host layer's GGUF types for the cache, or a reason it takes none. */
+static const char *hc_types(const TransformerWeights *w, int l, int *q6) {
+    const int g13 = w->expert_w13_quant_per_layer ? w->expert_w13_quant_per_layer[l]
+                                                  : w->expert_w13_quant_type;
+    const int g2 = w->expert_w2_quant_per_layer ? w->expert_w2_quant_per_layer[l]
+                                                : w->expert_w2_quant_type;
+    if (g13 != GGUF_TYPE_Q4_K || (g2 != GGUF_TYPE_Q4_K && g2 != GGUF_TYPE_Q6_K))
+        return g13 == GGUF_TYPE_MXFP4 || g2 == GGUF_TYPE_MXFP4
+                   ? "MXFP4 experts (GPT-OSS) have no host-order GPU kernels yet"
+                   : "the experts' types have no host-order GPU kernels (Q4_K gate/up and "
+                     "Q4_K or Q6_K down only)";
+    *q6 = g2 == GGUF_TYPE_Q6_K;
+    return NULL;
+}
+
+static void hc_free(CuModel *m) {
+    for (int i = 0; m->hc && i < m->n_layers; i++) {
+        CuHotLayer *y = &m->hc[i];
+        cudaFree(y->w1);
+        cudaFree(y->w3);
+        cudaFree(y->w2);
+        free(y->slot_of);
+        free(y->ex_of);
+        free(y->on_dev);
+        free(y->hits);
+    }
+    free(m->hc);
+    m->hc = NULL;
+    cudaFree(m->hc_in);
+    cudaFreeHost(m->hc_host);
+    if (m->hc_ev) cudaEventDestroy(m->hc_ev);
+    m->hc_in = NULL;
+    m->hc_host = NULL;
+    m->hc_ev = NULL;
+}
+
+/* Expert e of host layer l into slot k of part layer i (synchronous: at
+ * create, and from hc_refill, which runs between steps). 0 or -1. */
+static int hc_put(CuModel *m, int i, int k, int e) {
+    CuHotLayer *y = &m->hc[i];
+    const int l = m->l0 + i;
+    const TransformerWeights *w = m->w;
+    const DvHostFfn *h = m->host;
+    /* --expert-stream: through the host's RAM cache, not the mapping. */
+    const void *mt[3] = { w->moe_w1[l][e], w->moe_w3[l][e], w->moe_w2[l][e] };
+    int ref = h->expert_get ? h->expert_get(h->ud, l, e, mt) : -2;
+    if (ref == -2) {
+        mt[0] = w->moe_w1[l][e]; mt[1] = w->moe_w3[l][e]; mt[2] = w->moe_w2[l][e];
+    }
+    cudaStream_t s = m->dev->stream;
+    const int ok = cudaMemcpyAsync(y->w1 + (size_t)k * y->s13, mt[0], y->s13,
+                                   cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                   cudaMemcpyAsync(y->w3 + (size_t)k * y->s13, mt[1], y->s13,
+                                   cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                   cudaMemcpyAsync(y->w2 + (size_t)k * y->s2, mt[2], y->s2,
+                                   cudaMemcpyHostToDevice, s) == cudaSuccess &&
+                   cudaStreamSynchronize(s) == cudaSuccess;
+    if (ref != -2) h->expert_put(h->ud, ref);
+    if (!ok) return -1;
+    if (y->ex_of[k] >= 0) {
+        y->slot_of[y->ex_of[k]] = -1;
+        y->on_dev[y->ex_of[k]] = 0;
+    }
+    y->ex_of[k] = e;
+    y->slot_of[e] = k;
+    y->on_dev[e] = 1;
+    return 0;
+}
+
+/* The device's run of `entries` picks of part layer i (slots and rows in
+ * hc_host's lists, the Q8_K rows at hc_host + hc_xq), outputs to hc_host +
+ * hc_y, queued on the stream; hc_ev marks them back. 0 or -1. */
+static int hc_run(CuModel *m, int i, int n_rows, int entries) {
+    const CuHotLayer *y = &m->hc[i];
+    cudaStream_t s = m->dev->stream;
+    const size_t xq_bytes = (size_t)n_rows * (size_t)(m->dim / 256) * cu_hx_q8k_bytes();
+    const size_t lists = 2 * (size_t)m->max_rows * (size_t)m->top_k * sizeof(int);
+    const int *slot = (const int *)((char *)m->hc_in + m->hc_lists);
+    const int *row = slot + (size_t)m->max_rows * (size_t)m->top_k;
+    if (entries == 0) return cudaEventRecord(m->hc_ev, s) == cudaSuccess ? 0 : -1;
+    if (cudaMemcpyAsync((char *)m->hc_in + m->hc_xq, m->hc_host + m->hc_xq, xq_bytes,
+                        cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync((char *)m->hc_in + m->hc_lists, m->hc_host + m->hc_lists, lists,
+                        cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return -1;
+    if (cu_hx_experts(s, y->w1, y->w3, y->s13, y->w2, y->s2, y->q6, (char *)m->hc_in + m->hc_xq,
+                      slot, row, entries, m->dim, m->ehid, m->hc_g, m->hc_u, m->hc_hq, m->hc_yd,
+                      m->hc_poly) != 0)
+        return -1;
+    if (cudaMemcpyAsync(m->hc_host + m->hc_y, m->hc_yd, (size_t)entries * (size_t)m->dim * 4,
+                        cudaMemcpyDeviceToHost, s) != cudaSuccess)
+        return -1;
+    return cudaEventRecord(m->hc_ev, s) == cudaSuccess ? 0 : -1;
+}
+
+/* The bits check for part layer i, whose slot 0 holds an expert: the
+ * host's output for HC_CHECK_ROWS rows of it (DvHostFfn.expert_ref) against
+ * cu_hx_experts with each SiLU form. Returns the form that matches (0 or
+ * 1, also set in hc_poly), or -1 with *why naming the first differing
+ * output, or -2 when the host cannot say (expert_ref failed). */
+static int hc_check(CuModel *m, int i, char *why, size_t why_cap) {
+    const int R = HC_CHECK_ROWS, dim = m->dim, e = m->hc[i].ex_of[0];
+    const size_t xq_row = (size_t)(dim / 256) * cu_hx_q8k_bytes();
+    float *x = (float *)malloc((size_t)R * dim * sizeof(float));
+    float *ref = (float *)malloc((size_t)R * dim * sizeof(float));
+    int rc = -2;
+    /* Rows of moderate size with a few large values, as normed rows have. */
+    for (int k = 0; x && k < R * dim; k++) {
+        const unsigned v = (unsigned)k * 2654435761u + 12345u;
+        x[k] = ((float)(v >> 8) / 16777216.0f - 0.5f) * ((k % 61) == 0 ? 12.0f : 2.0f);
+    }
+    if (x && ref && R <= m->max_rows &&
+        m->host->expert_ref(m->host->ud, m->l0 + i, e, x, R, m->hc_host + m->hc_xq, ref) == 0) {
+        int *slot = (int *)(m->hc_host + m->hc_lists);
+        int *row = slot + (size_t)m->max_rows * (size_t)m->top_k;
+        for (int k = 0; k < R; k++) { slot[k] = 0; row[k] = k; }
+        rc = -1;
+        size_t first = 0;
+        float want = 0.0f, got = 0.0f;
+        for (int poly = 0; rc < 0 && poly < 2; poly++) {
+            m->hc_poly = poly;
+            const float *y = (const float *)(m->hc_host + m->hc_y);
+            if (hc_run(m, i, R, R) != 0 || cudaEventSynchronize(m->hc_ev) != cudaSuccess) break;
+            /* DAVROS_CU_HC_PLANT=1 (tests): a kernel one ulp off, which the
+             * check must refuse. */
+            if (getenv("DAVROS_CU_HC_PLANT"))
+                ((float *)(m->hc_host + m->hc_y))[7] = nextafterf(y[7], INFINITY);
+            size_t k = 0;
+            while (k < (size_t)R * dim && memcmp(&y[k], &ref[k], 4) == 0) k++;
+            if (k == (size_t)R * dim) rc = poly;
+            else if (poly == 0 || k > first) { first = k; want = ref[k]; got = y[k]; }
+        }
+        if (rc < 0)
+            snprintf(why, why_cap, "the GPU's expert outputs differ from the host's (layer %d, "
+                     "expert %d, %s down, output %zu of %zu: host %.9g, GPU %.9g)", m->l0 + i, e,
+                     m->hc[i].q6 ? "Q6_K" : "Q4_K", first, (size_t)R * dim, (double)want,
+                     (double)got);
+    }
+    (void)xq_row;
+    free(x);
+    free(ref);
+    return rc;
+}
+
+/* The cache's slots, step buffers and bits check, after the part's own
+ * buffers (alloc_buffers). Without the host's ask (cache_bytes, a host of
+ * ABI 26), nothing. Where it makes none though asked, *host->cache_why
+ * says why, and the split runs as without one. */
+static void hc_setup(CuModel *m, const MoEConfig *mc) {
+    const DvHostFfn *h = m->host;
+    static char why[320];
+    if (h && h->cache_used) *h->cache_used = 0;
+    if (!h || h->cache_bytes == 0 || !h->run_cached || !h->expert_ref || !h->partial_ok ||
+        !mc || !mc->is_moe || m->tp_n > 1)
+        return;
+    const char *no = NULL;
+    int nh = 0;
+    size_t per_max = 0;
+    for (int i = 0; i < m->n_layers; i++) {
+        const int l = m->l0 + i, q6 = 0;
+        int dq6 = q6;
+        if (!h->layers[l] || !h->partial_ok[l] || !moe_layer_is_moe(mc, l)) continue;
+        const char *t = hc_types(m->w, l, &dq6);
+        if (t) { no = t; continue; }
+        nh++;
+    }
+    if (nh == 0 || mc->expert_hidden_dim % 256 || m->dim % 256) {
+        snprintf(why, sizeof(why), "%s", no ? no : "no host layer the cache can take");
+        m->hc_why = why;
+        if (h->cache_why) *h->cache_why = m->hc_why;
+        return;
+    }
+    m->ne = mc->num_experts;
+    m->top_k = mc->num_experts_per_tok;
+    m->ehid = mc->expert_hidden_dim;
+    const size_t R = (size_t)m->max_rows, E = R * (size_t)m->top_k, dim = (size_t)m->dim;
+    const size_t eh = (size_t)m->ehid, q8k = cu_hx_q8k_bytes();
+    /* Step buffers: the rows' Q8_K and the two lists in; g, u, the hidden
+     * rows' Q8_K and the outputs on the device; the outputs out. */
+    m->hc_xq = 0;
+    m->hc_lists = (R * (dim / 256) * q8k + 255) & ~(size_t)255;
+    m->hc_y = m->hc_lists + ((2 * E * sizeof(int) + 255) & ~(size_t)255);
+    const size_t in_bytes = m->hc_y + E * dim * 4;
+    const size_t scratch = 2 * E * eh * 4 + E * (eh / 256) * q8k + E * dim * 4 + 1024;
+    m->hc = (CuHotLayer *)calloc((size_t)m->n_layers, sizeof(CuHotLayer));
+    int ok = m->hc && cudaMallocHost((void **)&m->hc_host, in_bytes) == cudaSuccess &&
+             cudaEventCreateWithFlags(&m->hc_ev, cudaEventDisableTiming) == cudaSuccess &&
+             (m->hc_in = dev_alloc(m, in_bytes + scratch)) != NULL;
+    if (ok) {
+        char *sc = (char *)m->hc_in + ((in_bytes + 255) & ~(size_t)255);
+        m->hc_g = (float *)sc;
+        m->hc_u = m->hc_g + E * eh;
+        m->hc_hq = m->hc_u + E * eh;
+        m->hc_yd = (float *)((char *)m->hc_hq + ((E * (eh / 256) * q8k + 255) & ~(size_t)255));
+    }
+    size_t room = ok && h->cache_bytes > in_bytes + scratch ? h->cache_bytes - in_bytes - scratch : 0;
+    size_t used = in_bytes + scratch;
+    for (int i = 0; ok && i < m->n_layers; i++) {
+        CuHotLayer *y = &m->hc[i];
+        const int l = m->l0 + i;
+        if (!h->layers[l] || !h->partial_ok[l] || !moe_layer_is_moe(mc, l) ||
+            hc_types(m->w, l, &y->q6))
+            continue;
+        y->s13 = (size_t)m->ehid * (dim / 256) * 144;
+        y->s2 = dim * (eh / 256) * (y->q6 ? 210 : 144);
+        const size_t per = 2 * y->s13 + y->s2;
+        if (per > per_max) per_max = per;
+        int n = (int)(room / (size_t)nh / per);
+        if (n > m->ne) n = m->ne;
+        if (n < 1) continue;
+        y->w1 = (unsigned char *)dev_alloc(m, (size_t)n * y->s13);
+        y->w3 = (unsigned char *)dev_alloc(m, (size_t)n * y->s13);
+        y->w2 = (unsigned char *)dev_alloc(m, (size_t)n * y->s2);
+        y->slot_of = (int *)malloc((size_t)m->ne * sizeof(int));
+        y->ex_of = (int *)malloc((size_t)n * sizeof(int));
+        y->on_dev = (unsigned char *)calloc((size_t)m->ne, 1);
+        y->hits = (float *)calloc((size_t)m->ne, sizeof(float));
+        ok = y->w1 && y->w3 && y->w2 && y->slot_of && y->ex_of && y->on_dev && y->hits;
+        for (int e = 0; ok && e < m->ne; e++) y->slot_of[e] = -1;
+        for (int k = 0; ok && k < n; k++) y->ex_of[k] = -1;
+        /* The first fill: experts 0..n-1 (no counts yet; the refills move
+         * them to the hot ones within the first steps). */
+        for (int k = 0; ok && k < n; k++) ok = hc_put(m, i, k, k) == 0;
+        if (!ok) {
+            /* The device is fuller than its free count said (granules,
+             * the driver's own): the layers already filled keep their
+             * slots, this one and the rest get none. */
+            cudaFree(y->w1);
+            cudaFree(y->w3);
+            cudaFree(y->w2);
+            y->w1 = y->w3 = y->w2 = NULL;
+            (void)cudaGetLastError();
+            ok = y->slot_of && y->ex_of && y->on_dev && y->hits;
+            for (int e = 0; ok && e < m->ne; e++) { y->slot_of[e] = -1; y->on_dev[e] = 0; }
+            break;
+        }
+        y->n = n;
+        used += (size_t)n * per;
+    }
+    int checked = -2;
+    for (int i = 0; ok && checked == -2 && i < m->n_layers; i++)
+        if (m->hc[i].n > 0) checked = hc_check(m, i, why, sizeof(why));
+    if (!ok || checked < 0) {
+        if (!ok) snprintf(why, sizeof(why), "out of device memory for the expert cache");
+        else if (checked == -2) snprintf(why, sizeof(why), "no cache layer got a slot "
+                                         "(%.0f MB per expert)", (double)per_max / 1e6);
+        (void)cudaGetLastError();
+        fprintf(stderr, "Warning: [moe-split] no expert cache on the GPU: %s\n", why);
+        hc_free(m);
+        m->hc_why = why;
+        if (h->cache_why) *h->cache_why = m->hc_why;
+        return;
+    }
+    m->hc_poly = checked;
+    if (h->cache_used) *h->cache_used = used;
+    printf("[moe-split] the GPU's expert cache has the host's bits (checked: layer %d, %d rows, "
+           "SiLU %s)\n", m->l0, HC_CHECK_ROWS, checked ? "AVX-512 polynomial" : "libm expf");
+}
+
+/* hc_refill: at a step's start, per cache layer, its hottest uncached
+ * expert against its coldest slot while the hot one's hits exceed the
+ * cold one's by HC_SWAP_MARGIN; HC_REFILL_MAX swaps a step at most, from a
+ * cursor so every layer gets its turn. */
+static void hc_refill(CuModel *m) {
+    if (++m->hc_steps % HC_DECAY_STEPS == 0)
+        for (int i = 0; i < m->n_layers; i++)
+            for (int e = 0; m->hc[i].n && e < m->ne; e++) m->hc[i].hits[e] *= 0.5f;
+    int swaps = 0;
+    for (int t = 0; t < m->n_layers && swaps < HC_REFILL_MAX; t++) {
+        const int i = (m->hc_steps + t) % m->n_layers;
+        CuHotLayer *y = &m->hc[i];
+        while (y->n && swaps < HC_REFILL_MAX) {
+            int hot = -1, cold = 0;
+            for (int e = 0; e < m->ne; e++)
+                if (y->slot_of[e] < 0 && (hot < 0 || y->hits[e] > y->hits[hot])) hot = e;
+            for (int k = 1; k < y->n; k++)
+                if (y->hits[y->ex_of[k]] < y->hits[y->ex_of[cold]]) cold = k;
+            if (hot < 0 || y->hits[hot] <= HC_SWAP_MARGIN * y->hits[y->ex_of[cold]] ||
+                y->hits[hot] < 1.0f)
+                break;
+            if (hc_put(m, i, cold, hot) != 0) {
+                m->failed = 1;
+                return;
+            }
+            swaps++;
+        }
+    }
+}
+
+/* DvHostDev for run_cached: the launch copies the rows and lists the host
+ * gives into hc_host, counts the hits, and queues the device's picks. */
+typedef struct { CuModel *m; int i; } HcRun;
+
+static int hc_launch(void *arg, const DvHostRoute *dv) {
+    HcRun *r = (HcRun *)arg;
+    CuModel *m = r->m;
+    CuHotLayer *y = &m->hc[r->i];
+    const int n = m->hc_rows;
+    for (int j = 0; dv->pick && j < n * m->top_k; j++)
+        if (dv->pick[j] >= 0 && dv->pick[j] < m->ne) y->hits[dv->pick[j]] += 1.0f;
+    m->hc_picks += (unsigned long long)n * (unsigned long long)m->top_k;
+    m->hc_dev += (unsigned long long)dv->n_dev;
+    if (dv->xq_row != (size_t)(m->dim / 256) * cu_hx_q8k_bytes() ||
+        dv->n_dev > m->max_rows * m->top_k)
+        return -1;
+    memcpy(m->hc_host + m->hc_xq, dv->xq, (size_t)n * dv->xq_row);
+    int *slot = (int *)(m->hc_host + m->hc_lists);
+    int *row = slot + (size_t)m->max_rows * (size_t)m->top_k;
+    for (int j = 0; j < dv->n_dev; j++) {
+        slot[j] = y->slot_of[dv->expert[j]];
+        row[j] = dv->row[j];
+        if (slot[j] < 0) return -1;
+    }
+    return hc_run(m, r->i, n, dv->n_dev);
+}
+
+static const float *hc_wait(void *arg) {
+    HcRun *r = (HcRun *)arg;
+    if (cudaEventSynchronize(r->m->hc_ev) != cudaSuccess) return NULL;
+    return (const float *)(r->m->hc_host + r->m->hc_y);
+}
+
+/* Part layer i's host FFN for the n rows in hx_h: with the device's cached
+ * picks where it has a cache layer, else the host's alone. */
+static int host_layer_ffn(CuModel *m, int i, int n) {
+    const DvHostFfn *h = m->host;
+    if (!m->hc || !m->hc[i].n) return h->run(h->ud, m->l0 + i, m->hx_h, n);
+    HcRun r = { m, i };
+    const DvHostDev dev = { hc_launch, hc_wait, &r };
+    m->hc_rows = n;
+    return h->run_cached(h->ud, m->l0 + i, m->hx_h, n, m->hc[i].on_dev, &dev);
+}
+
 /* The MoE split (m->host): one segment of a step, the layers from part
  * layer `from` up to the attention of the next host layer, whose rows go
  * to hx_h (*stop gets that layer; -1 when the segment ran to the end and
@@ -3764,7 +4154,8 @@ static void queue_step(CuModel *m, int n, int nw) {
         /* The MoE split: each host layer's rows come back, the host adds
          * its FFN, and the next segment takes them (on this thread). */
         d->chained = 0;   /* the gap after the previous step is not one GPU step's */
-        for (int from = 0, stop = -1;; from = stop + 1) {
+        if (m->hc) hc_refill(m);   /* the step before has ended: no kernel reads a slot */
+        for (int from = 0, stop = -1; !m->failed; from = stop + 1) {
             record_seg(m, n, nw, from, &stop);
             if (stop < 0) break;
             /* Each segment's own device time into the busy total (collect
@@ -3772,7 +4163,7 @@ static void queue_step(CuModel *m, int n, int nw) {
             float ms = 0.0f;
             if (m->failed || cudaEventRecord(d->ev_end[d->cur], d->stream) != cudaSuccess ||
                 cudaEventSynchronize(d->ev_end[d->cur]) != cudaSuccess ||
-                m->host->run(m->host->ud, m->l0 + stop, m->hx_h, n) != 0) {
+                host_layer_ffn(m, stop, n) != 0) {
                 m->failed = 1;
                 break;
             }

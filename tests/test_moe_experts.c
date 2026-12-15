@@ -523,7 +523,8 @@ static void test_rows_partial(void) {
  * picks run "elsewhere" (moe_expert_reference: the arithmetic a device
  * reproduces), handed back through TnMoEExternal and summed by the
  * executor. moe_ffn_forward_rows_ext gives the bits of moe_ffn_forward_rows
- * for 1 and 6 rows, Q5_0 and Q6_K down, with and without a shared expert;
+ * for 1, 6 and 40 rows (40: every expert with several uses, the K-quant
+ * multi-vector dots), Q5_0 and Q6_K down, with and without a shared expert;
  * the launch gets the rows' Q8_K activations (the reference's) and the
  * external picks grouped by expert, rows ascending; a wrong external
  * output changes exactly the row of that pick. The references are made
@@ -574,7 +575,7 @@ static const float *ext_zero_wait(void *arg) { return (const float *)arg; }
 static void test_rows_external(void) {
     unsigned long long r; rng_seed(&r, 523);
     ThreadPool *tp = threadpool_create(3);
-    enum { N = 6 };
+    enum { N = 40 };
     const size_t xq_row = sizeof(TnQ8KActBlock) * (DIM / 256);
     for (int kind = 0; kind < 3; kind++) {
         /* kind 0: Q4_K/Q5_0 with a shared expert; 1: the same without; 2: Q6_K down. */
@@ -590,7 +591,7 @@ static void test_rows_external(void) {
         for (int i = 0; ok && i < N * DIM; i++) x0[i] = rng_float(&r) * 2.0f - 1.0f;
         unsigned char ext_of[NEXP];
         for (int e = 0; e < NEXP; e++) ext_of[e] = (unsigned char)(e % 3 == 1);
-        for (int n = 1; ok && n <= N; n += N - 1) {
+        for (int n = 1; ok && n <= N; n = n == 1 ? 6 : n == 6 ? N : N + 1) {
             int pick[N * TOPK];
             float wgt[N * TOPK];
             /* The normed rows (b.xb after a call), then every row's output

@@ -211,6 +211,11 @@ typedef struct {
     HostFfn          moe_split;
     int              moe_split_n;    /* layers whose experts run on the CPU */
     size_t           moe_cache_bytes; /* the GPU's hot-expert cache (--moe-cache-mib); 0: none */
+    /* What the cache is, for /v1/config's moe_cache: NULL when none was
+     * asked; "exact" (the host's bits, row 5-245), "[KNOWN] row 5-250: ..."
+     * (Vulkan's, whose bits depend on history), or "refused (...)" (asked,
+     * none made, and why). A string that lives as long as the process. */
+    const char      *moe_cache_status;
     /* --placement auto with a model that fits the GPU (ROADMAP 3.18): the
      * stable rule's decision, for /v1/config. auto_decided 0: auto made no
      * such decision (a fixed --placement, a split, or no GPU). */

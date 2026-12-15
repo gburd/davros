@@ -303,7 +303,7 @@ static void test_override_tensor(void) {
     TEST_ASSERT(parse_args(&args, 10, lay) != TN_OK, "refused with --placement layers");
 }
 
-/* --moe-cache-mib N|auto: a Vulkan --device only; 0 is the default. */
+/* --moe-cache-mib N|auto: one CUDA or Vulkan --device; 0 is the default. */
 static void test_moe_cache_mib(void) {
     char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan", "--moe-cache-mib",
                   "2048"};
@@ -315,13 +315,17 @@ static void test_moe_cache_mib(void) {
     char *a5[] = {"prog", "--model", "m.gguf"};
     char *a6[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda", "--moe-cache-mib",
                   "auto"};
+    char *a7[] = {"prog", "--model", "m.gguf", "--server", "--device", "cuda:0,cuda:1",
+                  "--moe-cache-mib", "auto"};
     CliArgs args;
     TEST_ASSERT(parse_args(&args, 8, a1) == TN_OK && args.moe_cache_mib == 2048, "2048 MiB");
     TEST_ASSERT(parse_args(&args, 8, a2) == TN_OK && args.moe_cache_mib == MOE_CACHE_AUTO, "auto");
     TEST_ASSERT(parse_args(&args, 6, a3) != TN_OK, "refused without a GPU --device");
     TEST_ASSERT(parse_args(&args, 8, a4) != TN_OK, "refused: a negative size");
     TEST_ASSERT(parse_args(&args, 3, a5) == TN_OK && args.moe_cache_mib == 0, "default: none");
-    TEST_ASSERT(parse_args(&args, 8, a6) != TN_OK, "refused on CUDA (no expert kernels)");
+    TEST_ASSERT(parse_args(&args, 8, a6) == TN_OK && args.moe_cache_mib == MOE_CACHE_AUTO,
+                "CUDA (row 5-245)");
+    TEST_ASSERT(parse_args(&args, 8, a7) != TN_OK, "refused with a device list");
 }
 
 /* A --device list and --gpu-layers counts per entry (ROADMAP 5.6). */

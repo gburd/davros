@@ -340,6 +340,21 @@ int cu_tp_allreduce(void *st, float *x, const float *part, float *hbuf, unsigned
  * one). Returns 0 or -1. */
 int cu_tp_kernels_load(void);
 
+/* cuda/cu_hotexp.cu (row 5-245): a host layer's cached experts with the
+ * host's arithmetic. entries picks; pick i is expert slot[i] (weights at
+ * w1, w3 + slot * s13 and w2 + slot * s2, GGUF's own Q4_K blocks for gate
+ * and up, Q6_K (q6) or Q4_K for down) on Q8_K activation row row[i] of xq
+ * (cu_hx_q8k_bytes() a block, dim / 256 blocks a row); its down output,
+ * before the routing weight, into y [entries][dim]. g, u [entries][eh]
+ * and hq [entries][eh / 256 blocks] are scratch. poly: the host's SiLU is
+ * its AVX-512 polynomial (else glibc's expf). Each output has the bits of
+ * transformer/moe_experts.c's single pick on an x86-64 host. -1: dim or eh
+ * not a multiple of 256, or a failed launch. */
+int cu_hx_experts(void *st, const void *w1, const void *w3, size_t s13, const void *w2, size_t s2,
+                  int q6, const void *xq, const int *slot, const int *row, int entries, int dim,
+                  int eh, float *g, float *u, void *hq, float *y, int poly);
+size_t cu_hx_q8k_bytes(void);
+
 #ifdef __cplusplus
 }
 #endif

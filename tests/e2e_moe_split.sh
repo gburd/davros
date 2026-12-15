@@ -11,8 +11,10 @@
 #   - --n-cpu-moe 0 is no split (moe_cpu_layers 0, the GPU's own step rows);
 #   - -ot (--override-tensor) with the last layers' experts on the CPU, and
 #     an attention tensor to the CPU refused;
-#   - --moe-cache-mib auto (Vulkan): the cached split's log-probabilities
-#     within LP_TOL of the uncached split's, its greedy text compared;
+#   - --moe-cache-mib auto: on CUDA the cached split's log-probabilities and
+#     greedy text equal the uncached split's (row 5-245, moe_cache "exact");
+#     on Vulkan within LP_TOL, its text compared, moe_cache naming [KNOWN]
+#     row 5-250;
 #   - without --parallel-batch the split picks its step rows from where its
 #     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
 #     --parallel-batch 48 keeps 48;
@@ -280,27 +282,51 @@ if [ -n "$ref" ]; then
     fi
 fi
 
-# --moe-cache-mib (the GPU's hot-expert cache, Vulkan): the cached split
-# against the uncached one (--cpu-moe), next-token log-probabilities within
-# LP_TOL, and the greedy text of the same 8 prompts compared (reported:
-# the cached picks' outputs come from the GPU's kernels and their sum runs
-# in another order, so a near tie may go the other way). /v1/config names
-# the cache's size. A device without expert kernels (CUDA) has no cache.
+# --moe-cache-mib (the GPU's hot-expert cache): the cached split against the
+# uncached one (--cpu-moe). On CUDA (row 5-245) the cache has the host's
+# bits: the same log-probabilities and the same greedy text on all 8
+# prompts, /v1/config's moe_cache "exact". On Vulkan its picks run on the
+# GPU's own kernels and their sum in another order ([KNOWN] row 5-250):
+# log-probabilities within LP_TOL, the greedy text compared and reported,
+# moe_cache names the departure. /v1/config names the cache's size.
 # (No whole-model reference is needed: the uncached split is the reference.)
-if [ "$KIND" = vulkan ] && start_server --device "$DEV" --cpu-moe; then
+# Both servers stream no prompt step: the threshold the device measures at
+# create (st_probe) depends on timing, and a streamed step's experts run on
+# the GPU's kernels, so two starts of one config could differ.
+if { [ "$KIND" = vulkan ] || [ "$KIND" = cuda ]; } &&
+   DAVROS_MOE_STREAM_ROWS=0 start_server --device "$DEV" --cpu-moe; then
     lp_probe "$TMP/nocache_lp.json"
     texts "$TMP/nocache.txt"
     stop_server
-    if start_server --device "$DEV" --cpu-moe --moe-cache-mib auto; then
-        mib=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
-print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
+    if DAVROS_MOE_STREAM_ROWS=0 start_server --device "$DEV" --cpu-moe --moe-cache-mib auto; then
+        cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
+p = json.load(sys.stdin)["features"]["placement"]
+print(p["moe_cache_mib"], p.get("moe_cache"))')
+        mib=${cfg%% *}; status=${cfg#* }
         lp_probe "$TMP/cache_lp.json"
         texts "$TMP/cache.txt"
         stop_server
-        lp_close "--moe-cache-mib auto" "$TMP/cache_lp.json" "$TMP/nocache_lp.json" \
-            "the uncached split"
         same=$(paste -d '\t' "$TMP/cache.txt" "$TMP/nocache.txt" | awk -F '\t' '$1 == $2' | wc -l)
         echo "  (cached split's greedy text equals the uncached split's on $same of 8 prompts)"
+        if [ "$KIND" = cuda ]; then
+            if [ "$status" = exact ] && [ "$same" = 8 ] &&
+               cmp -s "$TMP/cache_lp.json" "$TMP/nocache_lp.json"; then
+                pass "--moe-cache-mib auto (CUDA): the uncached split's log-probabilities and text"
+            else
+                lps=differ
+                cmp -s "$TMP/cache_lp.json" "$TMP/nocache_lp.json" && lps=same
+                fail "--moe-cache-mib auto (CUDA): moe_cache '$status', text $same of 8,\
+ log-probabilities $lps"
+            fi
+        else
+            lp_close "--moe-cache-mib auto" "$TMP/cache_lp.json" "$TMP/nocache_lp.json" \
+                "the uncached split"
+            case "$status" in
+                "[KNOWN] row 5-250"*)
+                    pass "--moe-cache-mib auto (Vulkan): /v1/config names [KNOWN] row 5-250";;
+                *) fail "--moe-cache-mib auto (Vulkan): moe_cache '$status'";;
+            esac
+        fi
         if [ "${mib:-0}" -gt 0 ] &&
            grep -q '^\[moe-split\] a cache of hot experts: ' "$TMP/server.log"; then
             pass "--moe-cache-mib auto: a cache of $mib MiB, announced"

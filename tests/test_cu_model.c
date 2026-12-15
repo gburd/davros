@@ -2159,6 +2159,8 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     host_ffn_free(&h);
 }
 
+static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp);
+
 /* Part 18: a MoE model on the device alone, its routed experts on the
  * expert kernels (row 5-18): cu_model_fixed_bytes plus the KV covers the
  * part as in part 12 (without copies); 8 single rows of slot 0 against the
@@ -2279,6 +2281,190 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         printf("  (shared experts do not stream yet) part 20 skipped\n");
     else
         moe_streamed(d, M, tp);
+    moe_hot_cache(d, M, tp);
+}
+
+/* Part 21 (row 5-245): the MoE split's GPU expert cache with the host's
+ * bits. A split part with every MoE layer on the host and a cache of half
+ * of each layer's experts (DvHostFfn.cache_bytes) runs 8 one-row steps and
+ * a 6-row step (two slots) of the same tokens as the part without a cache:
+ * the logits have the uncached part's bits at every step though the slots
+ * refill between steps, and some picks ran on the device. Then the check at
+ * create refuses a cache whose kernels differ (DAVROS_CU_HC_PLANT=1 offsets
+ * the device's down outputs by one ulp): no slots, cache_why names the
+ * first differing output, and the part runs as without one. */
+/* One run of part 21: a split part with a cache of `share` of each layer's
+ * experts (1: all) against the part without one, a PR-row prompt step of
+ * slot 0 then 8 one-row steps; returns the first step whose logits differ
+ * (-1: none), and the picks the device ran in *dev. */
+static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
+                         unsigned long long *dev, size_t *used_out) {
+    enum { PR = 40, ND = 8 };
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    const int L = c->n_layers, V = c->vocab_size;
+    HostFfn h, h0;
+    if (host_ffn_init(&h, c, &M->weights, mc, tp, 64, L) != 0 ||
+        host_ffn_init(&h0, c, &M->weights, mc, tp, 64, L) != 0)
+        return -2;
+    h.stream_rows = h0.stream_rows = 0;
+    size_t used = 0;
+    const char *why = NULL;
+    const size_t per = (size_t)mc->expert_hidden_dim * (size_t)c->dim / 256 * (2 * 144 + 210);
+    const int slots = (int)(share * mc->num_experts + 0.5);
+    h.ffn.cache_bytes = per * (size_t)(slots > 0 ? slots : 1) * (size_t)L + 64u * 1048576u;
+    h.ffn.cache_used = &used;
+    h.ffn.cache_why = &why;
+    char err[256] = "";
+    CuModel *s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 64, &h.ffn, err,
+                                       sizeof(err));
+    CuModel *s0 = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 64, &h0.ffn, err,
+                                        sizeof(err));
+    float *la = (float *)malloc((size_t)PR * V * sizeof(float));
+    float *lb = (float *)malloc((size_t)PR * V * sizeof(float));
+    int first = -3;
+    *used_out = used;
+    if (s && s0 && la && lb && used > 0) {
+        first = -1;
+        const unsigned long long d0 = cu_model_hc_device_picks(s);
+        int pt[PR], pp[PR], psl[PR];
+        unsigned char pw[PR];
+        for (int i = 0; i < PR; i++) { pt[i] = 1 + (53 * i) % 1000; pp[i] = i; psl[i] = 0; pw[i] = 1; }
+        if (fwd(s, pt, pp, psl, pw, PR, la) != 0 || fwd(s0, pt, pp, psl, pw, PR, lb) != 0)
+            first = -4;
+        else if (memcmp(la, lb, (size_t)PR * V * sizeof(float)) != 0)
+            first = 0;
+        for (int k = 0; first == -1 && k < ND; k++) {
+            int t = argmax(lb, V), pos = PR + k, sl = 0;
+            unsigned char w1 = 1;
+            if (fwd(s, &t, &pos, &sl, &w1, 1, la) != 0 || fwd(s0, &t, &pos, &sl, &w1, 1, lb) != 0)
+                first = -4;
+            else if (memcmp(la, lb, (size_t)V * sizeof(float)) != 0)
+                first = k + 1;
+        }
+        *dev = cu_model_hc_device_picks(s) - d0;
+    } else if (why) {
+        printf("  (cache: %s)\n", why);
+    }
+    free(la); free(lb);
+    cu_model_free(s);
+    cu_model_free(s0);
+    host_ffn_free(&h);
+    host_ffn_free(&h0);
+    return first;
+}
+
+/* Part 21 (row 5-245): the MoE split's GPU expert cache with the host's
+ * bits. Split parts with every MoE layer on the host and a cache of half
+ * of each layer's experts, then of all of them (DvHostFfn.cache_bytes),
+ * run a 40-row prompt step and 8 one-row steps of the same tokens as the
+ * part without a cache: the logits have its bits at every step though the
+ * slots refill between steps, and picks ran on the device. Then the check
+ * at create refuses a cache whose kernels differ (DAVROS_CU_HC_PLANT=1
+ * moves one device output by one ulp): no slots, cache_why names the
+ * first differing output. */
+static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp) {
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    const int L = c->n_layers;
+    /* Experts of a type with no host-order kernels (Q8_0, MXFP4): the
+     * cache is refused by name, and the rest needs a cache. */
+    const int t13 = M->weights.expert_w13_quant_type, t2 = M->weights.expert_w2_quant_type;
+    if (t13 != GGUF_TYPE_Q4_K || (t2 != GGUF_TYPE_Q4_K && t2 != GGUF_TYPE_Q6_K)) {
+        HostFfn h;
+        if (host_ffn_init(&h, c, &M->weights, mc, tp, 8, L) != 0) return;
+        h.stream_rows = 0;
+        size_t used = 1;
+        const char *why = NULL;
+        h.ffn.cache_bytes = 256u * 1048576u;
+        h.ffn.cache_used = &used;
+        h.ffn.cache_why = &why;
+        char err[256] = "";
+        CuModel *s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 8, &h.ffn, err,
+                                           sizeof(err));
+        printf("  expert types %d/%d: part %s, cache %.1f MB, why: %s; part 21 skipped\n", t13,
+               t2, s ? "made" : "not made", (double)used / 1e6, why ? why : "(none)");
+        TEST_ASSERT(s && used == 0 && why && strstr(why, "no host-order GPU kernels"),
+                    "experts without host-order kernels: the cache is refused by name");
+        cu_model_free(s);
+        host_ffn_free(&h);
+        return;
+    }
+    for (int k = 0; k < 2; k++) {
+        const double share = k ? 1.0 : 0.5;
+        unsigned long long dev = 0;
+        size_t used = 0;
+        const int first = hot_cache_run(d, M, tp, share, &dev, &used);
+        printf("  expert cache of %.0f%% of each layer's experts (%.1f MB): %s; %llu picks ran on "
+               "the device\n", share * 100, (double)used / 1e6,
+               first == -1 ? "every step has the uncached part's bits"
+                           : first >= 0 ? "a step differs" : "not run", dev);
+        if (first >= 0) printf("  the first differing step: %d (0: the prompt step)\n", first);
+        TEST_ASSERT(first == -1 && dev > 0, "the cache changes no bit of the split's logits");
+    }
+    HostFfn h;
+    if (host_ffn_init(&h, c, &M->weights, mc, tp, 8, L) != 0) return;
+    h.stream_rows = 0;
+    size_t used = 1;
+    const char *why = NULL;
+    h.ffn.cache_bytes = 256u * 1048576u;
+    h.ffn.cache_used = &used;
+    h.ffn.cache_why = &why;
+    char err[256] = "";
+    setenv("DAVROS_CU_HC_PLANT", "1", 1);
+    CuModel *s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 8, &h.ffn, err,
+                                       sizeof(err));
+    unsetenv("DAVROS_CU_HC_PLANT");
+    printf("  planted mismatch: %s, cache %.1f MB, why: %s\n", s ? "part made" : "no part",
+           (double)used / 1e6, why ? why : "(none)");
+    TEST_ASSERT(s && used == 0 && why && strstr(why, "differ from the host's") &&
+                strstr(why, "output "), "a cache whose bits differ is refused, the first "
+                "differing output named");
+    cu_model_free(s);
+    host_ffn_free(&h);
+    /* A cache asked for more than the device then holds (--moe-cache-mib
+     * auto sizes it from the free memory beside a smaller part, and the
+     * part with it takes more): a first part with a full cache measures
+     * what it takes, then all the device's memory but that less three
+     * quarters of the slots is taken here. The
+     * layers whose slots fit keep them, and the part runs with that cache. */
+    if (host_ffn_init(&h, c, &M->weights, mc, tp, 8, L) != 0) return;
+    h.stream_rows = 0;
+    used = 0;
+    why = NULL;
+    const size_t per = (size_t)mc->expert_hidden_dim * (size_t)c->dim / 256 * (2 * 144 + 210);
+    h.ffn.cache_bytes = per * (size_t)mc->num_experts * (size_t)L + 64u * 1048576u;
+    h.ffn.cache_used = &used;
+    h.ffn.cache_why = &why;
+    void *hog = NULL;
+    /* No F16 copies in either part: they are made after the cache and
+     * give way to it, which would hide the shortfall. */
+    const char *cp_old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char cp_keep[32] = "";
+    if (cp_old) snprintf(cp_keep, sizeof(cp_keep), "%s", cp_old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
+    CuModel *s1 = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 8, &h.ffn, err,
+                                        sizeof(err));
+    /* With the full cache's part alive, what is free beside it, plus its
+     * slots, is what a second part with the cache sees: leave it a
+     * quarter of the slots. */
+    const size_t full = used, fr1 = s1 ? cu_dev_free(d) : 0;
+    cu_model_free(s1);
+    used = 0;
+    why = NULL;
+    const size_t fr = cu_dev_free(d), keep = fr > fr1 + full ? fr - fr1 - full + full / 4 : 0;
+    if (fr1 && keep && fr > keep && cudaMalloc(&hog, fr - keep) != cudaSuccess) hog = NULL;
+    s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 8, &h.ffn, err, sizeof(err));
+    if (cp_old) setenv("DAVROS_CU_F16_COPIES_MB", cp_keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
+    printf("  a cache of %.0f MB asked with %.0f MB free: %s, cache %.1f MB%s%s\n",
+           (double)h.ffn.cache_bytes / 1e6, (double)cu_dev_free(d) / 1e6,
+           s ? "part made" : "no part", (double)used / 1e6, why ? ", why: " : "", why ? why : "");
+    TEST_ASSERT(hog && s && used > 0 && used < h.ffn.cache_bytes - 64u * 1048576u,
+                "a cache asked for more than the device's room keeps the slots that fit");
+    cu_model_free(s);
+    cudaFree(hog);
+    host_ffn_free(&h);
 }
 
 /* cu_model_supported refuses every Config and weight feature the kernels do

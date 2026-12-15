@@ -786,7 +786,7 @@ if(DAVROS_CUDA)
     # The device code once, without the tests' sanitizer flags (nvcc's
     # host compiler would need their runtime); the module and the tests
     # that drive cu_model link it.
-    add_library(davros-cuda-kernels OBJECT src/cuda/cu_kernels.cu)
+    add_library(davros-cuda-kernels OBJECT src/cuda/cu_kernels.cu src/cuda/cu_hotexp.cu)
     set_target_properties(davros-cuda-kernels PROPERTIES CUDA_VISIBILITY_PRESET hidden
                           POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17)
     add_library(davros-cuda MODULE src/cuda/cu_backend.c src/cuda/cu_model.c src/cuda/cu_encoder.c
@@ -825,8 +825,8 @@ if(DAVROS_HIP)
     list(APPEND CMAKE_PREFIX_PATH /opt/rocm $ENV{ROCM_PATH})
     find_package(hip REQUIRED)
     find_package(hipblas REQUIRED)
-    set_source_files_properties(src/cuda/cu_kernels.cu PROPERTIES LANGUAGE HIP)
-    add_library(davros-hip-kernels OBJECT src/cuda/cu_kernels.cu)
+    set_source_files_properties(src/cuda/cu_kernels.cu src/cuda/cu_hotexp.cu PROPERTIES LANGUAGE HIP)
+    add_library(davros-hip-kernels OBJECT src/cuda/cu_kernels.cu src/cuda/cu_hotexp.cu)
     set_target_properties(davros-hip-kernels PROPERTIES HIP_VISIBILITY_PRESET hidden
                           POSITION_INDEPENDENT_CODE ON HIP_STANDARD 17)
     target_compile_definitions(davros-hip-kernels PRIVATE DAVROS_HIP)

@@ -223,11 +223,14 @@ void print_usage(const char *prog_name) {
     printf("                      tensors), as the MoE split; other tensors stay on the\n");
     printf("                      device (--gpu-layers moves whole layers). For example\n");
     printf("                      -ot 'blk\\.(1[0-9])\\.ffn_.*_exps=CPU' (layers 10-19).\n");
-    printf("  --moe-cache-mib <n> With the MoE split on Vulkan: n MiB of the GPU for its most\n");
-    printf("                      used routed experts, which the GPU then runs in place of\n");
-    printf("                      the CPU (llama.cpp's --moe-cache-mib); auto: what is left\n");
-    printf("                      after the weights and the KV of the full context. Never\n");
-    printf("                      shortens the context. Default 0 (none).\n");
+    printf("  --moe-cache-mib <n> With the MoE split on CUDA or Vulkan: n MiB of the GPU for\n");
+    printf("                      its most used routed experts, which the GPU then runs while\n");
+    printf("                      the CPU runs the rest (llama.cpp's --moe-cache-mib); auto:\n");
+    printf("                      what is left after the weights and the KV of the full\n");
+    printf("                      context. Never shortens the context. Default 0 (none).\n");
+    printf("                      CUDA: results are the uncached split's (Q4_K and Q6_K\n");
+    printf("                      experts; MXFP4, GPT-OSS, gets no cache yet). Vulkan: they\n");
+    printf("                      depend on which experts were cached ([KNOWN] row 5-250).\n");
     printf("  --list-devices      List the Vulkan, CUDA, HIP and OpenVINO devices and exit.\n");
     printf("  --gpu-attention <k> GPU attention kernel: head (default; one workgroup per\n");
     printf("                      query head) | gqa (one per KV head: K/V read once per\n");
@@ -1755,10 +1758,12 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 "one GPU --device; give --device vulkan or cuda\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (args->moe_cache_mib != 0 && (!args->device || strncmp(args->device, "vulkan", 6) != 0 ||
-                                     strchr(args->device, ','))) {
+    if (args->moe_cache_mib != 0 &&
+        (!args->device || (strncmp(args->device, "vulkan", 6) != 0 &&
+                           strncmp(args->device, "cuda", 4) != 0) ||
+         strchr(args->device, ','))) {
         fprintf(stderr, "Error: --moe-cache-mib caches the MoE split's experts on one GPU "
-                "--device; give --device vulkan\n");
+                "--device; give --device cuda or vulkan\n");
         return TN_ERR_INVALID_CONFIG;
     }
     if (args->cpu_moe != CPU_MOE_UNSET && args->isolate_engine) {

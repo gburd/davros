@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-15: the MoE split's GPU expert cache on CUDA with the host's bits (wip/w9-hotexp, row 5-245)
+
+- What: `--moe-cache-mib` on `--device cuda`. Each host expert layer keeps an even share of
+  slots of its routed experts on the GPU (Q4_K gate/up, Q4_K or Q6_K down), filled with experts
+  0..n-1 and moved to the most-picked at step boundaries (hits halved every 64 steps, 2x margin,
+  16 swaps a step). The host routes and quantizes the rows; DvHostFfn.run_cached (ABI 26) hands
+  the device the cached picks and the rows' Q8_K bytes, the device runs them with
+  src/cuda/cu_hotexp.cu while the host runs the others, and the host adds every pick in pick
+  order. A check at create runs one expert on both sides (DvHostFfn.expert_ref) and refuses the
+  cache, logged and in /v1/config `moe_cache`, on any differing output. hc_setup keeps the layers
+  whose slots fit when the device has less room than asked. The bottom commit gives clang and
+  gcc builds the same Q6_K expert bits (NO_FMA_CONTRACT_TUS, check-contract under make test).
+- Why: Strata's mechanism (rivals report 2026-12-14); a cache that changes no bit lets the
+  placement move experts freely (the invariance rules), where Vulkan's cache (row 5-17) changes
+  results with history.
+- Tests: test_cu_model part 21 (40-row prompt step and 8 decode steps, half and all experts
+  cached, bit-equal to the uncached split; the planted one-ulp mismatch refused naming the
+  output; a cache asked beyond the device's room keeps the slots that fit);
+  test_moe_experts test_rows_external; e2e_moe_split's CUDA arm (log-probabilities and greedy
+  text equal, moe_cache exact, with DAVROS_MOE_STREAM_ROWS=0 for both servers: the measured
+  stream threshold depends on timing).
+- Verified: thor RTX PRO 4000 and floki RTX 3070 Ti; floki A/B in /scratch/davros/w9-hotexp.
+- Affected: src/cuda/cu_hotexp.cu, src/cuda/cu_model.c, include/backend/backend.h,
+  src/engine/host_ffn.c, src/transformer/moe_experts.c, src/transformer/moe_ffn.c,
+  src/cli/device_setup.c, src/cli/args.c, src/api/api_info.c, Makefile, CMakeLists.txt.
+
 ### 2026-12-14: Qwen3.5/3.6 on Vulkan (wip/w9-qwen35gpu, row 5-215)
 
 - What: dense Qwen3.5/3.6 runs on a Vulkan part. A Gated DeltaNet layer runs record_linear():

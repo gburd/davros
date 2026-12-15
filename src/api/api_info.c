@@ -494,6 +494,12 @@ char *api_config_json(const ApiContext *ctx) {
     /* Its cache of hot experts on the GPU (--moe-cache-mib), in MiB; 0: none. */
     jb_raw(&jb, ","); jb_key(&jb, "moe_cache_mib");
     jb_int(&jb, ctx ? (int)(ctx->moe_cache_bytes >> 20) : 0);
+    /* What it is: "exact" (the uncached split's results), the [KNOWN]
+     * departure of row 5-250 (Vulkan's), "refused (why)", or null when no
+     * cache was asked. */
+    jb_raw(&jb, ","); jb_key(&jb, "moe_cache");
+    if (ctx && ctx->moe_cache_status) jb_str(&jb, ctx->moe_cache_status);
+    else jb_raw(&jb, "null");
     jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
     if (!gpu) jb_str(&jb, "cpu0");
     if (enc_gpu) jb_str(&jb, "gpu0");

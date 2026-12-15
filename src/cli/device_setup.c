@@ -1922,12 +1922,17 @@ static DvPart *moe_host_all_if_faster(ApiContext *ctx, const DvBackendOps *ops, 
 static DvPart *moe_cache_part(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                               const TransformerWeights *w, const DeviceSetupOptions *o,
                               const DvPartSpec *gs, DvPart *p, DvHostFfn *ffn, int ctx_len,
-                              size_t *cache_bytes) {
+                              size_t *cache_bytes, const char **status) {
     *cache_bytes = 0;
+    *status = NULL;
     if (o->moe_cache_mib == 0) return p;
+    /* Every way out without a cache sets *status to why (/v1/config). */
+    static char refused[400];
     if (ops->abi < DV_ABI_HOST_FFN_CACHE) {
         printf("[moe-split] --moe-cache-mib: the %s module predates the cache (backend ABI %u); "
                "no cache\n", ops->name, ops->abi);
+        snprintf(refused, sizeof(refused), "refused (the %s module predates it)", ops->name);
+        *status = refused;
         return p;
     }
     /* The part exists: the free room now is what is left past it (its
@@ -1938,30 +1943,55 @@ static DvPart *moe_cache_part(const DvBackendOps *ops, DvDevice *gd, const Confi
     if (bytes <= 0 && asked > 0 && asked < PLACEMENT_CACHE_MIN) {
         printf("[moe-split] --moe-cache-mib %ld: below the %.0f MiB minimum; no cache\n",
                o->moe_cache_mib, PLACEMENT_CACHE_MIN / 1048576);
+        snprintf(refused, sizeof(refused), "refused (below the %.0f MiB minimum)",
+                 PLACEMENT_CACHE_MIN / 1048576);
+        *status = refused;
         return p;
     }
     if (bytes <= 0) {
         printf("[moe-split] --moe-cache-mib: no room left for a cache (%.0f MB free beside the "
                "part)\n", room / 1e6);
+        snprintf(refused, sizeof(refused), "refused (no room on the device beside the part)");
+        *status = refused;
         return p;
     }
     size_t used = 0;
+    const char *why = NULL;
+    /* A module of ABI 26 runs the cache with the host's bits (row 5-245):
+     * it says why when it made none (cache_why). An older one (Vulkan's
+     * today) runs it on its own kernels, whose bits depend on history. */
+    const int exact = ops->abi >= DV_ABI_HOST_FFN_ROUTE && ffn->run_cached;
     ffn->cache_bytes = (size_t)bytes;
     ffn->cache_used = &used;
+    ffn->cache_why = exact ? &why : NULL;
     char err[256] = "";
     ops->part_free(p);
     DvPart *c = ops->part_create(gd, cfg, w, gs, err, sizeof(err));
+    ffn->cache_used = NULL;
+    ffn->cache_why = NULL;
     if (!c) {
         fprintf(stderr, "Warning: [moe-split] the part with a %.0f MB expert cache failed (%s); "
                 "without one\n", bytes / 1e6, err);
+        snprintf(refused, sizeof(refused), "refused (the part with it failed: %s)", err);
+        *status = refused;
         ffn->cache_bytes = 0;
-        ffn->cache_used = NULL;
         c = ops->part_create(gd, cfg, w, gs, err, sizeof(err));
         return c;
     }
-    printf("[moe-split] a cache of hot experts: %.0f MB on %s (--moe-cache-mib %s)\n",
-           (double)used / 1e6, ops->device_name(gd), o->moe_cache_mib < 0 ? "auto" : "set");
-    ffn->cache_used = NULL;
+    if (used == 0) {
+        snprintf(refused, sizeof(refused), "refused (%s)", why ? why : "the module made none");
+        *status = refused;
+        printf("[moe-split] --moe-cache-mib: no cache of hot experts on %s: %s\n",
+               ops->device_name(gd), why ? why : "the module made none");
+        return c;
+    }
+    *status = exact ? "exact"
+                    : "[KNOWN] row 5-250: its experts run on the GPU's own kernels, so results "
+                      "depend on which experts were cached (the conversation's history)";
+    printf("[moe-split] a cache of hot experts: %.0f MB on %s (--moe-cache-mib %s)%s\n",
+           (double)used / 1e6, ops->device_name(gd), o->moe_cache_mib < 0 ? "auto" : "set",
+           exact ? "; results are the uncached split's"
+                 : "; [KNOWN] row 5-250: its results depend on which experts were cached");
     *cache_bytes = used;
     return c;
 }
@@ -2130,7 +2160,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     p = moe_cache_part(ops, gd, cfg, w, o, &gs, p, &ctx->moe_split.ffn, ctx_len,
-                       &ctx->moe_cache_bytes);
+                       &ctx->moe_cache_bytes, &ctx->moe_cache_status);
     if (!p) {
         fprintf(stderr, "Error: --device %s (%s): the MoE split's part could not be made again "
                 "after its cache failed\n", o->device, ops->device_name(gd));
@@ -2429,9 +2459,11 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
                     "--cpu-moe or drop --expert-stream\n", o->device);
             return -1;
         }
-        if (o->moe_cache_mib != 0)
+        if (o->moe_cache_mib != 0) {
             printf("[moe-split] --moe-cache-mib: no MoE split (the GPU holds every expert): no "
                    "expert cache\n");
+            ctx->moe_cache_status = "refused (no MoE split: the GPU holds every expert)";
+        }
     }
 
     /* Step 1: open the GPU and check it can run the model; choose the mode

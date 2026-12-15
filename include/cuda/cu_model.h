@@ -98,6 +98,8 @@ void cu_model_free(CuModel *m);
  * the K and V caches, the dequant scratch, each F16 copy) in whole 2 MiB
  * granules, as cudaMalloc takes them. */
 size_t cu_model_device_bytes(const CuModel *m);
+/* The picks the MoE split's expert cache ran on the device (row 5-245) since create. */
+unsigned long long cu_model_hc_device_picks(const CuModel *m);
 /* Tests: arena bytes no piece took (0 when the count that sized it is
  * exact). */
 size_t cu_model_arena_unused(const CuModel *m);
