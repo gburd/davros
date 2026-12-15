@@ -28,7 +28,8 @@
 # E2E_RECURRENT_ARGS: a device for the recurrent model too, e.g. "--device
 # vulkan": N requests at once there with --spec ngram give each one's --spec off
 # text alone (logprobs within 1e-3): each slot's state is its own, and the device
-# undoes the drafts the verifier rejects.
+# undoes the drafts the verifier rejects, or (a device without the undo) spec is
+# off with its reason in /v1/config and nothing drafts.
 set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]}"
@@ -675,14 +676,20 @@ sys.exit(0 if a[0] == b[0] == "200" and a[1] == b[1] and len(a[2]) == len(b[2]) 
 PY
         done
         # The device undoes the rejected drafts (seq_arm, seq_settle): drafts run, some kept and
-        # some rejected, and each reply is the one-at-a-time --spec off text.
+        # some rejected, and each reply is the one-at-a-time --spec off text. A device without
+        # the undo (no seq_arm in its module) turns spec off with the reason in /v1/config's
+        # spec_note: then no drafts, and the same text.
         if [ "$cfg" = "ngram none" ] && [ "$k" = "$N" ] && [ "$acc" -gt 0 ] &&
            [ "$prop" -gt "$acc" ]; then
             pass "recurrent model, $E2E_RECURRENT_ARGS, --spec ngram: $N requests at once, each\
  one's --spec off text alone (logprobs within 1e-3; $prop drafts, $acc kept)"
+        elif [ "$cfg" = "off note" ] && [ "$k" = "$N" ] && [ "$prop" = 0 ]; then
+            pass "recurrent model, $E2E_RECURRENT_ARGS, --spec ngram: spec off with its reason\
+ (the device cannot undo drafts), $N requests at once, each one's --spec off text alone"
         else
             fail "recurrent model, $E2E_RECURRENT_ARGS: /v1/config '$cfg', $k of $N replies equal\
- the device's one-at-a-time --spec off text, drafts $prop kept $acc (want some of each)"
+ the device's one-at-a-time --spec off text, drafts $prop kept $acc (want 'ngram none' with some\
+ drafts kept and some not, or 'off note' with none)"
             for i in $(seq 1 "$N"); do
                 cmp -s "$TMP/rdev$i.txt" "$TMP/rdev1$i.txt" && continue
                 { head -c 160 "$TMP/rdev1$i.txt"; echo; head -c 160 "$TMP/rdev$i.txt"; echo; } >&2

@@ -139,7 +139,8 @@ int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src);
  * stream their prompt steps (row 5-223), the set's device buffer and the
  * experts' scratch are. 0 for a bad range. */
 size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                            int l0, int l1, int max_seq, int max_rows, const DvHostFfn *host);
+                            int l0, int l1, int n_slots, int max_seq, int max_rows,
+                            const DvHostFfn *host);
 
 /* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it,
  * offers the host its wait (DvHost.wait_offload) and returns *fence_fd -1;

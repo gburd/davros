@@ -170,7 +170,7 @@ template; davros replaces it at load with the model card's.
 - A CUDA backend (`--device cuda`, built with `make CUDA=1 CUDA_ARCH=sm_NN`, or
   `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
   12 toolkit since CUDA 13 builds 7.5 and later), also a module
-  (`davros-cuda.so`): the same models as Vulkan but Qwen3.5/3.6, cuBLAS for batched steps, and `--cpu-moe`
+  (`davros-cuda.so`): the same models as Vulkan, cuBLAS for batched steps, and `--cpu-moe`
 - `--isolate-engine` (Linux, macOS, the BSDs) runs the GPU module in a child process that the
   server restarts after a driver crash or a hung step
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,

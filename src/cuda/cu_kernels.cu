@@ -2713,6 +2713,136 @@ extern "C" int cu_gather_rows(void *st, const float *src, float *dst, const int 
     return LAUNCHED();
 }
 
+/* ── Qwen3.5's Gated DeltaNet (2026-12-15, row 5-231) ────────────────── */
+
+#define Q35_KMAX 8
+#define Q35_SS 128
+
+/* A thread per channel walks the step's rows in order, the history in
+ * registers (q35_conv.comp). */
+__global__ void q35_conv_kernel(const float *x, float *out, float *hist, const float *kern,
+                                const int *pos, const int *slot, const int *ord, int rows, int C,
+                                int K, int li, int nlin) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int nh = K - 1;
+    float h[Q35_KMAX - 1], w[Q35_KMAX];
+    for (int i = 0; i < K; i++) w[i] = kern[(size_t)c * K + i];
+    for (int k = 0; k < rows; k++) {
+        const int r = ord[k], sl = slot[r];
+        float *hs = hist + ((size_t)sl * nlin + li) * nh * C;
+        const int fresh = pos[r] == 0;
+        if (fresh || k == 0 || slot[ord[k - 1]] != sl)
+            for (int i = 0; i < nh; i++) h[i] = fresh ? 0.0f : hs[(size_t)i * C + c];
+        const float xv = x[(size_t)r * C + c];
+        float acc = 0.0f;
+        for (int i = 0; i < nh; i++) acc += w[i] * h[i];
+        acc += w[nh] * xv;
+        for (int i = 0; i + 1 < nh; i++) h[i] = h[i + 1];
+        if (nh > 0) h[nh - 1] = xv;
+        out[(size_t)r * C + c] = acc / (1.0f + expf(-acc));
+        if (k + 1 == rows || slot[ord[k + 1]] != sl)
+            for (int i = 0; i < nh; i++) hs[(size_t)i * C + c] = h[i];
+    }
+}
+
+extern "C" int cu_q35_conv(void *st, const float *x, float *out, float *hist, const float *kern,
+                           const int *pos, const int *slot, const int *ord, int rows, int c,
+                           int k, int li, int nlin) {
+    if (rows <= 0) return 0;
+    if (k < 1 || k > Q35_KMAX) return -1;
+    q35_conv_kernel<<<(unsigned)((c + 255) / 256), 256, 0, ST(st)>>>(x, out, hist, kern, pos, slot,
+                                                                    ord, rows, c, k, li, nlin);
+    return LAUNCHED();
+}
+
+/* A block of 128 threads per v-head; thread d owns column d of the head's
+ * state, S[i][d] in registers (q35_delta.comp). */
+__global__ void __launch_bounds__(Q35_SS) q35_delta_kernel(
+    const float *xc, const float *z, const float *beta, const float *alpha, float *state,
+    float *out, const float *a, const float *dtb, const float *nw, const int *pos,
+    const int *slot, const int *ord, int rows, int nk, int nv, int li, int nlin, int block_heads,
+    int sig_gate, float eps) {
+    __shared__ float qs[Q35_SS], ks[Q35_SS];
+    const int hv = blockIdx.x, d = threadIdx.x;
+    const int kh = block_heads ? hv / (nv / nk) : hv % nk;
+    const size_t C = (size_t)(2 * nk + nv) * Q35_SS;
+    const float qscale = 1.0f / sqrtf((float)Q35_SS);
+    float S[Q35_SS];
+    for (int k = 0; k < rows; k++) {
+        const int r = ord[k], sl = slot[r];
+        float *sp = state + (((size_t)sl * nlin + li) * nv + hv) * Q35_SS * Q35_SS;
+        const int fresh = pos[r] == 0;
+        if (fresh || k == 0 || slot[ord[k - 1]] != sl) {
+#pragma unroll
+            for (int i = 0; i < Q35_SS; i++) S[i] = fresh ? 0.0f : sp[(size_t)i * Q35_SS + d];
+        }
+        const float *row = xc + (size_t)r * C;
+        const float qd = row[kh * Q35_SS + d], kd = row[(nk + kh) * Q35_SS + d];
+        const float vd = row[(2 * nk + hv) * Q35_SS + d];
+        const float qn = block_sum(qd * qd), kn = block_sum(kd * kd);
+        qs[d] = qd / fmaxf(sqrtf(qn), eps) * qscale;
+        ks[d] = kd / fmaxf(sqrtf(kn), eps);
+        __syncthreads();
+        const float bh = 1.0f / (1.0f + expf(-beta[(size_t)r * nv + hv]));
+        const float ab = alpha[(size_t)r * nv + hv] + dtb[hv];
+        const float spl = ab > 20.0f ? ab : log1pf(expf(ab));
+        const float g = expf(a[hv] * spl);
+        float vp = 0.0f;
+#pragma unroll
+        for (int i = 0; i < Q35_SS; i++) {
+            S[i] *= g;
+            vp += S[i] * ks[i];
+        }
+        const float delta = bh * (vd - vp);
+        float o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < Q35_SS; i++) {
+            S[i] += ks[i] * delta;
+            o += S[i] * qs[i];
+        }
+        const float ss2 = block_sum(o * o);   /* its first barrier orders the reads of qs, ks */
+        const float zd = z[((size_t)r * nv + hv) * Q35_SS + d];
+        const float sg = 1.0f / (1.0f + expf(-zd));
+        o = o / sqrtf(ss2 / (float)Q35_SS + eps) * nw[d];
+        out[((size_t)r * nv + hv) * Q35_SS + d] = o * (sig_gate ? sg : zd * sg);
+        if (k + 1 == rows || slot[ord[k + 1]] != sl) {
+#pragma unroll
+            for (int i = 0; i < Q35_SS; i++) sp[(size_t)i * Q35_SS + d] = S[i];
+        }
+    }
+}
+
+extern "C" int cu_q35_delta(void *st, const float *xc, const float *z, const float *beta,
+                            const float *alpha, float *state, float *out, const float *a,
+                            const float *dtb, const float *nw, const int *pos, const int *slot,
+                            const int *ord, int rows, int nk, int nv, int li, int nlin,
+                            int block_heads, int sig_gate, float eps) {
+    if (rows <= 0) return 0;
+    if (nk < 1 || nv < 1 || nv % nk) return -1;
+    q35_delta_kernel<<<(unsigned)nv, Q35_SS, 0, ST(st)>>>(xc, z, beta, alpha, state, out, a, dtb,
+                                                         nw, pos, slot, ord, rows, nk, nv, li,
+                                                         nlin, block_heads, sig_gate, eps);
+    return LAUNCHED();
+}
+
+__global__ void q35_gate_kernel(const float *qg, float *q, int rows, int nq, int hd, int mode) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x, w = (size_t)nq * hd;
+    if (i >= (size_t)rows * w) return;
+    const size_t r = i / w, e = i % w, h = e / hd, d = e % hd;
+    const size_t at = r * 2 * w + h * 2 * hd + d;
+    if (mode == 0) q[i] = qg[at];
+    else q[i] *= 1.0f / (1.0f + expf(-qg[at + hd]));
+}
+
+extern "C" int cu_q35_gate(void *st, const float *qg, float *q, int rows, int nq, int hd,
+                           int mode) {
+    const size_t n = (size_t)rows * nq * hd;
+    if (n == 0) return 0;
+    q35_gate_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(qg, q, rows, nq, hd, mode);
+    return LAUNCHED();
+}
+
 /* Greedy sampling on the device (row 5-193): block r writes ids[r], the
  * index sample_argmax (sampling/argmax.c) picks from row r of logits:
  * the first index of the largest value, a NaN never chosen unless

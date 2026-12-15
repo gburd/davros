@@ -284,6 +284,38 @@ int cu_tr_gemm(void *st, const uint32_t *codes, const float *scales, const int *
 
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);
+
+/* Qwen3.5's Gated DeltaNet (qwen35_attention.c; the Vulkan module's
+ * q35_conv, q35_delta and q35_gate shaders, the same state layout). The
+ * kernels walk the step's rows in step order, ord[k] the device row of
+ * step row k (cu_model.c's stage_meta puts decode rows first); a slot's
+ * rows come together and in position order there. A row at position 0
+ * reads a zero history and state, and a slot's last row of the step
+ * stores them back, so no op resets a sequence.
+ * cu_q35_conv: the depthwise causal conv1d (k taps, 2..8) of x [rows][c]
+ * with each slot's history hist [slot][nlin][k - 1][c] at linear layer
+ * li, then SiLU, into out [rows][c]; kern [c][k], a channel's taps
+ * contiguous. */
+int cu_q35_conv(void *st, const float *x, float *out, float *hist, const float *kern,
+                const int *pos, const int *slot, const int *ord, int rows, int c, int k, int li,
+                int nlin);
+/* The recurrence of nv v-heads of state width 128 (a block per v-head)
+ * over xc [rows][(2 nk + nv) * 128] ([q | k | v], the conv's output):
+ * per row q and k of the row's k-head L2-normed, beta = sigmoid(beta),
+ * g = exp(a * softplus(alpha + dtb)), S = g S, S += k (beta (v - S^T k))^T,
+ * o = S^T q / sqrt(128), then the gated norm o = rmsnorm(o) * nw *
+ * silu(z) (sig_gate: * sigmoid(z), Qwen4) into out [rows][nv * 128].
+ * State st [slot][nlin][nv][128][128] ([i][d]). block_heads: k-head
+ * hv / (nv / nk) (Qwen3-Next), else hv % nk (Qwen3.5). */
+int cu_q35_delta(void *st, const float *xc, const float *z, const float *beta,
+                 const float *alpha, float *state, float *out, const float *a,
+                 const float *dtb, const float *nw, const int *pos, const int *slot,
+                 const int *ord, int rows, int nk, int nv, int li, int nlin, int block_heads,
+                 int sig_gate, float eps);
+/* The full-attention layers' [Q | gate] heads, qg [rows][nq][2 hd]:
+ * mode 0 copies each head's Q into q [rows][nq][hd]; mode 1 multiplies
+ * q (attention's output by then) by sigmoid(gate), element by element. */
+int cu_q35_gate(void *st, const float *qg, float *q, int rows, int nq, int hd, int mode);
 /* ids[r] = sample_argmax of row r of logits (n values, rows pitch
  * floats apart), its tie rule included: the first index of the largest
  * value, a NaN never chosen unless logits[0] is (row 5-193). */

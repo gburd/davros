@@ -257,6 +257,60 @@
   experts, top 8), 9.2 of a 20.9 ms token (w9-rivals' nsys). Now 3.3 us, 0.16 ms a token
   (llama.cpp's topk_moe_cuda: 0.15). Decode on an RTX PRO 4000: c1 55.2 -> 91.5 tok/s.
 - Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_cu_ops.c (route_parts).
+### 2026-12-15: Qwen3.5/3.6 on CUDA (wip/w9-qwen4gpu, row 5-231's first commit)
+
+- What: dense Qwen3.5/3.6 runs on a CUDA part, as on Vulkan (5-215), with the same state layout:
+  rs [slot][linear layer][nv][128][128] and cs [slot][linear layer][k - 1][conv], F32, in the
+  part's arena. cu_kernels.cu gains cu_q35_conv (a thread a channel), cu_q35_delta (a block of
+  128 a v-head, the state column in registers) and cu_q35_gate. The kernels walk the step's rows
+  in step order through a new meta array (ord: step row to device row), since stage_meta puts
+  decode rows first. record_attn() hands a linear layer to record_linear(); full layers split
+  wq's [Q | gate], rotate NEOX over attn_rope_dim unscaled and gate the attention output. The
+  KV holds the full layers only (kvl of n_kvl). cu_model_fixed_bytes takes n_slots and counts
+  the state per slot. Tensor parallel and kv_io refuse a recurrent model.
+- Why: row 5-231 (Qwen4 on the GPU) needs Gated DeltaNet on CUDA; the lead gave the CUDA forward
+  to this stream (w9-qwen35gpu keeps the rollback ops, ABI 25).
+- Caveats: no drafts on a CUDA part yet (no seq_arm/seq_settle: spec is off with the reason in
+  /v1/config's spec_note; Vulkan has the undo, 5-215), no CPU/GPU split, no state export.
+  e2e_parallel's recurrent device leg passes either form. test_cu_model's part 17 checks a Gated
+  DeltaNet model over its first 8 layers (the two GEMM paths drift apart with depth), and part 12
+  on the 8-bit KV runs only where a third copy fits.
+- Verified: see the commit message.
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  include/cuda/cu_model.h, src/cuda/cu_backend.c, tests/test_cu_model.c, tests/e2e_parallel.sh.
+
+### 2026-12-14: Qwen3.5/3.6 on Vulkan (wip/w9-qwen35gpu, row 5-215)
+
+- What: dense Qwen3.5/3.6 runs on a Vulkan part. A Gated DeltaNet layer runs record_linear():
+  the qkv, z, beta and alpha projections, q35_conv.comp (the causal conv1d and SiLU, a thread a
+  channel), q35_delta.comp (L2-norm of q and k, the decay and beta gates, the delta rule, the
+  gated norm; a workgroup a v-head, a thread a state column) and the out projection. The full
+  layers split wq's [Q | gate] (q35_gate.comp), rotate NEOX over attn_rope_dim and gate the
+  attention output. Each slot's recurrent state and conv history live in two part buffers (rs,
+  cs); a row at position 0 reads zeros. The KV holds the full layers only. vk_model_fixed_bytes
+  counts the state per slot (it takes n_slots; placement passes --parallel's slots).
+- Why: row 5-215 (P0, agent models on the GPU).
+- Caveats: a recurrent model on a device part drafts nothing (batch_core_spec_refusal, shown in
+  /v1/config), as the device state has no undo yet (rollback ops: next commit, ABI 25); its
+  kv_io returns -1 (no state export); the CPU's parts refuse Qwen3.5, so no CPU/GPU split;
+  Qwen3.5-MoE and Qwen4 stay refused.
+- Verified: see the commit message.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/q35_*.comp, src/gpu/vk_backend.c,
+  src/engine/batch_core.c, src/api/api_info.c, src/backend/cpu_backend.c,
+  src/cli/device_setup.c, src/cli/device_multi.c, tests/test_vk_model.c,
+  tests/test_batch_core_preempt.c, tests/test_placement.c, tests/e2e_parallel.sh.
+
+### 2026-12-13: GPUs take K-quant embedding tables the file keeps (wip/w9-qwen35gpu)
+
+- What: vk_model_supported() and cu_model_supported() size a file-kept embedding row
+  (embd_raw) at the model's width, cfg->dim, as embed_row() decodes it.
+- Why: both asked gguf_row_bytes(type, 32), the bytes of a 32-element row, which is 0 for
+  the K-quants' 256-element blocks, so every model whose loader keeps a Q4_K, Q5_K or Q6_K
+  token_embd in the file (Qwen3.5-2B Q4_K_M's Q6_K table) was refused on both GPUs.
+- Verified: supported_refusals in test_vk_model and test_cu_model take a file-kept Q6_K
+  table; with the old check planted back, the Vulkan case fails.
+- Affected: src/gpu/vk_model.c, src/cuda/cu_model.c.
+
 
 ### 2026-12-14: Gemma 4 31B on CUDA (wip/w9-gemma4, row 5-221 stage 1)
 

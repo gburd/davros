@@ -139,9 +139,8 @@ static size_t cb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
 static size_t cb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                   const DvPartSpec *spec) {
     (void)d;
-    return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->max_seq,
-                                       spec->max_rows,
-                                       spec->host_ffn)
+    return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                                       spec->max_seq, spec->max_rows, spec->host_ffn)
                 : 0;
 }
 
@@ -241,7 +240,7 @@ static const DvBackendOps g_ops = {
     cb_enc_scratch_bytes,
     cb_step_failed,
     cb_end_ids,
-    NULL, NULL,   /* seq_arm, seq_settle: no recurrent model on CUDA yet */
+    NULL, NULL,   /* seq_arm, seq_settle: a recurrent model drafts nothing on CUDA yet */
 };
 
 #if defined(_WIN32)
