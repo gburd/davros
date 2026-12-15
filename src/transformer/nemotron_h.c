@@ -11,6 +11,10 @@
  */
 
 #include "transformer/nemotron_h.h"
+#include "core/gguf_reader.h"
+#include "math/batched_matmul.h"
+#include "transformer/moe_router.h"
+#include "transformer/moe_experts.h"
 #include "transformer/inkling2.h"
 #include "core/weights.h"
 #include "math/rope.h"
@@ -332,8 +336,52 @@ static TN_THREAD_LOCAL TnThreadBuf s_ffn_g, s_ffn_u;
 
 /* x[r] += rs * down(SiLU(gate xn) * up xn), xn = RMSNorm(x[r]) * ffn_norm,
  * over n_rows rows of x ([n_rows][dim]); xn is scratch of the same shape. */
+static TN_THREAD_LOCAL TnThreadBuf s_moe_lg, s_moe_pk, s_moe_jb;
+
+/* LFM2-MoE's routed FFN on the normed rows xn into tmp (NemoFfn.router). */
+static TernaryError routed_rows(float *tmp, const float *xn, int n_rows, int dim, const NemoFfn *F,
+                                ThreadPool *tp) {
+    const int ne = F->n_expert, k = F->top_k;
+    float *lg = (float *)tn_thread_buf(&s_moe_lg, (size_t)n_rows * (size_t)ne * sizeof(float));
+    int *pick = (int *)tn_thread_buf(&s_moe_pk, (size_t)n_rows * (size_t)k *
+                                                (sizeof(int) + sizeof(float)));
+    TnMoEExpertJob *jobs = (TnMoEExpertJob *)tn_thread_buf(&s_moe_jb,
+                                                           (size_t)ne * sizeof(TnMoEExpertJob));
+    if (!lg || !pick || !jobs) return TN_ERR_OOM;
+    float *wgt = (float *)(pick + (size_t)n_rows * (size_t)k);
+    tn_matmul_f32_batch(lg, xn, F->router, dim, ne, n_rows, tp);
+    MoERouterOpts ro;
+    memset(&ro, 0, sizeof(ro));
+    ro.gating_func = MOE_GATING_SIGMOID;
+    ro.norm_weights = 1;
+    ro.weights_scale = F->w_scale;
+    ro.sel_bias = F->sel_bias;
+    for (int r = 0; r < n_rows; r++)
+        moe_router_select(lg + (size_t)r * ne, pick + (size_t)r * k, wgt + (size_t)r * k, ne, k, &ro);
+    const size_t gu = (size_t)F->hidden * gguf_row_bytes((GGUFType)F->gate_type, (size_t)dim);
+    const size_t dn = (size_t)dim * gguf_row_bytes((GGUFType)F->down_type, (size_t)F->hidden);
+    for (int e = 0; e < ne; e++) {
+        const TnMoEExpertJob j = { F->gate + (size_t)e * gu, F->up + (size_t)e * gu,
+                                   F->down + (size_t)e * dn, F->gate_type, F->up_type,
+                                   F->down_type, F->hidden, 0.0f, NULL, NULL, NULL };
+        jobs[e] = j;
+    }
+    memset(tmp, 0, (size_t)n_rows * (size_t)dim * sizeof(float));
+    const TnMoERows rows = { tmp, xn, (size_t)dim, (size_t)dim, n_rows, jobs, ne, pick, wgt, k };
+    return moe_experts_forward_rows(&rows, dim, 0, tp) == 0 ? TN_OK : TN_ERR_OOM;
+}
+
 static TernaryError ffn_rows(float *x, float *xn, int n_rows, int dim, const NemoFfn *F,
                              float eps, float rs, float *tmp, ThreadPool *tp) {
+    if (F->router) {
+        for (int r = 0; r < n_rows; r++)
+            tn_rmsnorm(xn + (size_t)r * dim, x + (size_t)r * dim, F->norm, dim, eps);
+        TernaryError e = routed_rows(tmp, xn, n_rows, dim, F, tp);
+        if (e != TN_OK) return e;
+        const size_t n = (size_t)n_rows * (size_t)dim;
+        for (size_t i = 0; i < n; i++) x[i] += rs * tmp[i];
+        return TN_OK;
+    }
     const size_t nh = (size_t)n_rows * (size_t)F->hidden;
     float *g = (float *)tn_thread_buf(&s_ffn_g, nh * sizeof(float));
     float *u = (float *)tn_thread_buf(&s_ffn_u, nh * sizeof(float));

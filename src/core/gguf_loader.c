@@ -591,7 +591,8 @@ static float *f32_exact(const GGUFHeader *hdr, const char *name, size_t n) {
 static const char *const k_supported_archs[] = {
     "llama", "llama4", "qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next",
     "qwen4exp",
-    "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "zamba2",
+    "deepseek2", "mamba", "mamba2", "granitehybrid", "falcon-h1", "jamba", "lfm2", "lfm2moe",
+    "zamba2",
     "rwkv6", "rwkv7",
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma3n", "gemma4", "phi2", "phi3", "phimoe",
     "gpt-oss",
@@ -619,10 +620,16 @@ static const struct { const char *prefix; const char *why; } k_refused_archs[] =
  * (zamba2: Mamba-2 layers, some after a shared transformer block) and
  * Inkling 2 (inkling2_loop, transformer/inkling2.h: its own layers, the
  * stack's state and plumbing). */
+/* LFM2 and LFM2-MoE (lfm2moe: LFM2's layers, routed experts in the
+ * layers past leading_dense_block_count). */
+static int arch_is_lfm2(const char *arch) {
+    return strcmp(arch, "lfm2") == 0 || strcmp(arch, "lfm2moe") == 0;
+}
+
 static int arch_is_nemo_stack(const char *arch) {
     return strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "mamba2") == 0 ||
            strcmp(arch, "granitehybrid") == 0 || strcmp(arch, "falcon-h1") == 0 ||
-           strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0 ||
+           strcmp(arch, "jamba") == 0 || arch_is_lfm2(arch) ||
            strcmp(arch, "zamba2") == 0 || inkling2_arch(arch);
 }
 
@@ -749,7 +756,7 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
     }
     /* LFM2's decision models (decision.block_count > 0) end in non-causal
      * layers and a classifier (llama.cpp lfm2.cpp); the causal LMs run. */
-    if (strcmp(arch, "lfm2") == 0) {
+    if (arch_is_lfm2(arch)) {
         char k[128];
         snprintf(k, sizeof(k), "%s.decision.block_count", arch);
         if (gguf_meta_u32(hdr, k, 0) > 0)
@@ -768,6 +775,7 @@ static TernaryError gguf_arch_check(const GGUFHeader *hdr) {
         strcmp(arch, "qwen2moe") != 0 && strcmp(arch, "jamba") != 0 &&
         strcmp(arch, "qwen35moe") != 0 && strcmp(arch, "qwen3next") != 0 &&
         strcmp(arch, "qwen4exp") != 0 && strcmp(arch, "inkling2_loop") != 0 &&
+        strcmp(arch, "lfm2moe") != 0 &&
         strcmp(arch, "gemma4") != 0) {
         char k[128];
         snprintf(k, sizeof(k), "%s.expert_count", arch);
@@ -1268,7 +1276,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
      * RunState gets the widest of them. The hybrid stack keeps its own
      * per-layer view (transformer/nemotron_h.h). */
     if (strcmp(arch, "nemotron_h_moe") == 0 || strcmp(arch, "granitehybrid") == 0 ||
-        strcmp(arch, "jamba") == 0 || strcmp(arch, "lfm2") == 0 || strcmp(arch, "zamba2") == 0 ||
+        strcmp(arch, "jamba") == 0 || arch_is_lfm2(arch) || strcmp(arch, "zamba2") == 0 ||
         inkling2_arch(arch)) {
         /* Inkling 2: head_count is per layer too. */
         if (inkling2_arch(arch)) cfg->n_heads = meta_array_max(hdr, head_key);
@@ -1347,7 +1355,7 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     }
 
     if (strcmp(arch, "nemotron_h_moe") != 0 && strcmp(arch, "granitehybrid") != 0 &&
-        strcmp(arch, "jamba") != 0 && strcmp(arch, "lfm2") != 0 && strcmp(arch, "zamba2") != 0 &&
+        strcmp(arch, "jamba") != 0 && !arch_is_lfm2(arch) && strcmp(arch, "zamba2") != 0 &&
         !inkling2_arch(arch))
         cfg->n_kv_heads = (int)gguf_meta_u32(hdr, kv_head_key, (uint32_t)cfg->n_heads);
     if ((strcmp(arch, "mamba") == 0 || strcmp(arch, "mamba2") == 0 ||
@@ -2214,6 +2222,13 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         const int nl = (int)gguf_meta_u32(hdr, MK2("block_count"), 0);
         for (int l = 0; l < nl; l++)
             mc->n_attn_layers += meta_array_at(hdr, MK2("attention.head_count_kv"), l) > 0;
+        /* LFM2-MoE's routed layers (weights_from_gguf_nemotron_h); the
+         * stack runs them itself (is_moe stays 0). */
+        if (strcmp(hdr->arch, "lfm2moe") == 0) {
+            mc->num_experts = (int)gguf_meta_u32(hdr, MK2("expert_count"), 0);
+            mc->num_experts_per_tok = (int)gguf_meta_u32(hdr, MK2("expert_used_count"), 0);
+            mc->expert_hidden_dim = (int)gguf_meta_u32(hdr, MK2("expert_feed_forward_length"), 0);
+        }
         /* Inkling 2: a position's KV is that of its full-attention layer
          * visits (the sliding ones keep a fixed ring). */
         if (inkling2_arch(hdr->arch)) mc->n_attn_layers = inkling2_full_visits(hdr);
@@ -4323,6 +4338,9 @@ static TernaryError zamba_layer(const GGUFHeader *hdr, NemotronHWeights *nw, int
     return TN_OK;
 }
 
+static TernaryError ink_experts(const GGUFHeader *hdr, const char *name, int cols, int rows,
+                                int n_expert, const uint8_t **out, int *type);
+
 static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, NemotronHWeights *nw,
                                int l, int ff, int n_used, int sh_ff, int latent,
                                const MoEConfig *mc, GGUFWeightStore *store) {
@@ -4482,8 +4500,27 @@ static TernaryError nemo_layer(const GGUFHeader *hdr, const Config *cfg, Nemotro
         }
     }
     /* Granite-4.0-H: every layer's dense SwiGLU FFN after the mixer. */
-    if (strcmp(hdr->arch, "granitehybrid") == 0 || strcmp(hdr->arch, "falcon-h1") == 0 ||
-        strcmp(hdr->arch, "jamba") == 0 || strcmp(hdr->arch, "lfm2") == 0) {
+    /* LFM2-MoE: routed experts past the leading dense layers. */
+    if (strcmp(hdr->arch, "lfm2moe") == 0 && l >= nw->n_dense_lead) {
+        NemoFfn *F = &L->ffn;
+        char k[128];
+        F->norm = norm_to_f32(hdr, NM("ffn_norm.weight"), (size_t)dim, store);
+        F->n_expert = mc->num_experts;
+        F->top_k = mc->num_experts_per_tok;
+        F->hidden = mc->expert_hidden_dim;
+        snprintf(k, sizeof(k), "%s.expert_weights_scale", hdr->arch);
+        F->w_scale = gguf_meta_f32(hdr, k, 0.0f);
+        F->router = f32_exact(hdr, NM("ffn_gate_inp.weight"), (size_t)F->n_expert * (size_t)dim);
+        F->sel_bias = f32_exact(hdr, NM("exp_probs_b.bias"), (size_t)F->n_expert);
+        if (!F->norm || !F->router || !F->sel_bias) return TN_ERR_INVALID_WEIGHTS;
+        TRY(ink_experts(hdr, NM("ffn_gate_exps.weight"), dim, F->hidden, F->n_expert, &F->gate,
+                        &F->gate_type));
+        TRY(ink_experts(hdr, NM("ffn_up_exps.weight"), dim, F->hidden, F->n_expert, &F->up,
+                        &F->up_type));
+        TRY(ink_experts(hdr, NM("ffn_down_exps.weight"), F->hidden, dim, F->n_expert, &F->down,
+                        &F->down_type));
+    } else if (strcmp(hdr->arch, "granitehybrid") == 0 || strcmp(hdr->arch, "falcon-h1") == 0 ||
+        strcmp(hdr->arch, "jamba") == 0 || arch_is_lfm2(hdr->arch)) {
         NemoFfn *F = &L->ffn;
         const int hid = nw->ffn_hidden;
         /* Falcon-H1 GGUFs name it blk.N.ffn_norm, without .weight. */
@@ -4524,8 +4561,8 @@ static TernaryError ink_experts(const GGUFHeader *hdr, const char *name, int col
         return TN_ERR_INVALID_WEIGHTS;
     }
     if (!moe_experts_type_ok((int)t->type, cols)) {
-        fprintf(stderr, "[gguf_loader] inkling2_loop: experts '%s' of type %s are not supported\n",
-                name, gguf_type_name(t->type));
+        fprintf(stderr, "[gguf_loader] %s: experts '%s' of type %s are not supported\n",
+                hdr->arch, name, gguf_type_name(t->type));
         return TN_ERR_UNSUPPORTED;
     }
     *out = (const uint8_t *)t->data;
@@ -4777,7 +4814,18 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     const int jamba = strcmp(hdr->arch, "jamba") == 0;
     /* LFM2: a short convolution of shortconv.l_cache taps or attention by
      * head_count_kv[l], then the FFN (feed_forward_length, one width). */
-    const int lfm2 = strcmp(hdr->arch, "lfm2") == 0;
+    const int lfm2 = arch_is_lfm2(hdr->arch);
+    if (strcmp(hdr->arch, "lfm2moe") == 0) {
+        nw->n_dense_lead = (int)gguf_meta_u32(hdr, MK("leading_dense_block_count"), 0);
+        if (nw->n_dense_lead < 0 || nw->n_dense_lead > cfg->n_layers || mc->num_experts <= 0 ||
+            mc->num_experts > MOE_MAX_EXPERTS || mc->num_experts_per_tok <= 0 ||
+            mc->num_experts_per_tok > mc->num_experts || mc->expert_hidden_dim <= 0 ||
+            mc->expert_gating_func != MOE_GATING_SIGMOID) {
+            fprintf(stderr, "[gguf_loader] lfm2moe: leading_dense_block_count, the expert counts "
+                            "or widths are out of range, or the gating is not sigmoid\n");
+            return TN_ERR_INVALID_CONFIG;
+        }
+    }
     /* Zamba2: Mamba-2 in every layer, the shared block before it in the
      * layers with head_count_kv[l] > 0 (the hybrid layers, hf_config.c). */
     const int zamba2 = strcmp(hdr->arch, "zamba2") == 0;
@@ -4906,8 +4954,7 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     if (ee != TN_OK) return ee;
     /* LFM2's final norm is named token_embd_norm (llama.cpp
      * LLM_TENSOR_OUTPUT_NORM_LFM2); it still runs after the last layer. */
-    const char *fn = strcmp(hdr->arch, "lfm2") == 0 ? "token_embd_norm.weight"
-                                                   : "output_norm.weight";
+    const char *fn = arch_is_lfm2(hdr->arch) ? "token_embd_norm.weight" : "output_norm.weight";
     w->rms_final_weight = norm_to_f32(hdr, fn, (size_t)cfg->dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
     return TN_OK;

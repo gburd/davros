@@ -108,12 +108,20 @@ typedef struct {
 } NemoZamba;
 
 /* Granite-4.0-H's dense SwiGLU FFN after a layer's mixer (ffn_norm,
- * ffn_gate/up/down), NULL gate where a layer has none. */
+ * ffn_gate/up/down), NULL gate where a layer has none. LFM2-MoE (lfm2moe)
+ * routes its layers past the leading dense ones instead (router non-NULL):
+ * sigmoid gating over n_expert experts, the top k by the probability plus
+ * sel_bias, weights renormalized (and scaled), each expert a SiLU-gated
+ * FFN of hidden rows (llama.cpp lfm-base.cpp build_lfm_moe_ffn). */
 typedef struct {
     const float *norm;                  /* [dim] ffn_norm */
-    const uint8_t *gate, *up, *down;    /* WEIGHT_TYPE_* projections */
+    const uint8_t *gate, *up, *down;    /* WEIGHT_TYPE_* projections, or GGUFType experts */
     int gate_type, up_type, down_type;
-    int hidden;                         /* rows of gate and up */
+    int hidden;                         /* rows of gate and up (each expert's) */
+    const float *router;                /* [n_expert][dim] F32, or NULL: dense */
+    const float *sel_bias;              /* [n_expert] exp_probs_b, or NULL */
+    int n_expert, top_k;
+    float w_scale;                      /* 0 or 1: none */
 } NemoFfn;
 
 typedef struct {
@@ -146,6 +154,7 @@ typedef struct NemotronHWeights {
     Mamba1Shape ssm1;          /* Jamba's Mamba-1 layers (n_ssm1 of them) */
     int n_ssm1;
     int n_conv, conv_len;      /* LFM2's short-conv layers and their taps (l_cache) */
+    int n_dense_lead;          /* LFM2-MoE: the leading layers with a dense FFN */
     float qk_norm_eps;         /* LFM2's Q/K norms' epsilon */
     int zamba_hidden;          /* Zamba2: the shared block's FFN width; 0 elsewhere */
     int lora_rank;             /* Zamba2: the adapters' rank */

@@ -5303,10 +5303,16 @@ static void test_jamba(void) {
  * heads of 16 (2 KV heads), 3 taps. */
 enum { LD = NH_D, LH = 4, LKV = 2, LHD = NH_D / 4, LK = 3, LF = 128 };
 static void ref_rope_neox(float *v, int hd, int pos, float theta);
+/* LFM2-MoE (lfm2moe) variant of the fixture: layer 0 dense (the leading
+ * block), layer 1 routed over LE experts, top LEK, with a selection bias
+ * that changes the pick and a weights scale. */
+enum { LE = 4, LEK = 2, LEF = 64 };
+static int s_lfm2_moe;
+
 static GGUFHeader *build_lfm2(int decision) {
     GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
     h->version = 3;
-    snprintf(h->arch, sizeof(h->arch), "lfm2");
+    snprintf(h->arch, sizeof(h->arch), "%s", s_lfm2_moe ? "lfm2moe" : "lfm2");
     static const int32_t kv[2] = { 0, LKV };
     meta_arch_u32(h, "embedding_length", LD);
     meta_arch_u32(h, "block_count", 2);
@@ -5320,11 +5326,30 @@ static GGUFHeader *build_lfm2(int decision) {
     tensor_f32(h, "token_embd.weight", LD, V);
     tensor_f32(h, "output.weight", LD, V);
     tensor_f32(h, "token_embd_norm.weight", LD, 0);
+    if (s_lfm2_moe) {
+        meta_arch_u32(h, "leading_dense_block_count", 1);
+        meta_arch_u32(h, "expert_count", LE);
+        meta_arch_u32(h, "expert_used_count", LEK);
+        meta_arch_u32(h, "expert_feed_forward_length", LEF);
+        meta_arch_u32(h, "expert_gating_func", 2);
+        meta_f32(h, "expert_weights_scale", 1.5f);
+    }
     for (int l = 0; l < 2; l++) {
         char n[96];
 #define LT(suffix, a, b) (snprintf(n, sizeof(n), "blk.%d." suffix, l), tensor_f32(h, n, a, b))
         LT("attn_norm.weight", LD, 0);
         LT("ffn_norm.weight", LD, 0);
+        if (s_lfm2_moe && l == 1) {
+            LT("ffn_gate_inp.weight", LD, LE);
+            LT("exp_probs_b.bias", LE, 0);
+            snprintf(n, sizeof(n), "blk.1.ffn_gate_exps.weight");
+            tensor_f32_3d(h, n, LD, LEF, LE);
+            snprintf(n, sizeof(n), "blk.1.ffn_up_exps.weight");
+            tensor_f32_3d(h, n, LD, LEF, LE);
+            snprintf(n, sizeof(n), "blk.1.ffn_down_exps.weight");
+            tensor_f32_3d(h, n, LEF, LD, LE);
+            continue;
+        }
         LT("ffn_gate.weight", LD, LF);
         LT("ffn_up.weight", LD, LF);
         LT("ffn_down.weight", LF, LD);
@@ -5342,6 +5367,25 @@ static GGUFHeader *build_lfm2(int decision) {
     /* Values that make each piece show in the logits: tensor_f32's are
      * within 0.1 and repeat every 11; the norms vary per element, the conv
      * and its projections are large. */
+    if (s_lfm2_moe) {
+        static const char *const rt[] = { "blk.1.ffn_gate_inp.weight", "blk.1.exp_probs_b.bias",
+                                          "blk.1.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight",
+                                          "blk.1.ffn_down_exps.weight" };
+        /* Each expert's weights its own scale (expert e x (1 + e)), so a
+         * different pick or weight shows in the logits. */
+        for (int b = 0; b < 5; b++) {
+            GGUFTensor *t = find_mut(h, rt[b]);
+            const float a = b == 0 ? 0.4f : b == 1 ? 0.3f : b == 4 ? 40.0f : 1.5f;
+            const size_t n = t->size_bytes / sizeof(float), per = b < 2 ? n : n / LE;
+            for (size_t i = 0; i < n; i++)
+                ((float *)t->data)[i] = a * (b < 2 ? 1.0f : (float)(1 + i / per)) *
+                                        sinf(1.3f * (float)i + 0.9f * (float)b);
+        }
+        /* The bias puts expert LE - 1 in every row's pick; its weight stays
+         * the unbiased probability's. */
+        float *bias = (float *)find_mut(h, "blk.1.exp_probs_b.bias")->data;
+        for (int e = 0; e < LE; e++) bias[e] = e == LE - 1 ? 2.0f : 0.0f;
+    }
     static const char *const big[] = { "blk.0.shortconv.in_proj.weight",
                                         "blk.0.shortconv.out_proj.weight",
                                         "blk.0.shortconv.conv.weight", "blk.1.attn_q_norm.weight",
@@ -5364,6 +5408,37 @@ static void ref_lfm2_ffn(GGUFHeader *h, int l, float *x) {
     float xn[LD], g[LF], u[LF], o[LD];
 #define LN(suffix) (snprintf(n, sizeof(n), "blk.%d." suffix, l), n)
     ref_rmsnorm(xn, x, tdata(h, LN("ffn_norm.weight")), LD);
+    if (s_lfm2_moe && l == 1) {
+        /* sigmoid router, top LEK by p + bias, p / sum * 1.5 (lfm-base.cpp). */
+        float lg[LE], p[LE], sel[LE];
+        ref_matvec(lg, xn, tdata(h, LN("ffn_gate_inp.weight")), LD, LE);
+        for (int e = 0; e < LE; e++) {
+            p[e] = 1.0f / (1.0f + expf(-lg[e]));
+            sel[e] = p[e] + tdata(h, LN("exp_probs_b.bias"))[e];
+        }
+        int pick[LEK];
+        for (int k = 0; k < LEK; k++) {
+            int best = -1;
+            for (int e = 0; e < LE; e++) {
+                int used = 0;
+                for (int j = 0; j < k; j++) used |= pick[j] == e;
+                if (!used && (best < 0 || sel[e] > sel[best])) best = e;
+            }
+            pick[k] = best;
+        }
+        float sum = 0.0f;
+        for (int k = 0; k < LEK; k++) sum += p[pick[k]];
+        for (int k = 0; k < LEK; k++) {
+            const int e = pick[k];
+            float ge[LEF], ue[LEF], de[LD];
+            ref_matvec(ge, xn, tdata(h, LN("ffn_gate_exps.weight")) + (size_t)e * LEF * LD, LD, LEF);
+            ref_matvec(ue, xn, tdata(h, LN("ffn_up_exps.weight")) + (size_t)e * LEF * LD, LD, LEF);
+            for (int i = 0; i < LEF; i++) ge[i] = ge[i] / (1.0f + expf(-ge[i])) * ue[i];
+            ref_matvec(de, ge, tdata(h, LN("ffn_down_exps.weight")) + (size_t)e * LD * LEF, LEF, LD);
+            for (int i = 0; i < LD; i++) x[i] += p[e] / sum * 1.5f * de[i];
+        }
+        return;
+    }
     ref_matvec(g, xn, tdata(h, LN("ffn_gate.weight")), LD, LF);
     ref_matvec(u, xn, tdata(h, LN("ffn_up.weight")), LD, LF);
     for (int i = 0; i < LF; i++) g[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
@@ -5483,6 +5558,33 @@ static void test_lfm2(void) {
     TEST_ASSERT(e == TN_ERR_UNSUPPORTED && strstr(why, "decision") != NULL,
                 "an lfm2 decision model is refused with the reason");
     unload(&L, h);
+    /* LFM2-MoE: the same layers, layer 1's FFN routed. */
+    s_lfm2_moe = 1;
+    h = build_lfm2(0);
+    e = load(h, &L);
+    TEST_ASSERT(e == TN_OK && weights_gguf_last_unused_count() == 0,
+                "lfm2moe fixture loads, every tensor used");
+    if (e == TN_OK) {
+        const NemotronHWeights *nw = L.w.nemo;
+        TEST_ASSERT(nw && nw->n_dense_lead == 1 && !nw->layers[0].ffn.router &&
+                        nw->layers[1].ffn.router && nw->layers[1].ffn.n_expert == LE &&
+                        nw->layers[1].ffn.top_k == LEK && nw->layers[1].ffn.w_scale == 1.5f,
+                    "lfm2moe: a dense leading layer, then routed experts");
+        float ref[V], dec[V], chunk[V], mx = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        ref_lfm2(h, 3, ref);
+        const int ran = granite_hybrid_run(&L, dec, chunk);
+        for (int v = 0; v < V; v++) {
+            mx = fmaxf(mx, fabsf(ref[v]));
+            d1 = fmaxf(d1, fabsf(dec[v] - ref[v]));
+            d2 = fmaxf(d2, fabsf(chunk[v] - ref[v]));
+        }
+        char msg[160];
+        snprintf(msg, sizeof(msg), "lfm2moe decode and prompt chunk match the reference (%.3g, "
+                 "%.3g of %.3g)", (double)d1, (double)d2, (double)mx);
+        TEST_ASSERT(ran && mx > 0.0f && d1 <= 1e-4f * mx + 1e-5f && d2 <= 1e-4f * mx + 1e-5f, msg);
+    }
+    unload(&L, h);
+    s_lfm2_moe = 0;
     D = saved;
 }
 

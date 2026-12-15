@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-15: LFM2.5-24B-A2B (lfm2moe) on the CPU (wip/w9-archs, row 5-192)
+
+- What: `lfm2moe` loads as LFM2 (the hybrid stack's short-conv and attention layers) with the
+  FFN of every layer past `leading_dense_block_count` routed (NemoFfn.router): sigmoid gating
+  over 64 experts, the top 4 by probability plus `exp_probs_b`, weights renormalized and
+  scaled by `expert_weights_scale` when the file has one, SiLU-gated experts through
+  moe_experts_forward_rows (llama.cpp lfm-base.cpp build_lfm_moe_ffn, lfm2moe.cpp).
+- Why: the second most-downloaded text architecture davros refused (1.0% of the top-200 GGUF
+  downloads on 2026-12-15).
+- Tests: test_gguf_loader_checks test_lfm2's lfm2moe variant (layer 0 dense, layer 1 routed
+  over 4 experts, a selection bias that forces one expert into every pick, experts of their own
+  scales): decode and prompt chunk against the scalar reference. Plants (no selection bias, no
+  renormalization, no scale, softmax gating, the dense lead off by one) each fail it.
+- Verified: thor, LiquidAI LFM2.5-24B-A2B-Q4_K_M: KL to llama.cpp 1579b02's CPU base (F32 KV,
+  -fa off, no repack) on 40 chat-wrapped chunks of 512: davros 0.0304 (same top 92.3%), llama.cpp's
+  own default CPU run 0.0288 (92.1%); paired bootstrap +1.7e-3 [-1.1e-4, +3.5e-3], not
+  resolved; PPL 12.518 against the base's 12.486.
+- Affected: src/core/gguf_loader.c, src/transformer/nemotron_h.c, include/transformer/nemotron_h.h,
+  src/math/rope.c, tests/test_gguf_loader_checks.c.
+
 ### 2026-12-15: Inkling 2 Mini on the CPU (wip/w9-archs, row 5-192)
 
 - What: transformer/inkling2.{h,c} runs `inkling2_loop` as llama.cpp 1579b02's inkling2.cpp and
