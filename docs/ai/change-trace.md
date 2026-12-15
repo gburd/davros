@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-15. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-15: an eager CUDA step's rows embedded under their copy, and only the logits the host reads copied back (wip/w9-l4lat, rows 5-198, 5-219, 5-220)
+
+- What: cu_model's stage_meta defers an eagerly launched step's embeddings on the first part
+  (over CU_GRAPH_MAX_ROWS, or graphs off) to record_in, which embeds them in 8 pieces and
+  queues each piece's copy as it is written; record_out copies back only the non-greedy wanted
+  rows' logits on a step graph_for is not capturing (CuModel.capturing).
+- Why: the L4 c16 trace against vLLM (w9-l4lat report.md): after 5-193 a decode step's
+  post-step idle is 0.24 ms, and a mixed step idles about 4 ms (1.7 ms host embedding, 1.25 ms
+  rows copy, 0.4 ms eager launch, 0.55 ms logits copy). These two take the embedding gap (1722
+  to 126 us) and the logits copy (547 to 42 us). Together that is under the serving A/B's noise
+  (no CHANGELOG entry). The c16 TPOT gap to vLLM is GPU busy time (GEMMs: report.md table).
+- Not done, as measured: 5-220's device-id lookahead (all idle is ~2.4% of c16 TPOT; needs the
+  token table on the device and two steps in flight), 5-219's graphs past 64 rows (0.4 ms eager
+  idle a mixed step, 0.05 ms of TPOT). A vectorized act_mul measured 3% slower and was dropped.
+- Tests: test_cu_model 9b with graphs off and a decode row in a 90-row mixed step; 9d with
+  graphs off; four planted bugs each fail (L4, SmolLM2-135M F16 and Llama-3.2-1B F16).
+- Affected: src/cuda/cu_model.c, tests/test_cu_model.c.
+
 ### 2026-12-15: Qwen4's per-row prompt steps on the pool (wip/w9-cpumoe, row 3-130)
 
 - What: qwen4.c's hc_mix() runs its per-row steps (the streams' RMSNorm, the low-rank scale,
