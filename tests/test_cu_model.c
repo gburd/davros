@@ -1276,23 +1276,51 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
     }
     /* Slot 1, slot 0's tokens in mixed steps: its row first or last,
      * with a prompt chunk of slot 2 or 3 and, every other step, a decode
-     * row of slot 4. */
+     * row of slot 4. Then again with graphs off: every step launches
+     * eagerly and embeds its rows in pieces under their copy (record_in),
+     * decode rows before the chunk's on the device whatever the step's
+     * order. The second pass writes slots 1 and 4 at the same positions
+     * with the same tokens. */
     int exact = 0, at2 = 0, at3 = 0;
-    for (int p = 0; p < D; p++) {
-        s->n = 0;
-        const int pc = p % 2 ? 3 : 2, k = chunk[p];
-        int *at = pc == 2 ? &at2 : &at3;
-        if (p % 3 == 1) mix_add(s, pc, *at, k, 0);
-        if (p % 2) mix_add(s, 4, p / 2, 1, 1);
-        int me = mix_add(s, 1, p, 1, 1);
-        if (p % 3 != 1) mix_add(s, pc, *at, k, 0);
-        *at += k;
-        TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "mixed step");
-        exact += memcmp(out + (size_t)me * V, ref + (size_t)p * V, (size_t)V * sizeof(float)) == 0;
+    for (int pass = 0; pass < 2; pass++) {
+        cu_model_set_graphs(g, pass == 0);
+        for (int p = 0; p < D; p++) {
+            s->n = 0;
+            const int pc = p % 2 ? 3 : 2, k = chunk[p];
+            int *at = pc == 2 ? &at2 : &at3;
+            if (p % 3 == 1) mix_add(s, pc, *at, k, 0);
+            if (p % 2) mix_add(s, 4, p / 2, 1, 1);
+            int me = mix_add(s, 1, p, 1, 1);
+            if (p % 3 != 1) mix_add(s, pc, *at, k, 0);
+            *at += k;
+            TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "mixed step");
+            exact += memcmp(out + (size_t)me * V, ref + (size_t)p * V,
+                            (size_t)V * sizeof(float)) == 0;
+        }
     }
-    printf("  mixed steps: a decode row with prompt chunks of 1-64 rows, %d/%d bit-identical\n",
-           exact, D);
-    TEST_ASSERT(exact == D, "a decode row's logits do not depend on the step's other rows");
+    cu_model_set_graphs(g, 1);
+    printf("  mixed steps: a decode row with prompt chunks of 1-64 rows, graphs on and off, "
+           "%d/%d bit-identical\n", exact, 2 * D);
+    TEST_ASSERT(exact == 2 * D, "a decode row's logits do not depend on the step's other rows");
+    /* Steps past the graphs' row limit embed their rows in pieces under
+     * the copy (record_in): slot 0's row at position D alone, then slot
+     * 1's (the same token and position) behind decode rows of slots 4 and
+     * 5 with a chunk of slot 2 after it, 90 rows in all, so the row is in
+     * neither the first piece's first row nor its own step order. */
+    s->n = 0;
+    mix_add(s, 0, D, 1, 1);
+    TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref) == 0, "slot 0 alone");
+    s->n = 0;
+    mix_add(s, 4, D, 1, 1);
+    mix_add(s, 5, 0, 1, 1);
+    int me = mix_add(s, 1, D, 1, 1);
+    mix_add(s, 2, at2, 87, 0);   /* slot 2 holds positions 0 .. at2 - 1 (of 256) */
+    TEST_ASSERT(s->n == 90 && fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0,
+                "a 90-row mixed step");
+    const int big = memcmp(out + (size_t)me * V, ref, (size_t)V * sizeof(float)) == 0;
+    printf("  a decode row in a 90-row mixed step (no graph, rows embedded in pieces): %s\n",
+           big ? "bit-identical" : "DIFFERS");
+    TEST_ASSERT(big, "a decode row's logits in a step past the graphs' row limit");
     /* A prompt of P rows in one step (slot 6, of mix_add's tokens for
      * slots 6 and 7) against the same tokens cut into chunks (slot 7): 5,
      * 16 and 19 rows, slot 5's decode row in front of each; 38 and 2 rows
@@ -1302,7 +1330,7 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
      * writes positions 0 .. P - 1 of slot 7 again, all that its rows read. */
     static const int cuts[3][4] = { { 5, 16, 19, 0 }, { 38, 2, 0, 0 }, { 38, 2, 0, 0 } };
     s->n = 0;
-    int me = mix_add(s, 6, 0, P, 1);
+    me = mix_add(s, 6, 0, P, 1);
     TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "prompt in one step");
     memcpy(ref, out + (size_t)me * V, (size_t)V * sizeof(float));
     s->n = 0;

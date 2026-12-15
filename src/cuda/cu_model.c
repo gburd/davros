@@ -565,6 +565,14 @@ struct CuModel {
      * rows' indexes; its pinned host twin is copied in at a step's start. */
     char *meta_d, *meta_h;
     size_t meta_bytes;
+    /* An eager step's first-part rows (stage_meta's rows_deferred): each
+     * device row's step row (row_src) and the step's tokens, which
+     * record_in embeds into meta_h piece by piece, each piece's copy
+     * queued as soon as it is written, so the copy runs under the host's
+     * embedding. */
+    int *row_src;
+    int rows_deferred;
+    const int *step_tokens;
     int capturing;            /* graph_for is recording the step */
     float *out_h;             /* pinned: the step's logits (last part) or hidden rows */
     int *ids_d, *ids_h;       /* the wanted rows' greedy ids (row 5-193): after logits, out_h */
@@ -1620,6 +1628,7 @@ void cu_model_free(CuModel *m) {
     cudaFreeHost(m->meta_h);
     cudaFreeHost(m->mask_h);
     free(m->greedy);
+    free(m->row_src);
     cudaFreeHost(m->out_h);
     for (int i = 0; i < CU_GRAPH_CACHE; i++)
         if (m->graph[i].exec) cudaGraphExecDestroy(m->graph[i].exec);
@@ -1894,6 +1903,7 @@ static int alloc_buffers(CuModel *m) {
     m->out_all = m->out_h;
     m->ids_h = m->last && m->out_h ? (int *)(void *)(m->out_h + R * (size_t)m->vocab) : NULL;
     m->greedy = (unsigned char *)calloc(R, 1);
+    m->row_src = (int *)calloc(R, sizeof(int));
     const size_t mask_bytes = (size_t)(1 + CU_MASK_MAX) * 4;
     if (m->head && cudaMallocHost((void **)&m->mask_h, mask_bytes) != cudaSuccess)
         m->mask_h = NULL;
@@ -1912,7 +1922,8 @@ static int alloc_buffers(CuModel *m) {
     return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
            (m->tr_wide == 0 || m->xr) &&
            (!m->head || m->logits) && (m->attn_split == 1 || m->attn_part) &&
-           m->meta_d && m->meta_h && m->greedy && (!m->head || (m->mask_d && m->mask_h)) &&
+           m->meta_d && m->meta_h && m->greedy && m->row_src &&
+           (!m->head || (m->mask_d && m->mask_h)) &&
            m->out_h ? 0 : -1;
 }
 
@@ -2846,6 +2857,44 @@ static void norm_rows(CuModel *m, const float *w, const CuW *const *ws, int nw, 
     m->xh_of = m->xb;
 }
 
+/* Rows a piece of a deferred step's embedding takes (record_in_pieces):
+ * 2048 rows of Llama-3.2-1B embed in about 1.7 ms on an L4 host and
+ * copy in 1.25 ms, so 8 pieces put all but the last piece's copy under
+ * the embedding. */
+#define CU_EMBED_PIECES 8
+
+static void embed_row(const Config *cfg, const TransformerWeights *w, float *out, int t, int dim);
+
+/* Device rows [i0, i1) of a deferred step (stage_meta's rows_deferred):
+ * each its step row's embedding, as stage_meta writes one. */
+static void embed_rows(CuModel *m, int i0, int i1) {
+    const int dim = m->dim;
+    for (int i = i0; i < i1; i++) {
+        float *row = (float *)(void *)m->meta_h + (size_t)i * dim;
+        const int t = m->step_tokens[m->row_src[i]];
+        if (t < 0 || t >= m->vocab) memset(row, 0, (size_t)dim * 4);
+        else embed_row(m->cfg, m->w, row, t, dim);
+    }
+}
+
+/* A deferred step's rows: embedded piece by piece, each piece's copy
+ * queued as soon as it is written, so the copies run under the rest of
+ * the embedding. meta_h is free to write: the previous step's copies out
+ * of it ran before its end, which was collected before this begin. */
+static void record_in_pieces(CuModel *m, int n) {
+    cudaStream_t s = m->dev->stream;
+    const size_t rb = (size_t)m->dim * 4;
+    const int per = (n + CU_EMBED_PIECES - 1) / CU_EMBED_PIECES;
+    for (int i0 = 0; i0 < n; i0 += per) {
+        const int i1 = i0 + per < n ? i0 + per : n;
+        embed_rows(m, i0, i1);
+        if (cudaMemcpyAsync((char *)m->x + (size_t)i0 * rb, m->meta_h + (size_t)i0 * rb,
+                            (size_t)(i1 - i0) * rb, cudaMemcpyHostToDevice, s) != cudaSuccess)
+            m->failed = 1;
+    }
+    m->rows_deferred = 0;
+}
+
 /* A step's pieces, queued on m's stream: the meta copy in (record_in),
  * layer l (record_layer), the head or the hidden rows out (record_out).
  * record_step queues them in order; a tensor-parallel group without
@@ -2853,11 +2902,16 @@ static void norm_rows(CuModel *m, const float *w, const CuW *const *ws, int nw, 
 static void record_in(CuModel *m, int n) {
     cudaStream_t s = m->dev->stream;
     size_t off = (size_t)m->max_rows * m->dim * 4;
-    /* The rows, then pos, slot, idx, blocks and the rest in one copy. */
-    if (cudaMemcpyAsync(m->x, m->meta_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) !=
-            cudaSuccess ||
-        cudaMemcpyAsync(m->meta_d + off, m->meta_h + off, (size_t)6 * m->max_rows * 4,
+    /* pos, slot, idx, blocks and the rest in one copy, then the rows. */
+    if (cudaMemcpyAsync(m->meta_d + off, m->meta_h + off, (size_t)6 * m->max_rows * 4,
                         cudaMemcpyHostToDevice, s) != cudaSuccess)
+        m->failed = 1;
+    if (m->rows_deferred) {
+        record_in_pieces(m, n);
+        return;
+    }
+    if (cudaMemcpyAsync(m->x, m->meta_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) !=
+        cudaSuccess)
         m->failed = 1;
 }
 
@@ -3641,11 +3695,20 @@ static int stage_meta(CuModel *m, const DvStep *st) {
     int nw = 0;
     m->n_greedy = 0;
     m->n_mask = 0;
+    /* The first part's rows of a step that launches eagerly (no graph:
+     * graph_for's row limit, or graphs off) are embedded in record_in, in
+     * pieces under their copy. A graph's copy reads the whole of meta_h
+     * at its launch, so its rows are embedded here. */
+    m->rows_deferred = m->first && !m->host && m->tp_n == 1 &&
+                       (n > CU_GRAPH_MAX_ROWS || !m->graphs_on);
+    m->step_tokens = st->tokens;
     for (int r = 0; r < n; r++) {
         const int i = at[row_class(st, r, merge)]++;
         float *row = xh + (size_t)i * dim;
         if (!m->first) {
             memcpy(row, st->x + (size_t)r * dim, (size_t)dim * 4);
+        } else if (m->rows_deferred) {
+            m->row_src[i] = r;
         } else {
             int t = st->tokens[r];
             if (t < 0 || t >= m->vocab) memset(row, 0, (size_t)dim * 4);
