@@ -1355,7 +1355,11 @@ static void greedy_ids(CuDev *d, const LoadedModel *M) {
     if (!g || !ref) { printf("  %s\n", err); free(ref); cu_model_free(g); return; }
     static const int sizes[3] = { 1, 4, 8 };
     int ok = 1, checked = 0, moved = 0;
-    for (int si = 0; si < 3; si++) {
+    /* Steps 3-5 repeat 0-2 eagerly (graphs off): there only the want-1
+     * rows' logits come back (record_out), and they must be the same. */
+    for (int k = 0; k < 6; k++) {
+        const int si = k % 3;
+        cu_model_set_graphs(g, k < 3);
         for (int mode = 0; mode < 3; mode++) {
             const int n = sizes[si];
             int tk[S], ps[S], sl[S], mid[S][2];
@@ -1395,9 +1399,11 @@ static void greedy_ids(CuDev *d, const LoadedModel *M) {
             }
         }
     }
-    printf("  greedy ids: %d rows in steps of 1, 4 and 8, %d masked off their argmax, %s\n",
-           checked, moved, ok ? "each the host's pick (want 2) or its logits" : "MISMATCH");
-    TEST_ASSERT(ok && checked == 39 && moved == 13,
+    cu_model_set_graphs(g, 1);
+    printf("  greedy ids: %d rows in steps of 1, 4 and 8, graphs on and off, %d masked off their "
+           "argmax, %s\n", checked, moved,
+           ok ? "each the host's pick (want 2) or its logits" : "MISMATCH");
+    TEST_ASSERT(ok && checked == 78 && moved == 26,
                 "greedy ids: the device's argmax is the host's");
     free(ref);
     cu_model_free(g);

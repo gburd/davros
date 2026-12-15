@@ -565,6 +565,7 @@ struct CuModel {
      * rows' indexes; its pinned host twin is copied in at a step's start. */
     char *meta_d, *meta_h;
     size_t meta_bytes;
+    int capturing;            /* graph_for is recording the step */
     float *out_h;             /* pinned: the step's logits (last part) or hidden rows */
     int *ids_d, *ids_h;       /* the wanted rows' greedy ids (row 5-193): after logits, out_h */
     int n_greedy;             /* this step: wanted rows whose want is 2 (stage_meta) */
@@ -3114,11 +3115,27 @@ static void record_out(CuModel *m, int n, int nw) {
         if (m->n_greedy == nw) return;
     }
     /* This rank's vocabulary columns of every wanted row, into rank 0's
-     * logits (pitch vocab): the group's end waits for every rank's copy. */
-    if (cudaMemcpy2DAsync(m->out_all + m->cls_v0, (size_t)m->vocab * 4, m->logits,
-                          (size_t)m->cls_vn * 4, (size_t)m->cls_vn * 4, (size_t)nw,
-                          cudaMemcpyDeviceToHost, s) != cudaSuccess)
-        m->failed = 1;
+     * logits (pitch vocab): the group's end waits for every rank's copy.
+     * An eager step with greedy rows among them (a mixed step's decode
+     * rows beside a prompt's last row) copies only the other rows'
+     * logits, each run of consecutive ones in one copy; a greedy row's
+     * logits stay unread (cu_model_end_ids gives its id). A graph's copy
+     * takes every row: which rows are greedy is not in its key. */
+    const int skip = m->n_greedy > 0 && !m->capturing;
+    for (int i = 0; i < nw;) {
+        if (skip && m->greedy[i]) {
+            i++;
+            continue;
+        }
+        int e = i + 1;
+        while (e < nw && !(skip && m->greedy[e])) e++;
+        if (cudaMemcpy2DAsync(m->out_all + (size_t)i * m->vocab + m->cls_v0, (size_t)m->vocab * 4,
+                              m->logits + (size_t)i * m->cls_vn, (size_t)m->cls_vn * 4,
+                              (size_t)m->cls_vn * 4, (size_t)(e - i), cudaMemcpyDeviceToHost,
+                              s) != cudaSuccess)
+            m->failed = 1;
+        i = e;
+    }
 }
 
 /* Queues one step of n rows (nw of them want logits) on the stream: the
@@ -3421,7 +3438,9 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
     cudaStream_t s = m->dev->stream;
     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return NULL;
     m->failed = 0;
+    m->capturing = 1;
     record_step(m, n, nw);
+    m->capturing = 0;
     cudaGraph_t g = NULL;
     cudaError_t e = cudaStreamEndCapture(s, &g);
     cudaGraphExec_t ex = NULL;
