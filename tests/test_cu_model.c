@@ -2296,7 +2296,8 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
 /* One run of part 21: a split part with a cache of `share` of each layer's
  * experts (1: all) against the part without one, a PR-row prompt step of
  * slot 0 then 8 one-row steps; returns the first step whose logits differ
- * (-1: none), and the picks the device ran in *dev. */
+ * (-1: none; -5: none, but the part did not report its cache exact through
+ * cache_exact), and the picks the device ran in *dev. */
 static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
                          unsigned long long *dev, size_t *used_out) {
     enum { PR = 40, ND = 8 };
@@ -2310,11 +2311,13 @@ static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
     h.stream_rows = h0.stream_rows = 0;
     size_t used = 0;
     const char *why = NULL;
+    int exact = 0;
     const size_t per = (size_t)mc->expert_hidden_dim * (size_t)c->dim / 256 * (2 * 144 + 210);
     const int slots = (int)(share * mc->num_experts + 0.5);
     h.ffn.cache_bytes = per * (size_t)(slots > 0 ? slots : 1) * (size_t)L + 64u * 1048576u;
     h.ffn.cache_used = &used;
     h.ffn.cache_why = &why;
+    h.ffn.cache_exact = &exact;
     char err[256] = "";
     CuModel *s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 64, &h.ffn, err,
                                        sizeof(err));
@@ -2345,6 +2348,7 @@ static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
                 first = k + 1;
         }
         *dev = cu_model_hc_device_picks(s) - d0;
+        if (first == -1 && exact != 1) first = -5;
     } else if (why) {
         printf("  (cache: %s)\n", why);
     }
@@ -2400,9 +2404,11 @@ static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         printf("  expert cache of %.0f%% of each layer's experts (%.1f MB): %s; %llu picks ran on "
                "the device\n", share * 100, (double)used / 1e6,
                first == -1 ? "every step has the uncached part's bits"
-                           : first >= 0 ? "a step differs" : "not run", dev);
+               : first == -5 ? "the uncached part's bits, but cache_exact not set"
+               : first >= 0 ? "a step differs" : "not run", dev);
         if (first >= 0) printf("  the first differing step: %d (0: the prompt step)\n", first);
-        TEST_ASSERT(first == -1 && dev > 0, "the cache changes no bit of the split's logits");
+        TEST_ASSERT(first == -1 && dev > 0, "the cache changes no bit of the split's logits, "
+                    "and the part says so (cache_exact)");
     }
     HostFfn h;
     if (host_ffn_init(&h, c, &M->weights, mc, tp, 8, L) != 0) return;

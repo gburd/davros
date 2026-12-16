@@ -3513,6 +3513,7 @@ static void hc_setup(CuModel *m, const MoEConfig *mc) {
     }
     m->hc_poly = checked;
     if (h->cache_used) *h->cache_used = used;
+    if (h->cache_exact) *h->cache_exact = 1;
     printf("[moe-split] the GPU's expert cache has the host's bits (checked: layer %d, %d rows, "
            "SiLU %s)\n", m->l0, HC_CHECK_ROWS, checked ? "AVX-512 polynomial" : "libm expf");
 }

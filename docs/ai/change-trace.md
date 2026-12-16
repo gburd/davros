@@ -13,7 +13,10 @@
   the device the cached picks and the rows' Q8_K bytes, the device runs them with
   src/cuda/cu_hotexp.cu while the host runs the others, and the host adds every pick in pick
   order. A check at create runs one expert on both sides (DvHostFfn.expert_ref) and refuses the
-  cache, logged and in /v1/config `moe_cache`, on any differing output. hc_setup keeps the layers
+  cache, logged and in /v1/config `moe_cache`, on any differing output. The module reports a
+  cache with the host's bits through DvHostFfn.cache_exact, and the host labels the cache
+  `exact` only from that: Vulkan's module is ABI 26 too but never sets it, so its cache keeps
+  the `[KNOWN] row 5-250` label. hc_setup keeps the layers
   whose slots fit when the device has less room than asked. The bottom commit gives clang and
   gcc builds the same Q6_K expert bits (NO_FMA_CONTRACT_TUS, check-contract under make test).
 - Why: Strata's mechanism (rivals report 2026-12-14); a cache that changes no bit lets the

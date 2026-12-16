@@ -458,16 +458,20 @@ fi
 
 # --expert-stream beside the GPU (5-56): the split's host layers read their
 # experts through the RAM cache of a few slots instead of the mapping. The
-# bytes are the same, so the greedy text is the split's own (on Vulkan
-# also with the cache of hot experts). A start that is not a MoE split is
+# bytes are the same, so the greedy text is the split's own. With the cache
+# of hot experts: on CUDA the uncached split's log-probabilities and text
+# (moe_cache "exact"); on Vulkan, whose cache depends on history ([KNOWN]
+# row 5-250), log-probabilities within LP_TOL of the uncached split's and
+# the text compared and reported. A start that is not a MoE split is
 # refused. DAVROS_MOE_STREAM_ROWS=1 would stream every prompt step to the
-# device; with the cache the host runs them instead.
+# device; with --expert-stream the host runs them instead.
 if DAVROS_MOE_STREAM_ROWS=1 start_server --device "$DEV" --cpu-moe --expert-stream \
        --expert-cache-mb 64; then
     texts "$TMP/stream.txt"
     stop_server
     cp "$TMP/server.log" "$TMP/stream.log"
-    if ! [ -s "$TMP/nocache.txt" ] && start_server --device "$DEV" --cpu-moe; then
+    if ! [ -s "$TMP/nocache_lp.json" ] && start_server --device "$DEV" --cpu-moe; then
+        lp_probe "$TMP/nocache_lp.json"
         texts "$TMP/nocache.txt"
         stop_server
     fi
@@ -479,17 +483,33 @@ if DAVROS_MOE_STREAM_ROWS=1 start_server --device "$DEV" --cpu-moe --expert-stre
         fail "--expert-stream beside the GPU: text the same on $same of 8;\
  $(grep -m1 'expert-stream' "$TMP/stream.log")"
     fi
-    if [ "$KIND" = vulkan ] &&
+    if { [ "$KIND" = vulkan ] || [ "$KIND" = cuda ]; } &&
        start_server --device "$DEV" --cpu-moe --expert-stream --expert-cache-mb 64 \
            --moe-cache-mib auto; then
+        status=$(curl -s --max-time 30 "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json,sys
+print(json.load(sys.stdin)["features"]["placement"].get("moe_cache"))')
+        lp_probe "$TMP/stream_cache_lp.json"
         texts "$TMP/stream_cache.txt"
         stop_server
-        same=$(paste -d '\t' "$TMP/stream_cache.txt" "$TMP/cache.txt" |
+        same=$(paste -d '\t' "$TMP/stream_cache.txt" "$TMP/nocache.txt" |
             awk -F '\t' '$1 == $2' | wc -l)
-        if [ "$same" = 8 ]; then
-            pass "--expert-stream with --moe-cache-mib auto: the cached split's text, 8 of 8"
+        what="--expert-stream with --moe-cache-mib auto"
+        if [ "$KIND" = cuda ]; then
+            if [ "$status" = exact ] && [ "$same" = 8 ] &&
+               cmp -s "$TMP/stream_cache_lp.json" "$TMP/nocache_lp.json"; then
+                pass "$what (CUDA): the uncached split's log-probabilities and text"
+            else
+                fail "$what (CUDA): moe_cache '$status', text $same of 8"
+            fi
         else
-            fail "--expert-stream with --moe-cache-mib auto: the cached split's text on $same of 8"
+            echo "  (its greedy text equals the uncached split's on $same of 8 prompts)"
+            lp_close "$what" "$TMP/stream_cache_lp.json" "$TMP/nocache_lp.json" \
+                "the uncached split"
+            case "$status" in
+                "[KNOWN] row 5-250"*) pass "$what (Vulkan): moe_cache names [KNOWN] row 5-250";;
+                *) fail "$what (Vulkan): moe_cache '$status'";;
+            esac
         fi
     fi
 else

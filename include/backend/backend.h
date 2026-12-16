@@ -89,9 +89,10 @@
  * end_ids, so a module of an older ABI never sees a 2 (nor reads a mask)
  * and returns every wanted row's logits. */
 #define DV_ABI_END_IDS 24
-/* The ABI that added DvHostFfn.run_cached, expert_ref and cache_why (row
- * 5-245: the GPU's expert cache with the host's bits, overlapped with the
- * host's experts): a module of an older ABI never reads them. */
+/* The ABI that added DvHostFfn.run_cached, expert_ref, cache_why, and
+ * cache_exact (row 5-245: the GPU's expert cache with the host's bits,
+ * overlapped with the host's experts): a module of an older ABI never
+ * reads them. */
 #define DV_ABI_HOST_FFN_ROUTE 26
 #define DV_BACKEND_ABI DV_ABI_HOST_FFN_ROUTE
 /* The oldest ops table this host still loads. From it on an ABI only
@@ -319,6 +320,12 @@ typedef struct {
      * NULL when it made one): the check at create, or a weight type it has
      * no kernels for. The host reports it (/v1/config). */
     const char **cache_why;
+    /* NULL, or where part_create writes 1 when the cache it made runs its
+     * picks through run_cached with the host's bits (the host sets 0
+     * first). A module that runs its cache on its own kernels (Vulkan's,
+     * whose results depend on which experts were cached) never writes it.
+     * The host labels the cache from this, not from the module's ABI. */
+    int *cache_exact;
 } DvHostFfn;
 
 /* The layer range a DvPart holds and the batch shape it serves. */

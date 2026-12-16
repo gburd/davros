@@ -1957,18 +1957,21 @@ static DvPart *moe_cache_part(const DvBackendOps *ops, DvDevice *gd, const Confi
     }
     size_t used = 0;
     const char *why = NULL;
-    /* A module of ABI 26 runs the cache with the host's bits (row 5-245):
-     * it says why when it made none (cache_why). An older one (Vulkan's
-     * today) runs it on its own kernels, whose bits depend on history. */
-    const int exact = ops->abi >= DV_ABI_HOST_FFN_ROUTE && ffn->run_cached;
+    /* A module whose cache has the host's bits (row 5-245, CUDA's) says so
+     * (cache_exact), and why when it made none (cache_why). One that runs
+     * it on its own kernels (Vulkan's) writes neither: its bits depend on
+     * history. */
+    int exact = 0;
     ffn->cache_bytes = (size_t)bytes;
     ffn->cache_used = &used;
-    ffn->cache_why = exact ? &why : NULL;
+    ffn->cache_why = &why;
+    ffn->cache_exact = &exact;
     char err[256] = "";
     ops->part_free(p);
     DvPart *c = ops->part_create(gd, cfg, w, gs, err, sizeof(err));
     ffn->cache_used = NULL;
     ffn->cache_why = NULL;
+    ffn->cache_exact = NULL;
     if (!c) {
         fprintf(stderr, "Warning: [moe-split] the part with a %.0f MB expert cache failed (%s); "
                 "without one\n", bytes / 1e6, err);
