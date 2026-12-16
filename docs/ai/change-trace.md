@@ -1,8 +1,18 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-15. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-16. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-16: the libxtc pin names the tagged v2026.12.12 commit (lead)
+
+- What: third_party/libxtc moves from `3dd5f293` to `c71819c4`, the commit Codeberg's signed
+  tag v2026.12.12 peels to. The two commits have the same tree (`5ff3372f`), author, date and
+  message, so the build, the binaries and `davros --version` are unchanged.
+- Why: `3dd5f293` came from a release range libxtc later rewrote, and no Codeberg branch or tag
+  reaches it (libxtc report 53). A clone still gets it by sha today; a gc on the forge may drop
+  it. Every earlier pin is reachable from a Codeberg ref.
+- Affected: third_party/libxtc, docs/ai/project-overview.md.
 
 ### 2026-12-15: the VNNI form of the MXFP4 row dot (wip/w9-cpumoe, row 5-227)
 
