@@ -19,6 +19,7 @@
 #include "transformer/mxfp4_dot.h"
 #include "math/matmul_nvfp4.h"
 #include "core/platform.h"
+#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
 
@@ -35,16 +36,21 @@ float tn_e8m0_half_to_f32(uint8_t e) {
 }
 
 #if TN_HAS_AVX2
-/* tn_e8m0_half_to_f32(e) for every e, filled on first use (any thread:
- * every writer stores the same values). */
+/* tn_e8m0_half_to_f32(e) for every e, filled once on first use. The
+ * pool's threads reach their first MXFP4 row together, so only e8m0_fill
+ * writes the table; a thread that sees s_e8m0_ready skips the once. */
 static float s_e8m0[256];
 static atomic_int s_e8m0_ready;
+static pthread_once_t s_e8m0_once = PTHREAD_ONCE_INIT;
+
+static void e8m0_fill(void) {
+    for (int e = 0; e < 256; e++) s_e8m0[e] = tn_e8m0_half_to_f32((uint8_t)e);
+    atomic_store_explicit(&s_e8m0_ready, 1, memory_order_release);
+}
 
 static const float *e8m0_table(void) {
-    if (!atomic_load_explicit(&s_e8m0_ready, memory_order_acquire)) {
-        for (int e = 0; e < 256; e++) s_e8m0[e] = tn_e8m0_half_to_f32((uint8_t)e);
-        atomic_store_explicit(&s_e8m0_ready, 1, memory_order_release);
-    }
+    if (!atomic_load_explicit(&s_e8m0_ready, memory_order_acquire))
+        (void)pthread_once(&s_e8m0_once, e8m0_fill);
     return s_e8m0;
 }
 
