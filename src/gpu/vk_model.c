@@ -23,6 +23,9 @@
 #include <string.h>
 
 #define LOCAL 256
+/* A slot's rows one step may record for a draft undo: its decode row and up to 8 drafts
+ * (SPEC_POLICY_MAX_DEPTH, engine/spec_policy.h; the module links nothing of the engine). */
+#define VK_Q35_RB_ROWS 9
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
 #define MOE_MV_ENTRIES 16 /* moe_mv.comp up to this many entries (2 rows at top-8), moe_mm past */
@@ -538,6 +541,15 @@ struct VkModel {
     int q35, n_lin, nkh, nv, ss, ck, conv, vd;
     VkBuf *rs, *cs, *sqkv, *sconv, *sz, *sbeta, *salpha, *score, *qg;
     VkPipe *p_q35_conv, *p_q35_delta, *p_q35_gate;
+    /* Draft rows' undo (vk_model_seq_arm, vk_model_seq_settle). rb_n[s] > 0: slot s's rows
+     * at positions [rb_p0[s], rb_p0[s] + rb_n[s]) in the next step are drafts; that step
+     * copies the slot's rs and cs into rb_snap ([slot][rs | cs], q35_state_bytes a slot)
+     * before its first layer, and each linear layer's qkv, beta and alpha rows of the slot
+     * into rb_rec ([slot][li][row][conv + 2 nv], up to VK_Q35_RB_ROWS rows from the slot's
+     * first row of the step: rb_pos[s] its position, rb_rows[s] its rows). */
+    VkBuf *rb_snap, *rb_rec;
+    int *rb_p0, *rb_n, *rb_pos, *rb_rows, *rb_step;
+    int rb_on;                            /* the step being recorded has armed slots */
 };
 
 /* The host's model-format helpers (vk_model_set_host): the module links
@@ -1551,7 +1563,7 @@ void vk_model_free(VkModel *m) {
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
                     m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
                     m->c_stage, m->shy, m->shl, m->rs, m->cs, m->sqkv, m->sconv, m->sz,
-                    m->sbeta, m->salpha, m->score, m->qg };
+                    m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     free(m->st_lay);
     free(m->c_hpick);
@@ -1567,6 +1579,7 @@ void vk_model_free(VkModel *m) {
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq5[i]);
+    free(m->rb_p0);
     free(m);
 }
 
@@ -2436,8 +2449,17 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->sz = scratch(m, R * (size_t)m->vd * 4); m->score = scratch(m, R * (size_t)m->vd * 4);
         m->sbeta = scratch(m, R * (size_t)m->nv * 4); m->salpha = scratch(m, R * (size_t)m->nv * 4);
         m->qg = scratch(m, R * 2 * (size_t)qd * 4);
+        m->rb_snap = scratch(m, q35_state_bytes(mc, l0, l1) * (size_t)n_slots);
+        m->rb_rec = scratch(m, (size_t)n_slots * (size_t)m->n_lin * VK_Q35_RB_ROWS *
+                                   (size_t)(m->conv + 2 * m->nv) * 4);
+        m->rb_p0 = (int *)calloc((size_t)n_slots * 5, sizeof(int));
+        if (m->rb_p0) {
+            m->rb_n = m->rb_p0 + n_slots; m->rb_pos = m->rb_n + n_slots;
+            m->rb_rows = m->rb_pos + n_slots; m->rb_step = m->rb_rows + n_slots;
+            for (int sl = 0; sl < n_slots; sl++) m->rb_step[sl] = -1;
+        }
         if (!m->rs || !m->cs || !m->sqkv || !m->sconv || !m->sz || !m->score || !m->sbeta ||
-            !m->salpha || !m->qg)
+            !m->salpha || !m->qg || !m->rb_snap || !m->rb_rec || !m->rb_p0)
             FAIL("out of device memory (recurrent state or scratch)");
     }
     if (m->tr_wide > 0) {
@@ -2699,7 +2721,12 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         const size_t conv = 2 * (size_t)mc->ssm_group_count * (size_t)mc->ssm_state_size +
                             (size_t)mc->ssm_inner_size;
         q35vd = (size_t)mc->ssm_inner_size;
-        total += q35_state_bytes(mc, l0, l1) * (size_t)n_slots;
+        /* The state, its draft-undo snapshot and the undo's row record. */
+        size_t lin = 0;
+        for (int l = l0; l < l1; l++) lin += (size_t)q35_lin(mc, l);
+        total += 2 * q35_state_bytes(mc, l0, l1) * (size_t)n_slots;
+        total += (size_t)n_slots * lin * VK_Q35_RB_ROWS *
+                 (conv + 2 * (size_t)mc->ssm_time_step_rank) * 4;
         total += R * (2 * conv + 2 * q35vd + 2 * (size_t)mc->ssm_time_step_rank + 2 * qd) * 4;
     }
     if (!vk || vk_has_idot(vk)) {
@@ -3242,6 +3269,75 @@ static void q35_gate(VkModel *m, const Layer *y, int n, int mode) {
     vk_barrier(m->vk);
 }
 
+/* The draft undo's step half (vk_model_seq_arm): rb_step[s] is the first row of armed slot
+ * s in this step (-1: none, plan_rb()), rb_rows[s] its rows. Layer y's qkv, beta and alpha of
+ * those rows into the slot's record (rb_rec [slot][li][row][conv + 2 nv]). */
+static void q35_rb_record(VkModel *m, const Layer *y) {
+    const size_t cw = (size_t)m->conv, nv = (size_t)m->nv, rw = (cw + 2 * nv) * 4;
+    int any = 0;
+    if (!m->rb_on) return;
+    for (int sl = 0; sl < m->n_slots; sl++) {
+        if (m->rb_step[sl] < 0) continue;
+        const size_t r0 = (size_t)m->rb_step[sl], cnt = (size_t)m->rb_rows[sl];
+        const size_t base =
+            (((size_t)sl * (size_t)m->n_lin + (size_t)y->li) * VK_Q35_RB_ROWS) * rw;
+        for (size_t j = 0; j < cnt; j++) {
+            const size_t at = base + j * rw;
+            vk_copy(m->vk, m->sqkv, (r0 + j) * cw * 4, m->rb_rec, at, cw * 4);
+            vk_copy(m->vk, m->sbeta, (r0 + j) * nv * 4, m->rb_rec, at + cw * 4, nv * 4);
+            vk_copy(m->vk, m->salpha, (r0 + j) * nv * 4, m->rb_rec, at + (cw + nv) * 4, nv * 4);
+        }
+        any = 1;
+    }
+    if (any) vk_barrier(m->vk);
+}
+
+/* The draft undo's snapshot: armed slots' rs and cs regions into rb_snap, at the start of the
+ * step that runs their drafts (before its first layer reads them). */
+static void q35_rb_snapshot(VkModel *m) {
+    const size_t rsb = (size_t)m->n_lin * (size_t)m->nv * (size_t)m->ss * (size_t)m->ss * 4;
+    const size_t csb = (size_t)m->n_lin * (size_t)(m->ck - 1) * (size_t)m->conv * 4;
+    int any = 0;
+    for (int sl = 0; sl < m->n_slots; sl++) {
+        if (m->rb_step[sl] < 0) continue;
+        vk_copy(m->vk, m->rs, (size_t)sl * rsb, m->rb_snap, (size_t)sl * (rsb + csb), rsb);
+        vk_copy(m->vk, m->cs, (size_t)sl * csb, m->rb_snap, (size_t)sl * (rsb + csb) + rsb, csb);
+        any = 1;
+    }
+    if (any) vk_barrier(m->vk);
+}
+
+/* For the step about to run (n rows at pos, slot): each armed slot's first row and row count
+ * (rb_step, rb_rows), or rb_step -1. A slot armed with drafts its step does not hold (the
+ * rows past p0 + n, or none of them) is disarmed: settle then leaves it as the step left it.
+ * Returns whether any slot is armed. */
+static int plan_rb(VkModel *m, const int *pos, const int *slot, int n) {
+    int any = 0;
+    m->rb_on = 0;
+    if (!m->q35) return 0;   /* rb_* exist for Qwen3.5 parts only */
+    for (int sl = 0; sl < m->n_slots; sl++) m->rb_step[sl] = -1;
+    for (int r = 0; r < n; r++) {
+        const int sl = slot[r];
+        if (sl < 0 || sl >= m->n_slots || m->rb_n[sl] <= 0) continue;
+        if (m->rb_step[sl] < 0) {
+            m->rb_step[sl] = r;
+            m->rb_pos[sl] = pos[r];
+            m->rb_rows[sl] = 0;
+        }
+        m->rb_rows[sl]++;
+    }
+    for (int sl = 0; sl < m->n_slots; sl++) {
+        if (m->rb_n[sl] <= 0) continue;
+        const int ok = m->rb_step[sl] >= 0 && m->rb_rows[sl] <= VK_Q35_RB_ROWS &&
+                       m->rb_pos[sl] + m->rb_rows[sl] == m->rb_p0[sl] + m->rb_n[sl] &&
+                       m->rb_p0[sl] > m->rb_pos[sl];
+        if (!ok) { m->rb_n[sl] = 0; m->rb_step[sl] = -1; continue; }
+        any = 1;
+    }
+    m->rb_on = any;
+    return any;
+}
+
 /* A Gated DeltaNet layer for n rows (qwen35_attention.c's
  * q35_linear_attn_forward): x += out . gated_norm(recurrence(conv(qkv))).
  * The conv and the recurrence carry each slot's history and state across
@@ -3260,6 +3356,7 @@ static void record_linear(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     mm(m, y->lb, y->tb, m->xb, m->sbeta, dim, m->nv, n, n, 0);
     mm(m, y->la, y->ta, m->xb, m->salpha, dim, m->nv, n, n, 0);
     vk_barrier(m->vk);
+    q35_rb_record(m, y);
     /* Step 2: the causal conv1d + SiLU, a thread per channel. */
     PQ35Conv pc = { vk_buf_addr(m->sqkv), vk_buf_addr(m->sconv), vk_buf_addr(m->cs),
                     vk_buf_addr(y->lconv), pos_addr, slot_addr, (uint32_t)n,
@@ -4564,13 +4661,81 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
      * recording: replay it instead of recording 400 dispatches again. */
     if (m->host)
         return forward_split(m, n, want, split, chunk, pos_addr, slot_addr, slot, fence_fd);
-    uint64_t key = m->n_blocks > 0 ? 0 : step_key(m, n, want, split, chunk);
+    /* Armed draft rows (vk_model_seq_arm) record what an undo needs: such a step is recorded
+     * afresh, never replayed. */
+    const int armed = plan_rb(m, pos, slot, n);
+    uint64_t key = m->n_blocks > 0 || armed ? 0 : step_key(m, n, want, split, chunk);
     if (m->cut_on) key = 0;   /* a replay would run only the last cut's recording */
     int rep = vk_begin_cached(m->vk, key);
     if (rep < 0) return -1;
     int nw = n, stop;
+    if (armed) q35_rb_snapshot(m);
     if (rep == 0) nw = record_step(m, n, want, split, chunk, pos_addr, slot_addr, 0, &stop);
     return submit_last(m, nw, fence_fd);
+}
+
+/* Draft rows' undo for Qwen3.5's recurrent state (row 5-215). */
+int vk_model_seq_arm(VkModel *m, int slot, int p0, int n) {
+    if (!m || !m->q35 || slot < 0 || slot >= m->n_slots || n < 0 || n >= VK_Q35_RB_ROWS)
+        return -1;
+    m->rb_p0[slot] = p0;
+    m->rb_n[slot] = n;
+    return 0;
+}
+
+/* One step that replays rows [0, rows) of slot's record from its snapshot, through each
+ * linear layer's conv and recurrence (the step's own kernels, so the same bits), writing
+ * the slot's rs and cs; the outputs land in scratch nobody reads. 0, or -1. */
+static int q35_rb_replay(VkModel *m, int slot, int rows) {
+    const size_t rsb = (size_t)m->n_lin * (size_t)m->nv * (size_t)m->ss * (size_t)m->ss * 4;
+    const size_t csb = (size_t)m->n_lin * (size_t)(m->ck - 1) * (size_t)m->conv * 4;
+    const size_t cw = (size_t)m->conv, nv = (size_t)m->nv, rw = (cw + 2 * nv) * 4;
+    char *meta = (char *)vk_buf_map(m->meta);
+    int *posb = (int *)(meta + (size_t)m->max_rows * m->dim * 4), *slotb = posb + m->max_rows;
+    for (int r = 0; r < rows; r++) { posb[r] = m->rb_pos[slot] + r; slotb[r] = slot; }
+    const uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * m->dim * 4;
+    const uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
+    if (vk_begin(m->vk) != 0) return -1;
+    vk_copy(m->vk, m->rb_snap, (size_t)slot * (rsb + csb), m->rs, (size_t)slot * rsb, rsb);
+    vk_copy(m->vk, m->rb_snap, (size_t)slot * (rsb + csb) + rsb, m->cs, (size_t)slot * csb, csb);
+    vk_barrier(m->vk);
+    for (int i = 0; i < m->n_layers; i++) {
+        const Layer *y = &m->L[i];
+        if (!y->lin) continue;
+        const size_t base =
+            (((size_t)slot * (size_t)m->n_lin + (size_t)y->li) * VK_Q35_RB_ROWS) * rw;
+        for (int r = 0; r < rows; r++) {
+            const size_t at = base + (size_t)r * rw;
+            vk_copy(m->vk, m->rb_rec, at, m->sqkv, (size_t)r * cw * 4, cw * 4);
+            vk_copy(m->vk, m->rb_rec, at + cw * 4, m->sbeta, (size_t)r * nv * 4, nv * 4);
+            vk_copy(m->vk, m->rb_rec, at + (cw + nv) * 4, m->salpha, (size_t)r * nv * 4, nv * 4);
+        }
+        vk_barrier(m->vk);
+        PQ35Conv pc = { vk_buf_addr(m->sqkv), vk_buf_addr(m->sconv), vk_buf_addr(m->cs),
+                        vk_buf_addr(y->lconv), pos_addr, slot_addr, (uint32_t)rows,
+                        (uint32_t)m->conv, (uint32_t)m->ck, (uint32_t)y->li, (uint32_t)m->n_lin };
+        vk_dispatch(m->vk, m->p_q35_conv, &pc, (uint32_t)(m->conv + LOCAL - 1) / LOCAL, 1, 1);
+        vk_barrier(m->vk);
+        PQ35Delta pd = { vk_buf_addr(m->sconv), vk_buf_addr(m->sz), vk_buf_addr(m->sbeta),
+                         vk_buf_addr(m->salpha), vk_buf_addr(m->rs), vk_buf_addr(m->score),
+                         vk_buf_addr(y->lssm_a), vk_buf_addr(y->ldtb), vk_buf_addr(y->lnorm),
+                         pos_addr, slot_addr, (uint32_t)rows, (uint32_t)m->nkh, (uint32_t)m->nv,
+                         (uint32_t)y->li, (uint32_t)m->n_lin, (uint32_t)(m->q35 == 2),
+                         m->cfg->rms_norm_eps };
+        vk_dispatch(m->vk, m->p_q35_delta, &pd, (uint32_t)m->nv, 1, 1);
+        vk_barrier(m->vk);
+    }
+    return vk_submit_wait(m->vk);
+}
+
+int vk_model_seq_settle(VkModel *m, int slot, int keep) {
+    if (!m || !m->q35 || slot < 0 || slot >= m->n_slots) return -1;
+    const int n = m->rb_n[slot];
+    m->rb_n[slot] = 0;
+    if (n <= 0 || keep >= n) return 0;   /* nothing armed, or every draft kept */
+    if (keep < 0) keep = 0;
+    /* The slot's rows before its drafts (its decode row) and the kept drafts. */
+    return q35_rb_replay(m, slot, m->rb_p0[slot] - m->rb_pos[slot] + keep);
 }
 
 float *vk_model_forward_end_view(VkModel *m) {

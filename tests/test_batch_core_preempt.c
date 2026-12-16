@@ -37,6 +37,7 @@
  * block preempts B. When A finishes, B must resume before C starts.
  */
 #include "test_harness.h"
+#include "backend/cpu_backend.h"
 #include "cli/model_load.h"
 #include "engine/batch_core.h"
 #include "engine/spec_policy.h"
@@ -405,6 +406,16 @@ static void test_preempted_ahead_of_staged(void) {
     TEST_ASSERT(!c_first, "F2: the preempted request resumes before the staged one starts");
 }
 
+/* seq_arm and seq_settle that do nothing: what batch_core_spec_refusal looks for. */
+static int fake_seq_arm(DvPart *p, int slot, int p0, int n) {
+    (void)p; (void)slot; (void)p0; (void)n;
+    return 0;
+}
+static int fake_seq_settle(DvPart *p, int slot, int keep) {
+    (void)p; (void)slot; (void)keep;
+    return 0;
+}
+
 int main(void) {
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -504,19 +515,31 @@ int main(void) {
         o.admission = BATCH_CORE_ADMIT_RESERVE;
         TEST_ASSERT(batch_core_admission_refusal(&ssm, &o) == NULL,
                     "reserve on a recurrent model is accepted");
-        /* Row 5-215: a Qwen3.5 state on a device part has no undo for rejected draft rows,
-         * so the core drafts nothing there, and says why; on the CPU it drafts. */
+        /* Row 5-215: a Qwen3.5 state on a device part undoes rejected draft rows through
+         * the part's seq_arm and seq_settle: one part with both ops drafts; a module
+         * without them, or a model over two parts, drafts nothing and says why. */
         MoEConfig q35;
         memset(&q35, 0, sizeof(q35));
         q35.has_linear_attn = 1;
         TEST_ASSERT(batch_core_spec_refusal(&q35, &o) == NULL,
                     "a recurrent model drafts on the CPU (its rollback record)");
+        DvBackendOps undo = *dv_backend_cpu();
+        const DvBackendOps *one[2] = { &undo, &undo };
+        o.ops = one;
         o.n_parts = 1;
         why = batch_core_spec_refusal(&q35, &o);
-        TEST_ASSERT(why && strstr(why, "GPU"), "a recurrent model on a device part drafts "
-                                               "nothing, with the reason");
+        TEST_ASSERT(why && strstr(why, "undo"), "a recurrent model on a part without seq_arm "
+                                                "drafts nothing, with the reason");
+        undo.seq_arm = fake_seq_arm;
+        undo.seq_settle = fake_seq_settle;
+        TEST_ASSERT(batch_core_spec_refusal(&q35, &o) == NULL,
+                    "a recurrent model on one part with seq_arm and seq_settle drafts");
+        o.n_parts = 2;
+        why = batch_core_spec_refusal(&q35, &o);
+        TEST_ASSERT(why && strstr(why, "one part"), "a recurrent model over two parts drafts "
+                                                    "nothing, with the reason");
         TEST_ASSERT(batch_core_spec_refusal(&M.moe_config, &o) == NULL,
-                    "a dense model on a device part drafts");
+                    "a dense model on device parts drafts");
     }
     /* ROADMAP 3.6: --max-batched-tokens 8 and --max-seqs 3 bound every
      * step, and the text is still each request's alone. */

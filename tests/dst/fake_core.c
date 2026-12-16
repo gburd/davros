@@ -633,6 +633,7 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
     (void)mc; (void)opt;
     return NULL;   /* the fake core never drafts (batch_core_drafts) */
 }
+const char *batch_core_spec_note(const BatchCore *bc) { (void)bc; return NULL; }
 long long batch_core_spec_proposed(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_spec_accepted(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }

@@ -153,8 +153,7 @@ template; davros replaces it at load with the model card's.
   `make VULKAN=1`): dense models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run
   whole on the GPU; Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K are converted to Q8_0 at
   upload), Qwen3, Gemma 3, GPT-OSS (whole on the GPU only, not beside the MoE split), Qwen3.5
-  and Qwen3.6 dense models (Gated DeltaNet; whole on one GPU, without speculative decoding
-  there yet), and routed-expert MoE (Mixtral, Qwen3-MoE); a MoE model larger than the GPU runs its attention on
+  and Qwen3.6 dense models (Gated DeltaNet; whole on one GPU), and routed-expert MoE (Mixtral, Qwen3-MoE); a MoE model larger than the GPU runs its attention on
   the GPU and its routed experts on the CPU (`--cpu-moe`, `--n-cpu-moe N`, or by itself under
   `--placement auto`), with prompt steps streaming the experts to the GPU; `--list-devices` shows
   the GPUs. It is a module,

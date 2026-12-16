@@ -89,6 +89,10 @@
  * end_ids, so a module of an older ABI never sees a 2 (nor reads a mask)
  * and returns every wanted row's logits. */
 #define DV_ABI_END_IDS 24
+/* The ABI that added seq_arm and seq_settle (row 5-215, the draft undo of a
+ * recurrent state on a device part): for a module of an older ABI the host
+ * drafts nothing for a recurrent model on its parts. */
+#define DV_ABI_SEQ_ROLLBACK 25
 /* The ABI that added DvHostFfn.run_cached, expert_ref, cache_why, and
  * cache_exact (row 5-245: the GPU's expert cache with the host's bits,
  * overlapped with the host's experts): a module of an older ABI never
@@ -612,6 +616,16 @@ typedef struct DvBackendOps {
      * wanted row's logits are in end's). Valid until the next begin. ABI
      * DV_ABI_END_IDS; NULL op: the host sends no 2. */
     const int *(*end_ids)(DvPart *p);
+    /* A recurrent model's draft undo (Qwen3.5's Gated DeltaNet state on the
+     * part; NULL where the part has none). seq_arm before a step: slot's
+     * rows at positions [p0, p0 + n) in it are drafts (n 0: none), at most
+     * 8, after the slot's decode row. seq_settle after that step: the slot's
+     * state as if only the first keep drafts had run. On the part's device
+     * thread, between steps. 0, or -1 (the next step's text would then not
+     * be the one without drafts: the host ends the slot's job). ABI
+     * DV_ABI_SEQ_ROLLBACK. */
+    int (*seq_arm)(DvPart *p, int slot, int p0, int n);
+    int (*seq_settle)(DvPart *p, int slot, int keep);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)

@@ -445,6 +445,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL,         /* enc_scratch_bytes: no encoder part */
     NULL,         /* step_failed: a failed CPU step fails its begin */
     NULL,         /* end_ids: the host samples the CPU's logits */
+    NULL, NULL,   /* seq_arm, seq_settle: the parts refuse recurrent models */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

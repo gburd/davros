@@ -392,11 +392,7 @@ char *api_config_json(const ApiContext *ctx) {
     /* ROADMAP 3.7: prompt-lookup drafts, the default for requests (--spec)
      * and the tokens per step (--spec-tokens). */
     /* Why the batched engine drafts nothing whatever --spec says, or null. */
-    BatchCoreOptions so;
-    memset(&so, 0, sizeof(so));
-    so.n_parts = ctx ? ctx->n_parts : 0;
-    const char *spec_no = ctx && ctx->engine.core ? batch_core_spec_refusal(ctx->moe_cfg, &so)
-                                                  : NULL;
+    const char *spec_no = ctx ? batch_core_spec_note(ctx->engine.core) : NULL;
     jb_raw(&jb, ","); jb_key(&jb, "spec");
     jb_str(&jb, spec_no ? "off"
                 : ctx && ctx->spec_draft

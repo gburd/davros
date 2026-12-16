@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-16. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-16: a recurrent state's draft undo on Vulkan (wip/w9-qwen35gpu, row 5-215, ABI 25)
+
+- What: DvBackendOps.seq_arm and seq_settle (DV_ABI_SEQ_ROLLBACK 25). Before a step the batch
+  core arms each session's draft rows on the part (part_arm_rollbacks); the step snapshots the
+  armed slots' rs and cs and records each linear layer's qkv, beta and alpha rows of the slot
+  (rb_snap, rb_rec); after consume, seq_settle with the kept count restores the snapshot and
+  replays the slot's decode row and kept drafts through q35_conv and q35_delta (the step's own
+  kernels: the same bits). Every draft kept settles nothing.
+- Why: with the forward alone a recurrent model on a device drafted nothing
+  (batch_core_spec_refusal); now it drafts as on the CPU.
+- Caveats: one part holding every layer only (a split or data mode drafts nothing, with the
+  reason); the isolate proxy does not carry the ops, so --isolate-engine drafts nothing; at most
+  8 drafts a step (VK_Q35_RB_ROWS 9 rows a slot); the snapshot doubles the state's memory
+  (counted in vk_model_fixed_bytes).
+- Verified: see the commit message.
+- Affected: include/backend/backend.h, src/gpu/vk_model.c, src/gpu/vk_backend.c,
+  src/engine/batch_core.c, src/api/api_info.c, the other backends' ops tables,
+  tests/test_vk_model.c, tests/test_batch_core_preempt.c, tests/e2e_parallel.sh,
+  tests/dst/fake_core.c.
+
 ### 2026-12-15: the MoE split's GPU expert cache on CUDA with the host's bits (wip/w9-hotexp, row 5-245)
 
 - What: `--moe-cache-mib` on `--device cuda`. Each host expert layer keeps an even share of

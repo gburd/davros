@@ -1803,6 +1803,7 @@ static const DvBackendOps g_px_ops = {
     NULL,   /* enc_scratch_bytes: no encoder across it either */
     px_step_failed,
     NULL,   /* end_ids: the wire carries logits only (greedy rows sample on the host) */
+    NULL, NULL,   /* seq_arm, seq_settle: not on the wire (a recurrent model drafts nothing) */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,

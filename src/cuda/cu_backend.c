@@ -241,6 +241,7 @@ static const DvBackendOps g_ops = {
     cb_enc_scratch_bytes,
     cb_step_failed,
     cb_end_ids,
+    NULL, NULL,   /* seq_arm, seq_settle: no recurrent model on CUDA yet */
 };
 
 #if defined(_WIN32)

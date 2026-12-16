@@ -26,9 +26,9 @@
 # must give the same text; use an F16 model, whose CPU path has no 8-bit
 # activation rounding). E2E_PARALLEL_N: concurrent requests (default 4).
 # E2E_RECURRENT_ARGS: a device for the recurrent model too, e.g. "--device
-# vulkan": N requests at once there give each one's text alone (logprobs within 1e-3)
-# (each slot's state is its own), and --spec ngram there drafts nothing until
-# a device part can undo rejected rows (/v1/config spec "off" and spec_note).
+# vulkan": N requests at once there with --spec ngram give each one's --spec off
+# text alone (logprobs within 1e-3): each slot's state is its own, and the device
+# undoes the drafts the verifier rejects.
 set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]}"
@@ -674,12 +674,15 @@ sys.exit(0 if a[0] == b[0] == "200" and a[1] == b[1] and len(a[2]) == len(b[2]) 
          all(abs(x - y) < 1e-3 for x, y in zip(a[2], b[2])) else 1)
 PY
         done
-        if [ "$cfg" = "off note" ] && [ "$k" = "$N" ] && [ "$prop" = 0 ]; then
-            pass "recurrent model, $E2E_RECURRENT_ARGS: $N requests at once, each one's text alone\
- (logprobs within 1e-3); --spec ngram off there with a note"
+        # The device undoes the rejected drafts (seq_arm, seq_settle): drafts run, some kept and
+        # some rejected, and each reply is the one-at-a-time --spec off text.
+        if [ "$cfg" = "ngram none" ] && [ "$k" = "$N" ] && [ "$acc" -gt 0 ] &&
+           [ "$prop" -gt "$acc" ]; then
+            pass "recurrent model, $E2E_RECURRENT_ARGS, --spec ngram: $N requests at once, each\
+ one's --spec off text alone (logprobs within 1e-3; $prop drafts, $acc kept)"
         else
             fail "recurrent model, $E2E_RECURRENT_ARGS: /v1/config '$cfg', $k of $N replies equal\
- the device's one-at-a-time text, drafts $prop"
+ the device's one-at-a-time --spec off text, drafts $prop kept $acc (want some of each)"
             for i in $(seq 1 "$N"); do
                 cmp -s "$TMP/rdev$i.txt" "$TMP/rdev1$i.txt" && continue
                 { head -c 160 "$TMP/rdev1$i.txt"; echo; head -c 160 "$TMP/rdev$i.txt"; echo; } >&2

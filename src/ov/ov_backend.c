@@ -968,6 +968,7 @@ static const DvBackendOps g_ops = {
     NULL,                            /* enc_scratch_bytes: no encoder models */
     NULL,                            /* step_failed: a prefill part's begin fails, never its end */
     NULL,                            /* end_ids: a prefill part wants no logits */
+    NULL, NULL,                      /* seq_arm, seq_settle: no recurrent model */
 };
 
 #if defined(_WIN32)

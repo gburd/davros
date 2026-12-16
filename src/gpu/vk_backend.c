@@ -139,6 +139,14 @@ static size_t vb_enc_scratch_bytes(const DvEnc *e, int n) {
     return vk_enc_scratch_bytes(enc(e), n);
 }
 
+/* A recurrent state's draft undo (ABI DV_ABI_SEQ_ROLLBACK). */
+static int vb_seq_arm(DvPart *p, int slot, int p0, int n) {
+    return vk_model_seq_arm(model(p), slot, p0, n);
+}
+static int vb_seq_settle(DvPart *p, int slot, int keep) {
+    return vk_model_seq_settle(model(p), slot, keep);
+}
+
 /* KV by position (ABI DV_ABI_KV_IO): vk_model_kv_read's canonical layout. */
 static int vb_kv_io_info(const DvPart *p, DvKvIo *info) {
     const VkModel *m = model(p);
@@ -173,6 +181,7 @@ static const DvBackendOps g_ops = {
     vb_enc_scratch_bytes,
     vb_step_failed,
     NULL,   /* end_ids: not on Vulkan yet (row 5-193 is CUDA first) */
+    vb_seq_arm, vb_seq_settle,
 };
 
 #if defined(_WIN32)

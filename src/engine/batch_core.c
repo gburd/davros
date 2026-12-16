@@ -263,6 +263,7 @@ struct BatchCore {
     int    spec_ok;
     atomic_llong spec_proposed, spec_accepted;
     int          greedy_ids;   /* greedy rows want 2: the last part's end_ids (row 5-193) */
+    int          part_undo;    /* a recurrent state's drafts undo on the part (seq_arm) */
     /* Demote ahead (row 3-62): the next sequence the block cache will
      * evict is copied to the disk store a piece a step, before its blocks
      * are needed (demote_step). put NULL: none under way. */
@@ -339,13 +340,60 @@ struct BatchCore {
     double     pf_t0;                          /* the step's start (last_secs) */
 };
 
+const char *batch_core_spec_note(const BatchCore *bc) {
+    return bc ? batch_core_spec_refusal(bc->mc, &bc->opt) : NULL;
+}
+
 const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
-    /* arm_rollbacks and qwen35_rollback_settle undo a host RunState's rows;
-     * a device part's state has no undo yet. */
-    if (moe_is_recurrent(mc) && opt && opt->n_parts > 0)
-        return "speculative decoding is off: a recurrent model (Qwen3.5/3.6) on a GPU part "
-               "cannot undo rejected draft rows yet";
+    /* A recurrent state on a device part undoes rejected draft rows through
+     * the part's seq_arm and seq_settle (part_rollbacks): one part holding
+     * every layer, whose module has them. */
+    if (!moe_is_recurrent(mc) || !opt || opt->n_parts == 0) return NULL;
+    if (opt->n_parts > 1 || opt->routes > 1)
+        return "speculative decoding is off: a recurrent model (Qwen3.5/3.6) drafts on a GPU "
+               "only when one part holds every layer";
+    if (!opt->ops || !dv_op_has(opt->ops[0], seq_arm) || !dv_op_has(opt->ops[0], seq_settle) ||
+        !opt->ops[0]->seq_arm || !opt->ops[0]->seq_settle)
+        return "speculative decoding is off: this device (or --isolate-engine) cannot undo a "
+               "recurrent model's (Qwen3.5/3.6) rejected draft rows";
     return NULL;
+}
+
+/* A recurrent model on a device part (spec_ok without the refusal above):
+ * before a step, each session's draft rows arm the part's undo (seq_arm), a
+ * session without drafts disarms it. A failed arm drafts nothing more for
+ * the core (spec_ok 0): its next step would keep rows it cannot undo. */
+static void part_arm_rollbacks(BatchCore *bc, const Group *gr) {
+    const DvBackendOps *ops = bc->opt.ops[0];
+    for (int o = 0, r = 0; o < gr->n_order; o++) {
+        const int n = gr->count[gr->order[o]];
+        int d = 0, p0 = 0;
+        for (int k = 0; k < n; k++)
+            if (gr->row_spec[r + k] && d++ == 0) p0 = gr->row_pos[r + k];
+        if (ops->seq_arm(bc->opt.part[0], gr->part_slot[r], d ? p0 : 0, d) != 0 && d)
+            bc->spec_ok = 0;
+        r += n;
+    }
+}
+
+/* After consume: each session that drafted settles the part's state to the
+ * rows it kept (Slot.sp_kept); a failed step settles to none, as its job
+ * ends. A failed settle ends the session's job (its state is not its
+ * text's). */
+static void part_settle_rollbacks(BatchCore *bc, const Group *gr, TernaryError err) {
+    const DvBackendOps *ops = bc->opt.ops[0];
+    for (int o = 0, r = 0; o < gr->n_order; o++) {
+        const int n = gr->count[gr->order[o]];
+        int d = 0;
+        for (int k = 0; k < n; k++) d += gr->row_spec[r + k] != 0;
+        Slot *sl = &bc->slots[gr->order[o]];
+        if (d && ops->seq_settle(bc->opt.part[0], gr->part_slot[r],
+                                 err == TN_OK ? sl->sp_kept : 0) != 0 && sl->job) {
+            sl->job->g.finish = GEN_FINISH_ERROR;
+            sl->job->g.done = 1;
+        }
+        r += n;
+    }
 }
 
 int batch_core_supported(const TransformerWeights *w, const MoEConfig *mc) {
@@ -1645,7 +1693,7 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
     /* The draft rows the verifier rejected leave the recurrent state. A
      * failed step may not have run them: its job ends, and the next one
      * starts at position 0, which clears the state. */
-    if (proposed && bc->recurrent) {
+    if (proposed && bc->recurrent && !bc->part_undo) {   /* on a part: part_settle_rollbacks */
         RunState *s = bc->slots[gr->order[o]].s;
         if (err == TN_OK) qwen35_rollback_settle(s, bc->cfg, bc->mc, accepted);
         else (void)q35_rollback_arm(s, 0, 0);
@@ -1853,9 +1901,10 @@ static int plan_drafts(BatchCore *bc, Group *gr, int pick, int at, int room) {
         d = spec_ngram_propose(known, n_known, k, gr->row_tok + at + 1);
     }
     if (d > 0 && bc->paged) d = spec_blocks(bc, sl, pos, d);
-    /* A recurrent state drafts only with a record to undo the rows. */
-    if (d > 0 && bc->recurrent && rollback_reserve(sl->s, bc->cfg, bc->w, bc->mc,
-                                                   spec_depth_max(bc)) != TN_OK)
+    /* A recurrent state drafts only with a record to undo the rows (the part's own on a
+     * device: part_arm_rollbacks). */
+    if (d > 0 && bc->recurrent && !bc->part_undo &&
+        rollback_reserve(sl->s, bc->cfg, bc->w, bc->mc, spec_depth_max(bc)) != TN_OK)
         d = 0;
     for (int j = 1; j <= d; j++) gr->row_pos[at + j] = pos + j;
     return d;
@@ -2657,6 +2706,7 @@ static void stage_collect(BatchCore *bc, int gi) {
         gr->ids = out && dv_op_has(ops, end_ids) ? ops->end_ids(bc->opt.part[p]) : NULL;
         consume(bc, gr, err, NULL, out);
         gr->ids = NULL;
+        if (bc->recurrent && bc->part_undo) part_settle_rollbacks(bc, gr, err);
         if (g_st.on) {
             g_st.consume += now_s() - t1;
             for (int r = 0; r < gr->rows; r++) g_st.sampled += gr->row_want[r] != 0;
@@ -2921,6 +2971,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
             }
             if (bc->mu) (void)xtc_amutex_unlock(bc->mu);
             if (!go) return 0;
+            if (bc->recurrent && bc->part_undo) part_arm_rollbacks(bc, gr);
             (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(gr->rows, bc->trace_id));
             resumed = 0;
             gr->stage = gr->p0;
@@ -3696,6 +3747,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     bc->spec_ok = transformer_spec_rollback(mc) && !batch_core_spec_refusal(mc, opt);
+    bc->part_undo = bc->spec_ok && opt->n_parts > 0 && moe_is_recurrent(mc);
     bc->paged = batch_core_paged(mc, opt);
     bc->recurrent = moe_is_recurrent(mc);
     if (bc->paged && !opt->kv_block_size) bc->opt.kv_block_size = BATCH_CORE_KV_BLOCK_DEFAULT;
