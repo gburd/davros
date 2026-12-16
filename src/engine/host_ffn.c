@@ -193,7 +193,8 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     h->wgt = (float *)malloc(picks * sizeof(float));
     /* The one-row RunState is ffn_forward_batch's fallback scratch (a
      * layer whose experts have no fused kernel): no KV is read. */
-    if (!h->layers || !h->partial_ok || !h->pick || !h->wgt || spec_batch_scratch_alloc(&h->sb, cfg, max_rows) != TN_OK ||
+    if (!h->layers || !h->partial_ok || !h->pick || !h->wgt ||
+        spec_batch_scratch_alloc(&h->sb, cfg, max_rows) != TN_OK ||
         run_state_alloc_ex(&h->rs, cfg, 1, true) != TN_OK) {
         host_ffn_free(h);
         return -1;

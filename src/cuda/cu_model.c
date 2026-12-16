@@ -3452,7 +3452,8 @@ static void hc_setup(CuModel *m, const MoEConfig *mc) {
         m->hc_hq = m->hc_u + E * eh;
         m->hc_yd = (float *)((char *)m->hc_hq + ((E * (eh / 256) * q8k + 255) & ~(size_t)255));
     }
-    size_t room = ok && h->cache_bytes > in_bytes + scratch ? h->cache_bytes - in_bytes - scratch : 0;
+    size_t room = ok && h->cache_bytes > in_bytes + scratch
+                      ? h->cache_bytes - in_bytes - scratch : 0;
     size_t used = in_bytes + scratch;
     for (int i = 0; ok && i < m->n_layers; i++) {
         CuHotLayer *y = &m->hc[i];

@@ -2329,7 +2329,9 @@ static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
         const unsigned long long d0 = cu_model_hc_device_picks(s);
         int pt[PR], pp[PR], psl[PR];
         unsigned char pw[PR];
-        for (int i = 0; i < PR; i++) { pt[i] = 1 + (53 * i) % 1000; pp[i] = i; psl[i] = 0; pw[i] = 1; }
+        for (int i = 0; i < PR; i++) {
+            pt[i] = 1 + (53 * i) % 1000; pp[i] = i; psl[i] = 0; pw[i] = 1;
+        }
         if (fwd(s, pt, pp, psl, pw, PR, la) != 0 || fwd(s0, pt, pp, psl, pw, PR, lb) != 0)
             first = -4;
         else if (memcmp(la, lb, (size_t)PR * V * sizeof(float)) != 0)
