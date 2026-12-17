@@ -805,15 +805,6 @@ static int kv_layers(const MoEConfig *mc, int l0, int l1) {
     return n;
 }
 
-/* Qwen3.5's per-slot device state for the linear layers of [l0, l1): the
- * recurrent state and the conv history, F32 (0 for any other model). */
-static size_t q35_state_bytes(const MoEConfig *mc, int l0, int l1) {
-    if (!(mc && mc->has_linear_attn)) return 0;
-    const size_t lin = (size_t)(l1 - l0 - kv_layers(mc, l0, l1)), ss = (size_t)mc->ssm_state_size;
-    const size_t conv = 2 * (size_t)mc->ssm_group_count * ss + (size_t)mc->ssm_inner_size;
-    return lin * ((size_t)mc->ssm_time_step_rank * ss * ss +
-                  (size_t)(mc->ssm_conv_kernel - 1) * conv) * 4;
-}
 /* Whether a part of head width hd keeps its KV in 8 bits: --kv-type i8 or
  * i4 (DvHost.kv_type; the GPU has no 4-bit KV, as on Vulkan), or
  * DAVROS_CU_KV=q8 (tests; f16 forces F16). An 8-bit cache needs hd a
@@ -2134,7 +2125,7 @@ static int alloc_buffers(CuModel *m) {
     m->hb = (float *)dev_take(m, R * hid * 4);
     m->hb2 = (float *)dev_take(m, R * hid * 4);
     if (m->q35) {
-        /* q35_state_bytes per slot: these two. */
+        /* The per-slot state: the recurrent state and the conv history. */
         const size_t ns = (size_t)m->n_slots * (size_t)m->n_lin;
         m->rs = (float *)dev_take(m, ns * (size_t)m->nv * (size_t)m->ss * (size_t)m->ss * 4);
         m->cs = (float *)dev_take(m, ns * (size_t)(m->ck - 1) * (size_t)m->conv * 4);

@@ -78,6 +78,7 @@
 /* CUDA's C++ API takes the kernel itself; HIP's takes its address. */
 #define cudaFuncGetAttributes(attr, fn) hipFuncGetAttributes((attr), reinterpret_cast<const void *>(fn))
 #define cudaFuncSetAttribute(fn, a, v) hipFuncSetAttribute(reinterpret_cast<const void *>(fn), (a), (v))
+#define cudaGetDevice hipGetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaLaunchHostFunc hipLaunchHostFunc
 #define cudaGetDeviceProperties hipGetDeviceProperties
@@ -99,6 +100,7 @@
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemset hipMemset
+#define cudaMemsetAsync hipMemsetAsync
 #define cudaStreamWaitEvent hipStreamWaitEvent
 #define cudaMemGetInfo hipMemGetInfo
 #define cudaMemcpy hipMemcpy
