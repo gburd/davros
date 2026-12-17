@@ -8,7 +8,9 @@
  * routed-expert layer it was told to leave on the host to HostFfn's run
  * callback (DvHostFfn, backend/backend.h), which adds that layer's FFN
  * (RMSNorm, router, the picked experts, a shared expert, the residual)
- * with the CPU's own batched kernels (ffn_forward_batch). Those experts'
+ * with the CPU's own batched kernels (ffn_forward_batch). Qwen4's layer
+ * (w->q4) differs: x is its FFN mixer's output and run leaves the FFN's
+ * output there, with no norm and no residual (moe_ffn.c). Those experts'
  * weights stay in the model's mmap: they never take device memory.
  *
  * The callback runs on the GPU part's device thread, inside its begin, and

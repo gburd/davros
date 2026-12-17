@@ -243,9 +243,12 @@ typedef struct DvHostDev {
  * of the part with layers[l] set, the device runs l's attention (its
  * residual add included), then hands the step's hidden states x [n][dim]
  * to run(ud, l, x, n), which adds the layer's FFN (norm, router, experts)
- * into x in place, and goes on from that x. run is called on the thread
- * that called begin, inside begin, once per such layer in layer order;
- * it returns 0, or -1 to fail the step (begin then returns -1).
+ * into x in place, and goes on from that x. Qwen4 (w->q4): x is the
+ * layer's FFN mixer output, and run replaces it with the FFN's output (no
+ * norm, no residual), which the device folds into its streams. run is
+ * called on the thread that called begin, inside begin, once per such
+ * layer in layer order; it returns 0, or -1 to fail the step (begin then
+ * returns -1).
  *
  * A step of many rows (a prompt chunk) may instead run those layers' FFN
  * on the device, their router and experts copied from the host's memory

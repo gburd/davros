@@ -619,10 +619,12 @@ static size_t free_now(void) {
 /* The granules a part's count may sit above what the device lost to it:
  * each KV allocation's rounding and the dequant scratch's, which the count
  * takes at their worst. An F16 cache has 2 KV allocations, an 8-bit one 4
- * (K, V and their scales; DAVROS_CU_KV=q8 in part 16). */
+ * (K, V and their scales; DAVROS_CU_KV=q8 in part 16); Qwen4's indexer
+ * keys add 2 (g_qsa_grains, set by main for such a model). */
+static int g_qsa_grains;
 static int count_grains(void) {
     const char *e = getenv("DAVROS_CU_KV");
-    return e && strcmp(e, "q8") == 0 ? 5 : 3;
+    return (e && strcmp(e, "q8") == 0 ? 5 : 3) + g_qsa_grains;
 }
 
 /* The count the CLI sizes a part by (fixed + KV) against what the part
@@ -2070,6 +2072,8 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     int L = c->n_layers, V = c->vocab_size;
     HostFfn h;
     if (host_ffn_init(&h, c, &M->weights, mc, tp, 24, L) != 0) {
+        /* Qwen3.5-MoE's and Qwen4's state is in their attention: the host's FFN runs. */
+        TEST_ASSERT(!mc->has_linear_attn, "the host runs a linear-attention model's experts");
         printf("  (the host cannot run this model's experts) MoE split skipped\n");
         return;
     }
@@ -2619,8 +2623,13 @@ static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     const MoEConfig *mc = &M->moe_config;
     const int L = c->n_layers;
     /* Experts of a type with no host-order kernels (Q8_0, MXFP4): the
-     * cache is refused by name, and the rest needs a cache. */
-    const int t13 = M->weights.expert_w13_quant_type, t2 = M->weights.expert_w2_quant_type;
+     * cache is refused by name, and the rest needs a cache. The first
+     * layer's types (the Qwen3.5 loader sets only the per-layer ones). */
+    const TransformerWeights *W = &M->weights;
+    const int t13 = W->expert_w13_quant_per_layer ? W->expert_w13_quant_per_layer[0]
+                                                  : W->expert_w13_quant_type;
+    const int t2 = W->expert_w2_quant_per_layer ? W->expert_w2_quant_per_layer[0]
+                                                : W->expert_w2_quant_type;
     if (t13 != GGUF_TYPE_Q4_K || (t2 != GGUF_TYPE_Q4_K && t2 != GGUF_TYPE_Q6_K)) {
         HostFfn h;
         if (host_ffn_init(&h, c, &M->weights, mc, tp, 8, L) != 0) return;
@@ -3053,6 +3062,7 @@ int main(void) {
     int loaded = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK;
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); cu_dev_close(d); TEST_SUMMARY(); }
+    if (M.weights.q4 && M.moe_config.qsa_ratio > 0) g_qsa_grains = 2;
     if (M.moe_config.is_moe) {
         (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
         moe_split(d, &M, tp);

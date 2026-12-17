@@ -1012,11 +1012,10 @@ static int plain_type_ok(int t) {
  * later part would get one row of dim, not the hc streams, and the n-gram
  * layer needs the tokens. */
 static const char *q4_unsupported(const Config *cfg, const TransformerWeights *w,
-                                  const MoEConfig *mc, const unsigned char *host) {
+                                  const MoEConfig *mc) {
     const Qwen4Weights *q = w->q4;
     if (!mc || !mc->has_linear_attn || !mc->is_moe || !q->attn || !q->ffn)
         return "Qwen4 without its Gated DeltaNet and routed experts is not a model this path knows";
-    if (host) return "the MoE split with Qwen4 is not on the " CU_API " path yet";
     if (q->mtp_eh) return "Qwen4's MTP block runs on the CPU only";
     for (int j = 0; j <= 2 * cfg->n_layers; j++) {
         const Qwen4Mixer *x = j == 2 * cfg->n_layers ? &q->head
@@ -1050,9 +1049,6 @@ static const char *q4_unsupported(const Config *cfg, const TransformerWeights *w
  * them (the Vulkan module's q35_supported), or why not. */
 static const char *q35_unsupported(const Config *cfg, const TransformerWeights *w,
                                    const MoEConfig *mc) {
-    if (mc->is_moe && !w->q4)
-        return "Qwen3.5/3.6's routed experts are not on the " CU_API " path yet (only the dense "
-               "Qwen3.5 models and Qwen4 are)";
     if (mc->ssm_state_size != 128 || mc->ssm_conv_kernel < 2 || mc->ssm_conv_kernel > 8)
         return "a Gated DeltaNet state other than 128 wide, or a conv kernel outside 2-8, is "
                "not on the " CU_API " path yet";
@@ -1155,7 +1151,7 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->g3n || cfg->altup_n > 0)
         return "AltUp streams and LAuReL (Gemma 3n) are not on the " CU_API " path yet";
     if (w->q4) {
-        const char *why = q4_unsupported(cfg, w, mc, host);
+        const char *why = q4_unsupported(cfg, w, mc);
         if (why) return why;
     }
     if (w->ffn_sparsity)
@@ -1950,8 +1946,10 @@ static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const M
  * layout. */
 static int st_wanted(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                      int l0, int l1, const DvHostFfn *host, int tp_n) {
+    /* shortcut: Qwen4's layers do not stream (record_streamed has no hc
+     * streams); its layers all have a shared expert, which does not stream either. */
     if (!host || !host->stream_rows || *host->stream_rows == 0 || !host->par || tp_n > 1 ||
-        !mc || !mc->is_moe || moe_unsupported(cfg, w, mc, NULL))
+        !mc || !mc->is_moe || w->q4 || moe_unsupported(cfg, w, mc, NULL))
         return 0;
     for (int l = l0; l < l1; l++)
         if (host->layers[l] && st_layout(cfg, w, mc, l).bytes == 0) return 0;
@@ -3755,21 +3753,34 @@ static void record_q4_ple(CuModel *m, int n) {
                     m->q4->conv_k, m->q4->ngram));
 }
 
-/* Qwen4's layer l (qwen4.c qwen4_forward_rows step 3): the n-gram
- * embedding where it is, then each block from its mixer's output with x
- * zeroed first, so the block's x += leaves its output there, combined
- * into the streams. */
-static void record_q4_layer(CuModel *m, int l, int n) {
+/* Qwen4's layer l (qwen4.c qwen4_forward_rows step 3) up to its FFN's
+ * input: the n-gram embedding where it is, the attention block from its
+ * mixer's output with x zeroed first (so the block's x += leaves its
+ * output there) combined into the streams, then the FFN's mixer into xb
+ * and x zeroed. The FFN (record_ffn, or the host's under the MoE split)
+ * then leaves its output in x, and record_q4_post folds it in. */
+static void record_q4_pre(CuModel *m, int l, int n) {
     void *st = (void *)m->dev->stream;
     const size_t xb = (size_t)n * m->dim * 4;
     if (l == m->ple) record_q4_ple(m, n);
-    for (int k = 0; k < 2; k++) {
-        record_q4_mix(m, 2 * l + k, m->res, n, 1);
-        if (cudaMemsetAsync(m->x, 0, xb, m->dev->stream) != cudaSuccess) m->failed = 1;
-        if (k == 0) record_attn(m, l, n);
-        else record_ffn(m, l, n);
-        CHK(cu_hc_combine(st, m->res, m->x, m->inj, n, m->q4_hc, m->dim));
-    }
+    record_q4_mix(m, 2 * l, m->res, n, 1);
+    if (cudaMemsetAsync(m->x, 0, xb, m->dev->stream) != cudaSuccess) m->failed = 1;
+    record_attn(m, l, n);
+    CHK(cu_hc_combine(st, m->res, m->x, m->inj, n, m->q4_hc, m->dim));
+    record_q4_mix(m, 2 * l + 1, m->res, n, 1);
+    if (cudaMemsetAsync(m->x, 0, xb, m->dev->stream) != cudaSuccess) m->failed = 1;
+}
+
+/* The FFN's output in x into the streams, by the FFN mixer's injection
+ * (m->inj, which nothing between the two writes). */
+static void record_q4_post(CuModel *m, int n) {
+    CHK(cu_hc_combine((void *)m->dev->stream, m->res, m->x, m->inj, n, m->q4_hc, m->dim));
+}
+
+static void record_q4_layer(CuModel *m, int l, int n) {
+    record_q4_pre(m, l, n);
+    record_ffn(m, l, n);
+    record_q4_post(m, n);
 }
 
 static void record_layer(CuModel *m, int l, int n) {
@@ -4235,21 +4246,27 @@ static int host_layer_ffn(CuModel *m, int i, int n) {
  * takes its rows from hx_h, which the host's FFN wrote. */
 static void record_seg(CuModel *m, int n, int nw, int from, int *stop) {
     cudaStream_t s = m->dev->stream;
+    const size_t rows = (size_t)n * m->dim * 4;
     *stop = -1;
     if (from == 0) record_in(m, n);
-    else if (cudaMemcpyAsync(m->x, m->hx_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice, s) !=
-             cudaSuccess)
+    else if (cudaMemcpyAsync(m->x, m->hx_h, rows, cudaMemcpyHostToDevice, s) != cudaSuccess)
         m->failed = 1;
+    /* Qwen4: the host's rows are its FFN's output, which the streams take. */
+    if (from > 0 && m->q4) record_q4_post(m, n);
     for (int l = from; l < m->n_layers; l++) {
-        record_attn(m, l, n);
+        if (m->q4) record_q4_pre(m, l, n);
+        else record_attn(m, l, n);
         if (m->host->layers[m->l0 + l]) {
-            if (cudaMemcpyAsync(m->hx_h, m->x, (size_t)n * m->dim * 4, cudaMemcpyDeviceToHost,
+            /* Qwen4's host FFN reads its mixer's output (xb), the others
+             * the residual stream after the attention (x). */
+            if (cudaMemcpyAsync(m->hx_h, m->q4 ? m->xb : m->x, rows, cudaMemcpyDeviceToHost,
                                 s) != cudaSuccess)
                 m->failed = 1;
             *stop = l;
             return;
         }
         record_ffn(m, l, n);
+        if (m->q4) record_q4_post(m, n);
     }
     record_out(m, n, nw);
 }

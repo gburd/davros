@@ -1,8 +1,23 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-16. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-17. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-17: Qwen4 and Qwen3.5/3.6-MoE on the CUDA MoE split (wip/w9-qwen4moe, row 5-231)
+
+- What: host_ffn_model_ok allows linear-attention models (Qwen3.5/3.6, Qwen4: the state is the
+  attention's, the host's FFN keeps none). record_q4_layer splits into record_q4_pre (up to the
+  FFN mixer's output in xb, x zeroed) and record_q4_post (x into the streams); at a host layer
+  the segment hands the host xb, the next segment opens with record_q4_post. Qwen4's layers do
+  not stream. q35_unsupported's MoE refusal is gone (qwen35moe runs whole or split).
+- Why: an 8 GB card runs Qwen4-35B only as the split (row 5-231's second half).
+- Caveats: graphs off under the split; streamed prompt steps off for Qwen4 (record_streamed has
+  no streams) and for layers with a shared expert; the host's DvHostFfn contract (backend.h)
+  says what Qwen4's run takes and returns.
+- Verified: see the commit message.
+- Affected: include/backend/backend.h, include/engine/host_ffn.h, src/engine/host_ffn.c,
+  src/cuda/cu_model.c, tests/test_cu_model.c, CHANGELOG.md.
 
 ### 2026-12-16: a recurrent state's draft undo on Vulkan (wip/w9-qwen35gpu, row 5-215, ABI 25)
 

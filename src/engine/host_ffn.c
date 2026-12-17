@@ -167,7 +167,10 @@ static int stream_rows_env(void) {
 
 const char *host_ffn_model_ok(const TransformerWeights *w, const MoEConfig *mc) {
     if (!mc || !mc->is_moe) return "not a routed-expert (MoE) model";
-    if (!transformer_forward_multi_supported(w, mc) || moe_is_recurrent(mc))
+    /* Qwen3.5/3.6's and Qwen4's state lives in their linear attention: the
+     * FFN the host runs keeps none. */
+    if (!transformer_forward_multi_supported(w, mc) ||
+        (moe_is_recurrent(mc) && (mc->is_ssm || mc->is_nemotron_h || mc->is_rwkv7)))
         return "the model is not served batched";
     if (!w->moe_gate_w) return "no router weights";
     return NULL;
