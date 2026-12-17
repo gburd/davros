@@ -1,0 +1,54 @@
+#version 450
+// Qwen4's sparse-attention indexer keys (qwen4_qsa_store, cu_kernels.cu qsa_raw_kernel and
+// qsa_pool_kernel), a workgroup a row. Mode 0: the row's raw key kraw [rows][d] into its
+// slot's keys raw [slot][max_seq][d] at its position. Mode 1, dispatched after mode 0 so the
+// step's own raw keys are in: a row whose position completes a block of ratio cells pools
+// that block into pooled [slot][max_seq / ratio + 1][d], the mean of its raw keys in member
+// order (the sum, then times 1 / ratio), RMS-normed by kn, NEOX-rotated over rot dims at the
+// block's first cell.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t kraw, raw, pooled, kn, freq, pos, slot;
+    uint rows, d, ratio, max_seq, rot, mode;
+    float eps;
+} p;
+shared float pk[512];
+void main() {
+    uint r = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (r >= p.rows) return;
+    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
+    uint ps = uint(POS.v[r]), sl = uint(SL.v[r]);
+    F32Buf RW = F32Buf(p.raw + (uint64_t(sl) * p.max_seq) * p.d * 4ul);
+    if (p.mode == 0u) {
+        F32Buf KR = F32Buf(p.kraw);
+        for (uint i = t; i < p.d; i += LOCAL) RW.v[ps * p.d + i] = KR.v[r * p.d + i];
+        return;
+    }
+    if ((ps + 1u) % p.ratio != 0u) return;
+    uint nb = p.max_seq / p.ratio + 1u, first = ps + 1u - p.ratio;
+    for (uint i = t; i < p.d; i += LOCAL) {
+        float s = RW.v[first * p.d + i];
+        for (uint c = 1u; c < p.ratio; c++) s += RW.v[(first + c) * p.d + i];
+        pk[i] = s * (1.0 / float(p.ratio));
+    }
+    barrier();
+    float ss = 0.0;
+    for (uint i = t; i < p.d; i += LOCAL) ss += pk[i] * pk[i];
+    ss = wg_sum(ss);
+    float sc = 1.0 / sqrt(ss / float(p.d) + p.eps);
+    F32Buf KN = F32Buf(p.kn), FR = F32Buf(p.freq);
+    for (uint i = t; i < p.d; i += LOCAL) pk[i] = pk[i] * sc * KN.v[i];
+    barrier();
+    F32Buf PO = F32Buf(p.pooled + ((uint64_t(sl) * nb + ps / p.ratio) * p.d) * 4ul);
+    uint half_ = p.rot / 2u;
+    for (uint i = t; i < p.d; i += LOCAL) {
+        float v = pk[i];
+        if (i < p.rot) {
+            uint j = i < half_ ? i : i - half_;
+            float th = float(first) * FR.v[j], c = cos(th), s = sin(th);
+            v = i < half_ ? pk[j] * c - pk[j + half_] * s : pk[j] * s + pk[j + half_] * c;
+        }
+        PO.v[i] = v;
+    }
+}

@@ -247,6 +247,10 @@ int vk_model_kv_kind(const VkModel *m);
  * may be in flight. Return 0 or -1. */
 int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos);
 int vk_model_kv_shape(const VkModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim);
+/* Tests: the last step's picked cells of Qwen4's last indexer layer, rows
+ * [0, rows) in the device's row order (sel [rows][*stride], nsel [rows], 0:
+ * the row attended densely). 0, or -1 without an indexer. */
+int vk_model_qsa_sel(VkModel *m, int rows, int *sel, int *nsel, int *stride);
 int vk_model_kv_read(VkModel *m, int slot, int p0, int p1, void *dst);
 int vk_model_kv_write(VkModel *m, int slot, int p0, int p1, const void *src);
 /* Draft rows' undo for a part with Qwen3.5's Gated DeltaNet layers (DvBackendOps.seq_arm and

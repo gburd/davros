@@ -1,0 +1,72 @@
+#version 450
+// Qwen4's sparse attention (cu_kernels.cu attn_sel_kernel, qwen35_attention.c q35_full_head's
+// sparse branch): for a row with picks (nsel[r] > 0, qsa_pick.comp) and query head h, a
+// workgroup scores the row's picked cells sel[r][0 .. nsel) (q . k times scale), softmaxes
+// them and writes the weighted sum of their V over out's row and head; rows with nsel 0 keep
+// the dense attention's output. K and V in the cache's layout and type (kv_store.comp, KVT).
+// The cells' scores sit in shared memory: stride <= SMAX (the host checks it).
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint KVT = KV_F32;
+layout(constant_id = 2) const uint HD = 64;
+layout(constant_id = 3) const uint SMAX = 2048;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, kc, vc, slot, sel, nsel, out_, kcs, vcs;
+    uint rows, nq, nk, max_seq, kv_ofs, pos_elems, stride;
+    float scale;
+} p;
+shared float sc[SMAX];
+shared vec4 qv[HD / 4];
+shared vec4 part[LOCAL];
+void main() {
+    uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    if (r >= p.rows || h >= p.nq) return;
+    I32Buf NS = I32Buf(p.nsel), SL = I32Buf(p.slot), SEL = I32Buf(p.sel);
+    int nsi = NS.v[r];
+    if (nsi <= 0) return;
+    uint ns = uint(nsi), sl = uint(SL.v[r]), so = r * p.stride;
+    uint kvh = h / (p.nq / p.nk);
+    const uint h4 = HD / 4u, nteam = LOCAL / h4;
+    uint team = lid / h4, dl = lid % h4;
+    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs + kvh * HD) * p.max_seq;
+    uint64_t esz = kv_esz(KVT);
+    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
+    uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
+    uint qo = r * p.nq * HD + h * HD;
+    V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
+    if (lid < h4) qv[lid] = Q.v[lid];
+    barrier();
+    // Scores: a thread a cell.
+    float mx = -3.402823e38;
+    for (uint c = lid; c < ns; c += LOCAL) {
+        uint cell = uint(SEL.v[so + c]);
+        float s = 0.0;
+        [[unroll]] for (uint d = 0; d < h4; d++)
+            s += dot(qv[d], kv_k4(kb, ksb, d, cell, p.max_seq, KVT));
+        s *= p.scale;
+        sc[c] = s;
+        mx = max(mx, s);
+    }
+    mx = wg_max(mx);
+    float z = 0.0;
+    for (uint c = lid; c < ns; c += LOCAL) {
+        float e = exp(sc[c] - mx);
+        sc[c] = e;
+        z += e;
+    }
+    z = wg_sum(z);
+    barrier();   // sc[] holds the weights now
+    // Values: teams of hd / 4 threads, each a vec4 of dims, split the cells.
+    vec4 acc = vec4(0.0);
+    if (team < nteam)
+        for (uint c = team; c < ns; c += nteam)
+            acc += sc[c] * kv_v4(vb, vsb, dl, uint(SEL.v[so + c]), h4, KVT);
+    part[lid] = acc;
+    barrier();
+    if (team == 0u) {
+        vec4 s = vec4(0.0);
+        for (uint i = 0u; i < nteam; i++) s += part[i * h4 + dl];
+        V4Buf O = V4Buf(p.out_ + uint64_t(qo) * 4ul);
+        O.v[dl] = s / z;
+    }
+}

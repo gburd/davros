@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-17: Qwen4's sparse-attention indexer on Vulkan (wip/w9-qwen4moe, row 5-231)
+
+- What: qsa_store.comp (mode 0: each row's raw key into its slot's keys; mode 1: a row that
+  completes a block pools it: mean, k_norm RMSNorm, NEOX rotation at the block's first cell),
+  qsa_pick.comp (block scores, bisection top-k over order-preserving keys, ties to the earlier
+  block, the tail; 0 while the blocks fit) and attn_sel.comp (attention over the picked cells,
+  over the dense output) as cu_qsa_store, cu_qsa_pick and attn_sel_kernel. record_qsa() runs
+  them after each full layer's dense attention, the query heads through qk_norm and rope. The
+  raw keys count per position (vk_model_kv_bytes_per_pos), the pooled keys and the step
+  scratch in q4_dev_bytes. vk_model_qsa_sel() reads the picks for the tests. The dense cap is
+  gone.
+- Why: the previous commit stopped a Qwen4 part's context at the indexer's dense budget.
+- Caveats: attn_sel.comp holds a row's picked cells' scores in shared memory (QSA_SEL_MAX 4096;
+  q4_supported refuses an indexer past it). One attn_sel pipeline: Qwen4's full layers share a
+  head width.
+- Verified: see the commit message.
+- Affected: src/gpu/vk_model.c, include/gpu/vk_model.h, src/gpu/shaders/{qsa_store,qsa_pick,
+  attn_sel}.comp, tests/test_vk_model.c, CHANGELOG.md.
+
 ### 2026-12-17: Qwen4 and Qwen3.5/3.6-MoE on Vulkan (wip/w9-qwen4moe, row 5-231)
 
 - What: vk_model.c runs Qwen4 (qwen4exp) in the CUDA module's order: hc_norm.comp,

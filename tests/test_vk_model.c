@@ -2110,6 +2110,70 @@ static void part20_recurrent_slots(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
     vk_model_free(g);
 }
 
+/* Part 22 (row 5-231): Qwen4's sparse attention past the indexer's budget, as test_cu_model's
+ * part 22 (a model whose top_k is small, e.g. the tiny qwen4exp made with top_k 32: sparse
+ * from position 35). P tokens in 7-row steps, then 4 one-row steps, slot 1, every row wanting
+ * logits; each step's last row's logits against the CPU fed the same tokens, and the last
+ * step's picks: top_k cells and the tail, ascending and visible. A pick is discrete, so a
+ * near tie on the tiny model's random weights can move a row more than the dense rows' bound:
+ * the sparse rows get the 8-bit KV's bound (part 13's 5e-2). */
+static void part22_qsa_sparse(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
+    enum { P = 90, C = 7 };
+    const MoEConfig *mc = &M->moe_config;
+    if (!M->weights.q4 || mc->qsa_ratio <= 0 ||
+        (mc->qsa_top_k / mc->qsa_ratio + 1) * mc->qsa_ratio > P - 10) {
+        printf("  (no indexer whose budget a %d-token prompt passes) part 22 skipped\n", P);
+        return;
+    }
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, mc, 2, 128, 16, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (sparse attention)");
+    if (!g) { printf("  %s\n", err); return; }
+    float *gl = (float *)malloc((size_t)C * V * sizeof(float));
+    int tok[P + 4];
+    for (int p = 0; p < P + 4; p++) tok[p] = 1 + (53 * p + 11) % 9000;
+    double worst = 0, dense = 0;
+    int ok = gl != NULL, same = 1;
+    M->state->current_pos = 0;
+    const float *cl = NULL;
+    const int from = (mc->qsa_top_k / mc->qsa_ratio + 1) * mc->qsa_ratio;
+    for (int p0 = 0; ok && p0 < P + 4;) {
+        const int c = p0 < P ? (P - p0 < C ? P - p0 : C) : 1;
+        int ps[C], sl[C];
+        unsigned char wt[C];
+        for (int i = 0; i < c; i++) { ps[i] = p0 + i; sl[i] = 1; wt[i] = 1; }
+        ok = vk_model_forward(g, &tok[p0], ps, sl, wt, c, gl) == 0;
+        for (int i = 0; ok && i < c; i++)
+            cl = transformer_forward(tok[p0 + i], p0 + i, &M->config, cpu_weights(M), M->state,
+                                     &M->moe_config, tp);
+        const float *gr = gl + (size_t)(c - 1) * V;
+        const double e = ok ? rel_l2(gr, cl, V) : 1.0;
+        if (p0 + c - 1 >= from) {
+            if (e > worst) worst = e;
+            same &= argmax(gr, V) == argmax(cl, V);
+        } else if (e > dense) {
+            dense = e;
+        }
+        p0 += c;
+    }
+    int sel[1 << 12], nsel[1] = { 0 }, stride = 0, order = 1;
+    ok = ok && vk_model_qsa_sel(g, 1, sel, nsel, &stride) == 0 &&
+         stride <= (int)(sizeof(sel) / sizeof(*sel));
+    const int pos = P + 3, tail = (pos + 1) % mc->qsa_ratio;
+    for (int i = 1; ok && i < nsel[0]; i++) order &= sel[i] > sel[i - 1] && sel[i] <= pos;
+    printf("  sparse attention past the budget (top_k %d, ratio %d, positions to %d): worst "
+           "relative L2 %.2e vs the CPU (below the budget %.2e), argmax %s; the last row picked "
+           "%d cells\n", mc->qsa_top_k, mc->qsa_ratio, pos, worst, dense,
+           same ? "same" : "differs", nsel[0]);
+    TEST_ASSERT(ok, "gpu steps (sparse attention)");
+    TEST_ASSERT(nsel[0] == mc->qsa_top_k + tail && order,
+                "the last row picks top_k cells and its tail, ascending and visible");
+    TEST_ASSERT(worst < 5e-2 && same, "sparse attention matches the CPU past the budget");
+    free(gl);
+    vk_model_free(g);
+}
+
 /* Part 21 (row 5-215): a recurrent model's draft undo (vk_model_seq_arm, seq_settle). Slot 0
  * reads a 6-token prompt, then one step runs its decode row and 3 draft rows; settle keeps
  * `keep` of them. The next step (one more token, on slot 0) must give the logits slot 1 gives
@@ -2222,10 +2286,6 @@ static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) 
     VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 1200, 2 * C,
                                  err, sizeof(err));
     unsetenv("DAVROS_VK_ROWS_SPLIT");
-    if (!g && M->weights.q4) {
-        printf("  (a long block beside a split one: %s) skipped\n", err);
-        return;
-    }
     TEST_ASSERT(g != NULL, "upload the model (a long block beside a split one)");
     float *gl = (float *)malloc((size_t)V * sizeof(float));
     int tk[2 * C], ps[2 * C], sl[2 * C], ok = g && gl;
@@ -2850,6 +2910,7 @@ int main(void) {
         part18_submit_cuts(vk, &M);
         part20_recurrent_slots(vk, &M, tp);
         part21_draft_undo(vk, &M);
+        part22_qsa_sparse(vk, &M, tp);
     }
 
     free(gl);

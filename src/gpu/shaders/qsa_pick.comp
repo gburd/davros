@@ -1,0 +1,79 @@
+#version 450
+// Qwen4's sparse-attention picks (qwen4_qsa_pick, cu_kernels.cu qsa_pick_kernel), a workgroup
+// a row: the row's visible complete blocks nv = (pos + 1) / ratio scored against its normed,
+// rotated query heads q [rows][nh][d] (the sum over heads of relu(q_h . pooled_b) times
+// 1 / sqrt(d), each dot in index order), and when nv passes the budget n_top the n_top best
+// blocks (every block above the n_top-th score, then blocks at it, earliest first), each
+// expanded to its ratio cells in block order, then the tail (the newest (pos + 1) % ratio
+// cells), into sel [rows][stride], their count into nsel (0: dense, every cell). The n_top-th
+// score: a bisection over the scores' order-preserving integer keys, so the count of scores
+// above it and the cut are exact. score [rows][max_seq / ratio + 1] is scratch.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, pooled, pos, slot, score, sel, nsel;
+    uint rows, nh, d, ratio, n_top, max_seq, stride;
+} p;
+shared uint cut_k;
+shared int above;
+uint skey(float f) {
+    uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u;
+}
+void main() {
+    uint r = gl_WorkGroupID.x, t = gl_LocalInvocationID.x;
+    if (r >= p.rows) return;
+    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot), SEL = I32Buf(p.sel), NS = I32Buf(p.nsel);
+    int ps = POS.v[r];
+    uint nv = uint(ps + 1) / p.ratio;
+    if (nv <= p.n_top) {
+        if (t == 0u) NS.v[r] = 0;
+        return;
+    }
+    uint nb = p.max_seq / p.ratio + 1u, sl = uint(SL.v[r]);
+    F32Buf PB = F32Buf(p.pooled + (uint64_t(sl) * nb * p.d) * 4ul), Q = F32Buf(p.q);
+    F32Buf SC = F32Buf(p.score + (uint64_t(r) * nb) * 4ul);
+    float wsc = 1.0 / sqrt(float(p.d));
+    // Step 1: each block's score, a thread a block.
+    for (uint b = t; b < nv; b += LOCAL) {
+        float s = 0.0;
+        for (uint h = 0u; h < p.nh; h++) {
+            float qk = 0.0;
+            for (uint i = 0u; i < p.d; i++) qk += Q.v[(r * p.nh + h) * p.d + i] * PB.v[b * p.d + i];
+            s += max(qk, 0.0) * wsc;
+        }
+        SC.v[b] = s;
+    }
+    barrier();
+    // Step 2: the n_top-th largest score's key by bisection over 32 bits.
+    uint lo = 0u, hi = 0xffffffffu;
+    while (lo < hi) {
+        uint mid = lo + (hi - lo) / 2u + 1u;
+        float c = 0.0;
+        for (uint b = t; b < nv; b += LOCAL) c += skey(SC.v[b]) >= mid ? 1.0 : 0.0;
+        if (wg_sum(c) >= float(p.n_top)) lo = mid;
+        else hi = mid - 1u;
+    }
+    if (t == 0u) {
+        cut_k = lo;
+        int a = 0;
+        for (uint b = 0u; b < nv; b++) a += skey(SC.v[b]) > lo ? 1 : 0;
+        above = a;
+    }
+    barrier();
+    // Step 3, one thread (block order): the picks' cells, then the tail.
+    if (t != 0u) return;
+    int ties = int(p.n_top) - above, n = 0;
+    uint so = r * p.stride;
+    for (uint b = 0u; b < nv; b++) {
+        uint key = skey(SC.v[b]);
+        if (key < cut_k) continue;
+        if (key == cut_k) {
+            if (ties <= 0) continue;
+            ties--;
+        }
+        for (uint i = 0u; i < p.ratio; i++) SEL.v[so + uint(n++)] = int(b * p.ratio + i);
+    }
+    for (uint c = nv * p.ratio; c <= uint(ps); c++) SEL.v[so + uint(n++)] = int(c);
+    NS.v[r] = n;
+}

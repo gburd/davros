@@ -11,6 +11,7 @@
 #include "core/unpack.h"
 #include "transformer/gemma4.h"
 #include "transformer/qwen4.h"
+#include "transformer/qwen4_qsa.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -31,6 +32,7 @@
 /* Qwen4: each slot's last tokens by position, for the n-gram hashes (ngram <= 8). */
 #define Q4_TOKS 8
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
+#define QSA_SEL_MAX 4096 /* attn_sel.comp's SMAX: a row's picked cells (16 KiB of scores) */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
 #define MOE_MV_ENTRIES 16 /* moe_mv.comp up to this many entries (2 rows at top-8), moe_mm past */
 /* attn_rows split-K (2026-12-02): a block step whose context reaches ROWS_SPLIT_CTX positions
@@ -217,6 +219,21 @@ typedef struct {
     uint64_t res, gv, cn, hist, w, pos, slot;
     uint32_t rows, C, K, dil;
 } PPleConv;
+typedef struct {
+    uint64_t kraw, raw, pooled, kn, freq, pos, slot;
+    uint32_t rows, d, ratio, max_seq, rot, mode;
+    float eps;
+} PQsaStore;
+typedef struct {
+    uint64_t q, pooled, pos, slot, score, sel, nsel;
+    uint32_t rows, nh, d, ratio, n_top, max_seq, stride;
+} PQsaPick;
+typedef struct {
+    uint64_t q, kc, vc, slot, sel, nsel, out, kcs, vcs;
+    uint32_t rows, nq, nk, max_seq, kv_ofs, pos_elems, stride;
+    float scale;
+} PAttnSel;
+typedef char pattnsel_fits_check[sizeof(PAttnSel) <= 128 ? 1 : -1];
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
 typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows, f32; } PTrDq;
@@ -417,6 +434,11 @@ typedef struct {
     int    lin, li;
     VkBuf *lqkv, *lz, *la, *lb, *lout, *lconv, *lssm_a, *ldtb, *lnorm;
     int    tqkv, tz, ta, tb, tout;
+    /* Qwen4's indexer on a full layer (qsa; qi its index among the part's indexers, for
+     * qsa_raw and qsa_pool): its key and query projections and their norms [qsa_d]. */
+    int    qsa, qi;
+    VkBuf *xk, *xq, *xkn, *xqn;
+    int    txk, txq;
 } Layer;
 
 struct VkModel {
@@ -587,6 +609,15 @@ struct VkModel {
     VkBuf *pemb, *pkey, *pval, *pgv, *pcn;
     int *q4_tok;
     VkPipe *p_hc_norm, *p_hc_elem, *p_ple_gate, *p_ple_conv;
+    /* Qwen4's sparse-attention indexer (the CUDA module's record_qsa): qsa_layers full
+     * layers with one, keys of qsa_d by qsa_h query heads, blocks of qsa_ratio cells, picks of
+     * qsa_top blocks (qsa_stride cells a row at most, the tail included), rotated over
+     * qsa_rot dims. Each slot's raw keys qsa_raw [layer][slot][max_seq][d] and pooled block
+     * keys qsa_pool [layer][slot][max_seq / ratio + 1][d]; the step's raw keys qsa_kr, queries
+     * qsa_q, block scores qsa_score and picks qsa_sel / qsa_nsel. */
+    int qsa_layers, qsa_d, qsa_h, qsa_ratio, qsa_top, qsa_stride, qsa_rot;
+    VkBuf *qsa_raw, *qsa_pool, *qsa_kr, *qsa_q, *qsa_score, *qsa_sel, *qsa_nsel;
+    VkPipe *p_qsa_store, *p_qsa_pick, *p_attn_sel;
 };
 
 /* The host's model-format helpers (vk_model_set_host): the module links
@@ -856,6 +887,17 @@ static const char *q4_supported(const Config *cfg, const TransformerWeights *w,
     if (q->ple_layer >= 0 && ((q->n_heads * q->row_dim) % 32 || q->conv_k > 8 ||
                               !q4_type_ok(q->key_type) || !q4_type_ok(q->value_type)))
         return "an n-gram embedding the Vulkan module does not read";
+    for (int l = 0; q->qsa && mc->qsa_ratio > 0 && l < cfg->n_layers; l++) {
+        const Qwen4Indexer *ix = &q->qsa[l];
+        if (q35_lin(mc, l)) continue;
+        if (!ix->k_proj) return "a full layer without its sparse attention indexer";
+        /* qsa_store.comp's key in 512 floats of shared memory; attn_sel.comp's picked
+         * cells' scores in QSA_SEL_MAX. */
+        if (mc->qsa_dim > 512 || mc->qsa_dim % 32 || mc->qsa_top_k % mc->qsa_ratio ||
+            mc->qsa_top_k + mc->qsa_ratio - 1 > QSA_SEL_MAX || !q4_type_ok(ix->k_type) ||
+            !q4_type_ok(ix->q_type))
+            return "a sparse attention indexer the Vulkan module does not take";
+    }
     return NULL;
 }
 
@@ -1630,6 +1672,20 @@ static int upload_q4(VkModel *m) {
         if (!m->mix_norm[i] || !m->mix_down[i] || !m->mix_up[i]) return -1;
         m->wt_mask |= 1u << m->tmix_down[i] | 1u << m->tmix_up[i];
     }
+    /* The indexers of the part's full layers. */
+    for (int i = 0; m->qsa_layers > 0 && i < m->n_layers; i++) {
+        Layer *y = &m->L[i];
+        const Qwen4Indexer *ix = &q->qsa[m->l0 + i];
+        if (!y->qsa) continue;
+        y->txk = map_type(ix->k_type, q5);
+        y->txq = map_type(ix->q_type, q5);
+        y->xk = upload_w(m, ix->k_proj, ix->k_type, y->txk, m->dim, m->qsa_d);
+        y->xq = upload_w(m, ix->q_proj, ix->q_type, y->txq, m->dim, m->qsa_h * m->qsa_d);
+        y->xkn = upload(m, ix->k_norm, (size_t)m->qsa_d * 4);
+        y->xqn = upload(m, ix->q_norm, (size_t)m->qsa_d * 4);
+        if (!y->xk || !y->xq || !y->xkn || !y->xqn) return -1;
+        m->wt_mask |= 1u << y->txk | 1u << y->txq;
+    }
     if (m->ple < 0) return 0;
     m->tple_key = map_type(q->key_type, q5);
     m->tple_val = map_type(q->value_type, q5);
@@ -1679,7 +1735,7 @@ void vk_model_free(VkModel *m) {
                         y->sub_att, y->sub_ffn, y->post_att, y->post_ffn,
                         y->c_e1, y->c_e3, y->c_e2, y->sh1, y->sh3, y->sh2, y->shg,
                         y->lqkv, y->lz, y->la, y->lb, y->lout, y->lconv, y->lssm_a, y->ldtb,
-                        y->lnorm };
+                        y->lnorm, y->xk, y->xq, y->xkn, y->xqn };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         free(y->slot_of);
         free(y->ex_of);
@@ -1700,7 +1756,8 @@ void vk_model_free(VkModel *m) {
                     m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec,
                     m->res, m->xn, m->lo, m->lrb, m->gate, m->inj, m->ple_key, m->ple_val,
                     m->ple_nk, m->ple_nq, m->ple_nc, m->ple_conv, m->ple_hist, m->pemb, m->pkey,
-                    m->pval, m->pgv, m->pcn };
+                    m->pval, m->pgv, m->pcn, m->qsa_raw, m->qsa_pool, m->qsa_kr, m->qsa_q,
+                    m->qsa_score, m->qsa_sel, m->qsa_nsel };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     for (int j = 0; m->mix_down && j <= 2 * m->n_layers; j++) {
         vk_buf_free(c, m->mix_down[j]);
@@ -1717,6 +1774,9 @@ void vk_model_free(VkModel *m) {
     vk_pipe_free(c, m->p_hc_elem);
     vk_pipe_free(c, m->p_ple_gate);
     vk_pipe_free(c, m->p_ple_conv);
+    vk_pipe_free(c, m->p_qsa_store);
+    vk_pipe_free(c, m->p_qsa_pick);
+    vk_pipe_free(c, m->p_attn_sel);
     free(m->st_lay);
     free(m->c_hpick);
     free(m->c_hwgt);
@@ -2031,19 +2091,6 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     if (!why && w->q4 && (l0 != 0 || l1 != cfg->n_layers))
         why = "a Qwen4 part holds every layer (the hc streams and the n-gram embedding do not "
               "cross parts yet)";
-    /* shortcut: the indexer's sparse picks are not in this module yet (the CUDA module has
-     * them), so a Qwen4 part attends densely and its context stops where Qwen4 starts
-     * picking blocks (qwen4_qsa_pick: every cell while (pos + 1) / ratio blocks fit top_k /
-     * ratio). Lift it with the QSA shaders. */
-    const int dense = w->q4 && w->q4->qsa && mc && mc->qsa_ratio > 0
-                          ? (mc->qsa_top_k / mc->qsa_ratio + 1) * mc->qsa_ratio - 1 : INT_MAX;
-    if (!why && max_seq > dense) {
-        if (err && err_cap)
-            snprintf(err, err_cap, "Qwen4's sparse attention indexer is not on the Vulkan path "
-                     "yet: a context of %d positions passes its dense budget; use --ctx-size %d "
-                     "or less", max_seq, dense);
-        return NULL;
-    }
     if (why) {
         if (err && err_cap) snprintf(err, err_cap, "%s", why);
         return NULL;
@@ -2073,6 +2120,14 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->q4_hc = w->q4->hc; m->lr = w->q4->low_rank; m->wide = m->q4_hc * m->dim;
         m->ple = w->q4->ple_layer;   /* a Qwen4 part holds every layer (q4_supported) */
         m->ple_w = m->ple >= 0 ? w->q4->n_heads * w->q4->row_dim : 0;
+        for (int l = l0; w->q4->qsa && mc->qsa_ratio > 0 && l < l1; l++)
+            m->qsa_layers += !q35_lin(mc, l);
+        if (m->qsa_layers > 0) {
+            m->qsa_d = mc->qsa_dim; m->qsa_h = mc->qsa_heads; m->qsa_ratio = mc->qsa_ratio;
+            m->qsa_top = mc->qsa_top_k / mc->qsa_ratio;
+            m->qsa_stride = mc->qsa_top_k + mc->qsa_ratio - 1;
+            m->qsa_rot = mc->attn_rope_dim;
+        }
     }
     if (mc && mc->is_moe) {
         m->ne = mc->num_experts;
@@ -2357,6 +2412,21 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         vk_pipe_set_name(m->p_hc_elem, "hc_elem");
         vk_pipe_set_name(m->p_ple_gate, "ple_gate");
         vk_pipe_set_name(m->p_ple_conv, "ple_conv");
+        if (m->qsa_layers > 0) {
+            const uint32_t sel_spec[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0,
+                                           QSA_SEL_MAX };
+            m->p_qsa_store = vk_pipe_new(vk, VKS_QSA_STORE, VKS_QSA_STORE_LEN,
+                                         (uint32_t)sizeof(PQsaStore), local, 1);
+            m->p_qsa_pick = vk_pipe_new(vk, VKS_QSA_PICK, VKS_QSA_PICK_LEN,
+                                        (uint32_t)sizeof(PQsaPick), local, 1);
+            m->p_attn_sel = vk_pipe_new(vk, VKS_ATTN_SEL, VKS_ATTN_SEL_LEN,
+                                        (uint32_t)sizeof(PAttnSel), sel_spec, 4);
+            if (!m->p_qsa_store || !m->p_qsa_pick || !m->p_attn_sel)
+                FAIL("could not create the compute pipelines");
+            vk_pipe_set_name(m->p_qsa_store, "qsa_store");
+            vk_pipe_set_name(m->p_qsa_pick, "qsa_pick");
+            vk_pipe_set_name(m->p_attn_sel, "attn_sel");
+        }
     }
     m->gpu_moe = gpu_experts(m, l0, l1);
     m->st_lead = m->st_copy = -1;
@@ -2432,12 +2502,14 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add || !m->p_scale)
         FAIL("could not create the compute pipelines");
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
-    for (int i = 0, nl = 0; i < m->n_layers; i++) {
+    for (int i = 0, nl = 0, nx = 0; i < m->n_layers; i++) {
         Layer *y = &m->L[i];
         int l = l0 + i;   /* the model's layer */
         const int q5 = vk_q5k_native(m->vk);
         y->lin = q35_lin(mc, l);
         if (y->lin) y->li = nl++;
+        y->qsa = m->qsa_layers > 0 && !y->lin;
+        if (y->qsa) y->qi = nx++;
         if (y->lin && upload_linear(m, y, l, q5) != 0)
             FAIL("out of device memory uploading the weights");
         y->tq = map_type(w->wq_type[l], q5); y->tk = map_type(w->wk_type[l], q5);
@@ -2669,6 +2741,21 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->gate = scratch(m, R * W * 4); m->inj = scratch(m, R * hc * 4);
         if (!m->res || !m->xn || !m->lo || !m->lrb || !m->gate || !m->inj)
             FAIL("out of device memory (hyper-connection scratch)");
+        if (m->qsa_layers > 0) {
+            /* The indexer's keys a layer and slot, and the step's rows' scratch. */
+            const size_t L = (size_t)m->qsa_layers, S = (size_t)n_slots, d = (size_t)m->qsa_d;
+            const size_t nb = (size_t)max_seq / (size_t)m->qsa_ratio + 1;
+            m->qsa_raw = scratch(m, L * S * (size_t)max_seq * d * 4);
+            m->qsa_pool = scratch(m, L * S * nb * d * 4);
+            m->qsa_kr = scratch(m, R * d * 4);
+            m->qsa_q = scratch(m, R * (size_t)m->qsa_h * d * 4);
+            m->qsa_score = scratch(m, R * nb * 4);
+            m->qsa_sel = scratch(m, R * (size_t)m->qsa_stride * 4);
+            m->qsa_nsel = scratch(m, R * 4);
+            if (!m->qsa_raw || !m->qsa_pool || !m->qsa_kr || !m->qsa_q || !m->qsa_score ||
+                !m->qsa_sel || !m->qsa_nsel)
+                FAIL("out of device memory (sparse attention indexer)");
+        }
         if (m->ple >= 0) {
             const size_t kr = (size_t)(m->q4->conv_k - 1) * (size_t)m->q4->ngram + 1;
             m->pkey = scratch(m, R * W * 4); m->pval = scratch(m, R * dim * 4);
@@ -2786,10 +2873,26 @@ int vk_model_q5k_form(const VkModel *m, int *own) {
 
 int vk_model_device_lost(VkModel *m) { return m ? vk_device_lost(m->vk) : 0; }
 
+/* The parts' layers with Qwen4's indexer among [l0, l1): the full ones of a model with
+ * one (mc->qsa_ratio set only for Qwen4's files). */
+static int qsa_layer_count(const MoEConfig *mc, int l0, int l1) {
+    int n = 0;
+    for (int l = l0; mc && mc->qsa_ratio > 0 && mc->qsa_dim > 0 && l < l1; l++)
+        n += !q35_lin(mc, l);
+    return n;
+}
+
+/* The bytes a position adds to a part's indexer keys: a raw key a layer (qsa_raw; the
+ * pooled keys, max_seq / ratio + 1 blocks a slot, are in q4_dev_bytes). */
+static size_t qsa_bytes_per_pos(const MoEConfig *mc, int layers) {
+    return (size_t)layers * (size_t)(layers > 0 ? mc->qsa_dim : 0) * 4;
+}
+
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
     const PartShape ps = part_shape(cfg, mc, l0, l1);
-    return (size_t)2 * ps.pos_elems * kv_sixteenths(kv_kind(kv, ps.q8_hd)) / 16;
+    return (size_t)2 * ps.pos_elems * kv_sixteenths(kv_kind(kv, ps.q8_hd)) / 16 +
+           qsa_bytes_per_pos(mc, qsa_layer_count(mc, l0, l1));
 }
 
 int vk_model_kv_kind(const VkModel *m) { return m ? m->kvt : VK_KV_F16; }
@@ -2895,9 +2998,11 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
 }
 
 /* What upload_q4 uploads for Qwen4 (a part holds every layer), and its step scratch for R
- * rows, n-gram rows and n_slots slots' conv rings, as vk_model_create_split makes them. */
-static size_t q4_dev_bytes(const Config *cfg, const Qwen4Weights *q, int q5k, size_t R,
-                           int n_slots) {
+ * rows, n-gram rows and n_slots slots' conv rings, as vk_model_create_split makes them;
+ * the indexer's pooled keys for max_seq positions too (its raw keys are per position:
+ * vk_model_kv_bytes_per_pos). */
+static size_t q4_dev_bytes(const Config *cfg, const MoEConfig *mc, const Qwen4Weights *q,
+                           int q5k, size_t R, int n_slots, int max_seq) {
     const size_t W = (size_t)q->hc * (size_t)cfg->dim, lr = (size_t)q->low_rank;
     const size_t hc = (size_t)q->hc, dim = (size_t)cfg->dim;
     size_t b = 0;
@@ -2917,6 +3022,20 @@ static size_t q4_dev_bytes(const Config *cfg, const Qwen4Weights *q, int q5k, si
         b += (3 + (size_t)q->conv_k) * W * 4;               /* the norms and conv taps */
         b += R * (3 * W + dim + pw) * 4;                     /* pkey, pgv, pcn, pval, pemb */
         b += (size_t)n_slots * kr * W * 4;                   /* the conv rings */
+    }
+    const int ql = q->qsa ? qsa_layer_count(mc, 0, cfg->n_layers) : 0;
+    for (int l = 0; ql > 0 && l < cfg->n_layers; l++) {
+        const Qwen4Indexer *ix = &q->qsa[l];
+        if (q35_lin(mc, l)) continue;
+        b += proj_dev_bytes(ix->k_proj, ix->k_type, q5k, cfg->dim, mc->qsa_dim);
+        b += proj_dev_bytes(ix->q_proj, ix->q_type, q5k, cfg->dim, mc->qsa_heads * mc->qsa_dim);
+        b += 2 * (size_t)mc->qsa_dim * 4;                   /* the two norms */
+    }
+    if (ql > 0) {
+        const size_t d = (size_t)mc->qsa_dim, nb = (size_t)max_seq / (size_t)mc->qsa_ratio + 1;
+        const size_t stride = (size_t)mc->qsa_top_k + (size_t)mc->qsa_ratio - 1;
+        b += (size_t)ql * (size_t)n_slots * nb * d * 4;     /* the pooled keys */
+        b += R * (d + (size_t)mc->qsa_heads * d + nb + stride + 1) * 4;   /* kr, q, score, sel */
     }
     return b;
 }
@@ -2950,7 +3069,7 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         total += layer_dev_bytes(cfg, w, mc, l, host_layer(host, l), vk_q5k_native(vk), es, &tr_big,
                                  &tr_wide);
     if (last) total += (w->q4 ? 0 : dim * 4) + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
-    if (w->q4) total += q4_dev_bytes(cfg, w->q4, vk_q5k_native(vk), R, n_slots);
+    if (w->q4) total += q4_dev_bytes(cfg, mc, w->q4, vk_q5k_native(vk), R, n_slots, max_seq);
     total += (size_t)rope_rot(cfg, mc, head_width(cfg, mc)) / 2 * 4;
     if (w->rope_freq_swa) total += (size_t)swa_width(cfg, mc) / 2 * 4;   /* freq_swa (Gemma 3, 4) */
     /* Step 2: the step scratch for R rows, as vk_model_create_split makes
@@ -3649,6 +3768,54 @@ static void record_linear(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
 }
 
 /* A layer's attention for n rows: x += the attention block's output. */
+/* Qwen4's indexer on full layer y (qwen4_qsa_rows, the CUDA module's record_qsa): every
+ * row's raw key into its slot's keys, the blocks the rows complete pooled, then each row's
+ * queries normed and rotated, its blocks scored and picked (qsa_pick.comp: none while the
+ * row's blocks fit the budget), and the rows with picks attend to those cells only
+ * (attn_sel.comp over att's dense rows). xb holds the block's input (the mixer's output). */
+static void record_qsa(VkModel *m, const Layer *y, int n, float scale, uint64_t pos_addr,
+                       uint64_t slot_addr) {
+    const int d = m->qsa_d, S = m->n_slots;
+    const size_t nb = (size_t)m->max_seq / (size_t)m->qsa_ratio + 1;
+    const uint64_t raw = vk_buf_addr(m->qsa_raw) + (uint64_t)y->qi * S * m->max_seq * d * 4;
+    const uint64_t pool = vk_buf_addr(m->qsa_pool) + (uint64_t)y->qi * S * nb * d * 4;
+    const float eps = m->cfg->rms_norm_eps;
+    mm(m, y->xk, y->txk, m->xb, m->qsa_kr, m->dim, d, n, n, 0);
+    mm(m, y->xq, y->txq, m->xb, m->qsa_q, m->dim, m->qsa_h * d, n, n, 0);
+    vk_barrier(m->vk);
+    PQsaStore ps = { vk_buf_addr(m->qsa_kr), raw, pool, vk_buf_addr(y->xkn), vk_buf_addr(m->freq),
+                     pos_addr, slot_addr, (uint32_t)n, (uint32_t)d, (uint32_t)m->qsa_ratio,
+                     (uint32_t)m->max_seq, (uint32_t)m->qsa_rot, 0, eps };
+    vk_dispatch(m->vk, m->p_qsa_store, &ps, (uint32_t)n, 1, 1);
+    vk_barrier(m->vk);
+    ps.mode = 1;
+    vk_dispatch(m->vk, m->p_qsa_store, &ps, (uint32_t)n, 1, 1);
+    /* The query heads' norm and NEOX rotation (qk_norm and rope with no K heads; their K
+     * address is q's, never read). */
+    PQkNorm pq = { vk_buf_addr(m->qsa_q), vk_buf_addr(m->qsa_q), vk_buf_addr(y->xqn),
+                   vk_buf_addr(y->xqn), (uint32_t)n, (uint32_t)m->qsa_h, 0, (uint32_t)d, eps, 0,
+                   vk_buf_addr(m->qsa_q) };
+    vk_dispatch(m->vk, m->p_qk_norm, &pq, (uint32_t)n, (uint32_t)m->qsa_h, 1);
+    vk_barrier(m->vk);
+    PRope ro = { vk_buf_addr(m->qsa_q), vk_buf_addr(m->qsa_q), pos_addr, vk_buf_addr(m->freq),
+                 (uint32_t)n, (uint32_t)m->qsa_h, 0, (uint32_t)d, 1u, 1.0f, 0.0f, 1.0f,
+                 m->yarn_corr[0], m->yarn_corr[1], (uint32_t)m->qsa_rot };
+    vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
+    vk_barrier(m->vk);
+    PQsaPick pk = { vk_buf_addr(m->qsa_q), pool, pos_addr, slot_addr, vk_buf_addr(m->qsa_score),
+                    vk_buf_addr(m->qsa_sel), vk_buf_addr(m->qsa_nsel), (uint32_t)n,
+                    (uint32_t)m->qsa_h, (uint32_t)d, (uint32_t)m->qsa_ratio,
+                    (uint32_t)m->qsa_top, (uint32_t)m->max_seq, (uint32_t)m->qsa_stride };
+    vk_dispatch(m->vk, m->p_qsa_pick, &pk, (uint32_t)n, 1, 1);
+    vk_barrier(m->vk);
+    PAttnSel pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), slot_addr,
+                    vk_buf_addr(m->qsa_sel), vk_buf_addr(m->qsa_nsel), vk_buf_addr(m->att),
+                    kv_addr(m->kcs), kv_addr(m->vcs), (uint32_t)n, (uint32_t)m->nq,
+                    (uint32_t)y->nk, (uint32_t)m->max_seq, (uint32_t)y->kv_ofs,
+                    (uint32_t)m->pos_elems, (uint32_t)m->qsa_stride, scale };
+    vk_dispatch(m->vk, m->p_attn_sel, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
+}
+
 static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int chunk,
                         uint64_t pos_addr, uint64_t slot_addr) {
     const Config *cfg = m->cfg;
@@ -3755,6 +3922,12 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
         vk_dispatch(m->vk, p_attn, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
     }
     vk_barrier(m->vk);
+    /* Qwen4's sparse attention: rows past the indexer's budget attend to their picked cells
+     * only, over the dense output just written. */
+    if (y->qsa) {
+        record_qsa(m, y, n, scale, pos_addr, slot_addr);
+        vk_barrier(m->vk);
+    }
     if (m->q35) q35_gate(m, y, n, 1);
     if (y->sub_att) sub_norm(m, m->att, y->sub_att, qd, n);
     quant_x(m, m->att, qd, n, reads_xq(m, y->to, n));
@@ -5289,6 +5462,15 @@ static size_t kv_runs(const VkModel *m, int what, int sl, int p0, int p1, VkRun 
 
 /* With per-layer shapes (Gemma 4) the heads and width are the widest layer's; the
  * canonical layout keeps each layer's own (vk_model.h). */
+int vk_model_qsa_sel(VkModel *m, int rows, int *sel, int *nsel, int *stride) {
+    if (!m || m->qsa_layers == 0 || rows < 1 || rows > m->max_rows) return -1;
+    *stride = m->qsa_stride;
+    if (vk_download(m->vk, m->qsa_nsel, 0, nsel, (size_t)rows * 4) != 0 ||
+        vk_download(m->vk, m->qsa_sel, 0, sel, (size_t)rows * m->qsa_stride * 4) != 0)
+        return -1;
+    return 0;
+}
+
 int vk_model_kv_shape(const VkModel *m, int *l0, int *l1, int *n_kv_heads, int *head_dim) {
     if (!m) return -1;
     *l0 = m->l0;
