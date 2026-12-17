@@ -589,22 +589,50 @@ static void check_caps(Tokenizer *t, const char *s, const char *what) {
     TEST_ASSERT(n > 0 && bad == 0, what);
 }
 
+/* The least CPU seconds of n encodes of len bytes of s with room for cap
+ * tokens (a host's load only adds time); *k gets the result of the last. */
+static double encode_cpu_min(Tokenizer *t, const char *s, size_t len, int *ids, int cap, int n,
+                             int *k) {
+    double best = 0.0;
+    for (int i = 0; i < n; i++) {
+        clock_t c0 = clock();
+        *k = tokenizer_encode(t, s, len, ids, cap);
+        double sec = (double)(clock() - c0) / CLOCKS_PER_SEC;
+        if (i == 0 || sec < best) best = sec;
+    }
+    return best;
+}
+
 /* SentencePiece encodes the whole text as one fragment; running out of room
  * used to be noticed only after encoding all of it (8 MiB: seconds and
- * hundreds of MB). Text that needs more tokens than fit fails at once. */
+ * hundreds of MB). Text that needs more tokens than fit fails at once: in
+ * less CPU time than encoding an eighth of it with room to spare (the least
+ * of two runs each). The bound is relative because the build and the host's
+ * load move both alike; a fixed 1.0 s failed at 1.16 s (clang ASan, arnold
+ * at load 15-27). Measured on arnold (gcc ASan, load 10-16), 4 MiB: the
+ * refusal 0.19-0.52 s; an eighth that fits 0.45-1.4 s (BPE) and 1.2-2.3 s
+ * (SPM); the refusal made only once the text was encoded 0.9-4.1 s (BPE)
+ * and 10-29 s (SPM). */
 static void check_fails_early(Tokenizer *t, const char *unit, const char *what) {
-    size_t len = (size_t)4 << 20, ul = strlen(unit);
+    size_t len = (size_t)4 << 20, ul = strlen(unit), part = len / 8;
     char *s = (char *)malloc(len + 1);
     int ids[16];
-    TEST_ASSERT(s != NULL, "alloc 4 MiB");
-    if (!s) return;
+    int *all = (int *)malloc((part + 16) * sizeof(int));
+    TEST_ASSERT(s != NULL && all != NULL, "alloc 4 MiB");
+    if (!s || !all) {
+        free(s);
+        free(all);
+        return;
+    }
     for (size_t i = 0; i < len; i++) s[i] = unit[i % ul];
     s[len] = '\0';
-    clock_t c0 = clock();
-    int k = tokenizer_encode(t, s, len, ids, 16);
-    double sec = (double)(clock() - c0) / CLOCKS_PER_SEC;
-    printf("    %s: 4 MiB, cap 16 -> %d in %.3f s CPU\n", what, k, sec);
-    TEST_ASSERT(k == -1 && sec < 1.0, what);
+    int k = 0, kr = 0;
+    double sec = encode_cpu_min(t, s, len, ids, 16, 2, &k);
+    double ref = encode_cpu_min(t, s, part, all, (int)part + 16, 2, &kr);
+    printf("    %s: 4 MiB, cap 16 -> %d in %.3f s CPU; 512 KiB that fit: %d tokens in %.3f s\n",
+           what, k, sec, kr, ref);
+    TEST_ASSERT(k == -1 && kr > 0 && sec < ref, what);
+    free(all);
     free(s);
 }
 
