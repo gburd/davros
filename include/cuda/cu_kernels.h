@@ -17,6 +17,11 @@
  *   CU_WT_MXFP4 (routed experts only, GPT-OSS): [d][n / 32] x 16 bytes of
  *               E2M1 codes (GGUF's, element i of a block in byte i % 16's
  *               low or high nibble), then [d][n / 32] E8M0 exponents.
+ *   CU_WT_Q4_0, CU_WT_Q5_0: [d][n / 2] nibbles in GGUF's block order, then
+ *               (Q5_0) [d][n / 32] x 4 bytes of fifth bits, then [d][n / 32]
+ *               half scales.
+ *   CU_WT_Q5_1 (routed experts only, row 5-239): Q5_0's nibbles and fifth
+ *               bits, then [d][n / 32] x (half scale, half min).
  * The KV cache is F16, [slot][layer][kv head][pos][hd] for K and for V.
  *
  * Every launcher takes the stream as a void * (a cudaStream_t) so this
@@ -37,7 +42,7 @@ const char *cu_kernels_check(void);
 /* Weight types; F32 is only for MoE routers. Q4_0 and Q5_0 (AWQ, GPTQ) stay in 4 and 5 bits
  * (cu_gemv_q4_0 and load16) with the codes of their exact Q8_0 conversion. */
 enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 5, CU_WT_Q4_0 = 6,
-       CU_WT_Q5_0 = 7, CU_WT_MXFP4 = 8 };
+       CU_WT_Q5_0 = 7, CU_WT_MXFP4 = 8, CU_WT_Q5_1 = 9 };
 
 /* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */
 #define CU_GEMV_MAX_ROWS 16

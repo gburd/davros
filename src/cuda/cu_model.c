@@ -887,6 +887,8 @@ static int expert_type(int gguf) {
     case GGUF_TYPE_Q4_K: return CU_WT_Q4K;
     case GGUF_TYPE_Q6_K: return CU_WT_Q6K;
     case GGUF_TYPE_MXFP4: return CU_WT_MXFP4;
+    case GGUF_TYPE_Q5_0: return CU_WT_Q5_0;
+    case GGUF_TYPE_Q5_1: return CU_WT_Q5_1;
     default: return -1;
     }
 }
@@ -987,7 +989,8 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
         int a = expert_type(w->expert_w13_quant_per_layer[l]);
         int b = expert_type(w->expert_w2_quant_per_layer[l]);
         if (a < 0 || b < 0)
-            return "only F16, Q8_0, Q4_K, Q6_K and MXFP4 expert weights run on " CU_API " so far";
+            return "only F16, Q8_0, Q5_0, Q5_1, Q4_K, Q6_K and MXFP4 expert weights run on " CU_API
+                   " so far";
         if (((a == CU_WT_Q4K || a == CU_WT_Q6K) && cfg->dim % 256) ||
             ((b == CU_WT_Q4K || b == CU_WT_Q6K) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";
@@ -1316,6 +1319,7 @@ static size_t plain_bytes(int wt, int n, int d) {
     case CU_WT_Q8_0: return e + (size_t)d * ((size_t)n / 32) * 2;
     case CU_WT_Q4_0: return e / 2 + (size_t)d * ((size_t)n / 32) * 2;
     case CU_WT_Q5_0: return e / 2 + (size_t)d * ((size_t)n / 32) * 6;
+    case CU_WT_Q5_1: return e / 2 + (size_t)d * ((size_t)n / 32) * 8;
     case CU_WT_Q4K: return e / 256 * 144;
     case CU_WT_MXFP4: return e / 2 + e / 32;
     default: return e / 256 * 212;   /* CU_WT_Q6K */
@@ -1494,17 +1498,19 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
             if (!h) return NULL;
             dv_bf16_to_f16((uint16_t *)(void *)h, (const uint16_t *)src, e);
         }
-    } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0) {
-        /* GGUF blocks [scale f16, (Q5_0: qh u32,) 16 nibble bytes] split into
-         * nibbles, (Q5_0: qh,) then scales. */
-        const size_t nb = (size_t)n / 32, bb = wt == CU_WT_Q4_0 ? 18 : 22;
+    } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0 || wt == CU_WT_Q5_1) {
+        /* GGUF blocks [scale f16, (Q5_1: min f16,) (Q5_0, Q5_1: qh u32,) 16
+         * nibble bytes] split into nibbles, (Q5_x: qh,) then scales (Q5_1:
+         * scale and min). */
+        const size_t nb = (size_t)n / 32, sb = wt == CU_WT_Q5_1 ? 4 : 2;
+        const size_t bb = wt == CU_WT_Q4_0 ? 18 : wt == CU_WT_Q5_0 ? 22 : 24;
         h = into ? into : (unsigned char *)malloc(bytes);
         if (!h) return NULL;
         unsigned char *qh = h + e / 2, *sc = wt == CU_WT_Q4_0 ? qh : qh + (size_t)d * nb * 4;
         for (size_t i = 0; i < (size_t)d * nb; i++) {
             const unsigned char *blk = (const unsigned char *)src + i * bb;
-            memcpy(sc + i * 2, blk, 2);
-            if (wt == CU_WT_Q5_0) memcpy(qh + i * 4, blk + 2, 4);
+            memcpy(sc + i * sb, blk, sb);
+            if (wt != CU_WT_Q4_0) memcpy(qh + i * 4, blk + sb, 4);
             memcpy(h + i * 16, blk + bb - 16, 16);
         }
     } else if (wt == CU_WT_Q8_0) {
@@ -1595,6 +1601,8 @@ static int expert_loader_type(int gguf) {
     case GGUF_TYPE_F16: return WEIGHT_TYPE_F16;
     case GGUF_TYPE_Q8_0: return WEIGHT_TYPE_Q8_0;
     case GGUF_TYPE_Q4_K: return WEIGHT_TYPE_Q4K;
+    case GGUF_TYPE_Q5_0: return WEIGHT_TYPE_Q5_0;
+    case GGUF_TYPE_Q5_1: return WEIGHT_TYPE_Q5_1;
     default: return WEIGHT_TYPE_Q6K;
     }
 }

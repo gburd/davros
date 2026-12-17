@@ -2826,6 +2826,34 @@ static void supported_refusals(void) {
                  why ? why : "taken");
         TEST_ASSERT(why == NULL, msg);
     }
+    /* Q5_0 and Q5_1 routed experts (row 5-239), read in their own blocks: each matrix's
+     * width checked for its own type, so Q5_x down experts 96 wide run (26B-A4B's are 704 =
+     * 22 x 32) where a Q4_K or Q6_K down of that width is refused. */
+    {
+        static int q5_0[SR_L] = { GGUF_TYPE_Q5_0, GGUF_TYPE_Q5_0 };
+        static int q5_1[SR_L] = { GGUF_TYPE_Q5_1, GGUF_TYPE_Q5_1 };
+        static int q4k[SR_L] = { GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K };
+        static int q6k[SR_L] = { GGUF_TYPE_Q6_K, GGUF_TYPE_Q6_K };
+        TransformerWeights w = w0;
+        MoEConfig m = mc;
+        m.is_moe = true; m.num_experts = 4; m.num_experts_per_tok = 2;
+        m.expert_hidden_dim = 96; m.expert_gating_func = MOE_GATING_SOFTMAX;
+        w.has_expert_quant = 1; w.moe_gate_w = sr_ws;
+        w.expert_w13_quant_per_layer = q4k;
+        const int *down[4] = { q5_0, q5_1, q4k, q6k };
+        const char *dn[4] = { "Q5_0", "Q5_1", "Q4_K", "Q6_K" };
+        for (int i = 0; i < 4; i++) {
+            w.expert_w2_quant_per_layer = (int *)down[i];
+            why = cu_model_supported(&c0, &w, &m);
+            snprintf(msg, sizeof(msg), "cu_model_supported %s Q4_K gate/up and %s down experts "
+                     "96 wide (%s)", i < 2 ? "takes" : "refuses", dn[i], why ? why : "taken");
+            TEST_ASSERT((why == NULL) == (i < 2), msg);
+        }
+        w.expert_w13_quant_per_layer = q5_1;
+        w.expert_w2_quant_per_layer = q5_0;
+        TEST_ASSERT(cu_model_supported(&c0, &w, &m) == NULL,
+                    "cu_model_supported takes Q5_1 gate/up and Q5_0 down experts");
+    }
     /* Gemma 3 (2026-12-10): GeGLU, the embedding and query scales, both post-norms and the
      * sliding layers' own RoPE base. GeGLU in routed experts stays refused. */
     {

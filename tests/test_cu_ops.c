@@ -1662,36 +1662,66 @@ static void gpt_oss_pieces(void) {
     cudaFree(er_d); cudaFree(y_d[0]); cudaFree(y_d[1]); cudaFree(g_d); cudaFree(u_d);
 }
 
-/* MXFP4 experts: ME experts of MD x MN, MR rows of top MK, through cu_moe_gemv (and cu_moe_gemm on
- * tensor cores, F16 activations) against tn_dequant_mxfp4's weights in double. */
-static void mxfp4_experts(void) {
-    const size_t e = (size_t)MD * MN, nb = e / 32, one = e / 2 + nb;
-    unsigned char *gg = (unsigned char *)malloc(nb * 17), *dv = (unsigned char *)malloc(one * ME);
-    float *wf = (float *)malloc((size_t)ME * e * 4), *x = (float *)malloc((size_t)MR * MN * 4);
+/* One random GGUF block of expert type wt (MXFP4: exponents 120..129, as the 20B's; Q5_0 and
+ * Q5_1: scales 0.004..0.006, Q5_1's mins -0.04..0.04) into blk, bb bytes. */
+static void expert_block(int wt, unsigned char *blk, size_t bb) {
+    for (size_t i = 0; i < bb; i++) blk[i] = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
+    if (wt == CU_WT_MXFP4) {
+        blk[0] = (unsigned char)(120 + blk[0] % 10);
+        return;
+    }
+    const uint16_t sc = dv_float_to_half(0.005f + 0.001f * frand());
+    const uint16_t mn = dv_float_to_half(0.04f * frand());
+    memcpy(blk, &sc, 2);
+    if (wt == CU_WT_Q5_1) memcpy(blk + 2, &mn, 2);
+}
+
+/* Routed experts of a type read in its own blocks: ME experts of MD x MN (Q5_0, Q5_1: MD x
+ * 224, inner width not a multiple of 256, as 26B-A4B's 704-wide down), MR rows of top MK,
+ * through cu_moe_gemv (and cu_moe_gemm on tensor cores, F16 activations) against the CPU's
+ * dequantizer (tn_dequant_mxfp4, gguf_dequant_q5_0 / _q5_1) in double, the weights laid out
+ * as plain_host lays them: MXFP4's codes then exponents; Q5_x's nibbles, fifth bits, then
+ * scales (Q5_1: scale and min). */
+static void typed_experts(int wt, const char *name) {
+    const int n = wt == CU_WT_MXFP4 ? MN : 224;
+    const size_t e = (size_t)MD * n, nb = e / 32;
+    const size_t bb = wt == CU_WT_MXFP4 ? 17 : wt == CU_WT_Q5_0 ? 22 : 24;
+    const size_t sb = wt == CU_WT_Q5_1 ? 4 : 2;   /* Q5_x: the scale (and min) bytes */
+    const size_t one = wt == CU_WT_MXFP4 ? e / 2 + nb : e / 2 + nb * (4 + sb);
+    unsigned char *gg = (unsigned char *)malloc(nb * bb), *dv = (unsigned char *)malloc(one * ME);
+    float *wf = (float *)malloc((size_t)ME * e * 4), *x = (float *)malloc((size_t)MR * n * 4);
     float *lg = (float *)malloc((size_t)MR * ME * 4);
     float *out = (float *)malloc((size_t)MR * MK * MD * 4);
-    uint16_t *xh = (uint16_t *)malloc((size_t)MR * MN * 2);
+    uint16_t *xh = (uint16_t *)malloc((size_t)MR * n * 2);
     int pick[MR * MK], ok = gg && dv && wf && x && lg && out && xh;
     for (int ex = 0; ok && ex < ME; ex++) {
-        for (size_t i = 0; i < nb * 17; i++)
-            gg[i] = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
-        for (size_t b = 0; b < nb; b++) gg[b * 17] = (unsigned char)(120 + gg[b * 17] % 10);
-        tn_dequant_mxfp4(wf + (size_t)ex * e, gg, e);
+        for (size_t b = 0; b < nb; b++) expert_block(wt, gg + b * bb, bb);
+        float *we = wf + (size_t)ex * e;
+        if (wt == CU_WT_MXFP4) tn_dequant_mxfp4(we, gg, e);
+        else if (wt == CU_WT_Q5_0) gguf_dequant_q5_0(we, gg, e);
+        else gguf_dequant_q5_1(we, gg, e);
         unsigned char *o = dv + (size_t)ex * one;
-        for (size_t b = 0; b < nb; b++) {   /* plain_host's planes: codes, then exponents */
-            memcpy(o + b * 16, gg + b * 17 + 1, 16);
-            o[nb * 16 + b] = gg[b * 17];
+        for (size_t b = 0; b < nb; b++) {
+            const unsigned char *blk = gg + b * bb;
+            if (wt == CU_WT_MXFP4) {
+                memcpy(o + b * 16, blk + 1, 16);
+                o[nb * 16 + b] = blk[0];
+            } else {
+                memcpy(o + b * 16, blk + bb - 16, 16);
+                memcpy(o + nb * 16 + b * 4, blk + sb, 4);
+                memcpy(o + nb * 20 + b * sb, blk, sb);
+            }
         }
     }
-    for (int i = 0; ok && i < MR * MN; i++) {
+    for (int i = 0; ok && i < MR * n; i++) {
         x[i] = frand();
         xh[i] = dv_float_to_half(x[i]);
         x[i] = half_bits_to_float(xh[i]);   /* the GEMM's F16 inputs: both kernels read the same */
     }
     for (int i = 0; ok && i < MR * ME; i++) lg[i] = 2.0f * frand();
     void *w_d = ok ? dev_copy(dv, one * ME) : NULL;
-    void *xh_d = ok ? dev_copy(xh, (size_t)MR * MN * 2) : NULL;
-    float *x_d = ok ? (float *)dev_copy(x, (size_t)MR * MN * 4) : NULL;
+    void *xh_d = ok ? dev_copy(xh, (size_t)MR * n * 2) : NULL;
+    float *x_d = ok ? (float *)dev_copy(x, (size_t)MR * n * 4) : NULL;
     float *lg_d = ok ? (float *)dev_copy(lg, (size_t)MR * ME * 4) : NULL;
     float *out_d = (float *)dev_copy(NULL, (size_t)MR * MK * MD * 4);
     float *wgt_d = (float *)dev_copy(NULL, MR * MK * 4);
@@ -1703,29 +1733,36 @@ static void mxfp4_experts(void) {
     for (int pass = 0; ok && pass < 1 + gemm; pass++) {
         ok = cu_moe_route(NULL, lg_d, NULL, pick_d, wgt_d, MR, ME, MK, 0, 1, 0.0f) == 0 &&
              cu_moe_sort(NULL, pick_d, eid_d, er_d, ofs_d, E, ME) == 0 &&
-             (pass ? cu_moe_gemm(NULL, w_d, one, CU_WT_MXFP4, xh_d, out_d, ofs_d, er_d, MN, MD, ME,
-                                 MK, MR, 1, 1)
-                   : cu_moe_gemv(NULL, w_d, one, CU_WT_MXFP4, x_d, out_d, ofs_d, er_d, MN, MD, ME,
-                                 MK, E, 1, 1)) == 0 &&
+             (pass ? cu_moe_gemm(NULL, w_d, one, wt, xh_d, out_d, ofs_d, er_d, n, MD, ME, MK,
+                                 MR, 1, 1)
+                   : cu_moe_gemv(NULL, w_d, one, wt, x_d, out_d, ofs_d, er_d, n, MD, ME, MK, E,
+                                 1, 1)) == 0 &&
              cudaMemcpy(out, out_d, (size_t)E * MD * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
              cudaMemcpy(pick, pick_d, sizeof(pick), cudaMemcpyDeviceToHost) == cudaSuccess;
         for (int i = 0; ok && i < E; i++) {
             double ref[MD];
-            const float *we = wf + (size_t)pick[i] * e, *xr = x + (size_t)(i / MK) * MN;
+            const float *we = wf + (size_t)pick[i] * e, *xr = x + (size_t)(i / MK) * n;
             for (int j = 0; j < MD; j++) {
                 double s = 0;
-                for (int c = 0; c < MN; c++) s += (double)we[(size_t)j * MN + c] * xr[c];
+                for (int c = 0; c < n; c++) s += (double)we[(size_t)j * n + c] * xr[c];
                 ref[j] = s;
             }
             worst[pass] = fmax(worst[pass], rel_l2(out + (size_t)i * MD, ref, MD));
         }
     }
-    printf("  MXFP4 experts vs the double reference: GEMV %.2e, tensor-core GEMM %s%.2e\n",
+    printf("  %s experts vs the double reference: GEMV %.2e, tensor-core GEMM %s%.2e\n", name,
            worst[0], gemm ? "" : "(not run) ", worst[1]);
-    TEST_ASSERT(ok, "MXFP4 expert steps");
-    TEST_ASSERT(ok && worst[0] < 1e-5, "cu_moe_gemv's MXFP4 experts match tn_dequant_mxfp4's");
-    /* The tensor cores sum F16 products in F32, the weights exact in F16 (E2M1 x 2^-9..2^0). */
-    TEST_ASSERT(ok && worst[1] < 1e-5, "cu_moe_gemm's MXFP4 experts match tn_dequant_mxfp4's");
+    char what[120];
+    snprintf(what, sizeof(what), "%s expert steps", name);
+    TEST_ASSERT(ok, what);
+    snprintf(what, sizeof(what), "cu_moe_gemv's %s experts match the CPU's dequantized weights",
+             name);
+    TEST_ASSERT(ok && worst[0] < 1e-5, what);
+    /* The tensor cores sum F16 products in F32: MXFP4's weights are exact in F16 (E2M1 x
+     * 2^-9..2^0); Q5_x's are rounded to F16 there, about 5e-4 of each. */
+    snprintf(what, sizeof(what), "cu_moe_gemm's %s experts match the CPU's dequantized weights",
+             name);
+    TEST_ASSERT(ok && worst[1] < (wt == CU_WT_MXFP4 ? 1e-5 : 2e-3), what);
     cudaFree(w_d); cudaFree(xh_d); cudaFree(x_d); cudaFree(lg_d); cudaFree(out_d); cudaFree(wgt_d);
     cudaFree(pick_d); cudaFree(eid_d); cudaFree(er_d); cudaFree(ofs_d);
     free(gg); free(dv); free(wf); free(x); free(lg); free(out); free(xh);
@@ -1733,7 +1770,9 @@ static void mxfp4_experts(void) {
 
 static void gpt_oss_parts(void) {
     gpt_oss_pieces();
-    mxfp4_experts();
+    typed_experts(CU_WT_MXFP4, "MXFP4");
+    typed_experts(CU_WT_Q5_0, "Q5_0");   /* row 5-239: Qwen1.5-MoE's down experts */
+    typed_experts(CU_WT_Q5_1, "Q5_1");   /* Gemma 4 26B-A4B's */
 }
 #endif
 

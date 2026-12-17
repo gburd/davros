@@ -108,6 +108,14 @@ static __device__ __forceinline__ void q5_0_codes(uint4 q, uint32_t qh, int4 *lo
 #undef C5
 }
 
+/* Four Q5_1 weights from q5_0_codes' bytes (codes c - 16): c * s + m, as
+ * gguf_dequant_q5_1. */
+static __device__ __forceinline__ float4 q5_1_w4(int h, float s, float m) {
+    const float4 v = i8x4((uint32_t)h);
+    return make_float4((v.x + 16.0f) * s + m, (v.y + 16.0f) * s + m, (v.z + 16.0f) * s + m,
+                       (v.w + 16.0f) * s + m);
+}
+
 /* Bytes 0..3 of q, each an E2M1 code in its low nibble, as floats
  * (tn_kvalues_fp4: magnitudes 0, 1, 2, 3, 4, 6, 8, 12 from FP4_MAG's
  * nibbles, bit 3 the sign), as moe_w.glsl's fp4(). */
@@ -143,17 +151,28 @@ static __device__ __forceinline__ void load16(const uint8_t *w, int wt, int n, i
         float s = __half2float(sc[(size_t)j * (n / 32) + (c >> 1)]);
         o[0] = scale4(s, i8x4(q.x), 0.0f); o[1] = scale4(s, i8x4(q.y), 0.0f);
         o[2] = scale4(s, i8x4(q.z), 0.0f); o[3] = scale4(s, i8x4(q.w), 0.0f);
-    } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0) {
+    } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0 || wt == CU_WT_Q5_1) {
         /* Chunk c is half h = c & 1 of block c / 2: elements 16h .. 16h + 15,
          * the low (h 0) or high (h 1) nibbles of its 16 bytes, minus 8
-         * (Q5_0: with the fifth bits, minus 16). */
+         * (Q5_0: with the fifth bits, minus 16; Q5_1: with the fifth bits,
+         * times the scale plus the block's min, gguf_dequant_q5_1's). */
         const size_t nb = (size_t)n / 32, b = (size_t)j * nb + (c >> 1);
         uint4 q = __ldg((const uint4 *)(w + (size_t)j * (n / 2) + (size_t)(c >> 1) * 16));
-        const int q5 = wt == CU_WT_Q5_0;
+        const int q5 = wt != CU_WT_Q4_0;
         const __half *sc = (const __half *)(w + (size_t)d * n / 2 + (q5 ? (size_t)d * n / 8 : 0));
-        float s = __half2float(sc[b]);
+        const uint32_t qh = q5 ? __ldg((const uint32_t *)(w + (size_t)d * n / 2) + b) : 0u;
         int4 lo, hi;   /* the codes a Q8_0 conversion holds, as Q8_0's */
-        if (q5) q5_0_codes(q, __ldg((const uint32_t *)(w + (size_t)d * n / 2) + b), &lo, &hi);
+        if (wt == CU_WT_Q5_1) {
+            /* Q5_0's codes c - 16 back to c, then c * s + m. */
+            const float s = __half2float(sc[2 * b]), m = __half2float(sc[2 * b + 1]);
+            q5_0_codes(q, qh, &lo, &hi);
+            const int4 h = (c & 1) ? hi : lo;
+            o[0] = q5_1_w4(h.x, s, m); o[1] = q5_1_w4(h.y, s, m);
+            o[2] = q5_1_w4(h.z, s, m); o[3] = q5_1_w4(h.w, s, m);
+            return;
+        }
+        float s = __half2float(sc[b]);
+        if (q5) q5_0_codes(q, qh, &lo, &hi);
         else q4_0_codes(q, &lo, &hi);
         int4 h = (c & 1) ? hi : lo;
         o[0] = scale4(s, i8x4((uint32_t)h.x), 0.0f); o[1] = scale4(s, i8x4((uint32_t)h.y), 0.0f);

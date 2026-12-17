@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-17: Q5_0 and Q5_1 routed experts on CUDA (wip/w9-gemma4g, row 5-239)
+
+- What: cu_model.c's expert_type() takes GGUF Q5_0 as CU_WT_Q5_0 (the dense projections'
+  layout and load16() code: nibbles, fifth bits, scales) and Q5_1 as the new CU_WT_Q5_1 (the
+  same planes with a scale and a min per block). load16() decodes Q5_1 from Q5_0's codes (c -
+  16) back to c * scale + min, as gguf_dequant_q5_1, so cu_moe_gemv and cu_moe_gemm (F16
+  inputs on the tensor cores) read the CPU's weights. The streamed prompt steps and
+  upload_experts lay them out with plain_host(), as every other expert type.
+- Why: as the Vulkan entry below (Qwen1.5-MoE's Q5_0 and Gemma 4 26B-A4B's Q5_1 down experts).
+- Tests: test_cu_ops typed_experts (MXFP4's test made per type): Q5_0 and Q5_1 at an inner
+  width of 224 through cu_moe_gemv and cu_moe_gemm against the CPU's dequantizers in double;
+  the plants (Q5_1's min dropped, Q5_0's fifth bits off) fail their type's checks.
+  test_cu_model supported_refusals: Q5_x down experts 96 wide taken, Q4_K and Q6_K refused.
+- Affected: src/cuda/cu_kernels.cu, src/cuda/cu_model.c, include/cuda/cu_kernels.h,
+  tests/test_cu_ops.c, tests/test_cu_model.c.
+
 ### 2026-12-17: Q5_0 and Q5_1 routed experts on Vulkan (wip/w9-gemma4g, row 5-239)
 
 - What: expert_type() takes GGUF Q5_0 and Q5_1 as WT_Q5_0 and WT_Q5_1. vk_q5_planes() lays an
