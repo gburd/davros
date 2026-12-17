@@ -274,6 +274,7 @@ struct BatchCore {
         int         n, at;                  /* the chain's blocks; positions gathered */
         KvKey       key;
         double      pos_s;                  /* seconds a position, measured (0: none yet) */
+        int         pos_s_held;             /* pos_s planted (batch_core_demote_set_rate) */
         atomic_llong done, abandoned, wasted;   /* wasted: the pool's demote_wasted */
         atomic_llong refused;                   /* not begun: the store's share was full */
         atomic_llong lost;                      /* cancelled: evicted mid-copy */
@@ -3338,7 +3339,7 @@ static int demote_copy(BatchCore *bc, int to) {
     const double t0 = now_s();
     kvstore_put_gather(bc->dm.store, bc->dm.put, &s, bc->dm.at, to);
     const double per = (now_s() - t0) / (double)(to - bc->dm.at);
-    bc->dm.pos_s = bc->dm.pos_s > 0 ? 0.7 * bc->dm.pos_s + 0.3 * per : per;
+    if (!bc->dm.pos_s_held) bc->dm.pos_s = bc->dm.pos_s > 0 ? 0.7 * bc->dm.pos_s + 0.3 * per : per;
     bc->dm.at = to;
     if (to < total) return 0;
     KvDiskCkpt *put = bc->dm.put;
@@ -3400,7 +3401,9 @@ void batch_core_demotes(const BatchCore *bc, BatchCoreDemotes *out) {
 }
 
 void batch_core_demote_set_rate(BatchCore *bc, double pos_s) {
-    if (bc) bc->dm.pos_s = pos_s;
+    if (!bc) return;
+    bc->dm.pos_s = pos_s;
+    bc->dm.pos_s_held = 1;
 }
 
 void batch_core_reset_caches(BatchCore *bc) {

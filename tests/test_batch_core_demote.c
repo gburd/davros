@@ -15,7 +15,8 @@
  *   (i) reuse: A (200 tokens, one generated) ends at the boundary that
  *   admits B (another 200-token prompt) and begins A's demote; B's prompt
  *   step takes every free block, A's included, so A's chain is evicted
- *   mid-copy. At the measured copy rate the rest of the copy is made as
+ *   mid-copy. At a copy time of 0.3 ms a position (planted, as every rate
+ *   here) the rest of the copy is made as
  *   the pool evicts the chain (its blocks still hold A's rows), so A is
  *   written, not missed (row 3-87). With copies timed at 1 ms a position
  *   the rest would take over 50 ms: it is not made, the chain is counted
@@ -72,7 +73,7 @@ static KvStore g_ks;
 static xtc_app_t *g_app;
 static atomic_int g_done;
 static int g_case;   /* 0: (i) slow; 1: (ii), (iii), (v); 2: the gate (iv); 3: idle end (vi);
-                        4: (i) at the measured rate */
+                        4: (i) at a quick copy rate */
 
 static void clear_dir(void) {
     xtc_fs_dir_t *dd = NULL;
@@ -156,8 +157,10 @@ static Counts counts(const BatchCore *bc) {
     return c;
 }
 
-/* (i): a chain whose blocks another request takes mid-copy; slow: copies
- * timed at 1 ms a position, so the rest is too long to make at eviction. */
+/* (i): a chain whose blocks another request takes mid-copy, the copy time a
+ * position planted (batch_core_demote_set_rate holds it, whatever this
+ * host's copies take): at 0.3 ms the rest after the first piece takes about
+ * 38 ms and is made at eviction; slow, at 1 ms, it is too long to make. */
 static void case_reuse(BatchCore *bc, int slow) {
     static BatchCoreJob jobs[2];
     static GenerationParams gp[2];
@@ -170,7 +173,7 @@ static void case_reuse(BatchCore *bc, int slow) {
     job_init(&jobs[1], &gp[1], &st[1], &ab[1], ids[1], 2);
     gp[1].max_tokens = 4;
     batch_core_add(bc, &jobs[1]);
-    if (slow) batch_core_demote_set_rate(bc, 1e-3);
+    batch_core_demote_set_rate(bc, slow ? 1e-3 : 0.3e-3);
     batch_core_iterate(bc);   /* A ends, B starts, A's demote begins; B's prompt evicts it */
     Counts c = counts(bc);
     if (!slow) {

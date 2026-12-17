@@ -436,7 +436,8 @@ typedef struct {
 } BatchCoreDemotes;
 void batch_core_demotes(const BatchCore *bc, BatchCoreDemotes *out);
 /* Tests: the demote's copy time a position, as if measured (pieces and
- * whole copies are sized from it). */
+ * whole copies are sized from it), held: the copies' own times no longer
+ * move it. */
 void batch_core_demote_set_rate(BatchCore *bc, double pos_s);
 
 /* KV block events (ROADMAP 3.25, kv_cache/kv_pool.h): a paged core's pool
