@@ -1392,7 +1392,7 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
     mix_add(s, 0, D, 1, 1);
     TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, ref) == 0, "slot 0 alone");
     s->n = 0;
-    mix_add(s, 4, D, 1, 1);
+    mix_add(s, 4, 3, 1, 1);   /* slot 4's next position: it holds 0-2 */
     mix_add(s, 5, 0, 1, 1);
     int me = mix_add(s, 1, D, 1, 1);
     mix_add(s, 2, at2, 87, 0);   /* slot 2 holds positions 0 .. at2 - 1 (of 256) */
@@ -1424,7 +1424,7 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
             const int last = !cuts[k][c + 1];
             s->n = 0;
             if (k != 1) mix_add(s, 5, dp++, 1, 1);
-            if (k == 2) mix_add(s, 4, 3 + c, 1, 1);   /* slot 4 holds positions 0-2 */
+            if (k == 2) mix_add(s, 4, 4 + c, 1, 1);   /* slot 4 holds positions 0-3 */
             me = mix_add(s, 7, p0, cuts[k][c], last);
             TEST_ASSERT(fwd(g, s->tk, s->ps, s->sl, s->wt, s->n, out) == 0, "prompt chunk");
         }
