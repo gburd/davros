@@ -181,6 +181,14 @@ export DAVROS_STATE_DIR="$TMP/state"   # the scheduler trace is spilled here at 
 start_server --debug-endpoints || exit 1
 curl -s -o /dev/null -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
     -d "$(body 'Hi' 4)"
+# The device thread's name is only in the SPAWN record of its first job, and
+# libxtc's tail is a ring of 16384 records that keeps names nowhere else: the
+# 2000-token stream below overwrites that record, so the tail is read here.
+curl -s -o "$TMP/t.d9" "http://127.0.0.1:$PORT/debug/tail"
+[ "$(head -c 3 "$TMP/t.d9")" = "TRC" ] && [ "$(wc -c < "$TMP/t.d9")" -gt 100 ] \
+    && pass "/debug/tail returns a dial9 trace" || fail "/debug/tail: $(wc -c < "$TMP/t.d9") bytes"
+python3 -c 'import sys; sys.exit(b"cpu0" not in open(sys.argv[1], "rb").read())' "$TMP/t.d9" \
+    && pass "/debug/tail names the device thread (cpu0)" || fail "/debug/tail: no cpu0 SPAWN"
 curl -s "http://127.0.0.1:$PORT/debug/procs" > "$TMP/procs.json"
 python3 - "$TMP/procs.json" <<'PY' && pass "/debug/procs names the engine and listener procs, with mailbox counters and crit_depth" \
     || fail "/debug/procs: $(head -c 300 "$TMP/procs.json")"
@@ -211,10 +219,6 @@ PY
 curl -s "http://127.0.0.1:$PORT/debug/loops" | python3 -c \
     'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["loops"] and d["io_backend"] and d["tail"]["records"] > 0 else 1)' \
     && pass "/debug/loops: scheduler loops, I/O backend, tail recording" || fail "/debug/loops"
-curl -s -o "$TMP/t.d9" "http://127.0.0.1:$PORT/debug/tail"
-[ "$(head -c 3 "$TMP/t.d9")" = "TRC" ] && [ "$(wc -c < "$TMP/t.d9")" -gt 100 ] \
-    && pass "/debug/tail returns a dial9 trace" || fail "/debug/tail: $(wc -c < "$TMP/t.d9") bytes"
-python3 -c 'import sys; sys.exit(b"cpu0" not in open(sys.argv[1], "rb").read())' "$TMP/t.d9" && pass "/debug/tail names the device thread (cpu0)" || fail "/debug/tail: no cpu0 SPAWN"
 curl -s "http://127.0.0.1:$PORT/debug/dump" | grep -q '=== end dump ===' \
     && pass "/debug/dump returns xtc_dump output" || fail "/debug/dump"
 curl -s "http://127.0.0.1:$PORT/debug/trace" | python3 -c \
