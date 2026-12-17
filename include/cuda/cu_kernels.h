@@ -161,14 +161,16 @@ int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t n, size_t n
 /* logits [rows][ne] plus bias [ne] (NULL: none) to pick and wgt [rows][k]:
  * gating 0 softmax, 1 sigmoid, then the top k (lowest index on a tie); 2
  * the top k raw logits, then a softmax of those k (GPT-OSS, moe_router.c's
- * SOFTMAX_WEIGHT). Renormalised to sum 1 if norm, times scale (0: 1). -1:
- * k or ne out of range. */
-int cu_moe_route(void *st, const float *logits, const float *bias, int *pick, float *wgt, int rows,
-                 int ne, int k, int gating, int norm, float scale);
+ * SOFTMAX_WEIGHT). Renormalised to sum 1 if norm, times scale (0: 1), then
+ * each pick's weight times esc[its expert] (Gemma 4; NULL: none). -1: k or
+ * ne out of range. */
+int cu_moe_route(void *st, const float *logits, const float *bias, const float *esc, int *pick,
+                 float *wgt, int rows, int ne, int k, int gating, int norm, float scale);
 /* Tests: cu_moe_route one thread a row, every step in order: the bits
  * cu_moe_route must give. */
-int cu_moe_route_ref(void *st, const float *logits, const float *bias, int *pick, float *wgt,
-                     int rows, int ne, int k, int gating, int norm, float scale);
+int cu_moe_route_ref(void *st, const float *logits, const float *bias, const float *esc,
+                     int *pick, float *wgt, int rows, int ne, int k, int gating, int norm,
+                     float scale);
 /* The entries pick [entries] grouped by expert in expert, then entry,
  * order: sorted entry i is entry er[i] of expert eid[i]; ofs[e] ..
  * ofs[e + 1] are expert e's (ofs: ne + 1 ints). */
@@ -202,9 +204,10 @@ int cu_moe_gemm(void *st, const void *w, size_t stride, int wt, const void *xh, 
 int cu_moe_bias(void *st, float *out, const float *b, const int *eid, const int *er, int entries,
                 int d, int scatter);
 /* x [rows][dim] += sum over c < k of wgt[r][c] y[r k + c], in pick order, then the shared
- * expert's output sy [rows][dim] (NULL: none) times sigmoid(sg[r]) (sg NULL: times 1). */
+ * expert's output sy [rows][dim] (NULL: none) times sigmoid(sg[r]) (sg NULL: times 1). With
+ * set, x = that sum (Gemma 4's routed branch). */
 int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, const float *sy,
-                   const float *sg, int rows, int dim, int k);
+                   const float *sg, int rows, int dim, int k, int set);
 /* The scales of an 8-bit KV cache (--kv-type i8, 2026-12-02): one F16
  * per 32 elements of a head's row, at the element's offset / 32. NULL in
  * the calls below: the cache's elements are F16. */

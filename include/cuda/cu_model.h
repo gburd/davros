@@ -103,6 +103,10 @@ unsigned long long cu_model_hc_device_picks(const CuModel *m);
 /* Tests: arena bytes no piece took (0 when the count that sized it is
  * exact). */
 size_t cu_model_arena_unused(const CuModel *m);
+/* Tests: the part's allocations of its own (outside the arena) under one
+ * allocation granule, each counted a whole granule though the driver may
+ * place it in a page it has mapped already. */
+int cu_model_small_allocs(const CuModel *m);
 /* Of those bytes: the weights as stored, and their F16 copies for cuBLAS
  * (capped: cu_model.c make_f16_copies); copies_want is what copies of
  * every quantized weight would take. */

@@ -619,12 +619,17 @@ static size_t free_now(void) {
 /* The granules a part's count may sit above what the device lost to it:
  * each KV allocation's rounding and the dequant scratch's, which the count
  * takes at their worst. An F16 cache has 2 KV allocations, an 8-bit one 4
- * (K, V and their scales; DAVROS_CU_KV=q8 in part 16); Qwen4's indexer
- * keys add 2 (g_qsa_grains, set by main for such a model). */
+ * (K, V and their scales; DAVROS_CU_KV=q8 in part 16). */
+/* The granules a part's count may lie above what the device lost to it: 3
+ * (5 with 8-bit KV, whose scales are two more allocations), plus 2 for
+ * Qwen4's indexer keys (g_qsa_grains, set by main for such a model), plus
+ * one for each of the part's own allocations under a granule (small),
+ * which the count and held charge a whole granule but the driver may place
+ * in a page it has mapped already (tiny models' KV, a small wtmp). */
 static int g_qsa_grains;
-static int count_grains(void) {
+static int count_grains(int small) {
     const char *e = getenv("DAVROS_CU_KV");
-    return (e && strcmp(e, "q8") == 0 ? 5 : 3) + g_qsa_grains;
+    return (e && strcmp(e, "q8") == 0 ? 5 : 3) + g_qsa_grains + small;
 }
 
 /* The count the CLI sizes a part by (fixed + KV) against what the part
@@ -633,11 +638,12 @@ static int count_grains(void) {
  * The count covers both; it is at most count_grains() granules above what
  * fell, and the arena has no byte the count did not place. */
 static void check_part_bytes(const char *what, size_t want, size_t held, size_t fell,
-                             size_t unused) {
+                             size_t unused, int small) {
     const size_t grain = (size_t)2 << 20;
-    const int grains = count_grains();
-    printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n", what,
-           want, held, fell, (long long)fell - (long long)want);
+    const int grains = count_grains(small);
+    printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count; %d "
+           "allocations under a granule)\n", what, want, held, fell,
+           (long long)fell - (long long)want, small);
     TEST_ASSERT(unused == 0,
                 "the part's arena is the count's size: no piece left out or counted twice");
     TEST_ASSERT(held <= want, "part_fixed_bytes + KV covers the part's allocations");
@@ -669,7 +675,7 @@ static void fixed_bytes(CuDev *d, const LoadedModel *M) {
         want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(&M->config, mc, r0[k], r1[k]);
         snprintf(what, sizeof(what), "layers %d-%d", r0[k], r1[k] - 1);
         check_part_bytes(what, want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
-                         cu_model_arena_unused(p));
+                         cu_model_arena_unused(p), cu_model_small_allocs(p));
         cu_model_free(p);
     }
     if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
@@ -729,6 +735,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
      * the group's drop in free memory is checked against the sum (the
      * mapped all-reduce buffers are host memory). */
     size_t want_all = 0, held_all = 0, unused_all = 0;
+    int small_all = 0;   /* the ranks' allocations under a granule */
     for (int r = 0; r < n; r++) {
         const MoEConfig *mc = &M->moe_config;
         size_t want = cu_tp_fixed_bytes(&M->config, &M->weights, mc, 0, L, 320, 16, r, n);
@@ -740,6 +747,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         want_all += want;
         held_all += cu_tp_device_bytes(g, r);
         unused_all += cu_model_arena_unused(cu_tp_rank(g, r));
+        small_all += cu_model_small_allocs(cu_tp_rank(g, r));
         cu_model_set_q8_activations(cu_tp_rank(g, r), 0);
     }
     /* The classifier split by vocabulary: rank 0 holds about 1/n of the
@@ -761,7 +769,9 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
         printf("  %s: counted %zu, held %zu, free memory fell %zu (%+lld against the count)\n",
                what, want_all, held_all, fell, (long long)fell - (long long)want_all);
         TEST_ASSERT(fell <= want_all &&
-                        want_all - fell <= (size_t)n * count_grains() * ((size_t)2 << 20) &&
+                        want_all - fell <=
+                            ((size_t)n * (size_t)count_grains(0) + (size_t)small_all) *
+                                ((size_t)2 << 20) &&
                         unused_all == 0,
                     "tensor parallel: the ranks' counts cover what the device lost, within "
                     "their granules a rank");
@@ -2107,7 +2117,7 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     if (p && gl) {
         want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
         check_part_bytes("MoE split", want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
-                         cu_model_arena_unused(p));
+                         cu_model_arena_unused(p), cu_model_small_allocs(p));
         cu_model_set_q8_activations(p, 0);
         /* Single rows of slot 0 against the CPU's forward pass: the
          * host's experts are the CPU's, attention is the GPU's, so a near
@@ -2229,7 +2239,8 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     if (s && a && ls && la) {
         want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
         check_part_bytes("streamed MoE split", want, cu_model_device_bytes(s),
-                         f0 > f1 ? f0 - f1 : 0, cu_model_arena_unused(s));
+                         f0 > f1 ? f0 - f1 : 0, cu_model_arena_unused(s),
+                         cu_model_small_allocs(s));
         int pt[PR], pp[PR], psl[PR];
         unsigned char pw[PR] = { 0 };
         for (int i = 0; i < PR; i++) { pt[i] = 1 + (53 * i) % 1000; pp[i] = i; psl[i] = 0; }
@@ -2451,7 +2462,7 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     }
     want += (size_t)S_MAX * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
     check_part_bytes("MoE on the device", want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
-                     cu_model_arena_unused(p));
+                     cu_model_arena_unused(p), cu_model_small_allocs(p));
     cu_model_set_q8_activations(p, 0);
     static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
     double e[8];
@@ -2525,9 +2536,10 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     free(gl); free(one);
     cu_model_free(p);
     moe_same_rows(d, M);
-    /* shortcut: a layer with a shared expert does not stream (cu_model.c st_layout). */
-    if (mc->n_shared_experts > 0)
-        printf("  (shared experts do not stream yet) part 20 skipped\n");
+    /* shortcut: a layer with a shared expert, or Gemma 4's dense branch beside its experts,
+     * does not stream (cu_model.c st_layout). */
+    if (mc->n_shared_experts > 0 || (M->weights.g4 && M->weights.g4->router_scale))
+        printf("  (shared experts and Gemma 4's experts do not stream yet) part 20 skipped\n");
     else
         moe_streamed(d, M, tp);
     moe_hot_cache(d, M, tp);
@@ -2622,15 +2634,16 @@ static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     const Config *c = &M->config;
     const MoEConfig *mc = &M->moe_config;
     const int L = c->n_layers;
-    /* Experts of a type with no host-order kernels (Q8_0, MXFP4): the
-     * cache is refused by name, and the rest needs a cache. The first
-     * layer's types (the Qwen3.5 loader sets only the per-layer ones). */
+    /* Experts of a type with no host-order kernels (Q8_0, MXFP4), or Gemma 4's beside its
+     * dense branch (no partial host runs): the cache is refused by name, and the rest needs
+     * a cache. The first layer's types (the Qwen3.5 loader sets only the per-layer ones). */
     const TransformerWeights *W = &M->weights;
     const int t13 = W->expert_w13_quant_per_layer ? W->expert_w13_quant_per_layer[0]
                                                   : W->expert_w13_quant_type;
     const int t2 = W->expert_w2_quant_per_layer ? W->expert_w2_quant_per_layer[0]
                                                 : W->expert_w2_quant_type;
-    if (t13 != GGUF_TYPE_Q4_K || (t2 != GGUF_TYPE_Q4_K && t2 != GGUF_TYPE_Q6_K)) {
+    const int g4 = W->g4 && W->g4->router_scale;
+    if (g4 || t13 != GGUF_TYPE_Q4_K || (t2 != GGUF_TYPE_Q4_K && t2 != GGUF_TYPE_Q6_K)) {
         HostFfn h;
         if (host_ffn_init(&h, c, &M->weights, mc, tp, 8, L) != 0) return;
         h.stream_rows = 0;
@@ -2644,7 +2657,11 @@ static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp) {
                                            sizeof(err));
         printf("  expert types %d/%d: part %s, cache %.1f MB, why: %s; part 21 skipped\n", t13,
                t2, s ? "made" : "not made", (double)used / 1e6, why ? why : "(none)");
-        TEST_ASSERT(s && used == 0 && why && strstr(why, "no host-order GPU kernels"),
+        /* Gemma 4's reason: its expert types, its widths, or the dense branch beside them. */
+        const int named = why && (strstr(why, "no host-order GPU kernels") ||
+                                  (g4 && (strstr(why, "multiples of 256") ||
+                                          strstr(why, "beside its dense FFN"))));
+        TEST_ASSERT(s && used == 0 && named,
                     "experts without host-order kernels: the cache is refused by name");
         cu_model_free(s);
         host_ffn_free(&h);
@@ -2914,8 +2931,9 @@ static void supported_refusals(void) {
     }
     /* Gemma 4 31B (row 5-221): a final soft-cap, the V norm, the sliding layers' own head
      * width and the global layers' own KV head count, V from K (no attn_v) and
-     * layer_output_scale. E2B's and E4B's per-layer embeddings, shared KV and FFN widths,
-     * 26B-A4B's experts and Gemma 2's attention soft-cap stay refused (cases below). */
+     * layer_output_scale; 26B-A4B's experts beside the dense FFN (row 5-243). E2B's and
+     * E4B's per-layer embeddings, shared KV and FFN widths and Gemma 2's attention soft-cap
+     * stay refused (cases below). */
     {
         Config c = c0;
         TransformerWeights w = w0;
@@ -2946,6 +2964,29 @@ static void supported_refusals(void) {
         cn.v_norm = 0;
         TEST_ASSERT(cu_model_supported(&cn, &w, &mc) != NULL,
                     "cu_model_supported refuses a layer without attn_v outside wide heads");
+        /* 26B-A4B (row 5-243): routed GELU experts beside the dense GeGLU branch, a
+         * post-FFN norm after both, on the device and beside the MoE split. */
+        static Gemma4Weights g4m;
+        static const float *g4_rs[SR_L];
+        static int q8e[SR_L] = { GGUF_TYPE_Q8_0, GGUF_TYPE_Q8_0 };
+        static const unsigned char g4host[SR_L] = { 1, 0 };
+        g4m = g4;
+        g4_rs[0] = g4_rs[1] = sr_norm;
+        g4m.router_scale = g4m.expert_scale = g4_rs;
+        g4m.pre_norm_2 = g4m.post_norm_1 = g4m.post_norm_2 = sr_norms;
+        TransformerWeights wm = w;
+        wm.has_expert_quant = 1; wm.moe_gate_w = sr_ws; wm.g4 = &g4m;
+        wm.expert_w13_quant_per_layer = wm.expert_w2_quant_per_layer = q8e;
+        MoEConfig mm = m;
+        mm.is_moe = true; mm.num_experts = 4; mm.num_experts_per_tok = 2;
+        mm.expert_hidden_dim = SR_DIM; mm.expert_gating_func = MOE_GATING_SOFTMAX;
+        mm.expert_weights_norm = 1;
+        why = cu_model_supported(&c, &wm, &mm);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes Gemma 4 26B-A4B's experts beside the "
+                 "dense FFN (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+        TEST_ASSERT(cu_model_supported_split(&c, &wm, &mm, g4host) == NULL,
+                    "cu_model_supported takes Gemma 4 26B-A4B beside the MoE split");
     }
     static const char *const what[] = {
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
@@ -2956,7 +2997,7 @@ static void supported_refusals(void) {
         "a QK-norm over all heads (OLMo 2)",
         "-",   /* a shared expert's gate (Qwen2-MoE): row 5-232, taken below */
         "layers reading an earlier layer's KV (Gemma 4)", "a V norm without the QK-norm",
-        "per-layer embeddings", "routed experts beside the dense FFN (Gemma 4 26B-A4B)",
+        "per-layer embeddings", "Gemma 4's routed-expert tables on a dense model",
         "per-layer FFN widths", "a head width the attention does not take (8)",
         "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
         "a global layers' KV head count that leaves a query group past 8",

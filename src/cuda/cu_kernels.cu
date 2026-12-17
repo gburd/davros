@@ -1504,8 +1504,9 @@ extern "C" int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t 
  * the k picks, the largest first, as moe_route.comp. Every step runs in
  * order in one thread: the bit reference of moe_route_kernel
  * (cu_moe_route_ref, for the tests). */
-__global__ void moe_route_ref_kernel(const float *logits, const float *bias, int *pick, float *wgt,
-                                     int rows, int ne, int k, int gating, int norm, float scale) {
+__global__ void moe_route_ref_kernel(const float *logits, const float *bias, const float *esc,
+                                     int *pick, float *wgt, int rows, int ne, int k, int gating,
+                                     int norm, float scale) {
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     const float *L = logits + (size_t)r * ne;
@@ -1543,8 +1544,10 @@ __global__ void moe_route_ref_kernel(const float *logits, const float *bias, int
     sum = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
     float sc = scale != 0.0f ? scale : 1.0f;
     for (int i = 0; i < k; i++) {
+        float wi = sw[i] / sum * sc;
+        if (esc && sel[i] >= 0) wi *= esc[sel[i]];
         pick[(size_t)r * k + i] = sel[i];
-        wgt[(size_t)r * k + i] = sw[i] / sum * sc;
+        wgt[(size_t)r * k + i] = wi;
     }
 }
 
@@ -1564,8 +1567,8 @@ __global__ void moe_route_ref_kernel(const float *logits, const float *bias, int
  * pick order, the reference's order. */
 template <int NJ>
 __global__ void __launch_bounds__(128)
-moe_route_kernel(const float *logits, const float *bias, int *pick, float *wgt, int rows, int ne,
-                 int k, int gating, int norm, float scale) {
+moe_route_kernel(const float *logits, const float *bias, const float *esc, int *pick, float *wgt,
+                 int rows, int ne, int k, int gating, int norm, float scale) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (r >= rows) return;
     const float *L = logits + (size_t)r * ne;
@@ -1638,8 +1641,10 @@ moe_route_kernel(const float *logits, const float *bias, int *pick, float *wgt, 
     sum = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
     const float sc = scale != 0.0f ? scale : 1.0f;
     if (lane < k) {
+        float wi = mw / sum * sc;
+        if (esc && mine >= 0) wi *= esc[mine];
         pick[(size_t)r * k + lane] = mine;
-        wgt[(size_t)r * k + lane] = mw / sum * sc;
+        wgt[(size_t)r * k + lane] = wi;
     }
 }
 
@@ -1736,13 +1741,13 @@ moe_gemv_kernel(const uint8_t *__restrict__ w, size_t stride, int wt,
     }
 }
 
-/* x[r][j] += sum over c < k of wgt[r][c] y[r k + c][j], in pick order. */
+/* x[r][j] += sum over c < k of wgt[r][c] y[r k + c][j], in pick order (set: x = the sum). */
 __global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, const float *sy,
-                                   const float *sg, int rows, int dim, int k) {
+                                   const float *sg, int rows, int dim, int k, int set) {
     size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (size_t)rows * dim) return;
     int r = (int)(t / dim), j = (int)(t % dim);
-    float s = x[t];
+    float s = set ? 0.0f : x[t];
     for (int c = 0; c < k; c++) s += wgt[(size_t)r * k + c] * y[((size_t)r * k + c) * dim + j];
     /* The shared expert after the routed picks (moe_ffn.c's order), times sigmoid of its
      * gate's logit where the layer has one (Qwen2-MoE). */
@@ -1750,14 +1755,15 @@ __global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, c
     x[t] = s;
 }
 
-extern "C" int cu_moe_route(void *st, const float *logits, const float *bias, int *pick, float *wgt,
-                            int rows, int ne, int k, int gating, int norm, float scale) {
+extern "C" int cu_moe_route(void *st, const float *logits, const float *bias, const float *esc,
+                            int *pick, float *wgt, int rows, int ne, int k, int gating, int norm,
+                            float scale) {
     if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE) return -1;
     /* Four rows a block, a lane's experts the fewest that cover ne. */
     const unsigned g = (unsigned)((rows + 3) / 4);
 #define ROUTE(NJ)                                                                       \
-    moe_route_kernel<NJ><<<g, 128, 0, ST(st)>>>(logits, bias, pick, wgt, rows, ne, k, gating, \
-                                                norm, scale)
+    moe_route_kernel<NJ><<<g, 128, 0, ST(st)>>>(logits, bias, esc, pick, wgt, rows, ne, k,     \
+                                                gating, norm, scale)
     if (ne <= 32) ROUTE(1);
     else if (ne <= 64) ROUTE(2);
     else if (ne <= 128) ROUTE(4);
@@ -1767,13 +1773,13 @@ extern "C" int cu_moe_route(void *st, const float *logits, const float *bias, in
     return LAUNCHED();
 }
 
-extern "C" int cu_moe_route_ref(void *st, const float *logits, const float *bias, int *pick,
-                                float *wgt, int rows, int ne, int k, int gating, int norm,
-                                float scale) {
+extern "C" int cu_moe_route_ref(void *st, const float *logits, const float *bias,
+                                const float *esc, int *pick, float *wgt, int rows, int ne, int k,
+                                int gating, int norm, float scale) {
     if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE) return -1;
     unsigned g = (unsigned)((rows + 127) / 128);
-    moe_route_ref_kernel<<<g, 128, 0, ST(st)>>>(logits, bias, pick, wgt, rows, ne, k, gating, norm,
-                                                scale);
+    moe_route_ref_kernel<<<g, 128, 0, ST(st)>>>(logits, bias, esc, pick, wgt, rows, ne, k, gating,
+                                                norm, scale);
     return LAUNCHED();
 }
 
@@ -1827,10 +1833,11 @@ extern "C" int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const
 }
 
 extern "C" int cu_moe_combine(void *st, float *x, const float *y, const float *wgt,
-                              const float *sy, const float *sg, int rows, int dim, int k) {
+                              const float *sy, const float *sg, int rows, int dim, int k,
+                              int set) {
     size_t t = (size_t)rows * dim;
     moe_combine_kernel<<<(unsigned)((t + 255) / 256), 256, 0, ST(st)>>>(x, y, wgt, sy, sg, rows,
-                                                                         dim, k);
+                                                                         dim, k, set);
     return LAUNCHED();
 }
 

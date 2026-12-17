@@ -244,6 +244,10 @@ static int kq_rows_limit(void) {
     return r < 0 ? 0 : r > CU_KQ_MAX_ROWS ? CU_KQ_MAX_ROWS : r;
 }
 
+#if !defined(DAVROS_HIP)
+static void lt_warm(CuDev *d);
+#endif
+
 CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     int n = 0;
     cudaError_t e = cudaGetDeviceCount(&n);
@@ -305,6 +309,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
          cublasSetWorkspace(d->blas, d->blas_ws, CU_BLAS_WS) == CUBLAS_STATUS_SUCCESS;
 #if !defined(DAVROS_HIP)
     ok = ok && cublasLtCreate(&d->blas_lt) == CUBLAS_STATUS_SUCCESS;
+    if (ok) lt_warm(d);
 #endif
 #if defined(DAVROS_HIP)
     /* rocBLAS before 5.0 (ROCm 6) defaults to atomics, which make its GEMMs depend on
@@ -482,6 +487,10 @@ typedef struct {
      * down as dense projections, and the gate's row [dim] (NULL: weight 1). */
     CuW    sh1, sh3, sh2;
     float *shg;
+    /* Gemma 4 26B-A4B (record_g4_moe; rsc NULL: none): the router's input scale over
+     * sqrt(dim) [dim], each expert's output scale [ne], and the norms before the experts,
+     * after the dense branch (CuLayer.w1 .. w3) and after the experts [dim]. */
+    float *rsc, *esc, *pre2, *pn1, *pn2;
 } CuExperts;
 
 /* A host layer's router and experts as the streamed prompt steps copy
@@ -620,6 +629,10 @@ struct CuModel {
     int qsa_layers, qsa_d, qsa_h, qsa_ratio, qsa_top, qsa_stride, qsa_rot;
     float *qsa_raw, *qsa_pool, *qsa_kr, *qsa_q, *qsa_score, *qsa_freq;
     int *qsa_sel, *qsa_nsel;
+    /* Gemma 4 26B-A4B (some device layer has CuExperts.rsc): the dense branch's output, and
+     * the router's input then the routed branch's output (record_g4_moe), [R][dim]. */
+    int    g4moe;
+    float *g4a, *g4b;
     int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
     int attn_rows_min;            /* shortest run for cu_attention_rows (0: never) */
     int n_blocks, n_rest;         /* this step: run blocks, rows left to cu_attention (meta) */
@@ -690,6 +703,7 @@ struct CuModel {
     /* Device memory the part holds: each allocation (the arena, kc, vc,
      * wtmp, each F16 copy) at its cost in whole granules (alloc_cost). */
     size_t device_bytes;
+    int    small_allocs;      /* dev_alloc's allocations under a granule (cu_model_small_allocs) */
     char *arena;              /* every piece but kc, vc, wtmp and the copies (dev_take) */
     size_t arena_cap, arena_used;
     size_t weight_bytes;      /* weights, norms, head and RoPE table: the arena's first pieces */
@@ -845,11 +859,18 @@ static int map_type(int t) {
     }
 }
 
+/* Whether the model is Gemma 4 26B-A4B's layout: routed experts beside a dense GeGLU FFN
+ * in every layer (gemma4_moe_ffn). */
+static int g4_moe(const TransformerWeights *w) { return w->g4 && w->g4->router_scale; }
+
 /* Why a model's layer l cannot run here, or NULL. host_ffn: the layer has
  * no dense FFN projections (routed experts, on the host or the device), so
  * only its attention projections are checked; lin: a Gated DeltaNet layer
- * (q35_unsupported checks its projections), so only its FFN's are. */
-static const char *layer_unsupported(const TransformerWeights *w, int l, int host_ffn, int lin) {
+ * (q35_unsupported checks its projections), so only its FFN's are. moe_l: a
+ * routed-expert layer (host or device), whose post-FFN norm only Gemma 4's
+ * MoE layers run. */
+static const char *layer_unsupported(const TransformerWeights *w, int l, int host_ffn, int lin,
+                                     int moe_l) {
     const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                        w->w1_type[l], w->w2_type[l], w->w3_type[l] };
     const int np = host_ffn ? 4 : 7, p0 = lin ? 4 : 0;
@@ -867,9 +888,9 @@ static const char *layer_unsupported(const TransformerWeights *w, int l, int hos
     }
     if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
         return "sub-norms are not on the " CU_API " path yet";
-    /* Gemma's post-norms run in a dense layer (post_norm); a routed-expert
-     * layer's FFN adds into x itself. */
-    if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && host_ffn)
+    /* Gemma's post-norms run in a dense layer (post_norm) and in Gemma 4's MoE layers (after
+     * both branches); another routed-expert layer's FFN adds into x itself. */
+    if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && moe_l && !g4_moe(w))
         return "a post-FFN norm after routed experts is not on the " CU_API " path yet";
     if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
         return "FFN and attention-norm biases (Phi-2) are not on the " CU_API " path yet";
@@ -1112,10 +1133,11 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
      * soft-cap (Gemma 2) does not. */
     if (cfg->attn_softcap != 0.0f)
         return "Gemma 2's attention soft-cap is not on the " CU_API " path yet";
-    /* act_type 2 is Gemma's GeGLU in a dense FFN; act_type 3 (GPT-OSS's clamped
-     * SwiGLU) is the routed experts' alone: a model with it has no dense FFN for
-     * the dense kernels to gate. */
-    if (cfg->act_type != 0 && cfg->act_type != 1 && !(cfg->act_type == 2 && !(mc && mc->is_moe)) &&
+    /* act_type 2 is Gemma's GeGLU in a dense FFN and in Gemma 4's experts; act_type 3
+     * (GPT-OSS's clamped SwiGLU) is the routed experts' alone: a model with it has no dense
+     * FFN for the dense kernels to gate. */
+    if (cfg->act_type != 0 && cfg->act_type != 1 &&
+        !(cfg->act_type == 2 && (!(mc && mc->is_moe) || g4_moe(w))) &&
         !(cfg->act_type == 3 && mc && mc->is_moe && mc->first_k_dense_replace == 0 &&
           mc->moe_layer_step <= 1))
         return "only SiLU, ReLU^2 and GeGLU gates (and GPT-OSS's experts' clamped SwiGLU) run on "
@@ -1135,9 +1157,9 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (cfg->kv_layers > 0)
         return "layers that read an earlier layer's KV (Gemma 4) are not on the " CU_API
                " path yet";
-    /* Gemma 4 31B's pieces run: the V norm (beside the per-head QK-norm), per-layer head
-     * widths and KV head counts, V from K and layer_output_scale. E2B's and E4B's per-layer
-     * embeddings and FFN widths and 26B-A4B's experts beside the dense FFN do not. */
+    /* Gemma 4 31B's and 26B-A4B's pieces run: the V norm (beside the per-head QK-norm),
+     * per-layer head widths and KV head counts, V from K, layer_output_scale and the experts
+     * beside the dense FFN. E2B's and E4B's per-layer embeddings and FFN widths do not. */
     if (cfg->v_norm && !qk_norm_w(w, mc, 0, 0))
         return "a V norm without the per-head QK-norm";
     /* V from K's projection (Gemma 4's global layers: record_attn copies K into V) is the
@@ -1148,9 +1170,8 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
             return "a layer without attn_v outside the wide-head attention";
     if (cfg->ple_dim > 0)
         return "per-layer embeddings (Gemma 4) are not on the " CU_API " path yet";
-    if (w->g4 && w->g4->router_scale)
-        return "Gemma 4's routed experts beside the dense FFN (26B-A4B) are not on the " CU_API
-               " path yet";
+    if (g4_moe(w) && !(mc && mc->is_moe))
+        return "Gemma 4's routed-expert tables without routed experts";
     if (w->g3n || cfg->altup_n > 0)
         return "AltUp streams and LAuReL (Gemma 3n) are not on the " CU_API " path yet";
     if (w->q4) {
@@ -1170,8 +1191,10 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
         const int lin = mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l);
-        const int no_ffn = (host && host[l]) || device_moe(mc, host, l);
-        const char *why = layer_unsupported(w, l, no_ffn, lin);
+        /* A device MoE layer's dense projections: Gemma 4's branch beside the experts. */
+        const int host_l = host && host[l], moe_l = host_l || device_moe(mc, host, l);
+        const int no_ffn = host_l || (moe_l && !g4_moe(w));
+        const char *why = layer_unsupported(w, l, no_ffn, lin, moe_l);
         if (why) return why;
     }
     /* A table kept in the file (GPT-OSS's Q8_0 token_embd) decodes a row at
@@ -1241,6 +1264,7 @@ static void *dev_alloc(CuModel *m, size_t bytes) {
     if (bytes == 0) bytes = 16;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return NULL;
     m->device_bytes += alloc_cost(bytes);
+    m->small_allocs += bytes < CU_ALLOC_GRAIN;
     return p;
 }
 
@@ -1913,6 +1937,23 @@ static int upload_moe(CuModel *m, CuExperts *x, const MoEConfig *mc, int l) {
         }
         m->shid = sh;
     }
+    if (g4_moe(w)) {
+        /* Gemma 4: the router's input scale over sqrt(dim), the experts' output scales and
+         * the three branch norms. */
+        const Gemma4Weights *g = w->g4;
+        float *rs = (float *)malloc((size_t)m->dim * sizeof(float));
+        if (!rs) return -1;
+        const float inv = 1.0f / sqrtf((float)m->dim);
+        for (int i = 0; i < m->dim; i++) rs[i] = g->router_scale[l][i] * inv;
+        x->rsc = (float *)dev_upload(m, rs, (size_t)m->dim * 4);
+        free(rs);
+        x->esc = (float *)dev_upload(m, g->expert_scale[l], ne * 4);
+        x->pre2 = (float *)dev_upload(m, g->pre_norm_2[l], (size_t)m->dim * 4);
+        x->pn1 = (float *)dev_upload(m, g->post_norm_1[l], (size_t)m->dim * 4);
+        x->pn2 = (float *)dev_upload(m, g->post_norm_2[l], (size_t)m->dim * 4);
+        if (!x->rsc || !x->esc || !x->pre2 || !x->pn1 || !x->pn2) return -1;
+        m->g4moe = 1;
+    }
     return 0;
 }
 
@@ -1925,8 +1966,9 @@ static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const M
     y.t13 = expert_type(w->expert_w13_quant_per_layer[l]);
     y.t2 = expert_type(w->expert_w2_quant_per_layer[l]);
     /* shortcut: a layer with a shared expert does not stream (its set holds no shared
-     * expert, which runs with the layer's experts); stream it when a split model needs it. */
-    if (y.t13 < 0 || y.t2 < 0 || has_shared(w, mc, l)) return y;
+     * expert, which runs with the layer's experts); stream it when a split model needs it.
+     * Nor does Gemma 4's (its set holds no dense branch). */
+    if (y.t13 < 0 || y.t2 < 0 || has_shared(w, mc, l) || g4_moe(w)) return y;
     const size_t ne = (size_t)mc->num_experts, eh = (size_t)mc->expert_hidden_dim;
     const size_t dim = (size_t)cfg->dim;
     y.s13 = plain_bytes(y.t13, (int)dim, (int)eh);
@@ -2064,7 +2106,8 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     const int nn[7] = { dim, dim, dim, fq, dim, fh, dim };
     const int dd[7] = { m->q35 ? 2 * fq : fq, fk, fk, dim, fh, dim, fh };
     const int host_l = m->host && m->host->layers[l];
-    const int np = host_l || device_moe(mc, NULL, l) ? 4 : 7;
+    /* Gemma 4's dense branch beside a device layer's experts (record_g4_moe). */
+    const int np = host_l || (device_moe(mc, NULL, l) && !g4_moe(w)) ? 4 : 7;
     if (y->lin && upload_linear(m, y, l) != 0) return -1;
     for (int i = y->lin ? 4 : 0; i < np; i++)
         if (src[i] && upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
@@ -2221,6 +2264,11 @@ static int alloc_buffers(CuModel *m) {
             m->shy = (float *)dev_take(m, R * dim * 4);
             m->shl = (float *)dev_take(m, R * 4);
             if (!m->shy || !m->shl) return -1;
+        }
+        if (m->g4moe) {
+            m->g4a = (float *)dev_take(m, R * dim * 4);
+            m->g4b = (float *)dev_take(m, R * dim * 4);
+            if (!m->g4a || !m->g4b) return -1;
         }
     }
     /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R),
@@ -2549,6 +2597,7 @@ size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0;
 
 unsigned long long cu_model_hc_device_picks(const CuModel *m) { return m ? m->hc_dev : 0; }
 size_t cu_model_arena_unused(const CuModel *m) { return m ? m->arena_cap - m->arena_used : 0; }
+int cu_model_small_allocs(const CuModel *m) { return m ? m->small_allocs : 0; }
 
 void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *copies_want) {
     *weights = m ? m->weight_bytes : 0;
@@ -2674,7 +2723,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         const int dd[7] = { q35 ? 2 * fqd : fqd, fkvd, fkvd, (int)dim, (int)fhid, (int)dim,
                             (int)fhid };
         const int moe_l = !(host && host[l]) && device_moe(mc, NULL, l);
-        const int np = (host && host[l]) || moe_l ? 4 : 7;
+        const int np = (host && host[l]) || (moe_l && !g4_moe(w)) ? 4 : 7;
         const int lin = q35 && !q35_layer_is_full_attn(mc, l);
         if (lin) {
             const int ln[5] = { (int)dim, (int)dim, (int)dim, (int)dim, (int)q35vd };
@@ -2731,6 +2780,11 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
                         *tmp = (size_t)pn * (size_t)pd * 2;
                 }
                 if (w->moe_shared_gate && w->moe_shared_gate[l]) PIECE(dim * 4);
+            }
+            if (g4_moe(w)) {   /* upload_moe's Gemma 4 scales and norms */
+                PIECE(dim * 4);
+                PIECE(ne * 4);
+                for (int k = 0; k < 3; k++) PIECE(dim * 4);
             }
         }
         if (!w->q4) {
@@ -2876,6 +2930,12 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         if (shared) {   /* alloc_buffers' shy, shl */
             PIECE(R * dim * 4);
             PIECE(R * 4);
+        }
+        int g4 = 0;
+        for (int l = l0; l < l1; l++) g4 |= !(host && host[l]) && device_moe(mc, NULL, l);
+        if (g4 && g4_moe(w)) {   /* alloc_buffers' g4a, g4b */
+            PIECE(R * dim * 4);
+            PIECE(R * dim * 4);
         }
     }
     PIECE(R * dim * 4 + 7 * R * 4 + R * ple_w * 4);
@@ -3089,6 +3149,17 @@ static int lt_pick(CuDev *dv, CuLtPlan *p, int max_rows) {
             return 0;
         }
     return -1;
+}
+
+/* One heuristic query at device open, its answer unused: cuBLASLt's first query in a process
+ * takes a 2 MiB granule of device memory for itself, which would otherwise fall to the
+ * process's first part (lt_plans), outside the bytes that part was counted at. */
+static void lt_warm(CuDev *d) {
+    CuLtPlan p;
+    memset(&p, 0, sizeof(p));
+    p.n = 256;
+    p.d = 256;
+    (void)lt_pick(d, &p, 1);
 }
 
 /* One plan per shape of m's weights that can take cuBLAS (an F16 copy, or
@@ -3672,9 +3743,11 @@ static void record_shared(CuModel *m, const CuExperts *ex, int n) {
 static void record_moe(CuModel *m, const CuExperts *ex, int n) {
     void *st = (void *)m->dev->stream;
     if (ex->sh1.q) record_shared(m, ex, n);
-    CHK(cu_gemv_wide(st, ex->router, CU_WT_F32, m->xb, m->rlog, m->dim, m->ne, n, 0));
-    CHK(cu_moe_route(st, m->rlog, ex->rb, m->pick, m->wgt, n, m->ne, m->top_k, m->moe_gating,
-                     m->moe_norm, m->moe_scale));
+    /* Gemma 4: the router reads rms(x) * router_scale / sqrt(dim) (g4a, record_g4_moe). */
+    CHK(cu_gemv_wide(st, ex->router, CU_WT_F32, ex->rsc ? m->g4a : m->xb, m->rlog, m->dim, m->ne,
+                     n, 0));
+    CHK(cu_moe_route(st, m->rlog, ex->rb, ex->esc, m->pick, m->wgt, n, m->ne, m->top_k,
+                     m->moe_gating, m->moe_norm, m->moe_scale));
     const int gemm = m->dev->kq_gemm && !m->kq_off, nd = m->n_gr < n ? m->n_gr : n;
     /* By count where every row is a decode row, or where no step of the
      * part reaches cu_moe_gemm by count (as mm(): then a prompt's last row
@@ -3687,27 +3760,21 @@ static void record_moe(CuModel *m, const CuExperts *ex, int n) {
         moe_rows(m, ex, 0, nd, 0);
         moe_rows(m, ex, nd, n - nd, 1);
     }
-    CHK(cu_moe_combine(st, m->x, m->ey, m->wgt, ex->sh1.q ? m->shy : NULL,
-                       ex->sh1.q && ex->shg ? m->shl : NULL, n, m->dim, m->top_k));
+    /* Gemma 4's routed branch into g4a, beside the dense one (record_g4_moe). */
+    CHK(cu_moe_combine(st, ex->rsc ? m->g4a : m->x, m->ey, m->wgt, ex->sh1.q ? m->shy : NULL,
+                       ex->sh1.q && ex->shg ? m->shl : NULL, n, m->dim, m->top_k,
+                       ex->rsc != NULL));
 }
 
-static void record_ffn(CuModel *m, int l, int n) {
+/* A dense FFN's first half for n rows of x: hb = act(w1 . norm(x)) * (w3 . norm(x)), its
+ * down projection's F16 input written straight from the product where it reads one (as
+ * norm_rows). */
+static void dense_ffn(CuModel *m, const CuLayer *y, int n) {
     void *st = (void *)m->dev->stream;
-    const CuLayer *y = &m->L[l];
-    if (y->ex.router) {
-        if (!m->q4) {
-            CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
-            m->xh_of = m->xq_of = m->xr_of = NULL;
-        }
-        record_moe(m, &y->ex, n);
-        return;
-    }
     const CuW *gu[2] = { &y->w1, &y->w3 };
     norm_rows(m, y->rms_ffn, gu, 2, n);
     mm(m, &y->w1, m->xb, m->hb, n, 0);
     mm(m, &y->w3, m->xb, m->hb2, n, 0);
-    /* As norm_rows: the down projection's F16 input straight from the
-     * product where it reads one. */
     const size_t hn = (size_t)n * m->hidden;
     if (mm_reads_xh(m, &y->w2, n)) {
         CHK(cu_act_mul_h(st, m->hb, m->hb2, m->xh, hn,
@@ -3716,7 +3783,48 @@ static void record_ffn(CuModel *m, int l, int n) {
     } else {
         CHK(cu_act_mul(st, m->hb, m->hb2, hn, m->cfg->act_type));
     }
-    if (y->post_ffn) post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n);
+}
+
+/* Gemma 4 26B-A4B's FFN of device layer y for n rows of x, gemma4_moe_ffn's order: the
+ * dense GeGLU branch of ffn_norm(x) (dense_ffn's hb, then w2), normed by post_norm_1, into
+ * g4b; the router on rms(x) * router_scale / sqrt(dim) (rsc; its input rows in g4a) and
+ * the GELU experts on pre_norm_2(x) (xb), each weight times its expert's scale, their sum
+ * into g4a (record_moe); then x += post_ffw_norm(g4b + post_norm_2(g4a)). record_ffn
+ * applies layer_output_scale after it, as after a dense layer. */
+static void record_g4_moe(CuModel *m, const CuLayer *y, int n) {
+    void *st = (void *)m->dev->stream;
+    const float eps = m->cfg->rms_norm_eps;
+    const size_t nd = (size_t)n * m->dim;
+    /* The dense branch's down projection (dense_ffn ran the rest). */
+    mm(m, &y->w2, m->hb, m->g4b, n, 0);
+    CHK(cu_rmsnorm(st, m->g4b, y->ex.pn1, m->g4b, m->dim, n, eps));
+    /* The routed branch: the router's rows, then the experts' input. */
+    CHK(cu_rmsnorm(st, m->x, y->ex.rsc, m->g4a, m->dim, n, eps));
+    CHK(cu_rmsnorm(st, m->x, y->ex.pre2, m->xb, m->dim, n, eps));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    record_moe(m, &y->ex, n);
+    /* The two branches into x. */
+    CHK(cu_rmsnorm(st, m->g4a, y->ex.pn2, m->g4a, m->dim, n, eps));
+    CHK(cu_add_bias(st, m->g4b, m->g4a, 1, (int)nd));
+    CHK(cu_rmsnorm(st, m->g4b, y->post_ffn, m->g4b, m->dim, n, eps));
+    CHK(cu_add_bias(st, m->x, m->g4b, 1, (int)nd));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+}
+
+static void record_ffn(CuModel *m, int l, int n) {
+    void *st = (void *)m->dev->stream;
+    const CuLayer *y = &m->L[l];
+    if (y->ex.router && !y->ex.rsc) {
+        if (!m->q4) {
+            CHK(cu_rmsnorm(st, m->x, y->rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+            m->xh_of = m->xq_of = m->xr_of = NULL;
+        }
+        record_moe(m, &y->ex, n);
+        return;
+    }
+    dense_ffn(m, y, n);
+    if (y->ex.rsc) record_g4_moe(m, y, n);
+    else if (y->post_ffn) post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n);
     else tp_out(m, &y->w2, m->hb, n);
     /* Gemma 4: x *= layer_output_scale after the FFN's residual (gemma4_layer_tail). */
     if (y->out_scale != 0.0f) {
@@ -4073,6 +4181,17 @@ static void hc_setup(CuModel *m, const MoEConfig *mc) {
     for (int i = 0; i < m->n_layers; i++) {
         const int l = m->l0 + i, q6 = 0;
         int dq6 = q6;
+        /* Gemma 4's experts run beside its dense branch, so the host runs no part of them
+         * (host_ffn's partial_ok); the reason names what else stands in the way first. */
+        if (h->layers[l] && g4_moe(m->w)) {
+            no = hc_types(m->w, l, &dq6);
+            if (!no && (mc->expert_hidden_dim % 256 || m->dim % 256))
+                no = "expert widths that are not multiples of 256";
+            if (!no)
+                no = "Gemma 4's experts run beside its dense FFN, which the host's partial runs "
+                     "do not take";
+            continue;
+        }
         if (!h->layers[l] || !h->partial_ok[l] || !moe_layer_is_moe(mc, l)) continue;
         const char *t = hc_types(m->w, l, &dq6);
         if (t) { no = t; continue; }

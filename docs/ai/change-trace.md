@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-17: Gemma 4 26B-A4B on CUDA (wip/w9-gemma4g, row 5-243)
+
+- What: cu_model.c runs gemma4_moe_ffn's layer on the device as the Vulkan entry below does:
+  CuExperts gains rsc (router_scale / sqrt(dim)), esc (expert scales) and the three branch
+  norms, CuModel the g4a/g4b rows; record_ffn runs dense_ffn() (the dense FFN's first half,
+  factored out of record_ffn) and then record_g4_moe(): the dense branch's down projection
+  normed by post_norm_1, the router on rms(x) * rsc, the experts on pre_norm_2(x), their sum
+  into g4a (cu_moe_combine's new set), post_norm_2, the sum, post_ffw_norm, the residual, and
+  layer_output_scale after it. cu_moe_route and cu_moe_route_ref take esc. The byte count
+  (part_layout) and upload_layer take the dense branch beside a device layer's experts.
+  hc_setup refuses the hot-expert cache for a Gemma 4 host layer with the reason (its types,
+  its widths, or the dense branch beside the experts) through cache_why; st_layout does not
+  stream it.
+- Why: row 5-243.
+- Tests: test_cu_ops' router part with escale, bit for bit (764/764 on an A10G, sm_86).
+  test_cu_model supported_refusals: 26B taken, on the device and beside the MoE split; the tiny
+  26B-layout models (g4m2 q8_0, q4m) on an A10G: MoE on the device single rows within
+  SPLIT_MAX_REL of the CPU (median 2.2e-2 and 2.8e-2), the split's rows within it, the cache
+  refused by name; plants (router input scale off, expert scale off, GELU as SiLU, the dense
+  branch zeroed) each fail the device rows' bound. The first MoE-split part's free-memory check
+  misses by 1.5 MB on those models (a second identical part fits its count: a first use of
+  kernels, not a counting miss). Real files (A10G, whole on the device): 26B UD-Q4_K_M KL
+  0.0099 to llama.cpp's CPU base on 40 chat-wrapped chunks of 512, top-1 97.3%.
+- Affected: src/cuda/cu_model.c, src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h,
+  tests/test_cu_ops.c, tests/test_cu_model.c.
+
 ### 2026-12-17: Gemma 4 26B-A4B on Vulkan (wip/w9-gemma4g, row 5-243)
 
 - What: vk_model.c runs gemma4_moe_ffn's layer on the GPU (record_g4_moe): the dense GeGLU
