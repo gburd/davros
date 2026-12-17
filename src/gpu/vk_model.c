@@ -336,7 +336,8 @@ int vk_q5k_native(const VkCtx *vk) {
  * WT_TR, trellis codes, has kernels of its own (trellis_*.comp): it never
  * reaches the matmul shaders' wtype. */
 enum { WT_F32 = 0, WT_F16 = 1, WT_Q8_0 = 2, WT_Q4K = 3, WT_Q6K = 4, WT_TR = 5, WT_TERN = 6,
-       WT_Q5K = 7, WT_MXFP4 = 8 };   /* WT_MXFP4: experts only (moe_w.glsl) */
+       WT_Q5K = 7, WT_MXFP4 = 8, WT_Q5_0 = 9,
+       WT_Q5_1 = 10 };   /* 8-10: experts only (moe_w.glsl) */
 
 /* matmul_kq_cm's CS_ALIAS (spec constant 9) for weight type t, before kq_cs_probe: stage the
  * output in the input rows' quants (1) or its own array (0). On for Q4_K, where it saves the
@@ -732,6 +733,8 @@ static int expert_type(int gguf) {
     case GGUF_TYPE_Q4_K: return 3;
     case GGUF_TYPE_Q6_K: return 4;
     case GGUF_TYPE_MXFP4: return WT_MXFP4;
+    case GGUF_TYPE_Q5_0: return WT_Q5_0;
+    case GGUF_TYPE_Q5_1: return WT_Q5_1;
     default: return -1;
     }
 }
@@ -844,8 +847,8 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
         if (host_layer(host, l)) continue;
         int a = w->expert_w13_quant_per_layer[l], b = w->expert_w2_quant_per_layer[l];
         if (expert_type(a) < 0 || expert_type(b) < 0)
-            return "only F32, F16, Q8_0, Q4_K, Q6_K and MXFP4 expert weights run on the GPU so "
-                   "far";
+            return "only F32, F16, Q8_0, Q5_0, Q5_1, Q4_K, Q6_K and MXFP4 expert weights run on "
+                   "the GPU so far";
         if ((expert_kq(expert_type(a)) && cfg->dim % 256) ||
             (expert_kq(expert_type(b)) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";
@@ -1291,6 +1294,18 @@ void vk_mxfp4_planes(unsigned char *dst, const unsigned char *src, int n, int d)
     memset(ex + nb, 0, (nb + 15) / 16 * 16 - nb);
 }
 
+void vk_q5_planes(unsigned char *dst, const unsigned char *src, int q5_1, int n, int d) {
+    const size_t nb = (size_t)d * (size_t)(n / 32), bb = q5_1 ? 24 : 22, hb = q5_1 ? 4 : 2;
+    unsigned char *qh = dst + nb * 16, *sc = qh + nb * 4;
+    for (size_t b = 0; b < nb; b++) {
+        const unsigned char *blk = src + b * bb;
+        memcpy(dst + b * 16, blk + bb - 16, 16);
+        memcpy(qh + b * 4, blk + hb, 4);
+        memcpy(sc + b * hb, blk, hb);
+    }
+    memset(sc + nb * hb, 0, (nb * bb + 15) / 16 * 16 - nb * bb);
+}
+
 /* Q6_K [d rows][n/256 blocks of (ql 128, qh 64, 16 int8 scales, f16 d)]
  * -> [d][n/256] x 192 bytes of quants, then [d][n/256] x (16 scales, f32
  * d): aligned 16-byte quant loads in the shaders (kquant.glsl). */
@@ -1555,6 +1570,8 @@ static size_t device_weight_bytes(int wt, int n, int d) {
     if (wt == WT_Q5K) return e / 256 * 176;
     if (wt == WT_Q6K) return e / 256 * 212;
     if (wt == WT_MXFP4) return e / 2 + (e / 32 + 15) / 16 * 16;   /* vk_mxfp4_planes */
+    if (wt == WT_Q5_0 || wt == WT_Q5_1)   /* vk_q5_planes */
+        return (e / 32 * (wt == WT_Q5_0 ? 22 : 24) + 15) / 16 * 16;
     return weight_bytes(wt, n, d);
 }
 
@@ -1577,6 +1594,8 @@ static void expert_to_device(unsigned char *o, const unsigned char *src, int wt,
         q6k_split_to(o, src, n, d);
     } else if (wt == WT_MXFP4) {
         vk_mxfp4_planes(o, src, n, d);
+    } else if (wt == WT_Q5_0 || wt == WT_Q5_1) {
+        vk_q5_planes(o, src, wt == WT_Q5_1, n, d);
     } else {
         memcpy(o, src, device_weight_bytes(wt, n, d));
     }

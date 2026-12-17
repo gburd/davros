@@ -78,6 +78,8 @@ static float r16(float f) { return from_f16(to_f16(f)); }
 #define WT_Q6K 4
 #define WT_Q5K 7   /* Q5_K blocks as GGUF stores them (kquant.glsl) */
 #define WT_MXFP4 8 /* MXFP4 blocks as GGUF stores them, experts only (moe_w.glsl) */
+#define WT_Q5_0 9  /* Q5_0 and Q5_1 blocks, experts only (moe_w.glsl, vk_q5_planes) */
+#define WT_Q5_1 10
 static const int KQ_TYPES[3] = { WT_Q4K, WT_Q6K, WT_Q5K };   /* the 8-bit K-quant kernels' */
 static const char *kq_name(int wt) {
     return wt == WT_Q4K ? "q4_k" : wt == WT_Q6K ? "q6_k" : "q5_k";
@@ -97,6 +99,7 @@ static float wval(int wt, const void *w, int n, int d, int j, int k) {
 static size_t wbytes(int wt, int n, int d) {
     size_t e = (size_t)n * d;
     if (wt == WT_MXFP4) return e / 32 * 17;
+    if (wt == WT_Q5_0 || wt == WT_Q5_1) return e / 32 * (wt == WT_Q5_0 ? 22 : 24);
     if (wt == WT_Q4K) return e / 256 * 144;
     if (wt == WT_Q5K) return e / 256 * 176;
     if (wt == WT_Q6K) return e / 256 * 210;
@@ -155,8 +158,31 @@ static void *make_mxfp4(int n, int d) {
     return w;
 }
 
+/* A random Q5_0 or Q5_1 matrix (row 5-239's routed experts): random codes and fifth bits,
+ * scales 0.002..0.006 and (Q5_1) mins -0.04..0.04, the reference from the CPU's
+ * gguf_dequant_q5_0 / _q5_1. */
+static void *make_q5(int wt, int n, int d) {
+    const size_t nb = (size_t)n * d / 32, bb = wt == WT_Q5_0 ? 22 : 24;
+    unsigned char *w = (unsigned char *)malloc(nb * bb);
+    for (size_t i = 0; i < nb * bb; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        w[i] = (unsigned char)(rng >> 24);
+    }
+    for (size_t b = 0; b < nb; b++) {
+        uint16_t s = to_f16(0.004f + 0.002f * frand()), m = to_f16(0.04f * frand());
+        memcpy(w + b * bb, &s, 2);
+        if (wt == WT_Q5_1) memcpy(w + b * bb + 2, &m, 2);
+    }
+    free(kq_deq);
+    kq_deq = (float *)malloc((size_t)n * d * sizeof(float));
+    if (wt == WT_Q5_0) gguf_dequant_q5_0(kq_deq, w, (size_t)n * d);
+    else gguf_dequant_q5_1(kq_deq, w, (size_t)n * d);
+    return w;
+}
+
 static void *make_w(int wt, int n, int d) {
     if (wt == WT_MXFP4) return make_mxfp4(n, d);
+    if (wt == WT_Q5_0 || wt == WT_Q5_1) return make_q5(wt, n, d);
     if (wt >= WT_Q4K) return make_kq(wt, n, d);
     void *w = malloc(wbytes(wt, n, d));
     for (size_t i = 0; i < (size_t)n * d; i++) {
@@ -383,24 +409,27 @@ static void test_tern(VkCtx *vk, VkPipe *const pipes[4]) {
  * of one expert, built here as moe_sort.comp builds them, plus two past the last) in one
  * dispatch and in one dispatch per tile, as vk_model.c's moe_mm splits a step: the two must
  * give the same bits (2026-12-10).
- * Weights of each type the expert path takes (F32, F16, Q8_0, Q4_K, Q6_K, MXFP4), n 256 (Q6_K:
- * 512), d 200 (a partial 64-row slice), E 8 and 16 over 6 experts, and 80 with 40 on expert 0
- * (two tiles of one expert). */
+ * Weights of each type the expert path takes (F32, F16, Q8_0, Q4_K, Q6_K, MXFP4, Q5_0, Q5_1),
+ * n 256 (Q6_K: 512; Q5_0 and Q5_1: 224, not a multiple of 256, as 26B-A4B's 704-wide down), d
+ * 200 (a partial 64-row slice), E 8 and 16 over 6 experts, and 80 with 40 on expert 0 (two
+ * tiles of one expert). */
 static void test_moe_mv(VkCtx *vk) {
     typedef struct { uint64_t w, x, out, eid, xr, er, wstride; uint32_t n, d, rows, wtype, gather,
                      scatter; uint64_t tl; uint32_t t0; } PMoeMm;
     VkPipe *pmm = vk_pipe_new(vk, VKS_MOE_MM, VKS_MOE_MM_LEN, sizeof(PMoeMm), NULL, 0);
     VkPipe *pmv = vk_pipe_new(vk, VKS_MOE_MV, VKS_MOE_MV_LEN, sizeof(PMoeMm), NULL, 0);
     TEST_ASSERT(pmm && pmv, "moe_mm and moe_mv pipelines");
-    static const int wts[6] = { 0, 1, 2, WT_Q4K, WT_Q6K, WT_MXFP4 };
-    static const char *wn[6] = { "f32", "f16", "q8_0", "q4_k", "q6_k", "mxfp4" };
+    static const int wts[8] = { 0, 1, 2, WT_Q4K, WT_Q6K, WT_MXFP4, WT_Q5_0, WT_Q5_1 };
+    static const char *wn[8] = { "f32", "f16", "q8_0", "q4_k", "q6_k", "mxfp4", "q5_0", "q5_1" };
     enum { NE = 6, XROWS = 4, ME = 80 };
-    for (int ti = 0; pmm && pmv && ti < 6; ti++)
+    for (int ti = 0; pmm && pmv && ti < 8; ti++)
         for (int ei = 0; ei < 3; ei++) {
-            int wt = wts[ti], n = wt == WT_Q6K ? 512 : 256, d = 200, E = ei == 2 ? ME : ei ? 16 : 8;
+            const int wt = wts[ti], q5 = wt == WT_Q5_0 || wt == WT_Q5_1;
+            int n = wt == WT_Q6K ? 512 : q5 ? 224 : 256, d = 200, E = ei == 2 ? ME : ei ? 16 : 8;
             /* Every expert's matrix: make_w draws one (and kq_deq for K-quants), kept apart. */
             size_t wb = wt == WT_Q6K ? (size_t)n * d / 256 * 212
                         : wt == WT_MXFP4 ? (size_t)n * d / 2 + ((size_t)n * d / 32 + 15) / 16 * 16
+                        : q5 ? (wbytes(wt, n, d) + 15) / 16 * 16
                         : wbytes(wt, n, d);
             unsigned char *wall = (unsigned char *)malloc(wb * NE);
             float *ref = (float *)malloc((size_t)NE * n * d * sizeof(float));
@@ -410,6 +439,11 @@ static void test_moe_mv(VkCtx *vk) {
                 if (wt == WT_MXFP4) {
                     wdev = malloc(wb);
                     vk_mxfp4_planes((unsigned char *)wdev, (const unsigned char *)w, n, d);
+                }
+                if (q5) {
+                    wdev = malloc(wb);
+                    vk_q5_planes((unsigned char *)wdev, (const unsigned char *)w, wt == WT_Q5_1, n,
+                                 d);
                 }
                 memcpy(wall + (size_t)e * wb, wdev, wb);
                 for (int j = 0; j < d; j++)

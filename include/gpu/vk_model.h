@@ -55,6 +55,14 @@ void vk_q4k_unpack_x8(unsigned char *dst, const unsigned char *src, int n, int d
  * upload uses it; the tests too. */
 void vk_mxfp4_planes(unsigned char *dst, const unsigned char *src, int n, int d);
 
+/* Q5_0 blocks (22 bytes per 32 elements: an f16 scale, 4 bytes of fifth bits, 16 nibble bytes)
+ * or, q5_1 set, Q5_1 blocks (24 bytes: f16 scale and min, then the same) of a weight of d rows
+ * of n elements (n % 32 == 0) into the experts' device form (moe_w.glsl): every block's 16
+ * nibble bytes in GGUF order, then every block's 4 fifth-bit bytes, then every block's scale
+ * (Q5_1: scale and min), zero-padded to a multiple of 16 bytes: n * d / 32 * 22 (Q5_1: 24)
+ * bytes rounded up to 16 in all, the bits GGUF has. The upload uses it; the tests too. */
+void vk_q5_planes(unsigned char *dst, const unsigned char *src, int q5_1, int n, int d);
+
 /* The element layout of the device's 16 x 16 f32 accumulator cooperative matrix on a
  * subgroup of 32 (acc_layout.comp, 2026-12-03): fills map[32 * 8] with each lane's element
  * i as row * 16 + col and returns 8, the elements a lane holds; 0 when the device has no

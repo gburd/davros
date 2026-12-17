@@ -9,6 +9,12 @@
 // elements are one aligned 8-byte read; weight = kvalues[code] * 2^(e - 128) (mxfp4_dot.c's
 // tn_e8m0_half_to_f32, doubled E2M1 values). The magnitudes 0, 1, 2, 3, 4, 6, 8 and 12 come
 // from FP4_MAG's nibbles rather than an indexed table, which a driver may put in scratch.
+// wtype 9 and 10 (WT_Q5_0, WT_Q5_1, row 5-239) hold GGUF's Q5_0 and Q5_1 blocks as three
+// planes (vk_model.c's vk_q5_planes): block b of row j's 16 nibble bytes at (j * n / 32 + b)
+// * 16, then every block's 4 fifth-bit bytes, then every block's f16 scale (Q5_1: scale and
+// min). Element i of a block is nibble byte i % 16's low (i < 16) or high nibble with bit i of
+// the fifth bits on top: the code c, weight (c - 16) * scale (Q5_0) or c * scale + min (Q5_1),
+// as gguf_quant.c's dequantizers.
 #define FP4_MAG 0xC8643210u
 float e8m0_half(uint e) {
     return uintBitsToFloat(e < 2u ? 0x00200000u << e : (e - 1u) << 23);
@@ -16,6 +22,11 @@ float e8m0_half(uint e) {
 float fp4(uint code, float s) {
     int m = int((FP4_MAG >> ((code & 7u) * 4u)) & 15u);
     return float((code & 8u) != 0u ? -m : m) * s;
+}
+// Byte k's nibble of q (masked to nibbles) with bit k of h as its fifth bit, weighted.
+float q5w(uint q, uint h, uint k, float s, float mn, bool q51) {
+    uint c = ((q >> (8u * k)) & 15u) | (((h >> k) & 1u) << 4);
+    return q51 ? float(c) * s + mn : float(int(c) - 16) * s;
 }
 void load_w8(uint64_t w, uint j, uint e0, out vec4 wa, out vec4 wb) {
     if (p.wtype == 8u) {
@@ -29,6 +40,19 @@ void load_w8(uint64_t w, uint j, uint e0, out vec4 wa, out vec4 wb) {
                   fp4(q.x >> 24, s));
         wb = vec4(fp4(q.y & 15u, s), fp4((q.y >> 8) & 15u, s), fp4((q.y >> 16) & 15u, s),
                   fp4(q.y >> 24, s));
+    } else if (p.wtype == 9u || p.wtype == 10u) {
+        bool q51 = p.wtype == 10u;
+        uint nb = p.n / 32u, o = e0 % 32u;
+        uint64_t bi = uint64_t(j) * nb + e0 / 32u, all = uint64_t(p.d) * nb;
+        uvec2 q = U2Buf(w + bi * 16u + o % 16u).v[0];
+        uint h = U32Buf(w + all * 16u + bi * 4u).v[0] >> o;
+        uint64_t sa = w + all * 20u + bi * (q51 ? 4u : 2u);
+        float s = float(F16Buf(sa).v[0]), mn = q51 ? float(F16Buf(sa + 2u).v[0]) : 0.0;
+        q = (q >> (o >= 16u ? 4u : 0u)) & 0x0F0F0F0Fu;
+        wa = vec4(q5w(q.x, h, 0u, s, mn, q51), q5w(q.x, h, 1u, s, mn, q51),
+                  q5w(q.x, h, 2u, s, mn, q51), q5w(q.x, h, 3u, s, mn, q51));
+        wb = vec4(q5w(q.y, h >> 4, 0u, s, mn, q51), q5w(q.y, h >> 4, 1u, s, mn, q51),
+                  q5w(q.y, h >> 4, 2u, s, mn, q51), q5w(q.y, h >> 4, 3u, s, mn, q51));
     } else if (p.wtype >= 3) {
         vec4 o[4];
         kq_load16(w, p.wtype, p.n, p.d, j, e0 & ~15u, o);

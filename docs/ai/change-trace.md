@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-17: Q5_0 and Q5_1 routed experts on Vulkan (wip/w9-gemma4g, row 5-239)
+
+- What: expert_type() takes GGUF Q5_0 and Q5_1 as WT_Q5_0 and WT_Q5_1. vk_q5_planes() lays an
+  expert out as three planes (every block's 16 nibble bytes, then its 4 fifth-bit bytes, then
+  its f16 scale, Q5_1's scale and min), the bits GGUF has; moe_w.glsl's load_w8() decodes 8
+  elements of a block as gguf_quant.c's dequantizers do, so moe_mm and moe_mv read the CPU's
+  weights. The K-quant width check stays per matrix (gate and up against dim with their type,
+  down against expert_hidden_dim with its type): Q5_x down experts 704 wide (Gemma 4 26B-A4B)
+  run where a Q4_K or Q6_K down of that width is refused.
+- Why: Qwen1.5-MoE-A2.7B's Q4_K_M has Q5_0 down experts and Gemma 4 26B-A4B's UD-Q4_K_M has
+  Q5_1 down experts (a third of its bytes); both were refused. A Q8_0 copy at upload would not
+  be exact for Q5_1 (vk_to_q8_0 requantizes it) and costs about 2.3 GB on the 26B (lead,
+  2026-12-17).
+- Tests: test_vk_ops test_moe_mv Q5_0 and Q5_1 at an inner width of 224 (not a multiple of
+  256) against the CPU's dequantized dot; the plants (Q5_1's min dropped, Q5_0's fifth bit off)
+  each fail their type's three moe_mv checks. test_vk_model supported_refusals: Q5_x down
+  experts 96 wide taken, Q4_K and Q6_K at that width refused.
+- Affected: src/gpu/vk_model.c, include/gpu/vk_model.h, src/gpu/shaders/moe_w.glsl,
+  tests/test_vk_ops.c, tests/test_vk_model.c.
+
 ### 2026-12-18: test_vk_model's KV export and window checks on cooperative matrices (w9-gemma4g3)
 
 - What: part 19's kv_read and kv_write bounds take the file's cooperative-matrix rule (1e-2 with
