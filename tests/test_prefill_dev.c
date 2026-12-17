@@ -112,6 +112,7 @@ struct DvPart {
     int              ends, offloaded, early;   /* chunks ended; host waits; ends before the wait */
     int              begins;   /* chunks begun, probes included (case 12) */
     double           fwd_s;    /* the last chunk's forward pass on the CPU, seconds */
+    long long        t_begin;  /* xtc_clock_mono() as the last chunk began */
 };
 
 /* FAKE_OFFLOAD's wait, run by the host: "still running" on every other
@@ -125,6 +126,7 @@ static int fake_wait(void *arg, int64_t timeout_ns) {
 }
 
 static int fake_begin(DvPart *p, const DvPrefill *s) {
+    p->t_begin = xtc_clock_mono();
     p->begins++;
     if (p->mode == FAKE_DECLINE) return 1;
     if (p->mode == FAKE_FAIL) return -1;
@@ -168,9 +170,15 @@ static int fake_begin(DvPart *p, const DvPrefill *s) {
 
 static const float *fake_end(DvPart *p) {
     const DvPrefill *s = &p->cur;
-    /* FAKE_SLOW: every chunk takes a fixed second more, as a large
-     * fixed-shape graph does whatever its rows (case 10). */
-    if (p->mode == FAKE_SLOW) (void)xtc_thrd_sleep_ns(1000LL * 1000 * 1000);
+    /* FAKE_SLOW: every chunk takes a second more, as a large fixed-shape
+     * graph does whatever its rows (case 10). A real device's begin returns
+     * at once; this one computes the chunk in fake_begin, inside the span
+     * the core counts as its own rows (prefill_dev_end). So the second
+     * comes on top of as long again as everything since fake_begin: the
+     * chunk is then timed, not taken as a bound, however slow the host and
+     * build (an -O0 ASan chunk alone can take over a second). */
+    if (p->mode == FAKE_SLOW)
+        (void)xtc_thrd_sleep_ns(xtc_clock_mono() - p->t_begin + 1000LL * 1000 * 1000);
     /* FAKE_DEAR: dearer than the CPU on any host and build, however
      * loaded: three times the chunk's own CPU forward pass more, and 0.2 s
      * (case 12). */
@@ -528,11 +536,12 @@ static void test_floor(char prompts[N][2048], char base[N][1024]) {
     batch_core_destroy(bc);
     prefix_cache_free(&pc);
     fake_free(p);
-    /* The other way: a CPU of a second a row (the start-up line handed
-     * in) against the same device: the floor falls below the 16 given
-     * (about 2 rows); the given floor is where it starts, not a bound. */
+    /* The other way: a CPU of ten seconds a row (the start-up line handed
+     * in) against the same device: the floor falls below the 16 given (a
+     * row or two: the device's chunk would have to take 160 s to keep it);
+     * the given floor is where it starts, not a bound. */
     p = fake_part(FAKE_SLOW);
-    g_cpu_r = 1.0;
+    g_cpu_r = 10.0;
     bc = core(1, p, &pc, 16);
     g_cpu_r = 0;
     if (!bc) return;
