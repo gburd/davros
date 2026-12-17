@@ -568,7 +568,7 @@ static void test_moe_sort_tiles(VkCtx *vk) {
  * picks exactly, the values within 1e-6 relative. */
 static void test_gpt_oss_moe(VkCtx *vk) {
     typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
-                     uint64_t bias; } PRoute;
+                     uint64_t bias, escale; } PRoute;
     typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PBias;
     typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
     enum { R = 5, NE = 32, K = 4, D = 24, E = R * K, N = 64 };
@@ -599,7 +599,7 @@ static void test_gpt_oss_moe(VkCtx *vk) {
         vk_upload(vk, bi, 0, eid, sizeof(eid)); vk_upload(vk, bi, sizeof(eid), er, sizeof(er));
         vk_upload(vk, bg, 0, g, sizeof(g)); vk_upload(vk, bu, 0, u, sizeof(u));
         PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp), vk_buf_addr(bw), R, NE, K, 2, 0, 0.0f,
-                     vk_buf_addr(bbias) };
+                     vk_buf_addr(bbias), 0 };
         PBias b = { vk_buf_addr(by), vk_buf_addr(beb), vk_buf_addr(bi),
                     vk_buf_addr(bi) + sizeof(eid), E, D, (uint32_t)scatter };
         PSilu c = { vk_buf_addr(bg), vk_buf_addr(bu), N, 3 };
@@ -668,17 +668,18 @@ static float route_logit(int fill) {
 
 static void test_moe_route(VkCtx *vk) {
     typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
-                     uint64_t bias; } PRoute;
+                     uint64_t bias, escale; } PRoute;
     enum { R = 9, NE = 512, K = 8, NNE = 7 };
     static const int nes[NNE] = { 8, 32, 60, 64, 128, 256, 512 }, ks[] = { 1, 2, 4, 6, 8 };
     const uint32_t l1[1] = { 64 }, l4[1] = { 256 };
     VkPipe *ref = vk_pipe_new(vk, VKS_MOE_ROUTE_REF, VKS_MOE_ROUTE_REF_LEN, sizeof(PRoute), l1, 1);
     VkPipe *pr[2] = { vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, sizeof(PRoute), l1, 1),
                       vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, sizeof(PRoute), l4, 1) };
-    float *lg = (float *)malloc((size_t)R * NE * 4), bias[NE];
+    float *lg = (float *)malloc((size_t)R * NE * 4), bias[NE], esc[NE];
     VkBuf *bl = vk_buf_new(vk, (size_t)R * NE * 4, 0), *bb = vk_buf_new(vk, NE * 4, 0);
+    VkBuf *be = vk_buf_new(vk, NE * 4, 0);
     VkBuf *bp = vk_buf_new(vk, 3 * R * K * 4, 0), *bw = vk_buf_new(vk, 3 * R * K * 4, 0);
-    int ok = ref && pr[0] && pr[1] && lg && bl && bb && bp && bw, cases = 0, bad = 0;
+    int ok = ref && pr[0] && pr[1] && lg && bl && bb && be && bp && bw, cases = 0, bad = 0;
     TEST_ASSERT(ok, "moe_route and moe_route_ref pipelines and buffers");
     for (int fill = 0; ok && fill < 3; fill++) {
         for (int i = 0; i < R * NE; i++) lg[i] = route_logit(fill);
@@ -686,10 +687,14 @@ static void test_moe_route(VkCtx *vk) {
             bias[i] = fill ? (float)(int)(2.0f * frand()) * 0.25f : frand();
         vk_upload(vk, bl, 0, lg, (size_t)R * NE * 4);
         vk_upload(vk, bb, 0, bias, sizeof(bias));
-        for (int c = 0; ok && c < NNE * 5 * 3 * 2 * 2; c++) {
+        for (int i = 0; i < NE; i++) esc[i] = 0.5f + frand();
+        vk_upload(vk, be, 0, esc, sizeof(esc));
+        /* Each case also with Gemma 4's per-expert weight scale (escale). */
+        for (int c = 0; ok && c < NNE * 5 * 3 * 2 * 2 * 2; c++) {
             const int ne = nes[c % NNE], k = ks[c / NNE % 5], gating = c / (NNE * 5) % 3;
             const int with_bias = c / (NNE * 15) % 2, norm = c / (NNE * 30) % 2;
             const uint64_t b = with_bias ? vk_buf_addr(bb) : 0;
+            const uint64_t e = c / (NNE * 60) % 2 ? vk_buf_addr(be) : 0;
             const size_t part = (size_t)R * K * 4;
             int p[3][R * K];
             float w[3][R * K];
@@ -697,7 +702,7 @@ static void test_moe_route(VkCtx *vk) {
             for (int v = 0; v < 3; v++) {
                 PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp) + v * part,
                              vk_buf_addr(bw) + v * part, R, (uint32_t)ne, (uint32_t)k,
-                             (uint32_t)gating, (uint32_t)norm, norm ? 0.0f : 2.5f, b };
+                             (uint32_t)gating, (uint32_t)norm, norm ? 0.0f : 2.5f, b, e };
                 if (v == 0) vk_dispatch(vk, ref, &a, (R + 63) / 64, 1, 1);
                 else vk_dispatch(vk, pr[v - 1], &a, R, 1, 1);
             }
@@ -713,11 +718,12 @@ static void test_moe_route(VkCtx *vk) {
             bad += differ;
         }
     }
-    printf("  moe_route: %d cases of %d rows (ne 8..512, k 1..8, gating 0/1/2, bias, ties) at "
-           "workgroups of 64 and 256: %d differ from moe_route_ref\n", cases, R, bad);
+    printf("  moe_route: %d cases of %d rows (ne 8..512, k 1..8, gating 0/1/2, bias, escale, "
+           "ties) at workgroups of 64 and 256: %d differ from moe_route_ref\n", cases, R, bad);
     TEST_ASSERT(ok, "moe_route steps ran");
     TEST_ASSERT(ok && bad == 0, "moe_route has moe_route_ref's picks and weights, bit for bit");
-    vk_buf_free(vk, bl); vk_buf_free(vk, bb); vk_buf_free(vk, bp); vk_buf_free(vk, bw);
+    vk_buf_free(vk, bl); vk_buf_free(vk, bb); vk_buf_free(vk, be); vk_buf_free(vk, bp);
+    vk_buf_free(vk, bw);
     vk_pipe_free(vk, ref); vk_pipe_free(vk, pr[0]); vk_pipe_free(vk, pr[1]);
     free(lg);
 }

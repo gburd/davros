@@ -6,7 +6,9 @@
 // scaled. Writes pick [rows][k] (expert ids) and wgt [rows][k]. GPT-OSS
 // (2026-12-09): bias adds a per-expert logit bias first (0: none), and gating
 // 2 picks the top k by raw logit and softmaxes the k picks (llama.cpp's
-// SOFTMAX_WEIGHT; moe_router.c in the same order).
+// SOFTMAX_WEIGHT; moe_router.c in the same order). Gemma 4 (row 5-243): escale
+// multiplies each pick's weight by its expert's scale last (0: none), as
+// gemma4.c's g4_route.
 //
 // Every output has moe_route_ref.comp's bits (one invocation per row, which
 // ran k passes over all experts with an exp per expert per pass). Each
@@ -25,6 +27,7 @@ layout(push_constant, scalar) uniform P {
     uint rows, ne, k, gating, norm;   // gating: 0 softmax, 1 sigmoid, 2 softmax of the picks
     float scale;
     uint64_t bias;                    // [ne] logit bias, 0 = none
+    uint64_t escale;                  // [ne] per-expert weight scale, 0 = none
 } p;
 #define MAXK 16
 #define MAXE 512                      // vk_model.c's MOE_MAXE
@@ -89,7 +92,9 @@ void main() {
     if (p.norm != 0u) sum = max(sum, 6.103515625e-5); else sum = 1.0;
     float sc = p.scale != 0.0 ? p.scale : 1.0;
     for (uint i = 0; i < p.k; i++) {
+        float wi = sw[i] / sum * sc;
+        if (p.escale != 0ul && ps[i] >= 0) wi *= F32Buf(p.escale).v[ps[i]];
         I32Buf(p.pick).v[r * p.k + i] = ps[i];
-        F32Buf(p.wgt).v[r * p.k + i] = sw[i] / sum * sc;
+        F32Buf(p.wgt).v[r * p.k + i] = wi;
     }
 }

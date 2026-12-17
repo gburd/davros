@@ -150,6 +150,7 @@ typedef struct {
     uint32_t rows, ne, k, gating, norm;   /* gating: 0 softmax, 1 sigmoid, 2 softmax of picks */
     float scale;
     uint64_t bias;
+    uint64_t escale;   /* [ne] per-expert weight scale (Gemma 4), 0: none */
 } PMoeRoute;
 typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PMoeBias;
 typedef struct { uint64_t pick, eid, xr, er, ofs, tl; uint32_t n, ne, k, ntl; } PMoeSort;
@@ -159,7 +160,7 @@ typedef struct {
     uint64_t tl;   /* moe_mm only: moe_sort's tile list, and the dispatch's first tile */
     uint32_t t0;
 } PMoeMm;
-typedef struct { uint64_t x, y, wgt, sy, sg; uint32_t rows, dim, k; } PMoeCombine;
+typedef struct { uint64_t x, y, wgt, sy, sg; uint32_t rows, dim, k, set; } PMoeCombine;
 #define MOE_MAXK 16     /* MAXK in moe_route.comp */
 #define MOE_MAXE 512    /* cnt[] in moe_sort.comp */
 
@@ -418,6 +419,10 @@ typedef struct {
      * expert form, the gate's row [dim] (NULL: weight 1) and their shader weight types. */
     VkBuf *sh1, *sh3, *sh2, *shg;
     int    tsh1, tsh3, tsh2;
+    /* Gemma 4 26B-A4B's routed branch beside the dense FFN (record_g4_routed), NULL: none:
+     * the router's input scale over sqrt(dim) [dim], each expert's output scale [ne], and
+     * the norms before the experts, after the dense branch and after the experts [dim]. */
+    VkBuf *rsc, *esc, *pre2, *pn1, *pn2;
     VkTr *tr[7];                  /* trellis forms of q, k, v, o, 1, 2, 3 (NULL: not trellis) */
     /* A host layer's cache of hot experts (DvHostFfn.cache_bytes): c_n
      * slots of gate, up and down at the strides above (te13 .. s2 set);
@@ -499,6 +504,10 @@ struct VkModel {
     VkBuf *etl;                           /* moe_sort's tile list for moe_mm (moe_tiles ints) */
     int shid;                             /* shared expert width, 0: no GPU layer has one */
     VkBuf *shy, *shl;                     /* its output [rows][dim] and gate logits [rows] */
+    /* Gemma 4 26B-A4B (some GPU layer has Layer.rsc): the dense branch's output, and the
+     * router's input then the routed branch's output (record_g4_routed), [rows][dim]. */
+    int    g4moe;
+    VkBuf *g4a, *g4b;
     int etl_n;                            /* the tiles moe_sort_rec's last sort may have written */
     double submit_fmas;                   /* a submit's budget (SUBMIT_FMAS_HOST_MEM), 0: none */
     double sub_work;                      /* multiply-adds recorded into the open submit */
@@ -770,6 +779,10 @@ static int has_shared(const TransformerWeights *w, const MoEConfig *mc, int l) {
     return mc->n_shared_experts > 0 && w->moe_shared_w1 && w->moe_shared_w1[l];
 }
 
+/* Whether the model is Gemma 4 26B-A4B's layout: routed experts beside a dense GeGLU FFN
+ * in every layer (gemma4_moe_ffn). */
+static int g4_moe(const TransformerWeights *w) { return w->g4 && w->g4->router_scale; }
+
 /* Why layer l's shared expert cannot run on the GPU, or NULL: types upload_w takes
  * (K-quants on 256-wide inputs, the rest on 32-wide), a width within the FFN buffers
  * (hb, hb2: hidden_dim wide). */
@@ -979,10 +992,11 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "Gemma 2's attention soft-cap is not on the GPU path yet";
     if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "Llama 4's chunked and NoPE attention is not on the GPU path yet";
-    /* act_type 2 is Gemma's GeGLU (silu_mul.comp); act_type 3 (GPT-OSS's clamped SwiGLU) is
-     * the experts' alone: a model with it has no dense FFN (moe_supported refuses leading
-     * dense layers and interleaved MoE layers). */
-    if (cfg->act_type != 0 && cfg->act_type != 1 && !(cfg->act_type == 2 && !(mc && mc->is_moe)) &&
+    /* act_type 2 is Gemma's GeGLU (silu_mul.comp), in a dense FFN and in Gemma 4's experts;
+     * act_type 3 (GPT-OSS's clamped SwiGLU) is the experts' alone: a model with it has no
+     * dense FFN (moe_supported refuses leading dense layers and interleaved MoE layers). */
+    if (cfg->act_type != 0 && cfg->act_type != 1 &&
+        !(cfg->act_type == 2 && (!(mc && mc->is_moe) || g4_moe(w))) &&
         !(cfg->act_type == 3 && mc && mc->is_moe))
         return "only SiLU, ReLU^2 and GeGLU gates (and GPT-OSS's experts' clamped SwiGLU) run on "
                "the GPU";
@@ -997,17 +1011,16 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "a QK-norm over all heads (OLMo 2) is not on the GPU path yet";
     if (cfg->kv_layers > 0)
         return "layers that read an earlier layer's KV (Gemma 4) are not on the GPU path yet";
-    /* Gemma 4 31B's pieces run: the V norm, per-layer head widths and KV head counts, V from
-     * K and layer_output_scale. E2B's and E4B's per-layer embeddings and FFN widths and
-     * 26B-A4B's experts beside the dense FFN do not. */
+    /* Gemma 4 31B's and 26B-A4B's pieces run: the V norm, per-layer head widths and KV head
+     * counts, V from K, layer_output_scale, and the experts beside the dense FFN. E2B's and
+     * E4B's per-layer embeddings and FFN widths do not. */
     if (cfg->ple_dim > 0)
         return "per-layer embeddings (Gemma 4) are not on the GPU path yet";
     /* qk_norm.comp runs the V norm beside the QK-norm (Gemma 4 has both). */
     if (cfg->v_norm && !qk_norm(w, mc, 0, 0))
         return "a V norm without the per-head QK-norm";
-    if (w->g4 && w->g4->router_scale)
-        return "Gemma 4's routed experts beside the dense FFN (26B-A4B) are not on the GPU path "
-               "yet";
+    if (g4_moe(w) && !(mc && mc->is_moe))
+        return "Gemma 4's routed-expert tables without routed experts";
     if (w->g3n || cfg->altup_n > 0)
         return "AltUp streams and LAuReL (Gemma 3n) are not on the GPU path yet";
     if (w->q4) {
@@ -1023,9 +1036,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         (!g_host->dequant || gguf_row_bytes((GGUFType)w->embd_raw_type, (size_t)cfg->dim) == 0))
         return "a quantized embedding table of a type the host cannot decode";
     for (int l = 0; l < cfg->n_layers; l++) {
-        /* Gemma's post-norms run in a dense layer (record_step); a routed-expert layer's FFN
-         * adds into x itself. */
-        if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && mc && moe_layer_is_moe(mc, l))
+        /* Gemma's post-norms run in a dense layer (record_step) and in Gemma 4's MoE layers
+         * (after both branches); another routed-expert layer's FFN adds into x itself. */
+        if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && mc && moe_layer_is_moe(mc, l) &&
+            !g4_moe(w))
             return "a post-FFN norm after routed experts is not on the GPU path yet";
         if ((w->b1 && w->b1[l]) || (w->b2 && w->b2[l]) || (w->att_norm_b && w->att_norm_b[l]))
             return "FFN and attention-norm biases (Phi-2) are not on the GPU path yet";
@@ -1050,7 +1064,9 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     for (int l = 0; l < cfg->n_layers; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++)
+        /* A routed-expert layer's dense projections: Gemma 4's branch beside the experts. */
+        const int np = mc && mc->is_moe && !g4_moe(w) ? 4 : 7;
+        for (int i = 0; i < np; i++)
             if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_BF16 &&
                 t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
                 t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 &&
@@ -1059,7 +1075,7 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
                 return "only F32, F16, BF16, Q8_0, Q4_0/1, Q5_0/1, Q2_K-Q6_K, trellis and ternary "
                        "projection weights run on the GPU so far";
         const void *ws[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
-        for (int i = 0; i < (mc && mc->is_moe ? 4 : 7); i++) {
+        for (int i = 0; i < np; i++) {
             int a, pp;
             /* trellis_rht.comp gives each output of a Paley row a thread. */
             if (t[i] == WEIGHT_TYPE_TRELLIS &&
@@ -1725,6 +1741,31 @@ static VkBuf *scratch(VkModel *m, size_t bytes) {
     return b;
 }
 
+/* Gemma 4 26B-A4B's GPU layer l beside its experts (record_g4_moe): the dense branch's
+ * projections in their shader types (y->t1, t2, t3 set), the router's input scale over
+ * sqrt(dim), each expert's output scale and the three branch norms. 0, or -1 when an
+ * upload failed. */
+static int upload_g4_moe(VkModel *m, Layer *y, int l) {
+    const TransformerWeights *w = m->w;
+    const Gemma4Weights *g = w->g4;
+    const int dim = m->dim, hid = m->hidden;
+    float *rs = (float *)malloc((size_t)dim * sizeof(float));
+    if (!rs) return -1;
+    const float inv = 1.0f / sqrtf((float)dim);
+    for (int i = 0; i < dim; i++) rs[i] = g->router_scale[l][i] * inv;
+    y->rsc = upload(m, rs, (size_t)dim * 4);
+    free(rs);
+    y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid, tscale(w->s1, l));
+    y->w2 = upload_proj(m, y, 5, w->w2[l], w->w2_type[l], y->t2, hid, dim, tscale(w->s2, l));
+    y->w3 = upload_proj(m, y, 6, w->w3[l], w->w3_type[l], y->t3, dim, hid, tscale(w->s3, l));
+    y->esc = upload(m, g->expert_scale[l], (size_t)m->ne * 4);
+    y->pre2 = upload(m, g->pre_norm_2[l], (size_t)dim * 4);
+    y->pn1 = upload(m, g->post_norm_1[l], (size_t)dim * 4);
+    y->pn2 = upload(m, g->post_norm_2[l], (size_t)dim * 4);
+    m->g4moe = 1;
+    return y->rsc && y->w1 && y->w2 && y->w3 && y->esc && y->pre2 && y->pn1 && y->pn2 ? 0 : -1;
+}
+
 /* Classifier as F16 (vocab x dim), from whichever host form the loader kept. */
 static VkBuf *upload_cls(VkModel *m) {
     const TransformerWeights *w = m->w;
@@ -1753,6 +1794,7 @@ void vk_model_free(VkModel *m) {
                         y->router, y->e1, y->e2, y->e3, y->rb, y->eb1, y->eb3, y->eb2,
                         y->sub_att, y->sub_ffn, y->post_att, y->post_ffn,
                         y->c_e1, y->c_e3, y->c_e2, y->sh1, y->sh3, y->sh2, y->shg,
+                        y->rsc, y->esc, y->pre2, y->pn1, y->pn2,
                         y->lqkv, y->lz, y->la, y->lb, y->lout, y->lconv, y->lssm_a, y->ldtb,
                         y->lnorm, y->xk, y->xq, y->xkn, y->xqn };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
@@ -1771,8 +1813,8 @@ void vk_model_free(VkModel *m) {
                     m->etl,
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
                     m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
-                    m->c_stage, m->shy, m->shl, m->rs, m->cs, m->sqkv, m->sconv, m->sz,
-                    m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec,
+                    m->c_stage, m->shy, m->shl, m->g4a, m->g4b, m->rs, m->cs, m->sqkv, m->sconv,
+                    m->sz, m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec,
                     m->res, m->xn, m->lo, m->lrb, m->gate, m->inj, m->ple_key, m->ple_val,
                     m->ple_nk, m->ple_nq, m->ple_nc, m->ple_conv, m->ple_hist, m->pemb, m->pkey,
                     m->pval, m->pgv, m->pcn, m->qsa_raw, m->qsa_pool, m->qsa_kr, m->qsa_q,
@@ -1973,7 +2015,7 @@ static void kq_shape_probe(VkModel *m, int wt, int slot, const char *tn) {
     int n = 0, d = 0, at = -1;
     for (int l = 0; l < m->n_layers && !w; l++) {
         const Layer *y = &m->L[l];
-        const int ffn = m->ne == 0;
+        const int ffn = m->ne == 0 || y->rsc;   /* Gemma 4: the dense branch */
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
             { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
             { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
@@ -2054,7 +2096,7 @@ static void kq_cs_probe(VkModel *m) {
     PMatmul p = { 0 };
     for (int l = 0; l < m->n_layers; l++) {
         const Layer *y = &m->L[l];
-        const int ffn = m->ne == 0;
+        const int ffn = m->ne == 0 || y->rsc;   /* Gemma 4: the dense branch */
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
             { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
             { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
@@ -2613,6 +2655,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                 m->shid = sh;
                 m->wt_mask |= 1u << y->tsh1 | 1u << y->tsh3 | 1u << y->tsh2;
             }
+            if (g4_moe(w) && upload_g4_moe(m, y, l) != 0)
+                FAIL("out of device memory uploading Gemma 4's dense branch and expert scales");
         } else {
             y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid,
                                  tscale(w->s1, l));
@@ -2647,10 +2691,12 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             m->wt_mask |= 1u << y->tqkv | 1u << y->tz | 1u << y->ta | 1u << y->tb | 1u << y->tout;
         else
             m->wt_mask |= 1u << y->tq | 1u << y->tk | (y->wv ? 1u << y->tv : 0u) | 1u << y->to;
-        if (m->ne == 0) m->wt_mask |= 1u << y->t1 | 1u << y->t2 | 1u << y->t3;   /* experts: moe_mm, one kernel */
+        /* Experts: moe_mm, one kernel; Gemma 4's dense branch beside them: these. */
+        const int dense = m->ne == 0 || y->rsc;
+        if (dense) m->wt_mask |= 1u << y->t1 | 1u << y->t2 | 1u << y->t3;
         const int lt[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                             w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int k = 0; k < (m->ne == 0 ? 7 : 4); k++) m->q5k_n += lt[k] == WEIGHT_TYPE_Q5K;
+        for (int k = 0; k < (dense ? 7 : 4); k++) m->q5k_n += lt[k] == WEIGHT_TYPE_Q5K;
         m->q5k_own = q5;
         if ((!y->lin && (!y->wq || !y->wk || (w->wv[l] && !y->wv) || !y->wo)) ||
             (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
@@ -2829,6 +2875,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             m->shl = scratch(m, R * 4);
             if (!m->shy || !m->shl) FAIL("out of device memory (MoE scratch)");
         }
+        if (m->g4moe) {
+            m->g4a = scratch(m, R * dim * 4);
+            m->g4b = scratch(m, R * dim * 4);
+            if (!m->g4a || !m->g4b) FAIL("out of device memory (MoE scratch)");
+        }
         if (!m->rlog || !m->pick || !m->wgt || !m->eid || !m->exr || !m->eer || !m->eofs ||
             !m->etl || !m->eh ||
             !m->eh2 || !m->ey)
@@ -2969,8 +3020,9 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     if (lin) b += q35_linear_dev_bytes(w, mc, l, dim, q5k);
     for (int i = 0; i < 7; i++) {
         if (ty[i] == WEIGHT_TYPE_TRELLIS && nin[i] > *tr_wide) *tr_wide = nin[i];
-        /* No attn_v: V from K (Gemma 4); none of the four on a Gated DeltaNet layer. */
-        if ((i >= 4 && moe) || !src[i] || (i < 4 && lin)) continue;
+        /* No attn_v: V from K (Gemma 4); none of the four on a Gated DeltaNet layer; a MoE
+         * layer's dense branch only on Gemma 4's GPU layers (upload_g4_moe). */
+        if ((i >= 4 && moe && (host || !g4_moe(w))) || !src[i] || (i < 4 && lin)) continue;
         b += proj_dev_bytes(src[i], ty[i], q5k, nin[i], dout[i]);
         if (ty[i] == WEIGHT_TYPE_TRELLIS) {
             const TrMatrix *tm = (const TrMatrix *)src[i];
@@ -2991,6 +3043,7 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
         if (w->moe_b1 && w->moe_b1[l]) b += ne * (size_t)eh * 4;
         if (w->moe_b3 && w->moe_b3[l]) b += ne * (size_t)eh * 4;
         if (w->moe_b2 && w->moe_b2[l]) b += ne * (size_t)dim * 4;
+        if (g4_moe(w)) b += ne * 4 + 4 * (size_t)dim * 4;   /* esc; rsc, pre2, pn1, pn2 */
         if (has_shared(w, mc, l)) {   /* as record_moe's upload of it */
             const int sh = mc->shared_expert_hidden_dim;
             b += proj_dev_bytes(NULL, shared_type(w->shared_w1_type_per_layer[l]), q5k, dim, sh);
@@ -3111,6 +3164,9 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         int shared = 0;
         for (int l = l0; l < l1; l++) shared |= !host_layer(host, l) && has_shared(w, mc, l);
         if (shared) total += R * (dim + 1) * 4;   /* shy, shl */
+        int g4 = 0;
+        for (int l = l0; l < l1; l++) g4 |= !host_layer(host, l) && g4_moe(w);
+        if (g4) total += 2 * R * dim * 4;   /* g4a, g4b */
     }
     /* Qwen3.5: each slot's recurrent state and conv history, the linear
      * layers' scratch and the full layers' [Q | gate] rows. */
@@ -3548,6 +3604,9 @@ typedef struct {
     size_t s13, s2;
     uint64_t rb, eb1, eb3, eb2;   /* biases (GPT-OSS), 0: none */
     uint64_t sy, sg;              /* the shared expert's output and gate logits, 0: none */
+    uint64_t esc;                 /* per-expert weight scale (Gemma 4), 0: none */
+    uint64_t rx, out;             /* the router's input and the sum's target, 0: xb and x */
+    int set;                      /* 1: the sum overwrites out (Gemma 4's routed branch) */
 } ExpSet;
 
 static void record_moe_set(VkModel *m, const ExpSet *y, int n);
@@ -3580,7 +3639,7 @@ static void record_shared(VkModel *m, const Layer *y, int n) {
 static void record_moe(VkModel *m, const Layer *y, int n) {
     ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3),
                   vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2, kv_addr(y->rb),
-                  kv_addr(y->eb1), kv_addr(y->eb3), kv_addr(y->eb2), 0, 0 };
+                  kv_addr(y->eb1), kv_addr(y->eb3), kv_addr(y->eb2), 0, 0, 0, 0, 0, 0 };
     if (y->sh1) {
         record_shared(m, y, n);
         es.sy = vk_buf_addr(m->shy);
@@ -3589,13 +3648,55 @@ static void record_moe(VkModel *m, const Layer *y, int n) {
     record_moe_set(m, &es, n);
 }
 
+/* Gemma 4 26B-A4B's FFN of GPU layer y for n rows of x, gemma4_moe_ffn's order: the dense
+ * GeGLU branch of ffn_norm(x), normed by post_norm_1, into g4a; the router on rms(x) *
+ * router_scale / sqrt(dim) (rsc, its rows in g4b) and the GELU experts on pre_norm_2(x)
+ * (xb), their weighted sum (each weight times its expert's scale) over g4b, normed by
+ * post_norm_2; then x += post_ffw_norm(g4a + g4b), and x *= layer_output_scale (the
+ * dense layers' tail in record_step). */
+static void record_g4_moe(VkModel *m, const Layer *y, int n) {
+    static const int GU[2] = { 4, 6 }, DOWN[1] = { 5 };
+    const int dim = m->dim, hid = m->hidden;
+    /* The dense branch, as record_step's dense FFN. */
+    norm_x(m, y->rms_ffn, n, reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n));
+    tr_rotate(m, y, GU, 2, m->xb, dim, n);
+    mmw(m, y, 4, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
+    mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
+    vk_barrier(m->vk);
+    PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid),
+                 (uint32_t)m->cfg->act_type };
+    vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
+    vk_barrier(m->vk);
+    quant_x(m, m->hb, hid, n, reads_xq(m, y->t2, n));
+    tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
+    mmw(m, y, 5, y->w2, y->t2, m->hb, m->g4a, hid, dim, n, 0);
+    vk_barrier(m->vk);
+    sub_norm(m, m->g4a, y->pn1, dim, n);
+    /* The routed branch: the router's rows, then the experts' input (f32: moe_mm reads no
+     * 8-bit activations). */
+    PRms pr = { vk_buf_addr(m->x), vk_buf_addr(y->rsc), vk_buf_addr(m->g4b), (uint32_t)dim,
+                (uint32_t)n, m->cfg->rms_norm_eps };
+    vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)n, 1, 1);
+    norm_x(m, y->pre2, n, 0);
+    ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3),
+                  vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2, 0, 0, 0, 0, 0, 0,
+                  vk_buf_addr(y->esc), vk_buf_addr(m->g4b), vk_buf_addr(m->g4b), 1 };
+    record_moe_set(m, &es, n);
+    /* The two branches into x. */
+    sub_norm(m, m->g4b, y->pn2, dim, n);
+    add_rows(m, m->g4a, m->g4b, n * dim);
+    sub_norm(m, m->g4a, y->post_ffn, dim, n);
+    add_rows(m, m->x, m->g4a, n * dim);
+    if (y->out_scale != 0.0f) scale_rows(m, m->x, n * dim, 0, y->out_scale);
+}
+
 static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     const Config *cfg = m->cfg;
     int dim = m->dim, k = m->top_k, E = n * k;
     /* The router in f32 (matvec or the tiled matmul, never matmul_cm's f16
      * inputs): a rounded logit can change which experts a row picks. */
-    PMatmul pg = { y->router, vk_buf_addr(m->xb), vk_buf_addr(m->rlog), (uint32_t)dim,
-                   (uint32_t)m->ne, (uint32_t)n, WT_F32, 0, 0 };
+    PMatmul pg = { y->router, y->rx ? y->rx : vk_buf_addr(m->xb), vk_buf_addr(m->rlog),
+                   (uint32_t)dim, (uint32_t)m->ne, (uint32_t)n, WT_F32, 0, 0 };
     if (n <= 16)
         vk_dispatch(m->vk, m->p_matvec, &pg, ((uint32_t)m->ne + m->rpw - 1) / m->rpw, 1, 1);
     else
@@ -3603,7 +3704,7 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     vk_barrier(m->vk);
     PMoeRoute pr = { vk_buf_addr(m->rlog), vk_buf_addr(m->pick), vk_buf_addr(m->wgt), (uint32_t)n,
                      (uint32_t)m->ne, (uint32_t)k, (uint32_t)m->gating, (uint32_t)m->norm_topk,
-                     m->wscale, y->rb };
+                     m->wscale, y->rb, y->esc };
     vk_dispatch(m->vk, m->p_moe_route, &pr, (uint32_t)n, 1, 1);   /* a workgroup per row */
     vk_barrier(m->vk);
     moe_sort_rec(m, vk_buf_addr(m->pick), E, m->ne, k);
@@ -3622,8 +3723,9 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     moe_mm(m, y->e2, y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
     vk_barrier(m->vk);
     if (y->eb2) { moe_bias(m, m->ey, y->eb2, E, dim, 1); vk_barrier(m->vk); }
-    PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), vk_buf_addr(m->wgt), y->sy, y->sg,
-                       (uint32_t)n, (uint32_t)dim, (uint32_t)k };
+    PMoeCombine pc = { y->out ? y->out : vk_buf_addr(m->x), vk_buf_addr(m->ey),
+                       vk_buf_addr(m->wgt), y->sy, y->sg, (uint32_t)n, (uint32_t)dim,
+                       (uint32_t)k, (uint32_t)y->set };
     vk_dispatch(m->vk, m->p_moe_combine, &pc, (uint32_t)((n * dim + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
 }
@@ -3662,7 +3764,7 @@ static double attn_fmas(const VkModel *m, int n) {
 static double ffn_fmas(const VkModel *m, int n) {
     if (m->ne > 0)
         return (double)n * ((double)m->dim * m->ne + 3.0 * m->dim * m->ehid * m->top_k +
-                            3.0 * m->dim * m->shid);
+                            3.0 * m->dim * m->shid + (m->g4moe ? 3.0 * m->dim * m->hidden : 0));
     return 3.0 * (double)m->dim * m->hidden * n;
 }
 
@@ -4118,6 +4220,10 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             return n;
         }
         if (submit_cut(m, ffn_fmas(m, n))) return 0;
+        if (y->rsc) {
+            record_g4_moe(m, y, n);
+            continue;
+        }
         block_in(m, y->rms_ffn, n,
                  m->ne == 0 ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
                             : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
@@ -4335,8 +4441,10 @@ static StLay stream_layout(const VkModel *m, int l) {
     y.te13 = expert_type(w->expert_w13_quant_per_layer[l]);
     y.te2 = expert_type(w->expert_w2_quant_per_layer[l]);
     /* shortcut: a layer with a shared expert does not stream (its set holds no shared
-     * expert, which runs with the layer's experts); stream it when a split model needs it. */
-    if (y.te13 < 0 || y.te2 < 0 || (w->moe_shared_w1 && w->moe_shared_w1[l])) return y;
+     * expert, which runs with the layer's experts); stream it when a split model needs it.
+     * Nor does Gemma 4's (its set holds no dense branch). */
+    if (y.te13 < 0 || y.te2 < 0 || (w->moe_shared_w1 && w->moe_shared_w1[l]) || g4_moe(w))
+        return y;
     y.s13 = device_weight_bytes(y.te13, m->dim, m->ehid);
     y.s2 = device_weight_bytes(y.te2, m->ehid, m->dim);
     size_t al = 256, ne = (size_t)m->ne, off = 0;
@@ -4403,7 +4511,7 @@ static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n) {
     vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
     ExpSet es = { base + sl->router, base + sl->e1, base + sl->e3, base + sl->e2,
-                  sl->te13, sl->te2, sl->s13, sl->s2, 0, 0, 0, 0, 0, 0 };
+                  sl->te13, sl->te2, sl->s13, sl->s2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     record_moe_set(m, &es, n);
 }
 
@@ -4825,7 +4933,7 @@ static void record_cached_half(VkModel *m, int i, int r0, int rn) {
     moe_mm(m, vk_buf_addr(y->c_e2), y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
     vk_barrier(m->vk);
     PMoeCombine pc = { vk_buf_addr(m->x), vk_buf_addr(m->ey), wgt, 0, 0, (uint32_t)rn,
-                       (uint32_t)dim, (uint32_t)k };
+                       (uint32_t)dim, (uint32_t)k, 0 };
     vk_dispatch(m->vk, m->p_moe_combine, &pc, (uint32_t)((rn * dim + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
 }

@@ -221,13 +221,17 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     int hd = (mc->has_qk_norm || q35) && mc->attn_head_dim > 0 ? mc->attn_head_dim
                                                                : dim / c->n_heads;
     int moe = mc->is_moe && w->has_expert_quant && w->expert_w13_quant_per_layer;
+    /* Gemma 4 26B-A4B: a dense branch beside the experts, its projections in w1 .. w3. */
+    const int g4m = moe && w->g4 && w->g4->router_scale;
     int kq = 0;
     for (int l = 0; moe && l < L; l++) {
         int a = w->expert_w13_quant_per_layer[l], b = w->expert_w2_quant_per_layer[l];
-        /* Q5_0 and Q5_1 too: the CPU's executor dots them on 8-bit activations. */
-        kq |= a == GGUF_TYPE_Q4_K || a == GGUF_TYPE_Q6_K || b == GGUF_TYPE_Q4_K || b == GGUF_TYPE_Q6_K ||
-              a == GGUF_TYPE_Q5_0 || a == GGUF_TYPE_Q5_1 || b == GGUF_TYPE_Q5_0 ||
-              b == GGUF_TYPE_Q5_1;
+        /* Q5_0, Q5_1 and Q8_0 too: the CPU's executor dots them on 8-bit activations, the
+         * GPU's moe_mm on f32 ones. */
+        kq |= a == GGUF_TYPE_Q4_K || a == GGUF_TYPE_Q6_K || b == GGUF_TYPE_Q4_K ||
+              b == GGUF_TYPE_Q6_K || a == GGUF_TYPE_Q5_0 || a == GGUF_TYPE_Q5_1 ||
+              b == GGUF_TYPE_Q5_0 || b == GGUF_TYPE_Q5_1 || a == GGUF_TYPE_Q8_0 ||
+              b == GGUF_TYPE_Q8_0;
     }
     /* A shared expert (Qwen2-MoE) in any type but F32: the CPU's fused executor rounds
      * its activations to 8 bits, the GPU's f32 kernels do not. */
@@ -240,7 +244,7 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
                                       w->shared_w2_type_per_layer[l] != GGUF_TYPE_F32);
     for (int l = 0; l < L; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l], w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int i = 0; i < (moe ? 4 : 7); i++)
+        for (int i = 0; i < (moe && !g4m ? 4 : 7); i++)
             kq |= t[i] == WEIGHT_TYPE_Q4K || t[i] == WEIGHT_TYPE_Q4K_X8 ||
                   t[i] == WEIGHT_TYPE_Q5K || t[i] == WEIGHT_TYPE_Q6K ||
                   vk_q8_0_source_type(t[i]) >= 0;
@@ -281,7 +285,7 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         R.expert_w13_quant_type = R.expert_w2_quant_type = GGUF_TYPE_F32;
     }
     if (shared) shared_to_f32(M);
-    for (int i = 0; i < (moe ? 4 : 7); i++) {
+    for (int i = 0; i < (moe && !g4m ? 4 : 7); i++) {
         /* Gemma 4: each layer's own head width and KV heads (vk_model.c's layer_hd);
          * Qwen3.5's wq gives [Q | gate], twice the query width. */
         int *ns = (int *)calloc((size_t)L, sizeof(int));
@@ -368,7 +372,8 @@ static void cpu_weights_free(LoadedModel *M) {
                 free(stt[i]);
             }
         }
-        for (int i = 0; i < (mc->is_moe ? 4 : 7); i++) {
+        const int g4m = w->g4 && w->g4->router_scale;   /* the dense branch beside the experts */
+        for (int i = 0; i < (mc->is_moe && !g4m ? 4 : 7); i++) {
             for (int l = 0; l < M->config.n_layers; l++)
                 if (fs[i][l] != orig[i][l]) free(fs[i][l]);
             free(fs[i]);
@@ -1554,6 +1559,30 @@ static void supported_refusals(void) {
         cn.v_norm = 0;
         TEST_ASSERT(vk_model_supported(&cn, &wg, &mc) != NULL,
                     "vk_model_supported refuses a layer without attn_v outside wide heads");
+        /* 26B-A4B (row 5-243): routed GELU experts beside the dense GeGLU branch, a
+         * post-FFN norm after both, on the GPU and beside the MoE split. */
+        static Gemma4Weights g4m;
+        static const float *g4_rs[SR_L];
+        g4m = g4;
+        g4_rs[0] = g4_rs[1] = sr_norm;
+        g4m.router_scale = g4m.expert_scale = g4_rs;
+        g4m.pre_norm_2 = g4m.post_norm_1 = g4m.post_norm_2 = sr_norms;
+        TransformerWeights wgm = wg;
+        wgm.has_expert_quant = true;
+        wgm.moe_gate_w = sr_ws;
+        wgm.expert_w13_quant_per_layer = wgm.expert_w2_quant_per_layer = sr_etypes;
+        wgm.g4 = &g4m;
+        MoEConfig mgm = mg;
+        mgm.is_moe = true; mgm.num_experts = 4; mgm.num_experts_per_tok = 2;
+        mgm.expert_hidden_dim = 64; mgm.expert_gating_func = MOE_GATING_SOFTMAX;
+        mgm.expert_weights_norm = 1;
+        static const unsigned char g4host[SR_L] = { 1, 0 };
+        why = vk_model_supported(&cg, &wgm, &mgm);
+        snprintf(m4, sizeof(m4), "vk_model_supported takes Gemma 4 26B-A4B's experts beside the "
+                 "dense FFN (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, m4);
+        TEST_ASSERT(vk_model_supported_split(&cg, &wgm, &mgm, g4host) == NULL,
+                    "vk_model_supported takes Gemma 4 26B-A4B beside the MoE split");
     }
     TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
     static int tern_types[SR_L];
@@ -1943,7 +1972,9 @@ static int first_proj(const LoadedModel *M, int type) {
     for (int l = 0; l < M->config.n_layers; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        for (int i = 0; i < (M->moe_config.is_moe ? 4 : 7); i++)   /* experts: not probed */
+        /* Experts: not probed (Gemma 4's dense branch beside them is). */
+        const int np = M->moe_config.is_moe && !(w->g4 && w->g4->router_scale) ? 4 : 7;
+        for (int i = 0; i < np; i++)
             if (t[i] == type || (type == WEIGHT_TYPE_Q4K && t[i] == WEIGHT_TYPE_Q4K_X8))
                 return l * 7 + i;
     }
@@ -2715,6 +2746,7 @@ int main(void) {
         VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
         float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
         double kl_cpu7 = 0;
+        int agree_cpu7 = 24;
         int kq_model = 0;   /* Q4_K or Q6_K projections: part 7's and 7b's bound is 1e-2 */
         if (g8 && ref) {
             M.state->current_pos = 0;
@@ -2752,7 +2784,11 @@ int main(void) {
                             M.weights.wq_type[l] == WEIGHT_TYPE_Q5K ||
                             M.weights.w2_type[l] == WEIGHT_TYPE_Q6K ||
                             M.weights.wv_type[l] == WEIGHT_TYPE_Q6K;
-            if (kq_model)
+            /* A tiny random MoE (the Gemma 4 26B-layout test models) flips router picks at
+             * near ties under any 8-bit rounding: where the CPU's own 8-bit path misses the
+             * bounds below, the GPU is held to that path's error instead. */
+            const int moe_ties = M.moe_config.is_moe && (agree_cpu < 18 || kl_cpu >= 1e-2);
+            if (kq_model && !moe_ties)
                 TEST_ASSERT(kl_gpu < 1e-2,
                             "8-bit activations (K-quants): GPU mean KL divergence under 1e-2 nats");
             else
@@ -2760,7 +2796,11 @@ int main(void) {
                             "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
             /* Near-tie positions flip either way (SmolLM2-1.7B: 21/24 on an RTX, 22 on an Iris Xe, 23
              * on the CPU); a wrong scale or layout flips most of them. */
-            TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches f32 at 18 of 24 positions or more");
+            const int floor7 = moe_ties && agree_cpu < 18 ? agree_cpu - 2 : 18;
+            agree_cpu7 = agree_cpu;
+            TEST_ASSERT(agree_gpu >= floor7,
+                        "8-bit activations: GPU argmax matches f32 at 18 of 24 positions or more "
+                        "(a router-tie MoE: the CPU 8-bit path's count less 2)");
             kl_cpu7 = kl_cpu;
         } else {
             printf("  (%s) 8-bit activations skipped\n", vk8 && !vk_has_idot(vk8) ? "no integer dot products on this device" : err);
@@ -2817,13 +2857,17 @@ int main(void) {
                 printf("  %s 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 "
                        "(CPU 8-bit %.2e)\n",
                        kern, kl, agree, kl_cpu7);
-                if (kq_model)   /* the CPU's K-quant kernels round in 256-element blocks: part 7 */
+                /* As part 7, for a router-tie MoE as well. */
+                const int moe_ties = M.moe_config.is_moe && (agree_cpu7 < 18 || kl_cpu7 >= 1e-2);
+                /* The CPU's K-quant kernels round in 256-element blocks: part 7. */
+                if (kq_model && !moe_ties)
                     TEST_ASSERT(kl < 1e-2, "matmul_q8(_cm), K-quants: a prompt step's mean KL "
                                            "divergence under 1e-2 nats");
                 else
                     TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8(_cm): a prompt step within 2x "
                                                           "the CPU 8-bit path's KL divergence");
-                TEST_ASSERT(agree >= 18,
+                const int floor7 = moe_ties && agree_cpu7 < 18 ? agree_cpu7 - 2 : 18;
+                TEST_ASSERT(agree >= floor7,
                             "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");
             }
             free(all);

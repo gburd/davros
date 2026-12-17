@@ -14,6 +14,7 @@ layout(push_constant, scalar) uniform P {
     uint rows, ne, k, gating, norm;   // gating: 0 softmax, 1 sigmoid, 2 softmax of the picks
     float scale;
     uint64_t bias;                    // [ne] logit bias, 0 = none
+    uint64_t escale;                  // [ne] per-expert weight scale, 0 = none (moe_route.comp)
 } p;
 #define MAXK 16
 void main() {
@@ -57,7 +58,9 @@ void main() {
     if (p.norm != 0u) sum = max(sum, 6.103515625e-5); else sum = 1.0;
     float sc = p.scale != 0.0 ? p.scale : 1.0;
     for (uint i = 0; i < p.k; i++) {
+        float wi = sw[i] / sum * sc;
+        if (p.escale != 0ul && int(sel[i]) >= 0) wi *= F32Buf(p.escale).v[sel[i]];
         I32Buf(p.pick).v[r * p.k + i] = int(sel[i]);
-        F32Buf(p.wgt).v[r * p.k + i] = sw[i] / sum * sc;
+        F32Buf(p.wgt).v[r * p.k + i] = wi;
     }
 }

@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-17: Gemma 4 26B-A4B on Vulkan (wip/w9-gemma4g, row 5-243)
+
+- What: vk_model.c runs gemma4_moe_ffn's layer on the GPU (record_g4_moe): the dense GeGLU
+  branch beside the experts (its w1/w3/w2 uploaded beside them, upload_g4_moe) normed by
+  post_norm_1; the router on rms(x) times router_scale / sqrt(dim) (one rmsnorm with the
+  scale folded into its weight); moe_route.comp's new escale multiplies each pick's weight by
+  its expert's scale; the GELU experts on pre_norm_2(x); moe_combine.comp's new set writes
+  their sum instead of adding it; then post_norm_2, the sum of the branches, post_ffw_norm
+  and the residual, then layer_output_scale. The MoE split runs the layer on the host:
+  host_ffn's run adds gemma4_layer_tail (the output scale) after ffn_forward_batch, and
+  Gemma 4's host layers take no partial runs (no hot-expert cache) and do not stream (the
+  streamed set holds no dense branch: stream_layout's shortcut).
+- Why: row 5-243 (agent models on the GPU). The refusal in vk_model_supported_split goes;
+  a dense model carrying Gemma 4's expert tables is refused instead.
+- Tests: test_vk_ops moe_route against moe_route_ref with escale, bit for bit.
+  test_vk_model on tiny 26B-layout checkpoints (6 layers, 16 experts top 4, fused gate_up,
+  Q4_K gate_up / Q5_1 down in q4m; w9-gemma4g g4m2.py), each part against the CPU: F32,
+  Q8_0 and q4m 481/481 on llvmpipe; plants (router input scale off, per-expert scale off,
+  GELU as SiLU, the dense branch zeroed) each fail 5 checks. The CPU reference now
+  dequantizes Q8_0 experts too (the CPU's executor dots them on 8-bit activations). The
+  8-bit-activation parts hold a MoE whose own CPU 8-bit path misses their bounds (a tiny
+  random router flips picks at near ties) to that path's error. test_backend_split's MoE
+  split on the F32 model: every host row has its FFN's bits alone, and the cached split
+  makes no cache; the output-scale plant fails the row checks.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/moe_route.comp, moe_route_ref.comp,
+  moe_combine.comp, src/engine/host_ffn.c, include/engine/host_ffn.h, tests/test_vk_ops.c,
+  tests/test_vk_model.c, tests/test_backend_split.c.
+
 ### 2026-12-17: Q5_0 and Q5_1 routed experts on CUDA (wip/w9-gemma4g, row 5-239)
 
 - What: cu_model.c's expert_type() takes GGUF Q5_0 as CU_WT_Q5_0 (the dense projections'

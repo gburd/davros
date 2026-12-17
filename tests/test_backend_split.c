@@ -54,6 +54,10 @@
  * hot-expert cache (DvHostFfn.cache_bytes: room for half of each layer's experts), in one group
  * and in two, against the uncached split by slot_match's bounds; the cache must stay within its
  * bytes and serve picks (partial host runs).
+ * Gemma 4 26B-A4B's layout (a dense branch beside the experts, the host's layer output
+ * scale) takes the split's checks but the streamed and cached ones, which it refuses: the
+ * cached split must make no cache. Its tiny test model in F32 (g4m2-f32): a quantized one's
+ * random router flips picks under the host's 8-bit activations past slot_match's median.
  * Then the split with every step streamed (DvHostFfn.stream_rows 1: the host layers'
  * experts copied to the GPU each step and run there): the GPU's own
  * kernels on the same weights, so the logits equal the whole model's bit
@@ -74,6 +78,7 @@
 #include "transformer/ffn.h"
 #include "transformer/forward.h"
 #include "transformer/gemma3n.h"
+#include "transformer/gemma4.h"
 #include "transformer/moe_stream.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
@@ -544,6 +549,10 @@ static int rowcheck_run(void *ud, int layer, float *x, int n) {
         if (ffn_forward_batch(&c->rs, &c->sb, &M.weights, &M.config, &M.moe_config, layer, 1, TP) !=
             TN_OK)
             return -1;
+        /* Gemma 4 26B-A4B: and the layer's output scale, as host_ffn's run. */
+        if (M.weights.g4 &&
+            gemma4_layer_tail(c->sb.x, NULL, 1, layer, &M.config, M.weights.g4, TP) != TN_OK)
+            return -1;
         c->rows++;
         c->bad += memcmp(c->sb.x, x + (size_t)r * dim, row) != 0;
     }
@@ -841,14 +850,29 @@ static void test_moe_split(const DvBackendOps *vk) {
         }
         trace_free(&one);
     }
-    /* shortcut: a layer with a shared expert does not stream (vk_model.c stream_layout). */
-    if (M.moe_config.n_shared_experts > 0) {
-        printf("  (shared experts do not stream yet) the streamed split skipped\n");
+    /* shortcut: a layer with a shared expert, or Gemma 4's dense branch beside its experts,
+     * does not stream (vk_model.c stream_layout), and Gemma 4's host layers run no partial
+     * FFN (host_ffn.c), so no cache. */
+    const int g4 = M.weights.g4 && M.weights.g4->router_scale;
+    if (M.moe_config.n_shared_experts > 0 || g4) {
+        printf("  (shared experts and Gemma 4's experts do not stream yet) the streamed split "
+               "skipped\n");
     } else {
         Trace st = moe_split_case(vk, &a, whole_b, n, 1);
         trace_free(&st);
     }
-    moe_cache_cases(vk, &a, whole_b, n);
+    if (g4) {
+        const size_t want = (size_t)M.config.dim * M.moe_config.expert_hidden_dim * 3 *
+                            (size_t)M.moe_config.num_experts * (size_t)n;
+        size_t used = 0;
+        unsigned long long partial = 0;
+        Trace c = moe_split_case_c(vk, &a, whole_b, n, 0, want, &used, &partial);
+        TEST_ASSERT(c.ok && used == 0 && partial == 0,
+                    "Gemma 4: no hot-expert cache, no partial host runs");
+        trace_free(&c);
+    } else {
+        moe_cache_cases(vk, &a, whole_b, n);
+    }
     unsetenv("DAVROS_VK_MOE_GROUPS");
     trace_free(&a);
 }

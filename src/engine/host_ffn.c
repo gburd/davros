@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "transformer/ffn.h"
 #include "transformer/forward.h"
+#include "transformer/gemma4.h"
 #include "transformer/moe_stream.h"
 
 #include <stdlib.h>
@@ -22,6 +23,10 @@ static int host_ffn_run(void *ud, int layer, float *x, int n) {
     size_t bytes = (size_t)n * (size_t)h->cfg->dim * sizeof(float);
     memcpy(h->sb.x, x, bytes);
     TernaryError e = ffn_forward_batch(&h->rs, &h->sb, h->w, h->cfg, h->mc, layer, n, h->tp);
+    /* Gemma 4: the layer's output scale after its FFN, as the CPU's forward pass (a MoE
+     * model has no per-layer embeddings). */
+    if (e == TN_OK && h->w->g4)
+        e = gemma4_layer_tail(h->sb.x, NULL, n, layer, h->cfg, h->w->g4, h->tp);
     if (e != TN_OK) {
         DLOG_ERROR("[moe-split] the host FFN of layer {} failed: {}", layer, tn_error_str(e));
         return -1;
@@ -205,7 +210,9 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     for (int l = 0; l < cfg->n_layers; l++)
     {
         h->layers[l] = (mask ? mask[l] != 0 : l < n_first) && moe_layer_is_moe(mc, l);
-        h->partial_ok[l] = h->layers[l] && moe_ffn_rows_partial_ok(w, cfg, mc, l);
+        /* Gemma 4's experts run beside its dense branch (gemma4_moe_ffn), which has no
+         * partial run. */
+        h->partial_ok[l] = h->layers[l] && !w->g4 && moe_ffn_rows_partial_ok(w, cfg, mc, l);
     }
     h->ffn.layers = h->layers;
     h->ffn.run = host_ffn_run;
