@@ -672,9 +672,14 @@ build/math/kernel_dispatch.o: src/math/kernel_dispatch.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -DTN_KERNEL_DISPATCH -c -o $@ $<
 else
+# In the sanitizer variant (CFLAGS with -O0: make test, make debug) the kernels build at -O1,
+# ASan's own recommended level: their intrinsics at -O0 made test_batch_core_preempt 2.5
+# times slower (row 1-31), and a loaded host held make test for hours. ASan and UBSan check
+# them as before.
+KERNEL_OPT = $(if $(filter -O0,$(CFLAGS)),-O1)
 $(KERNEL_OBJS): build/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(call NO_CONTRACT,$*) -c -o $@ $<
+	$(CC) $(CFLAGS) $(KERNEL_OPT) $(call NO_CONTRACT,$*) -c -o $@ $<
 endif
 
 # core/isa_need.c records the ISA the build's global flags allow (every TU

@@ -11,6 +11,9 @@
   the run like any failing binary. Without timeout(1) (stock macOS) nothing changes.
 - Why: test_batch_core_preempt ran 1-3 hours on a loaded arnold and held `make test` (rows
   1-31, 1-44); the 1200 s limit lived only in agents' scripts.
+- Also (rows 1-31, 1-43, 1-44): the debug variant compiles KERNEL_TUS at -O1 (KERNEL_OPT) with
+  ASan and UBSan on; master's test_batch_core_preempt took 2.5-2.9x as long beside it under the
+  same load. Not in the KERNEL_COPIES=1 rules (make dist's, never a sanitizer build).
 - Affected: Makefile, CHANGELOG.md.
 
 ### 2026-12-17: Qwen4's sparse-attention indexer on Vulkan (wip/w9-qwen4moe, row 5-231)
