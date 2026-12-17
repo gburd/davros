@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-17: a per-binary timeout in make test (wip/w9-flaky, row 1-47)
+
+- What: run-tests and test-tsan run each binary under `timeout $(TEST_TIMEOUT)` (default 1200,
+  0 for none); a timeout prints `FAIL: <binary> timed out after N s (TEST_TIMEOUT)` and fails
+  the run like any failing binary. Without timeout(1) (stock macOS) nothing changes.
+- Why: test_batch_core_preempt ran 1-3 hours on a loaded arnold and held `make test` (rows
+  1-31, 1-44); the 1200 s limit lived only in agents' scripts.
+- Affected: Makefile, CHANGELOG.md.
+
 ### 2026-12-17: Qwen4's sparse-attention indexer on Vulkan (wip/w9-qwen4moe, row 5-231)
 
 - What: qsa_store.comp (mode 0: each row's raw key into its slot's keys; mode 1: a row that

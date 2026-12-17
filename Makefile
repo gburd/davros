@@ -955,13 +955,26 @@ test: check-contract
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) $(SAN)" run-tests
 
+# Each test binary runs under timeout(1) for TEST_TIMEOUT seconds (0: no limit), so one that
+# stalls on a loaded host fails the run, named, instead of holding it for hours. Where
+# timeout(1) is missing (stock macOS) the binaries run without a limit.
+TEST_TIMEOUT ?= 1200
+TEST_RUN := $(if $(filter-out 0,$(TEST_TIMEOUT)),\
+                $(if $(shell command -v timeout),timeout $(TEST_TIMEOUT)))
+# test_run <command>: runs it under TEST_RUN; a timeout (status 124) names the command.
+define test_run
+$(if $(TEST_RUN),$(TEST_RUN) $(1); rc=$$?; [ $$rc -ne 124 ] || \
+    echo "FAIL: $(1) timed out after $(TEST_TIMEOUT) s (TEST_TIMEOUT)"; [ $$rc -eq 0 ],$(1))
+endef
+
 run-tests: $(LIB_OBJS) $(XTC_LIB) $(TEST_BINS) $(if $(filter 1,$(VULKAN)),$(VK_MOD)) $(if $(filter 1,$(CUDA)),$(CU_MOD)) $(if $(filter 1,$(HIP)),$(HIP_MOD))
 	@echo "=== Running tests ==="
 	@for t in $(TEST_BINS); do echo "--- $$t ---"; \
-	    LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" $$t || exit 1; done
+	    LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" \
+	    $(call test_run,$$t) || exit 1; done
 	@echo "--- build/tests/test_fit_measure (DAVROS_MOE_FUSED=0: the per-row MoE fallback) ---"; \
 	    DAVROS_MOE_FUSED=0 LSAN_OPTIONS="suppressions=$(CURDIR)/tests/lsan.supp:$$LSAN_OPTIONS" \
-	    build/tests/test_fit_measure || exit 1
+	    $(call test_run,build/tests/test_fit_measure) || exit 1
 	@echo "--- tools/test_eval_sets.py ---"; python3 tools/test_eval_sets.py
 	@echo "--- tools/test_agent_sessions.py ---"; python3 tools/test_agent_sessions.py
 	@echo "=== All tests passed ==="
@@ -1128,7 +1141,7 @@ test-tsan:
 		$(CC) $(CFLAGS_TSAN) -c -o build/tests/$$t.tsan.o tests/$$t.c || exit 1; \
 		$(CXX) -o build/tests/$$t.tsan build/tests/$$t.tsan.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS_TSAN) || exit 1; \
 		echo "=== Running $$t under TSan ==="; \
-		TSAN_OPTIONS="halt_on_error=0 exitcode=1" ./build/tests/$$t.tsan || status=1; \
+		TSAN_OPTIONS="halt_on_error=0 exitcode=1" $(call test_run,./build/tests/$$t.tsan) || status=1; \
 	done; \
 	if [ $$status -eq 0 ]; then echo "=== TSan: no races reported ==="; \
 	else echo "=== TSan: races reported, see output above ==="; fi; \
