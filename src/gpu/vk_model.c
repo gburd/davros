@@ -4099,8 +4099,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             return n;
         }
         if (submit_cut(m, ffn_fmas(m, n))) return 0;
-        block_in(m, y->rms_ffn, n, m->ne == 0 ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
-                                   : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
+        block_in(m, y->rms_ffn, n,
+                 m->ne == 0 ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
+                            : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
         if (m->ne > 0) {
             record_moe(m, y, n);
             if (m->q4) record_q4_post(m, n);

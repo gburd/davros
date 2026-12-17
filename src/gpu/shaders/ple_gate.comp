@@ -34,5 +34,6 @@ void main() {
     dot = wg_sum(dot) / sqrt(float(p.dim));
     float mag = sqrt(max(abs(dot), 1e-6));
     float g = 1.0 / (1.0 + exp(-(dot > 0.0 ? mag : (dot < 0.0 ? -mag : 0.0))));
-    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) GV.v[o + i] = V.v[row * p.dim + i] * g;
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL)
+        GV.v[o + i] = V.v[row * p.dim + i] * g;
 }

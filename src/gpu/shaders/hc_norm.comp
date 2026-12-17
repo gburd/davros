@@ -11,8 +11,12 @@ void main() {
     F32Buf X = F32Buf(p.x), G = F32Buf(p.g), O = F32Buf(p.out_);
     uint o = b * p.dim, gs = (b % p.hc) * p.dim;
     float ss = 0.0;
-    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) { float v = X.v[o + i]; ss += v * v; }
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) {
+        float v = X.v[o + i];
+        ss += v * v;
+    }
     ss = wg_sum(ss);
     float sc = 1.0 / sqrt(ss / float(p.dim) + p.eps);
-    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) O.v[o + i] = X.v[o + i] * sc * G.v[gs + i];
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL)
+        O.v[o + i] = X.v[o + i] * sc * G.v[gs + i];
 }
