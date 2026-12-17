@@ -469,11 +469,14 @@ static void test_parallel_packed_quantizes_once(void) {
 
 #if !defined(_WIN32)
 /* A dispatch from inside a dispatch on the same pool, which xtc_par refuses
- * (XTC_E_STATE) and runs nothing of. */
+ * (XTC_E_STATE) and runs nothing of. Whichever worker runs first makes it:
+ * worker 0 may run no chunk at all, as another can claim both. */
 static ThreadPool *g_nested_tp;
+static atomic_int g_nested_once;
 static void nested_task(void *arg, int thread_id, int start, int end) {
-    (void)start; (void)end;
-    if (thread_id == 0) threadpool_dispatch(g_nested_tp, write_id_task, arg, 8);
+    (void)thread_id; (void)start; (void)end;
+    if (atomic_exchange(&g_nested_once, 1) == 0)
+        threadpool_dispatch(g_nested_tp, write_id_task, arg, 8);
 }
 
 /* A refused dispatch must not return as if it ran (its output would be

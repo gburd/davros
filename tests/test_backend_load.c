@@ -441,14 +441,20 @@ static void test_fence_wait(void) {
 }
 #endif
 
-/* DvHost.run_par (ABI 22, row 5-186): n calls of 30 ms each run at once
- * (all in under twice one call's time), each item exactly once, on n
- * different threads where the host has n CPUs; a call made while one
- * runs, and n outside 1 .. DV_TP_MAX, run nothing and return -1. */
+/* DvHost.run_par (ABI 22, row 5-186): n calls run at once, each item exactly
+ * once, on n different threads where the host has n CPUs; a call made while
+ * one runs, and n outside 1 .. DV_TP_MAX, run nothing and return -1. At
+ * once means every item waits, up to 10 s, until all n have begun: items run
+ * one after another would each see fewer begun than n and give up. On a
+ * loaded host a thread may start late, but within that time, where the old
+ * bound (4 x 30 ms sleeps within 60 ms) failed at load 16. */
 typedef struct {
     atomic_int ran[DV_TP_MAX];
     pthread_t  who[DV_TP_MAX];
     atomic_int nested_rc;
+    atomic_int begun;     /* items begun */
+    int        n;
+    atomic_int met;       /* items that saw all n begun */
 } ParProbe;
 
 static void par_item(void *arg, int i) {
@@ -456,7 +462,11 @@ static void par_item(void *arg, int i) {
     atomic_fetch_add(&pp->ran[i], 1);
     pp->who[i] = pthread_self();
     if (i == 0) atomic_store(&pp->nested_rc, dv_backend_host()->run_par(par_item, pp, 1));
-    (void)xtc_thrd_sleep_ns(30LL * 1000 * 1000);
+    atomic_fetch_add(&pp->begun, 1);
+    const int64_t give_up = xtc_clock_mono() + 10LL * 1000 * 1000 * 1000;
+    while (atomic_load(&pp->begun) < pp->n && xtc_clock_mono() < give_up)
+        (void)xtc_thrd_sleep_ns(1000LL * 1000);
+    if (atomic_load(&pp->begun) >= pp->n) atomic_fetch_add(&pp->met, 1);
 }
 
 static void test_run_par(void) {
@@ -467,6 +477,9 @@ static void test_run_par(void) {
     ParProbe pp;
     memset(&pp, 0, sizeof(pp));
     atomic_store(&pp.nested_rc, 7);
+    /* Fewer CPUs than items: the pool has fewer threads, so the items do
+     * not wait for each other (pp.n 0) and only their count is checked. */
+    pp.n = xtc_ncpus() >= n ? n : 0;
     int64_t t0 = xtc_clock_mono();
     int rc = h->run_par(par_item, &pp, n);
     double ms = (double)(xtc_clock_mono() - t0) / 1e6;
@@ -474,12 +487,13 @@ static void test_run_par(void) {
     for (int i = 0; i < n; i++) once &= atomic_load(&pp.ran[i]) == 1;
     TEST_ASSERT(rc == 0 && once, "run_par runs each item once");
     TEST_ASSERT(atomic_load(&pp.nested_rc) == -1, "a run_par while one runs is refused");
-    if (xtc_ncpus() >= n) {
+    if (pp.n) {
         int distinct = 1;
         for (int i = 0; i < n; i++)
             for (int j = 0; j < i; j++) distinct &= !pthread_equal(pp.who[i], pp.who[j]);
-        TEST_ASSERT(ms < 60.0 && distinct, "the items run at once, each on its own thread");
-        printf("  run_par: 4 x 30 ms in %.1f ms\n", ms);
+        TEST_ASSERT(atomic_load(&pp.met) == n && distinct,
+                    "the items run at once, each on its own thread");
+        printf("  run_par: 4 items all begun in %.1f ms\n", ms);
     }
     TEST_ASSERT(h->run_par(par_item, &pp, 0) == -1 &&
                     h->run_par(par_item, &pp, DV_TP_MAX + 1) == -1,
