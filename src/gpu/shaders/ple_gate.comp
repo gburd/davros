@@ -1,0 +1,38 @@
+#version 450
+// Qwen4's n-gram embedding gate (qwen4.c ple_apply step 3, cu_kernels.cu ple_gate_kernel), one
+// workgroup per (row, stream): key's and res's streams normed (by nk and nq), their dot over
+// sqrt(dim), g = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), gv's stream = val g. key is normed
+// in place. key, res and gv are [rows][hc][dim], val [rows][dim], nk and nq [hc][dim].
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t key, res, val, nk, nq, gv;
+    uint dim, hc, n;
+    float eps;
+} p;
+void main() {
+    uint b = gl_WorkGroupID.x;   // row * hc + stream
+    if (b >= p.n) return;
+    F32Buf K = F32Buf(p.key), RS = F32Buf(p.res), V = F32Buf(p.val);
+    F32Buf NK = F32Buf(p.nk), NQ = F32Buf(p.nq), GV = F32Buf(p.gv);
+    uint row = b / p.hc, o = b * p.dim, gs = (b % p.hc) * p.dim;
+    float sk = 0.0, sq = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) {
+        float k = K.v[o + i], q = RS.v[o + i];
+        sk += k * k;
+        sq += q * q;
+    }
+    sk = wg_sum(sk);
+    sq = wg_sum(sq);
+    float ck = 1.0 / sqrt(sk / float(p.dim) + p.eps), cq = 1.0 / sqrt(sq / float(p.dim) + p.eps);
+    float dot = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) {
+        float kn = K.v[o + i] * ck * NK.v[gs + i];
+        K.v[o + i] = kn;
+        dot += kn * (RS.v[o + i] * cq * NQ.v[gs + i]);
+    }
+    dot = wg_sum(dot) / sqrt(float(p.dim));
+    float mag = sqrt(max(abs(dot), 1e-6));
+    float g = 1.0 / (1.0 + exp(-(dot > 0.0 ? mag : (dot < 0.0 ? -mag : 0.0))));
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) GV.v[o + i] = V.v[row * p.dim + i] * g;
+}

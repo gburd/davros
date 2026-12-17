@@ -1,0 +1,18 @@
+#version 450
+// Qwen4's hyper-connection norm (qwen4.c hc_norm, cu_kernels.cu hc_norm_kernel): one workgroup
+// per (row, stream); out's stream s = rmsnorm(x's stream s) * gamma's stream s. x and out are
+// [rows][hc][dim], gamma [hc][dim]; out may be x.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P { uint64_t x, g, out_; uint dim, hc, n; float eps; } p;
+void main() {
+    uint b = gl_WorkGroupID.x;   // row * hc + stream
+    if (b >= p.n) return;
+    F32Buf X = F32Buf(p.x), G = F32Buf(p.g), O = F32Buf(p.out_);
+    uint o = b * p.dim, gs = (b % p.hc) * p.dim;
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) { float v = X.v[o + i]; ss += v * v; }
+    ss = wg_sum(ss);
+    float sc = 1.0 / sqrt(ss / float(p.dim) + p.eps);
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) O.v[o + i] = X.v[o + i] * sc * G.v[gs + i];
+}

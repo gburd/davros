@@ -606,9 +606,10 @@ static void rowcheck_free(RowCheck *c) {
 /* Host FFN runs per host layer that a's steps took: 1 + DECODE in one
  * group, 1 + 2 x DECODE (the two-row decode steps in two groups; the
  * prefill step's 6 + 3 rows in one or two) in two, as
- * DAVROS_VK_MOE_GROUPS says; unset (measured), either. */
+ * DAVROS_VK_MOE_GROUPS says; unset (measured), either. A Qwen4 part runs
+ * one group whatever the variable says (vk_model.c's group_cut). */
 static int calls_ok(unsigned long long calls, int nh) {
-    const char *g = getenv("DAVROS_VK_MOE_GROUPS");
+    const char *g = M.weights.q4 ? "0" : getenv("DAVROS_VK_MOE_GROUPS");
     unsigned long long one = (unsigned long long)(1 + DECODE) * nh;
     unsigned long long lo = (unsigned long long)(1 + 2 * DECODE) * nh, hi = lo + nh;
     if (g && atoi(g) < 2) return calls == one;

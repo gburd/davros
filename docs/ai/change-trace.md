@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-17. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-17: Qwen4 and Qwen3.5/3.6-MoE on Vulkan (wip/w9-qwen4moe, row 5-231)
+
+- What: vk_model.c runs Qwen4 (qwen4exp) in the CUDA module's order: hc_norm.comp,
+  hc_elem.comp (act, mix, combine, fill, zero), ple_gate.comp, ple_conv.comp (a per-slot ring
+  keyed by position), q35_delta.comp's sig_gate (Qwen4's sigmoid(z) gate), stage_ngram (the
+  host hashes and decodes each row's n-gram rows into pemb), upload_q4, record_q4_pre /
+  record_q4_post, the head mixer before the classifier. vk_model_supported's w->q4 and
+  q35_supported's is_moe refusals are gone, so qwen35moe runs too, whole or as the MoE split.
+- Why: row 5-231's Vulkan half (agent models on the GPU).
+- Caveats: a Qwen4 part holds every layer; the split runs a step in one group (group_cut 0,
+  no overlap probe: res lives at row offset 0 across segments); Qwen4's layers do not stream;
+  until the next commit's indexer shaders a Qwen4 part refuses a context past the dense
+  budget. Shader loads through an optional address load from a valid one, then select (lavapipe
+  runs the load either way).
+- Verified: see the commit message.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/{hc_norm,hc_elem,ple_gate,ple_conv,
+  q35_delta}.comp, tests/test_vk_model.c, tests/test_backend_split.c, CHANGELOG.md.
+
 ### 2026-12-17: Qwen4 and Qwen3.5/3.6-MoE on the CUDA MoE split (wip/w9-qwen4moe, row 5-231)
 
 - What: host_ffn_model_ok allows linear-attention models (Qwen3.5/3.6, Qwen4: the state is the

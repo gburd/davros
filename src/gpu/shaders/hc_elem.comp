@@ -1,0 +1,45 @@
+#version 450
+// Qwen4's hyper-connection elementwise steps (qwen4.c, cu_kernels.cu hc_act/hc_mix/hc_combine),
+// a thread per output element; mode picks the step.
+//   0 act:     lo [rows][lr + ni] / hc: the ni injection logits into inj [rows][ni], the lr
+//              low-rank values SiLU'd into lr [rows][lr]. n = rows * (lr + ni).
+//   1 mix:     out[r][d] = (1 / hc) sum_s xn[r][s][d] sigmoid(gate[r][s][d]), streams in
+//              order. n = rows * dim.
+//   2 combine: res[r][s][d] += 2 sigmoid(inj[r][s]) y[r][d]. n = rows * hc * dim.
+//   3 fill:    res[r][s][d] = y[r][d] (the embedding into every stream).
+//   4 zero:    a[t] = 0 (a block's output rows, before its x += writes). n elements.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t a, b, c, d;
+    uint n, dim, hc, lr, ni, mode;
+} p;
+float sigm(float v) { return 1.0 / (1.0 + exp(-v)); }
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= p.n) return;
+    if (p.mode == 0u) {   // a lo, b lr, c inj
+        F32Buf LO = F32Buf(p.a), LR = F32Buf(p.b), IN = F32Buf(p.c);
+        uint w = p.lr + p.ni, r = t / w, i = t % w;
+        float v = LO.v[t] * (1.0 / float(p.hc));
+        if (i < p.lr) LR.v[r * p.lr + i] = v * sigm(v);
+        else IN.v[r * p.ni + (i - p.lr)] = v;
+    } else if (p.mode == 1u) {   // a xn, b gate, c out
+        F32Buf XN = F32Buf(p.a), GT = F32Buf(p.b), O = F32Buf(p.c);
+        uint r = t / p.dim, dd = t % p.dim, row = r * p.hc * p.dim;
+        float acc = 0.0;
+        for (uint s = 0; s < p.hc; s++) {
+            uint o = row + s * p.dim + dd;
+            acc += XN.v[o] * sigm(GT.v[o]);
+        }
+        O.v[t] = acc * (1.0 / float(p.hc));
+    } else if (p.mode == 4u) {
+        F32Buf(p.a).v[t] = 0.0;
+    } else {   // a res, b y, c inj
+        F32Buf RS = F32Buf(p.a), Y = F32Buf(p.b), IN = F32Buf(p.c);
+        uint r = t / (p.hc * p.dim), s = t / p.dim % p.hc, dd = t % p.dim;
+        float v = Y.v[r * p.dim + dd];
+        if (p.mode == 3u) RS.v[t] = v;
+        else RS.v[t] += 2.0 * sigm(IN.v[r * p.hc + s]) * v;
+    }
+}

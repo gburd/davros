@@ -1601,8 +1601,8 @@ static void supported_refusals(void) {
                  why ? why : "accepted");
         TEST_ASSERT(why != NULL, msg);
     }
-    /* Qwen3.5's Gated DeltaNet (row 5-215): a 128-wide state runs; routed
-     * experts beside it (Qwen3.5-MoE) and other state widths do not. */
+    /* Qwen3.5's Gated DeltaNet (row 5-215): a 128-wide state runs, other state widths do
+     * not; routed experts beside it (Qwen3.5-MoE, row 5-231) take moe_supported's checks. */
     static float *q35_f[SR_L];
     static int *q35_t[5] = { sr_types, sr_types, sr_types, sr_types, sr_types };
     MoEConfig q = mc;
@@ -1623,8 +1623,10 @@ static void supported_refusals(void) {
                 "vk_model_supported refuses a Gated DeltaNet state other than 128 wide");
     q2 = q;
     q2.is_moe = true;
-    TEST_ASSERT(vk_model_supported(&cq, &wq, &q2) != NULL,
-                "vk_model_supported refuses Qwen3.5-MoE's routed experts");
+    why = vk_model_supported(&cq, &wq, &q2);
+    TEST_ASSERT(why && !strstr(why, "Qwen3.5"),
+                "vk_model_supported takes Qwen3.5-MoE's layers to moe_supported's checks (here "
+                "experts not in the stacked layout)");
 }
 
 /* vk_dev_tune (row 5-160): the measured devices' entries by PCI ID, the
@@ -2220,6 +2222,10 @@ static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) 
     VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 1200, 2 * C,
                                  err, sizeof(err));
     unsetenv("DAVROS_VK_ROWS_SPLIT");
+    if (!g && M->weights.q4) {
+        printf("  (a long block beside a split one: %s) skipped\n", err);
+        return;
+    }
     TEST_ASSERT(g != NULL, "upload the model (a long block beside a split one)");
     float *gl = (float *)malloc((size_t)V * sizeof(float));
     int tk[2 * C], ps[2 * C], sl[2 * C], ok = g && gl;

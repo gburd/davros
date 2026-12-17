@@ -5,9 +5,9 @@
 // q and k of the row's q/k head are L2-normalized (to shared memory), beta = sigmoid(beta),
 // g = exp(a * softplus(alpha + dt_bias)); then S *= g, v_pred[d] = sum_i S[i][d] k[i],
 // S[i][d] += k[i] beta (v[d] - v_pred[d]), o[d] = sum_i S[i][d] q[i] / sqrt(SS), and the
-// gated norm o = rmsnorm(o) * nw * silu(z). As the conv, a row whose slot differs from the
-// row before it loads that slot's state, a row at position 0 takes zeros, and the slot's
-// last row stores it back.
+// gated norm o = rmsnorm(o) * nw * silu(z) (Qwen4, sig_gate: * sigmoid(z)). As the conv,
+// a row whose slot differs from the row before it loads that slot's state, a row at
+// position 0 takes zeros, and the slot's last row stores it back.
 //   xc   [rows][C]  the conv's output [q (nk heads) | k (nk heads) | v (nv heads)], each SS
 //   z    [rows][nv * SS], beta and alpha [rows][nv]
 //   st   [slot][nlin][nv][SS][SS]
@@ -17,7 +17,7 @@ layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint SS = 128;
 layout(push_constant, scalar) uniform P {
     uint64_t xc, z, beta, alpha, st, out_, a, dtb, nw, pos, slot;
-    uint rows, nk, nv, li, nlin, block_heads;
+    uint rows, nk, nv, li, nlin, block_heads, sig_gate;
     float eps;
 } p;
 shared float qs[SS], ks[SS];
@@ -59,7 +59,8 @@ void main() {
         float ss2 = wg_sum(o * o);
         float zd = Z.v[(r * p.nv + hv) * SS + d];
         o = o / sqrt(ss2 / float(SS) + p.eps) * NW.v[d];
-        O.v[(r * p.nv + hv) * SS + d] = o * (zd / (1.0 + exp(-zd)));
+        float sg = 1.0 / (1.0 + exp(-zd));
+        O.v[(r * p.nv + hv) * SS + d] = o * (p.sig_gate != 0u ? sg : zd * sg);
         if (r + 1u == p.rows || uint(SL.v[r + 1u]) != sl)
             [[unroll]] for (uint i = 0; i < SS; i++) ST.v[i * SS + d] = S[i];
     }

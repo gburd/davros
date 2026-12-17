@@ -1,0 +1,34 @@
+#version 450
+// Qwen4's n-gram embedding conv (qwen4.c ple_apply step 4, cu_kernels.cu ple_conv_kernel): a
+// thread per channel c of C = hc * dim walks the step's rows in order:
+// res[r][c] += gv[r][c] + silu(w[c][K-1] cn[r][c] + sum_j w[c][j] hist(pos - (K - 1 - j) dil)),
+// then hist(pos) = cn[r][c]. The history is a ring of
+// (K - 1) dil + 1 rows a slot keyed by position (hist [slot][kr][C], row pos % kr), so writing
+// pos keeps pos - kr + 1 .. pos; a position before 0 reads 0, so a sequence needs no reset, and
+// a row run again (no later position run since) reads what it read the first time.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t res, gv, cn, hist, w, pos, slot;
+    uint rows, C, K, dil;
+} p;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= p.C) return;
+    F32Buf RS = F32Buf(p.res), GV = F32Buf(p.gv), CN = F32Buf(p.cn), H = F32Buf(p.hist);
+    F32Buf W = F32Buf(p.w);
+    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
+    int kr = int((p.K - 1u) * p.dil + 1u);
+    for (uint r = 0; r < p.rows; r++) {
+        int ps = POS.v[r];
+        uint hs = uint(SL.v[r]) * uint(kr) * p.C;
+        uint o = r * p.C + c;
+        float acc = W.v[c * p.K + p.K - 1u] * CN.v[o];
+        for (uint j = 0; j + 1u < p.K; j++) {
+            int q = ps - int((p.K - 1u - j) * p.dil);
+            if (q >= 0) acc += W.v[c * p.K + j] * H.v[hs + uint(q % kr) * p.C + c];
+        }
+        RS.v[o] += GV.v[o] + acc / (1.0 + exp(-acc));
+        H.v[hs + uint(ps % kr) * p.C + c] = CN.v[o];
+    }
+}

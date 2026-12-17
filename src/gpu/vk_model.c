@@ -10,8 +10,10 @@
 #include "quant/trellis.h"
 #include "core/unpack.h"
 #include "transformer/gemma4.h"
+#include "transformer/qwen4.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #if !defined(_WIN32)
 #include <poll.h>
@@ -26,6 +28,8 @@
 /* A slot's rows one step may record for a draft undo: its decode row and up to 8 drafts
  * (SPEC_POLICY_MAX_DEPTH, engine/spec_policy.h; the module links nothing of the engine). */
 #define VK_Q35_RB_ROWS 9
+/* Qwen4: each slot's last tokens by position, for the n-gram hashes (ngram <= 8). */
+#define Q4_TOKS 8
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
 #define MOE_MV_ENTRIES 16 /* moe_mv.comp up to this many entries (2 rows at top-8), moe_mm past */
@@ -195,11 +199,24 @@ typedef struct {
 } PQ35Conv;
 typedef struct {
     uint64_t xc, z, beta, alpha, st, out, a, dtb, nw, pos, slot;
-    uint32_t rows, nk, nv, li, nlin, block_heads;
+    uint32_t rows, nk, nv, li, nlin, block_heads, sig_gate;
     float eps;
 } PQ35Delta;
 typedef char pq35delta_fits_check[sizeof(PQ35Delta) <= 128 ? 1 : -1];
 typedef struct { uint64_t qg, q; uint32_t rows, nq, hd, mode; } PQ35Gate;
+/* Qwen4's shaders (hc_norm.comp, hc_elem.comp, ple_gate.comp, ple_conv.comp). */
+typedef struct { uint64_t x, g, out; uint32_t dim, hc, n; float eps; } PHcNorm;
+typedef struct { uint64_t a, b, c, d; uint32_t n, dim, hc, lr, ni, mode; } PHcElem;
+enum { HC_ACT, HC_MIX, HC_COMBINE, HC_FILL, HC_ZERO };
+typedef struct {
+    uint64_t key, res, val, nk, nq, gv;
+    uint32_t dim, hc, n;
+    float eps;
+} PPleGate;
+typedef struct {
+    uint64_t res, gv, cn, hist, w, pos, slot;
+    uint32_t rows, C, K, dil;
+} PPleConv;
 typedef struct { uint64_t x, out, signs, bt; uint32_t n, a, p, pad; float norm; } PTrRht;
 typedef struct { uint64_t codes, x, out, scales, rowmap, table; uint32_t n, d, rows, k, grows, accumulate; } PTrMv;
 typedef struct { uint64_t codes, out, scales, rowmap, table; uint32_t n, k, grows, f32; } PTrDq;
@@ -550,6 +567,26 @@ struct VkModel {
     VkBuf *rb_snap, *rb_rec;
     int *rb_p0, *rb_n, *rb_pos, *rb_rows, *rb_step;
     int rb_on;                            /* the step being recorded has armed slots */
+    /* Qwen4 (q4 set; transformer/qwen4.h, the CUDA module's record_q4_* order): the step's
+     * hc residual streams res [R][hc * dim] and the mixers' scratch (xn [R][hc * dim], lo
+     * [R][lr + hc], lrb [R][lr], gate [R][hc * dim], inj [R][hc]); each layer's attention and
+     * FFN mixer and the head's (mix_down, mix_up, mix_norm: 2 a layer, then the head; their
+     * shader types tmix_down, tmix_up). The n-gram embedding's layer ple (-1: none), its key
+     * and value projections, norms and conv taps, each slot's conv ring ple_hist [slot][(k - 1)
+     * ngram + 1][hc * dim] (by position), the step's decoded table rows (pemb [R][ple_w],
+     * uploaded with the step), key, val, gv and cn; each slot's last Q4_TOKS tokens by
+     * position (q4_tok, host side), from which the step hashes each row's n-grams. The step's
+     * row order (ord) is the step's own, so the conv walks rows 0 .. n - 1. */
+    const Qwen4Weights *q4;
+    int q4_hc, lr, wide, ple, ple_w;
+    VkBuf **mix_down, **mix_up, **mix_norm;
+    int *tmix_down, *tmix_up;
+    VkBuf *res, *xn, *lo, *lrb, *gate, *inj;
+    VkBuf *ple_key, *ple_val, *ple_nk, *ple_nq, *ple_nc, *ple_conv, *ple_hist;
+    int tple_key, tple_val;
+    VkBuf *pemb, *pkey, *pval, *pgv, *pcn;
+    int *q4_tok;
+    VkPipe *p_hc_norm, *p_hc_elem, *p_ple_gate, *p_ple_conv;
 };
 
 /* The host's model-format helpers (vk_model_set_host): the module links
@@ -789,13 +826,44 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
     return NULL;
 }
 
+/* Qwen4's hyper-connections and n-gram embedding as this module runs them (record_q4_*,
+ * the CUDA module's q4_unsupported), or why not. A Qwen4 part holds every layer
+ * (vk_model_create_split): a later part would get rows of dim, not the hc streams, and the
+ * n-gram layer needs the tokens. */
+static int map_type(int t, int q5k);
+
+/* A weight type upload_w takes for a mixer or an n-gram projection (no trellis, nothing it
+ * reads as F32 but F32 itself). */
+static int q4_type_ok(int t) {
+    const int wt = map_type(t, 0);
+    return wt != WT_TR && wt != WT_TERN && (wt != WT_F32 || t == WEIGHT_TYPE_F32);
+}
+
+static const char *q4_supported(const Config *cfg, const TransformerWeights *w,
+                                const MoEConfig *mc) {
+    const Qwen4Weights *q = w->q4;
+    if (!mc || !mc->has_linear_attn || !mc->is_moe || !q->attn || !q->ffn)
+        return "Qwen4 without its Gated DeltaNet and routed experts is not a model this path knows";
+    if (q->mtp_eh) return "Qwen4's MTP block runs on the CPU only";
+    for (int j = 0; j <= 2 * cfg->n_layers; j++) {
+        const Qwen4Mixer *x = j == 2 * cfg->n_layers ? &q->head
+                              : j % 2 ? &q->ffn[j / 2] : &q->attn[j / 2];
+        if (!q4_type_ok(x->down_type) || !q4_type_ok(x->up_type))
+            return "a hyper-connection mixer type the Vulkan module does not read";
+    }
+    if ((q->hc * cfg->dim) % 256 || q->low_rank % 32)
+        return "hyper-connection widths the Vulkan shaders do not take";
+    if (q->ple_layer >= 0 && ((q->n_heads * q->row_dim) % 32 || q->conv_k > 8 ||
+                              !q4_type_ok(q->key_type) || !q4_type_ok(q->value_type)))
+        return "an n-gram embedding the Vulkan module does not read";
+    return NULL;
+}
+
 /* Qwen3.5/3.6's shapes and weights as q35_conv.comp and q35_delta.comp take
  * them, or why not. */
 static const char *q35_supported(const Config *cfg, const TransformerWeights *w,
                                  const MoEConfig *mc, const unsigned char *host) {
-    if (mc->is_moe || host)
-        return "Qwen3.5/3.6's routed experts are not on the GPU path yet (only the dense "
-               "Qwen3.5 models are)";
+    (void)host;
     /* q35_delta.comp: a thread per state column, the state in registers. */
     if (mc->ssm_state_size != 128 || mc->ssm_conv_kernel < 2 || mc->ssm_conv_kernel > 8)
         return "a Gated DeltaNet state other than 128 wide, or a conv kernel outside 2-8, is "
@@ -897,8 +965,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
                "yet";
     if (w->g3n || cfg->altup_n > 0)
         return "AltUp streams and LAuReL (Gemma 3n) are not on the GPU path yet";
-    if (w->q4)
-        return "hyper-connections and the n-gram embedding (Qwen4) are not on the GPU path yet";
+    if (w->q4) {
+        const char *why = q4_supported(cfg, w, mc);
+        if (why) return why;
+    }
     if (w->ffn_sparsity)
         return "the FFN's activation sparsity (Gemma 3n) is not on the GPU path yet";
     if (w->ffn_dim) return "per-layer FFN widths (Gemma 4) are not on the GPU path yet";
@@ -979,6 +1049,32 @@ static void embed_row(const VkModel *m, float *out, int t) {
     /* Gemma's sqrt(dim), as transformer_embed_token. */
     if (m->cfg->embd_scale > 0.0f)
         for (int i = 0; i < m->dim; i++) out[i] *= m->cfg->embd_scale;
+}
+
+/* Qwen4's n-gram embedding rows of the step's row r: the table rows of token t's n-grams
+ * with its slot's tokens before pos (q4_tok, by position; none before 0, which cuts the
+ * window as the CPU's q4_prev reset does), decoded by the host into pemb's row r; then t
+ * becomes the slot's token at pos. A slot's rows come in position order, so each row's
+ * predecessors are staged before it (the CUDA module's stage_ngram). */
+static void stage_ngram(VkModel *m, float *emb, int t, int pos, int sl) {
+    const Qwen4Weights *q = m->q4;
+    int *ring = m->q4_tok + (size_t)sl * Q4_TOKS;
+    if (t < 0 || t >= m->vocab) {
+        memset(emb, 0, (size_t)m->ple_w * 4);
+        return;
+    }
+    int prev[Q4_MAX_NGRAM];
+    for (int j = 0; j < Q4_MAX_NGRAM; j++)
+        prev[j] = j < Q4_TOKS && pos - 1 - j >= 0 ? ring[(pos - 1 - j) % Q4_TOKS] : -1;
+    uint64_t rows[Q4_MAX_PLE_HEADS];
+    qwen4_ngram_rows(rows, t, prev, q);
+    for (int h = 0; h < q->n_heads; h++) {
+        float *o = emb + (size_t)h * q->row_dim;
+        const uint8_t *src = q->table + rows[h] * q->table_row_bytes;
+        if (rows[h] >= q->table_rows || g_host->dequant(o, src, q->table_type, (size_t)q->row_dim))
+            memset(o, 0, (size_t)q->row_dim * 4);
+    }
+    ring[pos % Q4_TOKS] = t;
 }
 
 int vk_q8_0_source_type(int weight_type) {
@@ -1510,6 +1606,44 @@ static int upload_linear(VkModel *m, Layer *y, int l, int q5) {
     return y->lconv && y->lssm_a && y->ldtb && y->lnorm ? 0 : -1;
 }
 
+/* Qwen4's mixers (each layer's attention and FFN mixer, then the head's: norm [hc * dim],
+ * down [hc * dim -> lr + hc, the head's lr], up [lr -> hc * dim]) and the n-gram
+ * embedding's key and value projections, norms and conv taps, in their shader types (the
+ * CUDA module's upload_q4). 0, or -1 when an upload failed. */
+static int upload_q4(VkModel *m) {
+    const Qwen4Weights *q = m->q4;
+    const int nm = 2 * m->n_layers + 1, q5 = vk_q5k_native(m->vk);
+    m->mix_down = (VkBuf **)calloc((size_t)nm, sizeof(VkBuf *));
+    m->mix_up = (VkBuf **)calloc((size_t)nm, sizeof(VkBuf *));
+    m->mix_norm = (VkBuf **)calloc((size_t)nm, sizeof(VkBuf *));
+    m->tmix_down = (int *)calloc((size_t)nm, sizeof(int));
+    m->tmix_up = (int *)calloc((size_t)nm, sizeof(int));
+    if (!m->mix_down || !m->mix_up || !m->mix_norm || !m->tmix_down || !m->tmix_up) return -1;
+    for (int i = 0; i < nm; i++) {
+        const Qwen4Mixer *x = i == nm - 1 ? &q->head : i % 2 ? &q->ffn[i / 2] : &q->attn[i / 2];
+        const int nd = m->lr + (i == nm - 1 ? 0 : m->q4_hc);
+        m->tmix_down[i] = map_type(x->down_type, q5);
+        m->tmix_up[i] = map_type(x->up_type, q5);
+        m->mix_norm[i] = upload(m, x->norm, (size_t)m->wide * 4);
+        m->mix_down[i] = upload_w(m, x->down, x->down_type, m->tmix_down[i], m->wide, nd);
+        m->mix_up[i] = upload_w(m, x->up, x->up_type, m->tmix_up[i], m->lr, m->wide);
+        if (!m->mix_norm[i] || !m->mix_down[i] || !m->mix_up[i]) return -1;
+        m->wt_mask |= 1u << m->tmix_down[i] | 1u << m->tmix_up[i];
+    }
+    if (m->ple < 0) return 0;
+    m->tple_key = map_type(q->key_type, q5);
+    m->tple_val = map_type(q->value_type, q5);
+    m->ple_key = upload_w(m, q->key, q->key_type, m->tple_key, m->ple_w, m->wide);
+    m->ple_val = upload_w(m, q->value, q->value_type, m->tple_val, m->ple_w, m->dim);
+    m->wt_mask |= 1u << m->tple_key | 1u << m->tple_val;
+    m->ple_nk = upload(m, q->norm_key, (size_t)m->wide * 4);
+    m->ple_nq = upload(m, q->norm_query, (size_t)m->wide * 4);
+    m->ple_nc = upload(m, q->norm_conv, (size_t)m->wide * 4);
+    m->ple_conv = upload(m, q->conv, (size_t)m->wide * (size_t)q->conv_k * 4);
+    return m->ple_key && m->ple_val && m->ple_nk && m->ple_nq && m->ple_nc && m->ple_conv ? 0
+                                                                                       : -1;
+}
+
 static VkBuf *scratch(VkModel *m, size_t bytes) {
     VkBuf *b = vk_buf_new(m->vk, bytes, 0);
     if (b) m->device_bytes += bytes;
@@ -1563,8 +1697,26 @@ void vk_model_free(VkModel *m) {
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
                     m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
                     m->c_stage, m->shy, m->shl, m->rs, m->cs, m->sqkv, m->sconv, m->sz,
-                    m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec };
+                    m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec,
+                    m->res, m->xn, m->lo, m->lrb, m->gate, m->inj, m->ple_key, m->ple_val,
+                    m->ple_nk, m->ple_nq, m->ple_nc, m->ple_conv, m->ple_hist, m->pemb, m->pkey,
+                    m->pval, m->pgv, m->pcn };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
+    for (int j = 0; m->mix_down && j <= 2 * m->n_layers; j++) {
+        vk_buf_free(c, m->mix_down[j]);
+        vk_buf_free(c, m->mix_up[j]);
+        vk_buf_free(c, m->mix_norm[j]);
+    }
+    free(m->mix_down);
+    free(m->mix_up);
+    free(m->mix_norm);
+    free(m->tmix_down);
+    free(m->tmix_up);
+    free(m->q4_tok);
+    vk_pipe_free(c, m->p_hc_norm);
+    vk_pipe_free(c, m->p_hc_elem);
+    vk_pipe_free(c, m->p_ple_gate);
+    vk_pipe_free(c, m->p_ple_conv);
     free(m->st_lay);
     free(m->c_hpick);
     free(m->c_hwgt);
@@ -1876,6 +2028,22 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         return NULL;
     }
     const char *why = host ? vk_model_supported_split(cfg, w, mc, host->layers) : NULL;
+    if (!why && w->q4 && (l0 != 0 || l1 != cfg->n_layers))
+        why = "a Qwen4 part holds every layer (the hc streams and the n-gram embedding do not "
+              "cross parts yet)";
+    /* shortcut: the indexer's sparse picks are not in this module yet (the CUDA module has
+     * them), so a Qwen4 part attends densely and its context stops where Qwen4 starts
+     * picking blocks (qwen4_qsa_pick: every cell while (pos + 1) / ratio blocks fit top_k /
+     * ratio). Lift it with the QSA shaders. */
+    const int dense = w->q4 && w->q4->qsa && mc && mc->qsa_ratio > 0
+                          ? (mc->qsa_top_k / mc->qsa_ratio + 1) * mc->qsa_ratio - 1 : INT_MAX;
+    if (!why && max_seq > dense) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "Qwen4's sparse attention indexer is not on the Vulkan path "
+                     "yet: a context of %d positions passes its dense budget; use --ctx-size %d "
+                     "or less", max_seq, dense);
+        return NULL;
+    }
     if (why) {
         if (err && err_cap) snprintf(err, err_cap, "%s", why);
         return NULL;
@@ -1898,6 +2066,13 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->ss = mc->ssm_state_size; m->ck = mc->ssm_conv_kernel;
         m->vd = mc->ssm_inner_size; m->conv = 2 * m->nkh * m->ss + m->vd;
         for (int l = l0; l < l1; l++) m->n_lin += q35_lin(mc, l);
+    }
+    m->ple = -1;
+    if (w->q4) {
+        m->q4 = w->q4;
+        m->q4_hc = w->q4->hc; m->lr = w->q4->low_rank; m->wide = m->q4_hc * m->dim;
+        m->ple = w->q4->ple_layer;   /* a Qwen4 part holds every layer (q4_supported) */
+        m->ple_w = m->ple >= 0 ? w->q4->n_heads * w->q4->row_dim : 0;
     }
     if (mc && mc->is_moe) {
         m->ne = mc->num_experts;
@@ -2167,6 +2342,22 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         vk_pipe_set_name(m->p_q35_delta, "q35_delta");
         vk_pipe_set_name(m->p_q35_gate, "q35_gate");
     }
+    if (m->q4) {
+        m->p_hc_norm = vk_pipe_new(vk, VKS_HC_NORM, VKS_HC_NORM_LEN, (uint32_t)sizeof(PHcNorm),
+                                   local, 1);
+        m->p_hc_elem = vk_pipe_new(vk, VKS_HC_ELEM, VKS_HC_ELEM_LEN, (uint32_t)sizeof(PHcElem),
+                                   local, 1);
+        m->p_ple_gate = vk_pipe_new(vk, VKS_PLE_GATE, VKS_PLE_GATE_LEN,
+                                    (uint32_t)sizeof(PPleGate), local, 1);
+        m->p_ple_conv = vk_pipe_new(vk, VKS_PLE_CONV, VKS_PLE_CONV_LEN,
+                                    (uint32_t)sizeof(PPleConv), local, 1);
+        if (!m->p_hc_norm || !m->p_hc_elem || !m->p_ple_gate || !m->p_ple_conv)
+            FAIL("could not create the compute pipelines");
+        vk_pipe_set_name(m->p_hc_norm, "hc_norm");
+        vk_pipe_set_name(m->p_hc_elem, "hc_elem");
+        vk_pipe_set_name(m->p_ple_gate, "ple_gate");
+        vk_pipe_set_name(m->p_ple_conv, "ple_conv");
+    }
     m->gpu_moe = gpu_experts(m, l0, l1);
     m->st_lead = m->st_copy = -1;
     m->c_open = -1;
@@ -2339,8 +2530,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             y->w3 = upload_proj(m, y, 6, w->w3[l], w->w3_type[l], y->t3, dim, hid,
                                  tscale(w->s3, l));
         }
-        y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
-        y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
+        /* Qwen4: the hyper-connection mixers are the norms (upload_q4). */
+        if (!m->q4) {
+            y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
+            y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
+        }
         if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l])
             y->sub_att = upload(m, w->rms_attn_sub_norm[l], (size_t)qd * 4);
         if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l])
@@ -2369,7 +2563,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->q5k_own = q5;
         if ((!y->lin && (!y->wq || !y->wk || (w->wv[l] && !y->wv) || !y->wo)) ||
             (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
-            !y->rms_att || !y->rms_ffn ||
+            (!m->q4 && (!y->rms_att || !y->rms_ffn)) ||
             (qn && !y->qn) || (kn && !y->kn) || (w->bo && w->bo[l] && !y->bo) ||
             (w->attn_sinks && w->attn_sinks[l] && !y->sinks) ||
             (w->rms_post_att_weight && w->rms_post_att_weight[l] && !y->post_att) ||
@@ -2377,7 +2571,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             FAIL("out of device memory uploading the weights");
     }
     if (m->last) {
-        m->rms_final = upload(m, w->rms_final_weight, (size_t)dim * 4);
+        /* Qwen4 has no output norm: the head's mixer is it (record_q4_head). */
+        if (!m->q4) m->rms_final = upload(m, w->rms_final_weight, (size_t)dim * 4);
         if (w->wcls_raw && w->wcls_raw_type == GGUF_TYPE_Q8_0) {
             /* The CPU classifier is the Q8_0 table itself (2026-11-15): the
              * same weights on the GPU, half the bytes of an F16 copy. */
@@ -2394,8 +2589,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             m->tcls = WT_F16;
         }
         m->wt_mask |= 1u << m->tcls;
-        if (!m->rms_final || !m->wcls) FAIL("out of device memory uploading the classifier");
+        if ((!m->q4 && !m->rms_final) || !m->wcls)
+            FAIL("out of device memory uploading the classifier");
     }
+    if (m->q4 && upload_q4(m) != 0) FAIL("out of device memory uploading the weights");
     /* RoPE tables as the CPU's (qwen3moe_run_state.c): partial rotary (Phi-3) covers the
      * first rot dims only; LongRoPE takes the long factors when the model's context
      * (Config.seq_len, which sizes the CPU's states) passes the original one, the short ones
@@ -2462,6 +2659,38 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             !m->salpha || !m->qg || !m->rb_snap || !m->rb_rec || !m->rb_p0)
             FAIL("out of device memory (recurrent state or scratch)");
     }
+    if (m->q4) {
+        /* The step's streams and mixer scratch; the n-gram embedding's rows and each slot's
+         * conv ring ((k - 1) ngram + 1 rows, ple_conv.comp), zeroed: a position past a gap
+         * in its slot reads a ring row its sequence never wrote. */
+        const size_t W = (size_t)m->wide, lr = (size_t)m->lr, hc = (size_t)m->q4_hc;
+        m->res = scratch(m, R * W * 4); m->xn = scratch(m, R * W * 4);
+        m->lo = scratch(m, R * (lr + hc) * 4); m->lrb = scratch(m, R * lr * 4);
+        m->gate = scratch(m, R * W * 4); m->inj = scratch(m, R * hc * 4);
+        if (!m->res || !m->xn || !m->lo || !m->lrb || !m->gate || !m->inj)
+            FAIL("out of device memory (hyper-connection scratch)");
+        if (m->ple >= 0) {
+            const size_t kr = (size_t)(m->q4->conv_k - 1) * (size_t)m->q4->ngram + 1;
+            m->pkey = scratch(m, R * W * 4); m->pval = scratch(m, R * dim * 4);
+            m->pgv = scratch(m, R * W * 4); m->pcn = scratch(m, R * W * 4);
+            m->ple_hist = scratch(m, (size_t)n_slots * kr * W * 4);
+            m->pemb = vk_buf_new(vk, R * (size_t)m->ple_w * 4, VK_BUF_UPLOAD);
+            m->q4_tok = (int *)calloc((size_t)n_slots * Q4_TOKS, sizeof(int));
+            if (!m->pkey || !m->pval || !m->pgv || !m->pcn || !m->ple_hist || !m->pemb ||
+                !m->q4_tok)
+                FAIL("out of device memory (n-gram embedding scratch)");
+            m->device_bytes += vk_buf_size(m->pemb);
+            const size_t hb = (size_t)n_slots * kr * W * 4;
+            VkBuf *z = vk_buf_new(vk, hb, VK_BUF_UPLOAD);
+            void *zp = z ? vk_buf_map(z) : NULL;
+            if (zp) memset(zp, 0, hb);
+            int zok = zp && vk_begin(vk) == 0;
+            if (zok) vk_copy(vk, z, 0, m->ple_hist, 0, hb);
+            zok = zok && vk_submit_wait(vk) == 0;
+            vk_buf_free(vk, z);
+            if (!zok) FAIL("could not clear the n-gram conv history");
+        }
+    }
     if (m->tr_wide > 0) {
         m->xr = scratch(m, TR_REGIONS * R * (size_t)m->tr_wide * 4);
         if (!m->xr) FAIL("out of device memory (trellis scratch)");
@@ -2504,6 +2733,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         size_t rq = m->p_matmul_q8 || R < (size_t)m->mv_rows_q8 ? R : (size_t)m->mv_rows_q8;
         if ((size_t)qd > wide) wide = (size_t)qd;   /* att, Qwen3's wide heads */
         if ((size_t)m->vd > wide) wide = (size_t)m->vd;   /* Qwen3.5's recurrence output */
+        if ((size_t)m->wide > wide) wide = (size_t)m->wide;   /* Qwen4's streams (xn) */
+        if ((size_t)m->ple_w > wide) wide = (size_t)m->ple_w;   /* its n-gram rows */
         m->xq = scratch(m, rq * wide + rq * (wide / 32) * 8);   /* codes, scales, sums */
         if (!m->xq) FAIL("out of device memory (KV cache or scratch)");
     }
@@ -2646,8 +2877,9 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
             if (w->moe_shared_gate && w->moe_shared_gate[l]) b += (size_t)dim * 4;
         }
     }
-    /* Step 3: the norms, biases and QK-norm weights. */
-    b += 2 * (size_t)dim * 4;
+    /* Step 3: the norms (Qwen4's mixers are its norms: q4_dev_bytes), biases and QK-norm
+     * weights. */
+    if (!w->q4) b += 2 * (size_t)dim * 4;
     if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) b += (size_t)qd * 4;
     if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) b += (size_t)hid * 4;
     if (w->rms_post_att_weight && w->rms_post_att_weight[l]) b += (size_t)dim * 4;
@@ -2659,6 +2891,33 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     if (w->attn_sinks && w->attn_sinks[l]) b += (size_t)cfg->n_heads * 4;
     if (qk_norm(w, mc, l, 0)) b += (size_t)hd * 4;
     if (qk_norm(w, mc, l, 1)) b += (size_t)hd * 4;
+    return b;
+}
+
+/* What upload_q4 uploads for Qwen4 (a part holds every layer), and its step scratch for R
+ * rows, n-gram rows and n_slots slots' conv rings, as vk_model_create_split makes them. */
+static size_t q4_dev_bytes(const Config *cfg, const Qwen4Weights *q, int q5k, size_t R,
+                           int n_slots) {
+    const size_t W = (size_t)q->hc * (size_t)cfg->dim, lr = (size_t)q->low_rank;
+    const size_t hc = (size_t)q->hc, dim = (size_t)cfg->dim;
+    size_t b = 0;
+    for (int j = 0; j <= 2 * cfg->n_layers; j++) {
+        const int head = j == 2 * cfg->n_layers;
+        const Qwen4Mixer *x = head ? &q->head : j % 2 ? &q->ffn[j / 2] : &q->attn[j / 2];
+        b += W * 4;
+        b += proj_dev_bytes(x->down, x->down_type, q5k, (int)W, (int)(lr + (head ? 0 : hc)));
+        b += proj_dev_bytes(x->up, x->up_type, q5k, (int)lr, (int)W);
+    }
+    b += R * (3 * W + 2 * lr + 2 * hc) * 4;   /* res, xn, gate; lo, lrb; inj */
+    if (q->ple_layer >= 0) {
+        const size_t pw = (size_t)q->n_heads * (size_t)q->row_dim;
+        const size_t kr = (size_t)(q->conv_k - 1) * (size_t)q->ngram + 1;
+        b += proj_dev_bytes(q->key, q->key_type, q5k, (int)pw, (int)W);
+        b += proj_dev_bytes(q->value, q->value_type, q5k, (int)pw, (int)dim);
+        b += (3 + (size_t)q->conv_k) * W * 4;               /* the norms and conv taps */
+        b += R * (3 * W + dim + pw) * 4;                     /* pkey, pgv, pcn, pval, pemb */
+        b += (size_t)n_slots * kr * W * 4;                   /* the conv rings */
+    }
     return b;
 }
 
@@ -2690,7 +2949,8 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
     for (int l = l0; l < l1; l++)
         total += layer_dev_bytes(cfg, w, mc, l, host_layer(host, l), vk_q5k_native(vk), es, &tr_big,
                                  &tr_wide);
-    if (last) total += dim * 4 + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
+    if (last) total += (w->q4 ? 0 : dim * 4) + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
+    if (w->q4) total += q4_dev_bytes(cfg, w->q4, vk_q5k_native(vk), R, n_slots);
     total += (size_t)rope_rot(cfg, mc, head_width(cfg, mc)) / 2 * 4;
     if (w->rope_freq_swa) total += (size_t)swa_width(cfg, mc) / 2 * 4;   /* freq_swa (Gemma 3, 4) */
     /* Step 2: the step scratch for R rows, as vk_model_create_split makes
@@ -2733,6 +2993,9 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         size_t wide = hid > dim ? hid : dim;
         if (qd > wide) wide = qd;
         if (q35vd > wide) wide = q35vd;
+        if (w->q4 && (size_t)w->q4->hc * dim > wide) wide = (size_t)w->q4->hc * dim;
+        if (w->q4 && (size_t)w->q4->n_heads * (size_t)w->q4->row_dim > wide)
+            wide = (size_t)w->q4->n_heads * (size_t)w->q4->row_dim;
         total += R * wide + R * (wide / 32) * 8;
     }
     /* Step 3: attention's split-K partials made at create: attn_rows' for
@@ -2837,6 +3100,13 @@ static void norm_x(VkModel *m, const VkBuf *w, int rows, int need) {
     vk_dispatch(m->vk, m->p_rms, &p, (uint32_t)rows, 1, 1);
     vk_barrier(m->vk);
     quant_x(m, m->xb, m->dim, rows, need);
+}
+
+/* A block's input in xb for rows rows: norm_x() by w, or under Qwen4 the block's mixer
+ * output, which record_q4_mix left in xb (then only its 8-bit copy, as quant_x). */
+static void block_in(VkModel *m, const VkBuf *w, int rows, int need) {
+    if (m->q4) quant_x(m, m->xb, m->dim, rows, need);
+    else norm_x(m, w, rows, need);
 }
 
 /* The kernel mm() runs for a step of `rows` rows with weights of type wt
@@ -3348,9 +3618,9 @@ static void record_linear(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     const Config *cfg = m->cfg;
     const int dim = m->dim;
     /* Step 1: the input norm and the four projections from it. */
-    norm_x(m, y->rms_att, n,
-           reads_xq(m, y->tqkv, n) || reads_xq(m, y->tz, n) || reads_xq(m, y->ta, n) ||
-               reads_xq(m, y->tb, n));
+    block_in(m, y->rms_att, n,
+             reads_xq(m, y->tqkv, n) || reads_xq(m, y->tz, n) || reads_xq(m, y->ta, n) ||
+                 reads_xq(m, y->tb, n));
     mm(m, y->lqkv, y->tqkv, m->xb, m->sqkv, dim, m->conv, n, n, 0);
     mm(m, y->lz, y->tz, m->xb, m->sz, dim, m->vd, n, n, 0);
     mm(m, y->lb, y->tb, m->xb, m->sbeta, dim, m->nv, n, n, 0);
@@ -3369,7 +3639,7 @@ static void record_linear(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
                      vk_buf_addr(y->lssm_a), vk_buf_addr(y->ldtb), vk_buf_addr(y->lnorm),
                      pos_addr, slot_addr, (uint32_t)n, (uint32_t)m->nkh, (uint32_t)m->nv,
                      (uint32_t)y->li, (uint32_t)m->n_lin,
-                     (uint32_t)(m->q35 == 2), cfg->rms_norm_eps };
+                     (uint32_t)(m->q35 == 2), (uint32_t)(m->q4 != NULL), cfg->rms_norm_eps };
     vk_dispatch(m->vk, m->p_q35_delta, &pd, (uint32_t)m->nv, 1, 1);
     vk_barrier(m->vk);
     /* Step 4: x += out . core. */
@@ -3387,9 +3657,9 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
     const int qd = y->qd, kvd = y->kvd, hd = y->hd, nk = y->nk;
     const float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)hd);
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 };
-    norm_x(m, y->rms_att, n,
-           reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) ||
-               (y->wv && reads_xq(m, y->tv, n)));
+    block_in(m, y->rms_att, n,
+             reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) ||
+                 (y->wv && reads_xq(m, y->tv, n)));
     tr_rotate(m, y, QKV, y->wv ? 3 : 2, m->xb, dim, n);
     /* Qwen3.5: wq gives each head's Q and its output gate, split here. */
     mmw(m, y, 0, y->wq, y->tq, m->xb, m->q35 ? m->qg : m->q, dim, m->q35 ? 2 * qd : qd, n, 0);
@@ -3503,6 +3773,96 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
     }
 }
 
+/* ── Qwen4's hyper-connections and n-gram embedding (the CUDA module's record_q4_*) ──── */
+
+static void hc_elem(VkModel *m, int mode, const VkBuf *a, const VkBuf *b, const VkBuf *c,
+                    uint32_t n) {
+    PHcElem p = { vk_buf_addr(a), b ? vk_buf_addr(b) : 0, c ? vk_buf_addr(c) : 0, 0, n,
+                  (uint32_t)m->dim, (uint32_t)m->q4_hc, (uint32_t)m->lr,
+                  (uint32_t)m->q4_hc, (uint32_t)mode };
+    vk_dispatch(m->vk, m->p_hc_elem, &p, (n + LOCAL - 1) / LOCAL, 1, 1);
+    vk_barrier(m->vk);
+}
+
+/* out's streams = rmsnorm(x's streams) by gamma's, n rows of hc * dim (out may be x). */
+static void hc_norm(VkModel *m, const VkBuf *x, const VkBuf *g, const VkBuf *out, int n) {
+    PHcNorm p = { vk_buf_addr(x), vk_buf_addr(g), vk_buf_addr(out), (uint32_t)m->dim,
+                  (uint32_t)m->q4_hc, (uint32_t)(n * m->q4_hc), m->cfg->rms_norm_eps };
+    vk_dispatch(m->vk, m->p_hc_norm, &p, (uint32_t)(n * m->q4_hc), 1, 1);
+    vk_barrier(m->vk);
+}
+
+/* Mixer j (2l: layer l's attention, 2l + 1: its FFN, 2 n_layers: the head's) over n rows of
+ * src [n][hc * dim] (res, or the head's gathered rows in gate): the block's input into xb,
+ * and with an injection the logits into inj (qwen4.c hc_mix); without one (the head's)
+ * down has no injection rows. The matmuls run the kernel of krows rows (the head's: every
+ * wanted row of the step, as the classifier). */
+static void record_q4_mix(VkModel *m, int j, const VkBuf *src, int n, int krows, int inject) {
+    const int nd = m->lr + (inject ? m->q4_hc : 0);
+    hc_norm(m, src, m->mix_norm[j], m->xn, n);
+    quant_x(m, m->xn, m->wide, n, reads_xq(m, m->tmix_down[j], krows));
+    mm(m, m->mix_down[j], m->tmix_down[j], m->xn, m->lo, m->wide, nd, n, krows, 0);
+    vk_barrier(m->vk);
+    PHcElem pa = { vk_buf_addr(m->lo), vk_buf_addr(m->lrb), vk_buf_addr(m->inj), 0,
+                   (uint32_t)(n * nd), (uint32_t)m->dim, (uint32_t)m->q4_hc, (uint32_t)m->lr,
+                   (uint32_t)(inject ? m->q4_hc : 0), HC_ACT };
+    vk_dispatch(m->vk, m->p_hc_elem, &pa, (uint32_t)(n * nd + LOCAL - 1) / LOCAL, 1, 1);
+    vk_barrier(m->vk);
+    quant_x(m, m->lrb, m->lr, n, reads_xq(m, m->tmix_up[j], krows));
+    mm(m, m->mix_up[j], m->tmix_up[j], m->lrb, m->gate, m->lr, m->wide, n, krows, 0);
+    vk_barrier(m->vk);
+    hc_elem(m, HC_MIX, m->xn, m->gate, m->xb, (uint32_t)(n * m->dim));
+    m->xq_of = NULL;
+}
+
+/* The n-gram embedding at its layer (qwen4.c ple_apply): the step's decoded table rows
+ * (pemb) through key and value, the gate against the streams, and the dilated conv, all
+ * added to res. */
+static void record_q4_ple(VkModel *m, int n, uint64_t pos_addr, uint64_t slot_addr) {
+    const int W = m->wide;
+    quant_x(m, m->pemb, m->ple_w, n, reads_xq(m, m->tple_key, n) || reads_xq(m, m->tple_val, n));
+    mm(m, m->ple_key, m->tple_key, m->pemb, m->pkey, m->ple_w, W, n, n, 0);
+    mm(m, m->ple_val, m->tple_val, m->pemb, m->pval, m->ple_w, m->dim, n, n, 0);
+    vk_barrier(m->vk);
+    PPleGate pg = { vk_buf_addr(m->pkey), vk_buf_addr(m->res), vk_buf_addr(m->pval),
+                    vk_buf_addr(m->ple_nk), vk_buf_addr(m->ple_nq), vk_buf_addr(m->pgv),
+                    (uint32_t)m->dim, (uint32_t)m->q4_hc, (uint32_t)(n * m->q4_hc),
+                    m->cfg->rms_norm_eps };
+    vk_dispatch(m->vk, m->p_ple_gate, &pg, (uint32_t)(n * m->q4_hc), 1, 1);
+    vk_barrier(m->vk);
+    hc_norm(m, m->pgv, m->ple_nc, m->pcn, n);
+    PPleConv pc = { vk_buf_addr(m->res), vk_buf_addr(m->pgv), vk_buf_addr(m->pcn),
+                    vk_buf_addr(m->ple_hist), vk_buf_addr(m->ple_conv), pos_addr, slot_addr,
+                    (uint32_t)n, (uint32_t)W, (uint32_t)m->q4->conv_k,
+                    (uint32_t)m->q4->ngram };
+    vk_dispatch(m->vk, m->p_ple_conv, &pc, (uint32_t)(W + LOCAL - 1) / LOCAL, 1, 1);
+    vk_barrier(m->vk);
+}
+
+/* Qwen4's layer l up to its FFN's input (qwen4.c qwen4_forward_rows step 3): the n-gram
+ * embedding where it is, the attention block from its mixer's output with x zeroed first
+ * (so the block's x += leaves its output there) combined into the streams, then the FFN's
+ * mixer into xb and x zeroed. The FFN (the device's, or the host's under the MoE split)
+ * then leaves its output in x, and record_q4_post folds it in. */
+static void record_q4_pre(VkModel *m, Layer *y, int l, int n, int split, int chunk,
+                          uint64_t pos_addr, uint64_t slot_addr) {
+    const uint32_t xn = (uint32_t)(n * m->dim);
+    if (l == m->ple) record_q4_ple(m, n, pos_addr, slot_addr);
+    record_q4_mix(m, 2 * l, m->res, n, n, 1);
+    hc_elem(m, HC_ZERO, m->x, NULL, NULL, xn);
+    if (y->lin) record_linear(m, y, n, pos_addr, slot_addr);
+    else record_attn(m, y, l, n, split, chunk, pos_addr, slot_addr);
+    hc_elem(m, HC_COMBINE, m->res, m->x, m->inj, (uint32_t)(n * m->wide));
+    record_q4_mix(m, 2 * l + 1, m->res, n, n, 1);
+    hc_elem(m, HC_ZERO, m->x, NULL, NULL, xn);
+}
+
+/* The FFN's output in x into the streams by the FFN mixer's injection (inj, which nothing
+ * between the two writes). */
+static void record_q4_post(VkModel *m, int n) {
+    hc_elem(m, HC_COMBINE, m->res, m->x, m->inj, (uint32_t)(n * m->wide));
+}
+
 /* Records one step, or with the MoE split one segment of it: the part's
  * layers from part layer `from` for n rows (x from meta's rows: the step's
  * input, or the host's FFN output), then (last part) the final norm and
@@ -3540,30 +3900,37 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         vk_barrier(m->vk);
         /* After a host layer with cached experts: their half of its FFN. */
         if (m->c_open >= 0) record_cached_half(m, m->c_open, m->seg_row0, n);
+        /* Qwen4: every stream starts as the row's embedding; a later segment's rows are the
+         * host's FFN output, which the streams take. */
+        if (m->q4 && from == 0) hc_elem(m, HC_FILL, m->res, m->x, NULL, (uint32_t)(n * m->wide));
+        else if (m->q4) record_q4_post(m, n);
     }
     static const int GU[2] = { 4, 6 }, DOWN[1] = { 5 };
     for (int l = from; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         if (submit_cut(m, attn_fmas(m, n))) return 0;
-        if (y->lin) record_linear(m, y, n, pos_addr, slot_addr);
+        if (m->q4) record_q4_pre(m, y, l, n, split, chunk, pos_addr, slot_addr);
+        else if (y->lin) record_linear(m, y, n, pos_addr, slot_addr);
         else record_attn(m, y, l, n, split, chunk, pos_addr, slot_addr);
         if (host_layer(m->host ? m->host->layers : NULL, m->l0 + l)) {
+            /* Qwen4's host FFN reads its mixer's output (xb), the others x. */
             if (!m->st_on)
-                vk_copy(m->vk, m->x, 0, m->hidden_host, (size_t)m->seg_row0 * dim * 4,
-                        (size_t)n * dim * 4);
+                vk_copy(m->vk, m->q4 ? m->xb : m->x, 0, m->hidden_host,
+                        (size_t)m->seg_row0 * dim * 4, (size_t)n * dim * 4);
             /* The cached experts' input stays on the device (in xa's rows
              * of this group: the next segment's x is the host's). */
             if (!m->st_on && y->c_n)
-                vk_copy(m->vk, m->x, 0, m->xa, (size_t)m->seg_row0 * dim * 4,
+                vk_copy(m->vk, m->q4 ? m->xb : m->x, 0, m->xa, (size_t)m->seg_row0 * dim * 4,
                         (size_t)n * dim * 4);
             *stop = l;
             return n;
         }
         if (submit_cut(m, ffn_fmas(m, n))) return 0;
-        norm_x(m, y->rms_ffn, n, m->ne == 0 ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
-                                 : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
+        block_in(m, y->rms_ffn, n, m->ne == 0 ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
+                                   : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
         if (m->ne > 0) {
             record_moe(m, y, n);
+            if (m->q4) record_q4_post(m, n);
             continue;
         }
         tr_rotate(m, y, GU, 2, m->xb, dim, n);
@@ -3607,16 +3974,26 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         int pn = 0;
         for (; r < n && pn < LOGIT_ROWS; r++) {
             if (want && !want[r]) continue;
-            vk_copy(m->vk, m->x, (size_t)r * dim * 4, m->xb, (size_t)pn * dim * 4, (size_t)dim * 4);
+            /* Qwen4: the row's streams, whose mixer is the head's norm. */
+            if (m->q4)
+                vk_copy(m->vk, m->res, (size_t)r * m->wide * 4, m->gate,
+                        (size_t)pn * m->wide * 4, (size_t)m->wide * 4);
+            else
+                vk_copy(m->vk, m->x, (size_t)r * dim * 4, m->xb, (size_t)pn * dim * 4,
+                        (size_t)dim * 4);
             pn++;
         }
         if (pn == 0) break;
         if (submit_cut(m, (double)pn * m->dim * m->vocab)) return 0;
         vk_barrier(m->vk);
-        PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb),
-                    (uint32_t)dim, (uint32_t)pn, cfg->rms_norm_eps };
-        vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)pn, 1, 1);
-        vk_barrier(m->vk);
+        if (m->q4) {
+            record_q4_mix(m, 2 * m->n_layers, m->gate, pn, wanted, 0);
+        } else {
+            PRms pz = { vk_buf_addr(m->xb), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb),
+                        (uint32_t)dim, (uint32_t)pn, cfg->rms_norm_eps };
+            vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)pn, 1, 1);
+            vk_barrier(m->vk);
+        }
         /* xb was rewritten since its quantization; a Q8_0 classifier reads
          * 8-bit activations like the projections (and the CPU's head). */
         quant_x(m, m->xb, dim, pn, reads_xq(m, m->tcls, wanted));
@@ -3783,7 +4160,9 @@ static StLay stream_layout(const VkModel *m, int l) {
  * moe_supported with no host layers says). */
 static int stream_wanted(const VkModel *m, const char *gpu_moe_why) {
     const DvHostFfn *h = m->host;
-    if (gpu_moe_why || !h || !h->stream_rows || *h->stream_rows == 0 || !h->par || m->ne <= 0)
+    /* shortcut: Qwen4's layers do not stream (as on CUDA; every layer has a shared expert). */
+    if (gpu_moe_why || !h || !h->stream_rows || *h->stream_rows == 0 || !h->par || m->ne <= 0 ||
+        m->q4)
         return 0;
     for (int i = 0; i < m->n_layers; i++)
         if (host_layer(h->layers, m->l0 + i) && stream_layout(m, m->l0 + i).bytes == 0) return 0;
@@ -4230,9 +4609,14 @@ static void record_cached_half(VkModel *m, int i, int r0, int rn) {
     Layer *y = &m->L[i];
     const Config *cfg = m->cfg;
     int dim = m->dim, k = m->top_k, E = rn * k;
-    PRms pf = { vk_buf_addr(m->xa) + (uint64_t)r0 * dim * 4, vk_buf_addr(y->rms_ffn),
-                vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)rn, cfg->rms_norm_eps };
-    vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)rn, 1, 1);
+    /* Qwen4: xa holds the FFN mixer's output, the experts' input itself (no FFN norm). */
+    if (m->q4) {
+        vk_copy(m->vk, m->xa, (size_t)r0 * dim * 4, m->xb, 0, (size_t)rn * dim * 4);
+    } else {
+        PRms pf = { vk_buf_addr(m->xa) + (uint64_t)r0 * dim * 4, vk_buf_addr(y->rms_ffn),
+                    vk_buf_addr(m->xb), (uint32_t)dim, (uint32_t)rn, cfg->rms_norm_eps };
+        vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)rn, 1, 1);
+    }
     vk_barrier(m->vk);
     uint64_t pick = vk_buf_addr(m->c_pick) + (uint64_t)r0 * k * 4;
     uint64_t wgt = vk_buf_addr(m->c_wgt) + (uint64_t)r0 * k * 4;
@@ -4437,7 +4821,10 @@ static int slots_apart(const int *slot, int n, int c) {
  * causal order would allow cutting it; cut it at a multiple of ROWS_QB if
  * c1 prompt steps below the streaming threshold turn out to matter. */
 static int group_cut(const VkModel *m, int n, const int *slot) {
-    if (n < 2 || n > m->ov_rows || m->n_blocks > 0) return 0;
+    /* shortcut: Qwen4 runs one group (the streams res live across a step's segments at
+     * the device's row offset 0, as x does not); give res a group offset if its split's
+     * prompt steps turn out to need the overlap. */
+    if (n < 2 || n > m->ov_rows || m->n_blocks > 0 || m->q4) return 0;
     /* Only where each group's rows run the kernels a step of all n rows
      * runs, so a row's bits do not depend on the cut (ROADMAP 3.18): on
      * the RTX 3070 Ti the matmuls change kernel at 8 rows, so a 9-row step
@@ -4577,6 +4964,8 @@ static int overlap_probe(VkModel *m) {
  * only a measurement is written back for the host to cache (review
  * w8-place-3, F18: an override cached as one decided every later start). */
 static int overlap_setup(VkModel *m) {
+    /* Qwen4 runs one group (group_cut): no probe, whose two-group steps it cannot run. */
+    if (m->q4) return 0;
     const char *e = getenv("DAVROS_VK_MOE_GROUPS");
     if (e && *e) {
         char *end;
@@ -4618,11 +5007,13 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     int *posb = (int *)(meta + (size_t)m->max_rows * dim * 4);
     int *slotb = posb + m->max_rows;
     if (!m->first) memcpy(xh, x, (size_t)n * dim * 4);
+    float *pemb = m->ple >= 0 ? (float *)vk_buf_map(m->pemb) : NULL;
     for (int r = 0; r < n; r++) {
         if (m->first) {
             int t = tokens[r];
             if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
             else embed_row(m, xh + (size_t)r * dim, t);
+            if (pemb) stage_ngram(m, pemb + (size_t)r * m->ple_w, t, pos[r], slot[r]);
         }
         posb[r] = pos[r];
         slotb[r] = slot[r];
@@ -4721,7 +5112,7 @@ static int q35_rb_replay(VkModel *m, int slot, int rows) {
                          vk_buf_addr(y->lssm_a), vk_buf_addr(y->ldtb), vk_buf_addr(y->lnorm),
                          pos_addr, slot_addr, (uint32_t)rows, (uint32_t)m->nkh, (uint32_t)m->nv,
                          (uint32_t)y->li, (uint32_t)m->n_lin, (uint32_t)(m->q35 == 2),
-                         m->cfg->rms_norm_eps };
+                         (uint32_t)(m->q4 != NULL), m->cfg->rms_norm_eps };
         vk_dispatch(m->vk, m->p_q35_delta, &pd, (uint32_t)m->nv, 1, 1);
         vk_barrier(m->vk);
     }
