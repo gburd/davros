@@ -676,7 +676,7 @@ which loads the model again. A step whose reply does not come within `--step-tim
 or that returns the wrong number of rows, fails the same way. The device process is restarted up
 to five times a minute; a sixth failure in a minute makes the server exit with code 70, as does a
 device process still running 10 s after it was killed for a hung step (one stuck in a driver).
-Each step waits for the GPU in the child, so serving is 5 to 9% slower (see the CHANGELOG).
+Serving costs 2 to 5% of throughput against the in-process server (see the CHANGELOG).
 It implies `--placement single`: the isolated GPU runs every step, and any other `--placement`
 with it is refused.
 `GET /v1/config` shows `isolate_engine`: `on`, `restarts` (device processes restarted since start)

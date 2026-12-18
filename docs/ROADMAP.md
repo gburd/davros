@@ -191,7 +191,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | OTLP traces | 3.26 |
 | `davros eval` (capability regression harness); context-length speed sweep | 1.8, 1.9 |
 | A routing-fixed MoE measurement; MoE priors fitted per model (`--fit-measure` and MoE in `--fit` done 2026-11-26) | 5.17 |
-| `--isolate-engine` (GPU driver in a child process) | 2.14 (libxtc report 21.5) |
+| `--isolate-engine` beside other placements (it implies `--placement single`) and on Windows (libxtc report 50) | 2.14, rows 2-19, 2-17 |
 | Encrypted inference (FHE): requests, activations and answers the server cannot read | Stage 6 |
 | Image generation; prefill/decode disaggregation across machines; TPUs; expert parallel | not planned |
 
@@ -498,15 +498,22 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     crash fails one step and the supervisor restarts the child. Needs U2. (M)
     (**2026-11-30, done** on POSIX for one device: a crash, a hung step, or a lost or malformed
     reply restarts the device process (five restarts, exit at the sixth failure); each child's step
-    buffers are a fresh shared-memory object, named only until the child maps it. Serving costs 5
-    to 9% because libxtc passes no fds (reports 26-28: supervised xproc children receive only, no
-    fd passing, an orphaned child outlives its parent). It implies `--placement single`
+    buffers are a fresh shared-memory object, named only until the child maps it. It implies `--placement single`
     (owner, 2026-12-01), so the isolated GPU runs every step. `--kv-type` reaches the child,
     so a Vulkan GPU's 8-bit KV and its context are the same with and without the flag. Open:
-    Windows, several devices, CPU/GPU overlap under isolation (isolation under other placements
-    is later work; for Stages 1-5 it implies single, owner 2026-12-07); `child-segv` failed 2 of
+    Windows (row 2-17, libxtc report 50), isolation under other placements (later work; for
+    Stages 1-5 it implies single, owner 2026-12-07); several GPUs of one backend run in the one
+    device process since 2026-12-04; `child-segv` failed 2 of
     its 10 checks in two runs at load about 21 (the crashed request got 500, not the retryable
-    503), not reproduced unloaded or on master at load 13-14.)
+    503), not reproduced unloaded or on master at load 13-14.) (**2026-12-05**, row 2-19 part A:
+    the parent's device thread no longer waits for each GPU step in the child: the step's
+    request goes without waiting and a pipe in the parent becomes readable when the child's reply
+    comes, so the engine plans the next step while the device runs, as in process. Serving on a
+    Tesla T4 (SmolLM2-1.7B Q8_0, CUDA, `--parallel 8`) costs 2.0% and 4.4% of tokens per second
+    at 1 and 4 requests against the in-process server, time per token 2 to 3% longer; at 8
+    requests the cost varies run to run. Since 2026-12-03 the step buffers have no name at any
+    time (a memfd on Linux), passed to the child with libxtc 2026.12.03's fd passing, which
+    answered libxtc reports 26-28.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
