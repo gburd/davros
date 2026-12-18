@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-18: Gemma 4 E2B and E4B on CUDA (wip/w9-gemma4g3, row 5-243 stage 3)
+
+- What: cu_model.c takes Config.kv_layers, ple_dim and w->ffn_dim, as the Vulkan commit
+  before it: CuLayer.kv_src (kvd 0, no K or V, attention at the source's kv_ofs), CuLayer.hid,
+  the token rows staged in meta (g4_tok_row), record_g4_ple and record_g4_tail. F32 PLE
+  weights (the real files' inp_gate and proj) run on cu_gemv_wide and stay out of the F16
+  copies and cuBLASLt plans; part_layout counts every piece. A part past layer 0 is refused.
+- Why: row 5-243 stage 3.
+- Tests: test_cu_model's reference takes per-layer FFN widths and the PLE weights in the GPU's
+  forms; fixed_bytes and two_parts expect the refusal; plants as Vulkan's. A better-conditioned
+  tiny (g4e3q1: queries' norm scale 1) passes every check; g4e2 misses two bounds by
+  conditioning (cuBLAS-KV at position 300, the 8-bit KV argmax count on Q4_K_M).
+- Affected: src/cuda/cu_model.c, tests/test_cu_model.c, CHANGELOG.md.
+
 ### 2026-12-18: Gemma 4 E2B and E4B on Vulkan (wip/w9-gemma4g3, row 5-243 stage 3)
 
 - What: vk_model.c takes Config.kv_layers, ple_dim and w->ffn_dim. A layer that reads an

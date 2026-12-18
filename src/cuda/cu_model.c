@@ -514,6 +514,15 @@ typedef struct {
      * differ; every other model's equal CuModel's. */
     int       hd, nk, qd, kvd, kv_ofs;
     int       no_wv;                 /* no attn_v: V is K's projection (Gemma 4's global layers) */
+    /* A layer that reads an earlier layer's KV (Gemma 4's shared-KV layers, config_kv_source):
+     * kv_src the source's index in the part, whose kv_ofs its attention reads; it holds no KV
+     * (kvd 0: kv_ofs skips it) and has no K or V projection. -1: its own KV. */
+    int       kv_src;
+    int       hid;                   /* its dense FFN's width (Gemma 4's differ: w->ffn_dim) */
+    /* Gemma 4's per-layer embedding tail (gemma4_layer_tail): inp_gate [ple_dim] x [dim],
+     * proj [dim] x [ple_dim] and post_norm [dim]; pg.q NULL: none. */
+    CuW       pg, pp;
+    float    *ppn;
     float     out_scale;             /* x *= it after the layer (layer_output_scale); 0: none */
     CuExperts ex;   /* ex.router NULL: no device experts (dense, or the MoE split's host layer) */
     /* Qwen3.5's Gated DeltaNet layer (lin set; li its index among the
@@ -537,11 +546,16 @@ typedef struct {
 
 /* A layer's projections, in CuLayer order (those it does not hold have no
  * weights: q and tr NULL). */
-#define CU_LAYER_WS 17
+#define CU_LAYER_WS 19
 static void layer_ws(CuLayer *y, CuW **ws) {
+    /* Gemma 4's F32 tail weights run on the F32 GEMV alone (tail_mm), no projection kernel:
+     * an empty entry. */
+    static CuW none;
     CuW *t[CU_LAYER_WS] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
                             &y->ex.sh1, &y->ex.sh3, &y->ex.sh2, &y->lqkv, &y->lz, &y->la,
-                            &y->lb, &y->lout, &y->xk, &y->xq };
+                            &y->lb, &y->lout, &y->xk, &y->xq,
+                            y->pg.wt == CU_WT_F32 ? &none : &y->pg,
+                            y->pp.wt == CU_WT_F32 ? &none : &y->pp };
     memcpy(ws, t, sizeof(t));
 }
 
@@ -633,6 +647,15 @@ struct CuModel {
      * the router's input then the routed branch's output (record_g4_moe), [R][dim]. */
     int    g4moe;
     float *g4a, *g4b;
+    /* Gemma 4's per-layer embeddings (gemma4_ple_rows), g4_pw = n_layers x ple_dim wide, 0:
+     * none (a part past layer 0 is refused). The model-wide projection g4_mp, its slices'
+     * norm g4_pn [ple_dim] times 1 / sqrt(2); each row's per_layer_token_embd row, scaled by
+     * sqrt(ple_dim) / sqrt(2) on the host (in meta after the n-gram rows, [R][g4_pw]); the
+     * step's rows g4_ple [R][g4_pw], and a layer's gate g4_gate and its slice g4_sl
+     * [R][ple_dim]. */
+    int g4_pw;
+    CuW g4_mp;
+    float *g4_pn, *g4_ple, *g4_gate, *g4_sl;
     int attn_split, attn_chunk;   /* split attention's chunks per row and their length */
     int attn_rows_min;            /* shortest run for cu_attention_rows (0: never) */
     int n_blocks, n_rest;         /* this step: run blocks, rows left to cu_attention (meta) */
@@ -747,10 +770,10 @@ struct CuModel {
 };
 
 /* Part layer i's projections (i == n_layers: the head's) into ws, at most
- * CU_PART_WS, and their count: the layer's (layer_ws), then Qwen4's mixers
- * of the layer and, at its n-gram layer, the key and value (the head:
- * the classifier, then the head's mixer). Entries without weights (q and
- * tr NULL) are not on the device. */
+ * CU_PART_WS, and their count: the layer's (layer_ws), then Gemma 4's per-layer embedding
+ * projection with layer 0, or Qwen4's mixers of the layer and, at its n-gram layer, the key
+ * and value (the head: the classifier, then the head's mixer). Entries without weights (q
+ * and tr NULL) are not on the device. */
 #define CU_PART_WS (CU_LAYER_WS + 6)
 static int part_ws(CuModel *m, int i, CuW **ws) {
     int k = 0;
@@ -760,6 +783,7 @@ static int part_ws(CuModel *m, int i, CuW **ws) {
     } else if (m->head) {
         ws[k++] = &m->cls;
     }
+    if (i == 0 && m->g4_pw > 0 && m->g4_mp.wt != CU_WT_F32) ws[k++] = &m->g4_mp;
     if (!m->q4) return k;
     for (int j = 2 * i; j < 2 * i + (i < m->n_layers ? 2 : 1); j++) {
         ws[k++] = &m->q4_mix_down[j];
@@ -793,13 +817,14 @@ static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int 
     PartShape s = { 0, 0, 0, 0 };
     int odd = 0;
     for (int l = l0; l < l1; l++) {
-        /* A Gated DeltaNet layer (Qwen3.5) keeps no KV. */
+        /* A Gated DeltaNet layer (Qwen3.5) keeps no KV; nor does a layer that reads an earlier
+         * layer's (Gemma 4), whose widths the scratch still takes. */
         if (mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)) continue;
         const int hd = layer_hd(cfg, mc, l), kvd = hd * config_layer_kv_heads(cfg, l);
         if (hd > s.hd) s.hd = hd;
         if (kvd > s.kvd) s.kvd = kvd;
         if (hd % 32) odd = hd;
-        s.pos_elems += (size_t)kvd;
+        if (config_kv_source(cfg, l) == l) s.pos_elems += (size_t)kvd;
     }
     s.q8_hd = odd ? odd : s.hd;
     return s;
@@ -1154,12 +1179,9 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         return "residual and logit scales (Granite) are not on the " CU_API " path yet";
     if (cfg->qk_norm_full)
         return "a QK-norm over all heads (OLMo 2) is not on the " CU_API " path yet";
-    if (cfg->kv_layers > 0)
-        return "layers that read an earlier layer's KV (Gemma 4) are not on the " CU_API
-               " path yet";
-    /* Gemma 4 31B's and 26B-A4B's pieces run: the V norm (beside the per-head QK-norm),
-     * per-layer head widths and KV head counts, V from K, layer_output_scale and the experts
-     * beside the dense FFN. E2B's and E4B's per-layer embeddings and FFN widths do not. */
+    /* Gemma 4's pieces run: the V norm (beside the per-head QK-norm), per-layer head widths
+     * and KV head counts, V from K, layer_output_scale, the experts beside the dense FFN,
+     * shared-KV layers, per-layer FFN widths and per-layer embeddings. */
     if (cfg->v_norm && !qk_norm_w(w, mc, 0, 0))
         return "a V norm without the per-head QK-norm";
     /* V from K's projection (Gemma 4's global layers: record_attn copies K into V) is the
@@ -1168,8 +1190,21 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         if (!w->wv[l] && !(mc && mc->has_qk_norm) &&
             !(mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)))
             return "a layer without attn_v outside the wide-head attention";
-    if (cfg->ple_dim > 0)
-        return "per-layer embeddings (Gemma 4) are not on the " CU_API " path yet";
+    if (cfg->ple_dim > 0 && (!w->g4 || !w->g4->tok || !g_host->dequant ||
+                             gguf_row_bytes((GGUFType)w->g4->tok_type,
+                                            (size_t)cfg->n_layers * cfg->ple_dim) == 0))
+        return "per-layer embeddings in a table the host cannot decode";
+    if (cfg->ple_dim % 32) return "a per-layer embedding width that is not a multiple of 32";
+    for (int l = 0; cfg->ple_dim > 0 && l < cfg->n_layers; l++)
+        for (int k = 0; k < 2; k++) {
+            const int t = k ? w->g4->proj_type[l] : w->g4->gate_type[l];
+            if (t != WEIGHT_TYPE_F32 && (map_type(t) < 0 || map_type(t) == CU_WT_TR))
+                return "a per-layer embedding tail weight of a type the " CU_API " module does not "
+                       "take";
+        }
+    const int mpt = cfg->ple_dim > 0 ? w->g4->model_proj_type[0] : WEIGHT_TYPE_F32;
+    if (mpt != WEIGHT_TYPE_F32 && (map_type(mpt) < 0 || map_type(mpt) == CU_WT_TR))
+        return "a per-layer embedding projection of a type the " CU_API " module does not take";
     if (g4_moe(w) && !(mc && mc->is_moe))
         return "Gemma 4's routed-expert tables without routed experts";
     if (w->g3n || cfg->altup_n > 0)
@@ -1180,7 +1215,9 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     }
     if (w->ffn_sparsity)
         return "the FFN's activation sparsity (Gemma 3n) is not on the " CU_API " path yet";
-    if (w->ffn_dim) return "per-layer FFN widths (Gemma 4) are not on the " CU_API " path yet";
+    if (w->ffn_dim)
+        for (int l = 0; l < cfg->n_layers; l++)
+            if (w->ffn_dim[l] % 32) return "a layer's FFN width is not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
         const int lnk = config_layer_kv_heads(cfg, l);
         if (lnk <= 0 || cfg->n_heads % lnk) return "heads not a multiple of KV heads";
@@ -1839,6 +1876,7 @@ void cu_model_free(CuModel *m) {
     }
     free_w(&m->ple_key);
     free_w(&m->ple_val);
+    free_w(&m->g4_mp);
     free_w(&m->cls);
     free(m->L);
     free(m->lt);
@@ -2061,6 +2099,34 @@ static int upload_q4(CuModel *m) {
     return m->ple_nk && m->ple_nq && m->ple_nc && m->ple_conv ? 0 : -1;
 }
 
+/* One of Gemma 4's per-layer embedding weights (a layer's inp_gate and proj, the model-wide
+ * projection) into o: F32 (the real E2B and E4B files keep inp_gate and proj so) as it is, for
+ * the F32 GEMV (tail_mm); any other type as a projection (upload_weight). */
+static int upload_tail_w(CuModel *m, CuW *o, const void *src, int t, int n, int d) {
+    if (t != WEIGHT_TYPE_F32) return upload_weight(m, o, src, t, n, d);
+    o->wt = CU_WT_F32;
+    o->n = n;
+    o->d = d;
+    o->q = dev_upload(m, src, (size_t)n * (size_t)d * 4);
+    return o->q ? 0 : -1;
+}
+
+/* Gemma 4's per-layer embedding projection (per_layer_model_proj) and its slices' norm, the
+ * norm's weight with gemma4_ple_rows' 1 / sqrt(2), as part_layout counts them. */
+static int upload_g4_ple(CuModel *m) {
+    const Gemma4Weights *g4 = m->w->g4;
+    const int pd = m->cfg->ple_dim;
+    if (upload_tail_w(m, &m->g4_mp, g4->model_proj[0], g4->model_proj_type[0], m->dim,
+                      m->g4_pw) != 0)
+        return -1;
+    float *pn = (float *)malloc((size_t)pd * sizeof(float));
+    if (!pn) return -1;
+    for (int i = 0; i < pd; i++) pn[i] = g4->proj_norm[i] * (1.0f / sqrtf(2.0f));
+    m->g4_pn = (float *)dev_upload(m, pn, (size_t)pd * 4);
+    free(pn);
+    return m->g4_pn ? 0 : -1;
+}
+
 /* Qwen3.5's Gated DeltaNet projections of layer l into y (y->lin set), in
  * part_layout's order: qkv, z, alpha, beta, out, then the conv taps, A,
  * dt_bias and the gated norm (the Vulkan module's upload_linear). */
@@ -2087,12 +2153,16 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     y->hd = m->tp_n > 1 ? m->hd : layer_hd(m->cfg, mc, l);
     y->nk = m->tp_n > 1 ? m->nk : config_layer_kv_heads(m->cfg, l);
     y->qd = m->tp_n > 1 ? m->qd : m->nq * y->hd;
-    y->kvd = y->nk * y->hd;
+    /* A layer that reads an earlier layer's KV (Gemma 4) holds none: kvd 0. */
+    const int src_l = config_kv_source(m->cfg, l);
+    y->kvd = src_l != l ? 0 : y->nk * y->hd;
+    y->kv_src = src_l != l ? src_l - m->l0 : -1;
+    y->hid = w->ffn_dim ? w->ffn_dim[l] : m->full_hidden;
     /* A Gated DeltaNet layer (y->lin) holds no KV: the next layer's starts where its would. */
     y->kv_ofs = l == m->l0 ? 0 : y[-1].kv_ofs + (y[-1].lin ? 0 : y[-1].kvd);
     y->no_wv = !w->wv[l];
     if (w->g4 && w->g4->out_scale && w->g4->out_scale[l]) y->out_scale = *w->g4->out_scale[l];
-    int dim = m->dim, fq = m->tp_n > 1 ? m->full_qd : y->qd, fh = m->full_hidden;
+    int dim = m->dim, fq = m->tp_n > 1 ? m->full_qd : y->qd, fh = y->hid;
     int fk = m->tp_n > 1 ? m->hd * m->cfg->n_kv_heads : y->kvd;
     /* In CuLayer order (wq .. w3), so each sees the ones before it. */
     CuW *const ws[7] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3 };
@@ -2109,8 +2179,10 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     /* Gemma 4's dense branch beside a device layer's experts (record_g4_moe). */
     const int np = host_l || (device_moe(mc, NULL, l) && !g4_moe(w)) ? 4 : 7;
     if (y->lin && upload_linear(m, y, l) != 0) return -1;
-    for (int i = y->lin ? 4 : 0; i < np; i++)
+    for (int i = y->lin ? 4 : 0; i < np; i++) {
+        if (y->kv_src >= 0 && (i == 1 || i == 2)) continue;   /* no K or V of its own */
         if (src[i] && upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
+    }
     if (!host_l && device_moe(mc, NULL, l) && upload_moe(m, &y->ex, mc, l) != 0) return -1;
     /* Qwen4: the hyper-connection mixers are the norms (upload_q4). */
     if (!m->q4) {
@@ -2148,6 +2220,16 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]) {
         y->post_ffn = (float *)dev_upload(m, w->rms_post_ffn_weight[l], (size_t)dim * 4);
         if (!y->post_ffn) return -1;
+    }
+    if (m->cfg->ple_dim > 0) {
+        /* Gemma 4's per-layer embedding tail (part_layout counts it last too). */
+        const Gemma4Weights *g4 = w->g4;
+        const int pd = m->cfg->ple_dim;
+        if (upload_tail_w(m, &y->pg, g4->gate[l], g4->gate_type[l], dim, pd) != 0 ||
+            upload_tail_w(m, &y->pp, g4->proj[l], g4->proj_type[l], pd, dim) != 0)
+            return -1;
+        y->ppn = (float *)dev_upload(m, g4->post_norm[l], (size_t)dim * 4);
+        if (!y->ppn) return -1;
     }
     return 0;
 }
@@ -2271,11 +2353,18 @@ static int alloc_buffers(CuModel *m) {
             if (!m->g4a || !m->g4b) return -1;
         }
     }
+    if (m->g4_pw > 0) {   /* Gemma 4's per-layer embedding rows, a layer's gate and slice */
+        const size_t pd = (size_t)m->cfg->ple_dim;
+        m->g4_ple = (float *)dev_take(m, R * (size_t)m->g4_pw * 4);
+        m->g4_gate = (float *)dev_take(m, R * pd * 4);
+        m->g4_sl = (float *)dev_take(m, R * pd * 4);
+        if (!m->g4_ple || !m->g4_gate || !m->g4_sl) return -1;
+    }
     /* x rows, then pos, slot, idx (R each), run blocks (2R), the rest (R),
      * the device row of each step row (ord, R: the recurrent kernels'
      * order), and Qwen4's decoded n-gram table rows ([R][ple_w], device
-     * order). */
-    m->meta_bytes = R * dim * 4 + 7 * R * 4 + R * (size_t)m->ple_w * 4;
+     * order) or Gemma 4's per-layer token rows ([R][g4_pw], device order). */
+    m->meta_bytes = R * dim * 4 + 7 * R * 4 + R * (size_t)(m->ple_w + m->g4_pw) * 4;
     m->meta_d = (char *)dev_take(m, m->meta_bytes);
     /* Rank 0 of the last part holds every rank's logits (out_all); the
      * other ranks' heads write into it and need no output of their own. */
@@ -2426,6 +2515,13 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (!why && w->q4 && (l0 != 0 || l1 != cfg->n_layers))
         why = "a Qwen4 part holds every layer (the hc streams and the n-gram embedding do not "
               "cross parts yet)";
+    /* As the CPU's parts (cpu_backend.c's wide_range_why): Gemma 4's per-layer embeddings come
+     * from the tokens, and a shared-KV layer reads a layer of its own part. */
+    if (!why && cfg->ple_dim > 0 && l0 != 0)
+        why = "Gemma 4's per-layer embeddings come from the tokens: its GPU part starts at layer 0";
+    for (int l = l0; !why && l < l1; l++)
+        if (config_kv_source(cfg, l) < l0)
+            why = "a layer of the range reads the KV of a layer before it (Gemma 4's shared KV)";
     for (int l = l0; !why && tp && l < l1; l++) {
         if (device_moe(mc, NULL, l)) why = "tensor parallel does not split routed experts yet";
         else if ((w->rms_post_att_weight && w->rms_post_att_weight[l]) ||
@@ -2504,6 +2600,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
             m->mixed |= layer_hd(cfg, mc, l) != m->hd || config_layer_kv_heads(cfg, l) != m->nk;
     }
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0;
+    m->g4_pw = cfg->ple_dim > 0 ? cfg->n_layers * cfg->ple_dim : 0;   /* a first part's */
     m->last = l1 == cfg->n_layers && m->tp_rank == 0;
     m->head = l1 == cfg->n_layers;
     {
@@ -2540,6 +2637,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         if (upload_layer(m, y, mc, l0 + i) != 0) FAIL("out of device memory uploading the weights");
     }
     if (m->q4 && upload_q4(m) != 0) FAIL("out of device memory uploading the weights");
+    if (m->g4_pw > 0 && upload_g4_ple(m) != 0)
+        FAIL("out of device memory uploading the per-layer embedding projection");
     if (m->head) {
         /* Qwen4 has no output norm: the head's mixer is it (record_out). */
         if (!m->q4) m->rms_final = (float *)dev_upload(m, w->rms_final_weight, (size_t)m->dim * 4);
@@ -2642,6 +2741,11 @@ static size_t weight_bytes(const void *src, int t, int n, int d) {
     return tr_layout(&tr, (const TrMatrix *)src);
 }
 
+/* A per-layer embedding tail weight's bytes as upload_tail_w stores it. */
+static size_t tail_bytes(const void *src, int t, int n, int d) {
+    return t == WEIGHT_TYPE_F32 ? (size_t)n * (size_t)d * 4 : weight_bytes(src, t, n, d);
+}
+
 /* The classifier's bytes as upload_cls stores it. */
 static size_t cls_bytes(const TransformerWeights *w, int dim, int vocab) {
     switch (cls_type(w)) {
@@ -2719,9 +2823,10 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         const int lhd = n > 1 ? head_width(cfg, mc) : layer_hd(cfg, mc, l);
         const int fqd = lhd * cfg->n_heads, fkvd = lhd * (n > 1 ? cfg->n_kv_heads
                                                                  : config_layer_kv_heads(cfg, l));
-        const int nn[7] = { (int)dim, (int)dim, (int)dim, fqd, (int)dim, (int)fhid, (int)dim };
-        const int dd[7] = { q35 ? 2 * fqd : fqd, fkvd, fkvd, (int)dim, (int)fhid, (int)dim,
-                            (int)fhid };
+        const int lh = w->ffn_dim ? w->ffn_dim[l] : (int)fhid;   /* Gemma 4's differ */
+        const int nn[7] = { (int)dim, (int)dim, (int)dim, fqd, (int)dim, lh, (int)dim };
+        const int dd[7] = { q35 ? 2 * fqd : fqd, fkvd, fkvd, (int)dim, lh, (int)dim, lh };
+        const int shared_kv = config_kv_source(cfg, l) != l;   /* no K or V of its own */
         const int moe_l = !(host && host[l]) && device_moe(mc, NULL, l);
         const int np = (host && host[l]) || (moe_l && !g4_moe(w)) ? 4 : 7;
         const int lin = q35 && !q35_layer_is_full_attn(mc, l);
@@ -2743,7 +2848,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE((size_t)mc->ssm_state_size * 4);
         }
         for (int i = lin ? 4 : 0; i < np; i++) {
-            if (!src[i]) continue;   /* no attn_v: V from K (Gemma 4) */
+            if (!src[i] || (shared_kv && (i == 1 || i == 2))) continue;   /* V from K (Gemma 4) */
             int pn, pd, ts = ty[i];
             size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
             if (b == 0) return 0;
@@ -2804,6 +2909,19 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         if (w->attn_sinks && w->attn_sinks[l]) PIECE((size_t)sh.nq * 4);
         if (w->rms_post_att_weight && w->rms_post_att_weight[l]) PIECE(dim * 4);
         if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]) PIECE(dim * 4);
+        if (cfg->ple_dim > 0) {   /* upload_layer's per-layer embedding tail */
+            const Gemma4Weights *g4 = w->g4;
+            const int pd = cfg->ple_dim;
+            const size_t bg = tail_bytes(g4->gate[l], g4->gate_type[l], (int)dim, pd);
+            const size_t bp = tail_bytes(g4->proj[l], g4->proj_type[l], pd, (int)dim);
+            if (bg == 0 || bp == 0) return 0;
+            PIECE(bg);
+            PIECE(bp);
+            PIECE(dim * 4);
+            if (g4->gate_type[l] != WEIGHT_TYPE_F32 && map_type(g4->gate_type[l]) != CU_WT_F16 &&
+                dim * (size_t)pd * 2 > *tmp)
+                *tmp = dim * (size_t)pd * 2;
+        }
     }
     /* Qwen4's mixers and n-gram embedding (upload_q4); a Qwen4 part holds
      * every layer, so l0 0 and l1 n_layers here. */
@@ -2848,6 +2966,18 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         if (map_type(q4->value_type) != CU_WT_F16 && dim * ple_w * 2 > *tmp) *tmp = dim * ple_w * 2;
         for (int k = 0; k < 3; k++) PIECE(q4w * 4);
         PIECE(q4w * (size_t)q4->conv_k * 4);
+    }
+    if (cfg->ple_dim > 0 && l0 == 0) {   /* upload_g4_ple: the projection, its norm */
+        const Gemma4Weights *g4 = w->g4;
+        const size_t pw = (size_t)cfg->n_layers * cfg->ple_dim;
+        const size_t bm = tail_bytes(g4->model_proj[0], g4->model_proj_type[0], (int)dim,
+                                     (int)pw);
+        if (bm == 0) return 0;
+        PIECE(bm);
+        PIECE((size_t)cfg->ple_dim * 4);
+        if (g4->model_proj_type[0] != WEIGHT_TYPE_F32 &&
+            map_type(g4->model_proj_type[0]) != CU_WT_F16 && dim * pw * 2 > *tmp)
+            *tmp = dim * pw * 2;
     }
     /* Step 2: the head and the RoPE table. */
     if (head) {
@@ -2938,7 +3068,14 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(R * dim * 4);
         }
     }
-    PIECE(R * dim * 4 + 7 * R * 4 + R * ple_w * 4);
+    /* Gemma 4's per-layer embeddings (a first part's): alloc_buffers' rows, gate and slice. */
+    const size_t g4pw = cfg->ple_dim > 0 && l0 == 0 ? (size_t)cfg->n_layers * cfg->ple_dim : 0;
+    if (g4pw) {
+        PIECE(R * g4pw * 4);
+        PIECE(R * (size_t)cfg->ple_dim * 4);
+        PIECE(R * (size_t)cfg->ple_dim * 4);
+    }
+    PIECE(R * dim * 4 + 7 * R * 4 + R * (ple_w + g4pw) * 4);
     if (n > 1) {   /* tp_part, tp_counter, tp_err */
         PIECE(R * dim * 4);
         PIECE(16);
@@ -3498,6 +3635,51 @@ static void record_in_pieces(CuModel *m, int n) {
     m->rows_deferred = 0;
 }
 
+/* out = wt . x for n rows: an F32 tail weight on the F32 GEMV (cu_gemv_wide, each row's bits
+ * its own at any row count), any other on mm(). */
+static void tail_mm(CuModel *m, const CuW *wt, const float *x, float *out, int n) {
+    if (wt->wt != CU_WT_F32) {
+        mm(m, wt, x, out, n, 0);
+        return;
+    }
+    CHK(cu_gemv_wide((void *)m->dev->stream, wt->q, CU_WT_F32, x, out, wt->n, wt->d, n, 0));
+}
+
+/* Gemma 4's per-layer embedding rows of the step (gemma4_ple_rows) into g4_ple: the
+ * projection of the scaled embedding rows x, each layer's slice RMS-normed (the norm's
+ * weight carries the 1 / sqrt(2); eps rms_norm_eps x dim, the CPU's form), plus the token
+ * rows stage_meta put in meta after the n-gram rows (the Vulkan module's record_g4_ple). */
+static void record_g4_ple(CuModel *m, int n) {
+    void *st = (void *)m->dev->stream;
+    const Config *cfg = m->cfg;
+    const size_t R = (size_t)m->max_rows;
+    const float *tok = (const float *)(const void *)(m->meta_d + R * (size_t)m->dim * 4 +
+                                                     7 * R * 4 + R * (size_t)m->ple_w * 4);
+    tail_mm(m, &m->g4_mp, m->x, m->g4_ple, n);
+    CHK(cu_rmsnorm(st, m->g4_ple, m->g4_pn, m->g4_ple, cfg->ple_dim, n * cfg->n_layers,
+                   cfg->rms_norm_eps * (float)m->dim));
+    CHK(cu_add_bias(st, m->g4_ple, tok, 1, n * m->g4_pw));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+}
+
+/* Gemma 4's per-layer embedding tail of layer y, part layer l, for n rows of x
+ * (gemma4_layer_tail before its output scale): gate = GELU(inp_gate . x) times layer l's
+ * slice of g4_ple (copied out contiguous), then x += post_norm(proj . gate). */
+static void record_g4_tail(CuModel *m, const CuLayer *y, int l, int n) {
+    void *st = (void *)m->dev->stream;
+    const size_t pd = (size_t)m->cfg->ple_dim;
+    tail_mm(m, &y->pg, m->x, m->g4_gate, n);
+    CHK(cudaMemcpy2DAsync(m->g4_sl, pd * 4, m->g4_ple + (size_t)l * pd, (size_t)m->g4_pw * 4,
+                          pd * 4, (size_t)n, cudaMemcpyDeviceToDevice, (cudaStream_t)st) ==
+                cudaSuccess ? 0 : -1);
+    CHK(cu_act_mul(st, m->g4_gate, m->g4_sl, (size_t)n * pd, 2));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    tail_mm(m, &y->pp, m->g4_gate, m->xb, n);
+    CHK(cu_rmsnorm(st, m->xb, y->ppn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+    CHK(cu_add_bias(st, m->x, m->xb, 1, n * m->dim));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+}
+
 /* A step's pieces, queued on m's stream: the meta copy in (record_in),
  * layer l (record_layer), the head or the hidden rows out (record_out).
  * record_step queues them in order; a tensor-parallel group without
@@ -3508,7 +3690,7 @@ static void record_in(CuModel *m, int n) {
     /* pos, slot, idx, blocks, the rest, ord and the n-gram rows in one
      * copy, then the rows. */
     if (cudaMemcpyAsync(m->meta_d + off, m->meta_h + off,
-                        (size_t)7 * m->max_rows * 4 + (size_t)n * m->ple_w * 4,
+                        (size_t)7 * m->max_rows * 4 + (size_t)n * (m->ple_w + m->g4_pw) * 4,
                         cudaMemcpyHostToDevice, s) != cudaSuccess)
         m->failed = 1;
     if (m->rows_deferred)
@@ -3518,6 +3700,7 @@ static void record_in(CuModel *m, int n) {
         m->failed = 1;
     /* Qwen4: every stream starts as the row's embedding. */
     if (m->q4) CHK(cu_hc_combine((void *)s, m->res, m->x, NULL, n, m->q4_hc, m->dim));
+    if (m->g4_pw > 0) record_g4_ple(m, n);
 }
 
 /* Layer l's attention, its residual add included (record_attn), and its
@@ -3587,8 +3770,11 @@ static void record_attn(CuModel *m, int l, int n) {
     const Config *cfg = m->cfg;
     int dim = m->dim, R = m->max_rows;
     const CuLayer *y = &m->L[l];
-    /* The layer's own shape (Gemma 4's layers differ in head width and KV heads). */
-    const int hd = y->hd, nk = y->nk;
+    /* The layer's own shape (Gemma 4's layers differ in head width and KV heads). A layer that
+     * reads an earlier layer's KV (kv_src) computes Q alone: its K stays as it is (the rope
+     * below rotates it unread) and its attention reads the source's cells. */
+    const int hd = y->hd, nk = y->nk, own_kv = y->kv_src < 0;
+    const int kv_ofs = own_kv ? y->kv_ofs : m->L[y->kv_src].kv_ofs;
     float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)hd);
     float eps = cfg->rms_norm_eps;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
@@ -3596,16 +3782,18 @@ static void record_attn(CuModel *m, int l, int n) {
     float *part = m->attn_split > 1 && m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_part : NULL;
     const int *rmap = m->n_blocks > 0 ? rest : NULL;
     const CuW *qkv[3] = { &y->wq, &y->wk, &y->wv };
-    if (!m->q4) norm_rows(m, y->rms_att, qkv, y->no_wv ? 2 : 3, n);
+    if (!m->q4) norm_rows(m, y->rms_att, qkv, !own_kv ? 1 : y->no_wv ? 2 : 3, n);
     /* Qwen3.5: wq gives each head's Q and its output gate, split here. */
-    if (y->no_wv || !qkv_segs(m, y, n)) {
+    if (!own_kv) {
+        mm(m, &y->wq, m->xb, m->q, n, 0);
+    } else if (y->no_wv || !qkv_segs(m, y, n)) {
         mm(m, &y->wq, m->xb, m->q35 ? m->qg : m->q, n, 0);
         mm(m, &y->wk, m->xb, m->k, n, 0);
         if (!y->no_wv) mm(m, &y->wv, m->xb, m->v, n, 0);
     }
     /* No attn_v (Gemma 4's global layers): V is K's projection, before K's norm and RoPE
      * (qwen3moe_attention.c's order). */
-    if (y->no_wv)
+    if (own_kv && y->no_wv)
         CHK(cudaMemcpyAsync(m->v, m->k, (size_t)n * (size_t)y->kvd * 4, cudaMemcpyDeviceToDevice,
                             (cudaStream_t)st) == cudaSuccess ? 0 : -1);
     if (m->q35) CHK(cu_q35_gate(st, m->qg, m->q, n, m->nq, hd, 0));
@@ -3616,19 +3804,20 @@ static void record_attn(CuModel *m, int l, int n) {
     }
     /* Gemma 4's V norm (no weight) rides along as nk more heads. */
     if (y->qn)
-        CHK(cu_qk_norm(st, m->q, m->k, m->v, y->qn, y->kn, n, m->nq, nk, cfg->v_norm ? nk : 0, hd,
-                       eps));
+        CHK(cu_qk_norm(st, m->q, m->k, m->v, y->qn, y->kn, n, m->nq, nk,
+                       cfg->v_norm && own_kv ? nk : 0, hd, eps));
     const int own = m->freq_swa && config_layer_is_swa(cfg, m->l0 + l);
     CHK(cu_rope(st, m->q, m->k, pos, own ? m->freq_swa : m->freq, n, m->nq, nk, hd,
                 own ? &m->rope_swa : &m->rope));
     const CuAttnOpt ao = { config_layer_is_swa(cfg, m->l0 + l) ? cfg->swa_window : 0, y->sinks };
     const CuKvScales *ksc = m->kv_q8 ? &m->kv_sc : NULL;
-    CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, ksc, pos, slot, n, nk, hd, m->max_seq,
-                    y->kv_ofs, m->pos_elems));
+    if (own_kv)
+        CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, ksc, pos, slot, n, nk, hd, m->max_seq,
+                        kv_ofs, m->pos_elems));
     CHK(cu_attention_rows(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, blocks, m->n_blocks,
-                          m->nq, nk, hd, m->max_seq, y->kv_ofs, m->pos_elems, scale, &ao));
+                          m->nq, nk, hd, m->max_seq, kv_ofs, m->pos_elems, scale, &ao));
     CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, part, m->n_rest, m->nq,
-                     nk, hd, m->max_seq, y->kv_ofs, m->pos_elems, scale, m->n_split,
+                     nk, hd, m->max_seq, kv_ofs, m->pos_elems, scale, m->n_split,
                      m->attn_chunk, rmap, &ao));
     /* Qwen4's sparse attention: rows past the indexer's budget attend to their
      * picked cells only, over the dense output just written. */
@@ -3775,10 +3964,12 @@ static void dense_ffn(CuModel *m, const CuLayer *y, int n) {
     norm_rows(m, y->rms_ffn, gu, 2, n);
     mm(m, &y->w1, m->xb, m->hb, n, 0);
     mm(m, &y->w3, m->xb, m->hb2, n, 0);
-    const size_t hn = (size_t)n * m->hidden;
+    /* The rank's share of the FFN (tensor parallel), else the layer's own width (Gemma 4's
+     * differ by layer). */
+    const size_t hid = m->tp_n > 1 ? (size_t)m->hidden : (size_t)y->hid, hn = (size_t)n * hid;
     if (mm_reads_xh(m, &y->w2, n)) {
         CHK(cu_act_mul_h(st, m->hb, m->hb2, m->xh, hn,
-                         (size_t)mm_f32_rows(m, &y->w2, n) * m->hidden, m->cfg->act_type));
+                         (size_t)mm_f32_rows(m, &y->w2, n) * hid, m->cfg->act_type));
         m->xh_of = m->hb;
     } else {
         CHK(cu_act_mul(st, m->hb, m->hb2, hn, m->cfg->act_type));
@@ -3826,7 +4017,9 @@ static void record_ffn(CuModel *m, int l, int n) {
     if (y->ex.rsc) record_g4_moe(m, y, n);
     else if (y->post_ffn) post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n);
     else tp_out(m, &y->w2, m->hb, n);
-    /* Gemma 4: x *= layer_output_scale after the FFN's residual (gemma4_layer_tail). */
+    /* Gemma 4: the per-layer embedding's tail, then x *= layer_output_scale after the FFN's
+     * residual (gemma4_layer_tail). */
+    if (y->pg.q) record_g4_tail(m, y, l, n);
     if (y->out_scale != 0.0f) {
         CHK(cu_scale(st, m->x, (size_t)n * m->dim, 0, y->out_scale));
         m->xh_of = m->xq_of = m->xr_of = NULL;
@@ -4830,6 +5023,23 @@ static void embed_row(const Config *cfg, const TransformerWeights *w, float *out
  * q4_prev reset does), decoded by the host into the meta block after ord;
  * then t becomes the slot's token at pos. A slot's rows come in position
  * order, so each row's predecessors are staged before it. */
+/* Token t's row of Gemma 4's per_layer_token_embd into device row i of meta's token rows
+ * (after ord), decoded by the host's dequant and scaled by sqrt(ple_dim) / sqrt(2), as
+ * gemma4_ple_rows' step 2: a token outside the vocabulary takes token 0's row there too, and
+ * a row that does not decode becomes zeros, as embed_token_raw's (the Vulkan module's
+ * g4_tok_row). */
+static void g4_tok_row(CuModel *m, int t, int i) {
+    const Gemma4Weights *g4 = m->w->g4;
+    const size_t pw = (size_t)m->g4_pw, R = (size_t)m->max_rows;
+    float *out = (float *)(void *)(m->meta_h + R * (size_t)m->dim * 4 + 7 * R * 4) + (size_t)i * pw;
+    const size_t rb = gguf_row_bytes((GGUFType)g4->tok_type, pw);
+    const unsigned char *row =
+        (const unsigned char *)g4->tok + (size_t)(t >= 0 && t < m->vocab ? t : 0) * rb;
+    if (g_host->dequant(out, row, g4->tok_type, pw) != 0) memset(out, 0, pw * sizeof(float));
+    const float s = sqrtf((float)m->cfg->ple_dim) * (1.0f / sqrtf(2.0f));
+    for (size_t k = 0; k < pw; k++) out[k] *= s;
+}
+
 static void stage_ngram(CuModel *m, int t, int pos, int sl, int i) {
     const Qwen4Weights *q = m->q4;
     const int R = m->max_rows;
@@ -4912,8 +5122,10 @@ static int stage_meta(CuModel *m, const DvStep *st) {
         if (!m->first) {
             memcpy(row, st->x + (size_t)r * dim, (size_t)dim * 4);
         } else {
-            /* The n-gram rows go with the meta copy, deferred rows or not. */
+            /* The n-gram rows and Gemma 4's token rows go with the meta copy, deferred rows
+             * or not. */
             if (m->ple >= 0) stage_ngram(m, st->tokens[r], st->pos[r], st->slot[r], i);
+            if (m->g4_pw > 0) g4_tok_row(m, st->tokens[r], i);
             if (m->rows_deferred) {
                 m->row_src[i] = r;
             } else {
@@ -5655,7 +5867,7 @@ static int kv_io(CuModel *m, int slot, int p0, int p1, unsigned char *out,
     if (!span) return -1;
     int rc = cudaSetDevice(m->dev->index) == cudaSuccess ? 0 : -1;
     for (int l = 0; l < m->n_layers && rc == 0; l++)
-        for (int h = 0; h < m->L[l].nk && rc == 0; h++)
+        for (int h = 0; m->L[l].kvd > 0 && h < m->L[l].nk && rc == 0; h++)   /* kvd 0: no KV */
             for (int is_k = 1; is_k >= 0 && rc == 0; is_k--) {
                 if (out) {
                     rc = kv_span_io(m, is_k, slot, l, h, p0, n, span, 1);
