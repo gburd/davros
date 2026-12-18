@@ -1,8 +1,18 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-17. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-18: test_vk_model's KV export and window checks on cooperative matrices (w9-gemma4g3)
+
+- What: part 19's kv_read and kv_write bounds take the file's cooperative-matrix rule (1e-2 with
+  f16-input prompt matmuls, 1e-3 without), and part 17 counts an argmax change only where the
+  CPU's top two logits are farther apart than near_tie() (KV16_MAX_DIFF of the logit range).
+- Why: on an RTX 3070 Ti (NVIDIA ICD) master's Gemma 4 31B tiny failed both: kv_read 1.13e-2 of
+  5.08 against 1e-3 x scale, kv_write 2.98e-3 against 1e-3, and part 17's argmax at KL 9.5e-6.
+  Every earlier run was on llvmpipe or the UHD 630, which have no cooperative matrices.
+- Affected: tests/test_vk_model.c.
 
 ### 2026-12-17: a per-binary timeout in make test (wip/w9-flaky, row 1-47)
 

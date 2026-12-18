@@ -397,6 +397,15 @@ static void cpu_weights_free(LoadedModel *M) {
  * load 0.83. */
 #define KV16_MAX_DIFF 2e-3
 
+/* The CPU's logits of its argmax a and the GPU's pick b differ by less
+ * than KV16_MAX_DIFF of the logit range: a tie the bound allows either way
+ * (test_cu_model's near_tie()). */
+static int near_tie(const float *cl, int V, int a, int b) {
+    float lo = cl[0], hi = cl[0];
+    for (int i = 1; i < V; i++) { if (cl[i] < lo) lo = cl[i]; if (cl[i] > hi) hi = cl[i]; }
+    return (double)cl[a] - cl[b] <= KV16_MAX_DIFF * (hi > lo ? hi - lo : 1);
+}
+
 /* f to the nearest F16 value (ties to even), as a float. */
 static float round_f16(float f) {
     int e;
@@ -570,18 +579,22 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
                                                        M->state, &M->moe_config, tp),
                (size_t)V * sizeof(float));
     double worst = 0, kl = 0;
-    int same_top = 1;
+    int same_top = 1, ties = 0;
     for (int p = 0; ok && p < P; p++) {
         const float *a = gl + (size_t)p * V, *b = cl + (size_t)p * V;
         double e = rel_l2(a, b, V), k = kl_div(b, a, V);
         if (isnan(e) || e > worst) worst = isnan(worst) ? worst : e;   /* a NaN stays */
         if (k > kl) kl = k;
-        if (argmax(a, V) != argmax(b, V)) same_top = 0;
+        /* The argmax counts only where the CPU's top two are farther apart than a near tie. */
+        if (argmax(a, V) != argmax(b, V)) {
+            if (near_tie(b, V, argmax(b, V), argmax(a, V))) ties++;
+            else same_top = 0;
+        }
     }
     double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
     printf("  sliding window %d (every other layer), output bias%s: 24-row step and 16 one-row "
-           "steps, worst relative L2 %.2e, KL %.2e, argmax %s\n", WIN, sinks ? ", sinks" : "",
-           worst, kl, same_top ? "same" : "differs");
+           "steps, worst relative L2 %.2e, KL %.2e, argmax %s (%d near ties)\n", WIN,
+           sinks ? ", sinks" : "", worst, kl, same_top ? "same" : "differs", ties);
     TEST_ASSERT(ok && worst < bound && same_top,
                 "sliding window, sinks and output bias: logits match the CPU at every position");
     if (gqa) {
@@ -679,7 +692,10 @@ static void part19_kv_io(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *t
            "%.2e\n", bpp, at / P, worst, scale);
     TEST_ASSERT(ok && at == (size_t)P * bpp / 4,
                 "kv_read: every layer's own heads x width, K then V, fill a position");
-    TEST_ASSERT(ok && worst <= 1e-3 * scale, "kv_read: each layer's rows equal the CPU's cache");
+    /* With cooperative matrices the 8-row prompt step's K and V come from f16-input matmuls. */
+    const double kv_bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+    TEST_ASSERT(ok && worst <= kv_bound * scale,
+                "kv_read: each layer's rows equal the CPU's cache");
     /* Step 2: the CPU's rows into slot 1, then the step at position 8 on both slots. */
     int t8 = argmax(a, V), p8 = P, s0 = 0, s1 = 1;
     unsigned char w1 = 1;
@@ -688,7 +704,7 @@ static void part19_kv_io(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *t
          vk_model_forward(g, &t8, &p8, &s1, &w1, 1, b) == 0;
     const double e = ok ? rel_l2(b, a, V) : 1.0;
     printf("  kv_write of the CPU's rows into slot 1: next step relative L2 %.2e vs slot 0\n", e);
-    TEST_ASSERT(ok && e < 1e-3 && argmax(a, V) == argmax(b, V),
+    TEST_ASSERT(ok && e < kv_bound && argmax(a, V) == argmax(b, V),
                 "kv_write: a slot written with the CPU's KV steps as the GPU's own");
     free(a); free(b); free(dev); free(cpu);
     vk_model_free(g);
