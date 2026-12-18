@@ -318,7 +318,7 @@ kill_worker
 start_worker || { echo "worker did not restart"; exit 1; }
 
 # A slow coordinator (reviews w8-api8c-2 F1, w8-api8c-3 F5/F6): pinned to
-# one CPU beside 47 busy loops, it runs a row in about 0.25 s. The same
+# one CPU beside busy loops, it runs a row in about 0.25 s. The same
 # prompt goes once by one-row frames (a worker with DAVROS_TEST_NO_ROWS) and
 # once by rows, the loops running for both. Each chunk's flight (the frame
 # sent to its reply read) is what the worker waits for its next frame, or
@@ -328,27 +328,45 @@ start_worker || { echo "worker did not restart"; exit 1; }
 # of the one before (sizing by the step's time over the wrong chunk swung
 # 44 then 3), and at most a quarter as many chunks as rows (sizing by the
 # average cost per row ratcheted to one row a chunk). And the rows must
-# come through at least 1.5 times as fast as one-row frames: a 135M model's
-# chunk costs mostly per row here, so rows buy about 2x (arnold: 73 s
-# against 152 s), and a fall back to one row a chunk is about 1x. The
+# come through at least 1.2 times as fast as one-row frames. What rows buy
+# is the host's: 1.8-3.6x on arnold, 1.29-1.50x on meh (an older core,
+# where the per-row cost is more of each chunk). The
 # weight-bound case (review w8-api8c-3 F6, where t / k sizing ratchets to
 # one row) is test_tensor_rpc's test_rows_fixed_plus_per_row, with
 # simulated hosts, so it does not depend on this host's speed.
 if command -v taskset > /dev/null; then
     CPU=$(( $(nproc) - 1 ))
-    slow_run() {   # tag: the prompt on the pinned coordinator; sets $secs
-        local t0 t1
+    slow_run() {   # tag [prompt]: a prompt (LONG's) on the pinned coordinator; sets $secs
+        local t0 t1 prompt=${2:-${LONG[1]}}
         HOGS=()
-        for _ in $(seq 1 47); do taskset -c "$CPU" bash -c 'while :; do :; done' & HOGS+=($!); done
+        for _ in $(seq 1 "$HOGS_N"); do
+            taskset -c "$CPU" bash -c 'while :; do :; done' & HOGS+=($!)
+        done
         t0=$(date +%s%N)
         taskset -c "$CPU" $BIN --model "$MODEL" --threads 1 --no-update-check "${REMOTE[@]}" \
-            "${LONG[@]:0:2}" --max-tokens 1 --temperature 0 --log-level debug \
+            --prompt "$prompt" --max-tokens 1 --temperature 0 --log-level debug \
             > "$TMP/slow-$1.out" 2> "$TMP/slow-$1.err"
         rc=$?
         t1=$(date +%s%N)
         secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", (b - a) / 1e9 }')
         kill "${HOGS[@]}" 2>/dev/null; wait "${HOGS[@]}" 2>/dev/null
     }
+    # The speed comes from the coordinator's share of its CPU: as many busy
+    # loops beside it as put its first chunk (4 rows) at 0.7 to 2.0 s, about
+    # 0.25 s a row. 47 loops do that on arnold; on meh, a slower core, 47
+    # made a row 1.2 s, every frame held 1-2 rows and the checks below
+    # failed every run. The count halves or doubles from 47, each try on a
+    # short prompt (its first chunk is the 4 rows), and stays at the third
+    # try's when none lands in the band.
+    HOGS_N=47
+    for try in 1 2 3; do
+        slow_run cal "The lighthouse on the northern cape has stood through many storms."
+        c4=$(grep -m1 -oE 'chunk 4 rows at 0: [0-9.]+' "$TMP/slow-cal.err" | awk '{print $NF}')
+        [ "$try" = 3 ] && break
+        if awk -v t="${c4:-0}" 'BEGIN { exit !(t > 2.0) }'; then HOGS_N=$((HOGS_N / 2))
+        elif awk -v t="${c4:-9}" 'BEGIN { exit !(t < 0.7) }'; then HOGS_N=$((HOGS_N * 2))
+        else break; fi
+    done
     kill_worker
     export DAVROS_TEST_NO_ROWS=1
     start_worker || { echo "worker did not restart"; exit 1; }
@@ -374,7 +392,7 @@ if command -v taskset > /dev/null; then
        [ "$n_ch" -ge 4 ] && [ "$((n_ch * 4))" -le "${rows:-0}" ] &&
        [ "$((bad_drop - last_drop))" -le 0 ] &&
        awk -v w="$worst" 'BEGIN { exit !(w < 8.0) }' &&
-       awk -v a="$t_rows" -v b="$t_one" 'BEGIN { exit !(a * 1.5 <= b) }'; then
+       awk -v a="$t_rows" -v b="$t_one" 'BEGIN { exit !(a * 1.2 <= b) }'; then
         pass "a slow coordinator: $rows rows in $n_ch chunks, longest flight $worst s,\
  $t_rows s against $t_one s by one-row frames"
     else
