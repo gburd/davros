@@ -104,8 +104,8 @@ Tested end to end:
 | Mamba-2, Granite-4.0-H, Falcon-H1, Jamba Reasoning 3B | GGUF; CPU, one request at a time |
 | LFM2 | GGUF; CPU |
 | RWKV-6, RWKV-7 (RWKV's own tokenizer) | GGUF; CPU, one request at a time |
-| Qwen3.5-MoE (Qwen3.5-35B-A3B), Qwen3-Next (80B-A3B) | Q2_K GGUF; CPU |
-| Qwen4-35B-A3B (Qwen3.8-Flash-Next: same arch, not run) | Q4_K_M GGUF; CPU, CUDA (whole on one GPU); context set by `--ctx-size` and the memory sizer |
+| Qwen3.5-MoE (Qwen3.5-35B-A3B), Qwen3-Next (80B-A3B) | Q2_K GGUF; CPU; Qwen3.5-MoE also CUDA and Vulkan (whole on one GPU or as the MoE split) |
+| Qwen4-35B-A3B (Qwen3.8-Flash-Next: same arch, not run) | Q4_K_M GGUF; CPU; CUDA and Vulkan, whole on one GPU or as the MoE split (`--cpu-moe`, `--n-cpu-moe N`: 5.3 GB of an 8 GB card at a 4096-token context); context set by `--ctx-size` and the memory sizer |
 | Phi-3.5-mini, Phi-4-mini | Q4_K_M GGUF (pass `--ctx-size 4096` or less for LongRoPE's short factors) |
 | GPT-OSS 20B | MXFP4 GGUF |
 | bge-small-en-v1.5, nomic-embed-text-v1.5, Qwen3-Embedding-0.6B, bge-m3 | F16 / Q8_0 GGUF, for `/v1/embeddings` and `--embed` |
@@ -153,7 +153,9 @@ template; davros replaces it at load with the model card's.
   `make VULKAN=1`): dense models with F32, F16, Q8_0, Q4_K or Q6_K weights (Q4_K_M files run
   whole on the GPU; Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q3_K and Q2_K are converted to Q8_0 at
   upload), Qwen3, Gemma 3, GPT-OSS (whole on the GPU only, not beside the MoE split), Qwen3.5
-  and Qwen3.6 dense models (Gated DeltaNet; whole on one GPU), and routed-expert MoE (Mixtral, Qwen3-MoE); a MoE model larger than the GPU runs its attention on
+  and Qwen3.6 dense models (Gated DeltaNet; whole on one GPU), Qwen3.5/3.6 MoE and Qwen4
+  (whole, or beside the MoE split), and routed-expert MoE (Mixtral, Qwen3-MoE); a MoE model
+  larger than the GPU runs its attention on
   the GPU and its routed experts on the CPU (`--cpu-moe`, `--n-cpu-moe N`, or by itself under
   `--placement auto`), with prompt steps streaming the experts to the GPU; `--list-devices` shows
   the GPUs. It is a module,
@@ -170,7 +172,7 @@ template; davros replaces it at load with the model card's.
 - A CUDA backend (`--device cuda`, built with `make CUDA=1 CUDA_ARCH=sm_NN`, or
   `CUDA_ARCH_FLAGS="-gencode ..."` for several GPUs; compute capability 7.0+, Volta with a CUDA
   12 toolkit since CUDA 13 builds 7.5 and later), also a module
-  (`davros-cuda.so`): the same models as Vulkan and Qwen4 (whole on one GPU), cuBLAS for
+  (`davros-cuda.so`): the same models as Vulkan, cuBLAS for
   batched steps, and `--cpu-moe`
 - `--isolate-engine` (Linux, macOS, the BSDs) runs the GPU module in a child process that the
   server restarts after a driver crash or a hung step

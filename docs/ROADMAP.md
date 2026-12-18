@@ -149,7 +149,7 @@ report §2.1) or plan item that adds it.
 | GLM-4.5/4.6, GLM 5.x | GLM-4.7-Flash runs on the CPU (2026-11-30); the rest refused | B11, B13, B14a; DSA and KDA layers for GLM 5 (5.9) |
 | Qwen3.5/3.6 | runs in any quant on the CPU, one request at a time (2026-11-30: Qwen3.5-0.8B Q8_0 PPL +0.08%, Q4_K_M +0.02%; max RSS 831 MiB for the 774 MiB Q8_0 file, 1277 MiB for the 1221 MiB 2B Q4_K_M) | batched rows, GPU path |
 | Qwen3-Next, Qwen3.5-MoE | run on the CPU (2026-12-04, row 5-69) | GPU path |
-| Qwen4, Qwen3.8-Flash-Next (`qwen4exp`) | runs on the CPU (2026-12-09, row 5-191: hyper-connections, the n-gram embedding, the per-layer embedding; Qwen4-35B-A3B Q4_K_M PPL 6.550 against llama.cpp's 6.536-6.551 by configuration; since 2026-12-12 (row 5-203) the sparse-attention indexer runs and --ctx-size and the memory sizer set the context: KL 0.0159 against llama.cpp's 0.0158 on 5 chunks of 8192) | the sparse-attention indexer past 2048 (5-203), GPU path (5-215) |
+| Qwen4, Qwen3.8-Flash-Next (`qwen4exp`) | runs on the CPU (2026-12-09, row 5-191: hyper-connections, the n-gram embedding, the per-layer embedding; Qwen4-35B-A3B Q4_K_M PPL 6.550 against llama.cpp's 6.536-6.551 by configuration; since 2026-12-12 (row 5-203) the sparse-attention indexer runs and --ctx-size and the memory sizer set the context: KL 0.0159 against llama.cpp's 0.0158 on 5 chunks of 8192) | GPU: CUDA whole (2026-12-17, row 5-231), and CUDA and Vulkan as the MoE split and Vulkan whole (2026-12-18: KL 0.0274 on 40 x 512 on an RTX 3070 Ti's Vulkan with every routed expert on the CPU); still refused on the GPU: the MTP block as a draft, a layer split between the CPU and a GPU |
 | NVIDIA Nemotron-H (`nemotron_h_moe`, e.g. Nemotron-3.5-Bolt-74B-A9B-24GB) | runs on the CPU, one request at a time (2026-11-17: greedy ids equal llama.cpp's, wikitext-2 PPL 5.8403 against 5.8368; floki 12 threads decode 6.34 tok/s against 6.88, prefill 9.35 against 14.63) | GPU path; batching (3.1); a multi-token IQ2_XXS expert kernel for prefill |
 | Mamba-2 alone, Falcon-H1, Granite-4 hybrid, Jamba | run on the CPU (2026-12-03; PPL +0.06%, -0.03%, -0.01%, +0.13% of llama.cpp) | GPU path |
 | Zamba2, RWKV, LFM2 | refused | their own layer schedules on the Mamba-2 mixer (B17 done for Nemotron-H), B18, short-conv |
@@ -161,7 +161,7 @@ report §2.1) or plan item that adds it.
 | NVFP4 checkpoints; FP8 and 4-bit kernels (FP8 loads as F16, AWQ/GPTQ as Q4_0/Q5_0/Q8_0); AWQ/GPTQ MoE experts | no (Hugging Face directories, FP8, AWQ and GPTQ load since 2026-11-30) | 5.10 |
 | GGUF quants without a fused kernel (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M; IQ4_XS, IQ4_NL, IQ1_S experts and TQ1_0 have native kernels since 2026-12-04) | load as F32 copies (4–8× the memory); BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still widens it); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
 | ARM | NEON dotprod kernels for every legacy and k-quant since 2026-11-21 (wixa Qwen2.5-0.5B Q4_0 11 → 63 tok/s); i8mm prompt tiles for Q8_0, Q4_0 and Q5_0 since 2026-12-04, checked at run time; clang builds take `-mcpu=native` | SVE |
-| On the GPU: shared-expert MoE (DeepSeek), MLA, Qwen3.5/3.6 and Qwen4, Mamba and Nemotron-H, IQ quants, Gemma 2, 3n and 4, Phi, Llama 4 | refused by `vk_model_supported` and `cu_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3, routed-expert MoE, Gemma 3 and GPT-OSS run, the last two since 2026-12-12) | 5.2 (rows 5-13; Gemma 4 5-221, Qwen3.5/3.6 5-215) |
+| On the GPU: shared-expert MoE (DeepSeek), MLA, Mamba and Nemotron-H, IQ quants, Gemma 2, 3n and 4, Phi, Llama 4 | refused by `vk_model_supported` and `cu_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3, routed-expert MoE, Gemma 3 and GPT-OSS run, the last two since 2026-12-12; Qwen3.5/3.6 dense and MoE and Qwen4 run on both modules, whole and as the MoE split, since 2026-12-18, but not split by layers between the CPU and a GPU) | 5.2 (rows 5-13; Gemma 4 5-221, 5-243) |
 
 ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more of resident
 weights (ds4 report §2).
@@ -183,7 +183,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
-| Gemma 2, 3n and 4, Qwen3.5/3.6 and Qwen4, Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12) | 5.2 (rows 5-13, 5-215, 5-221) |
+| Gemma 2, 3n and 4 (26B and E2B/E4B), Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12, Gemma 4 31B since 2026-12-14, Qwen3.5/3.6 and Qwen4 since 2026-12-18) | 5.2 (rows 5-13, 5-243) |
 | The REPL on a GPU `--device` (the CLI's `--prompt` runs there since 2026-12-11) | 5.2 (row 5-225) |
 | EAGLE-3, DFlash and DSpark drafts (MTP and nextn drafts done 2026-12-11) | 3.7 (rows 5-200, 3-113) |
 | Audio endpoints (`/v1/rerank` and `/v1/systemone` done 2026-11-25) | 3.24 |
