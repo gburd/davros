@@ -36,7 +36,9 @@
  * refuses routed experts, MLA and linear attention; part_create refuses a
  * wide-head range that cannot run alone (Gemma 4's per-layer embeddings
  * past layer 0, a layer reading the KV of a layer before the range, a
- * slice of Gemma 3n).
+ * slice of Gemma 3n). With a Gemma 4 model that has per-layer embeddings
+ * (E2B, E4B), parts 1-4 are replaced by the check that the CPU's and the
+ * GPU's parts both refuse a range past layer 0.
  *
  * With a MoE model (DAVROS_TEST_MODEL=TinyMixtral-4x248M-MoE.Q4_K_M.gguf),
  * which the CPU parts do not take, part 5 replaces 1-4: the MoE split
@@ -1180,6 +1182,27 @@ int main(void) {
         }
     } else if (dv_backend_cpu()->supported(NULL, &M.config, &M.weights, &M.moe_config)) {
         printf("  (model not batchable) skipped\n");
+    } else if (M.config.ple_dim > 0) {
+        /* Gemma 4 E2B/E4B: the per-layer embeddings come from the tokens, so no part but the
+         * first may hold a layer range; the CPU's and the GPU's parts refuse it alike. */
+        char err[512] = "";
+        const DvBackendOps *vk = dv_backend_load("vulkan", err, sizeof(err));
+        const DvBackendOps *ops[2] = { dv_backend_cpu(), vk };
+        for (int i = 0; i < 2 && ops[i]; i++) {
+            DvDevice *d = ops[i]->open(dev_index(ops[i]), err, sizeof(err));
+            if (!d) { printf("  (%s: %s)\n", ops[i]->name, err); continue; }
+            DvPartSpec spec = { k, M.config.n_layers, 1, SEQ, ROWS, &M.moe_config, NULL,
+                                DV_ATTN_HEAD };
+            err[0] = '\0';
+            DvPart *p = ops[i]->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
+            char what[160];
+            snprintf(what, sizeof(what), "%s: a per-layer-embedding model's part past layer 0 "
+                     "is refused", ops[i]->name);
+            TEST_ASSERT(p == NULL && strstr(err, "per-layer embeddings") != NULL, what);
+            ops[i]->part_free(p);
+            (ops[i]->close)(d);
+        }
+        printf("  (Gemma 4's per-layer embeddings: no part past layer 0) split skipped\n");
     } else {
         test_cpu_split(k);
         test_kv_bytes(dv_backend_cpu(), 0, k, "--kv-type");

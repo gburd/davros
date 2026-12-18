@@ -253,6 +253,11 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             kq |= tk == WEIGHT_TYPE_Q4K || tk == WEIGHT_TYPE_Q5K || tk == WEIGHT_TYPE_Q6K ||
                   vk_q8_0_source_type(tk) >= 0;
         }
+        for (int k = 0; c->ple_dim > 0 && w->g4 && k < 2; k++) {   /* Gemma 4's PLE tail */
+            const int tk = k ? w->g4->proj_type[l] : w->g4->gate_type[l];
+            kq |= tk == WEIGHT_TYPE_Q4K || tk == WEIGHT_TYPE_Q4K_X8 || tk == WEIGHT_TYPE_Q5K ||
+                  tk == WEIGHT_TYPE_Q6K || vk_q8_0_source_type(tk) >= 0;
+        }
     }
     if (!kq) return w;
     R = *w;
@@ -293,14 +298,38 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         for (int l = 0; l < L; l++) {
             const int lhd = config_layer_head_dim(c, hd, mc->attn_head_dim_swa, l);
             const int lq = lhd * c->n_heads, lkv = lhd * config_layer_kv_heads(c, l);
-            const int n7[7] = { dim, dim, dim, lq, dim, hid, dim };
-            const int d7[7] = { q35 ? 2 * lq : lq, lkv, lkv, dim, hid, dim, hid };
+            const int lh = w->ffn_dim ? w->ffn_dim[l] : hid;   /* Gemma 4 E2B's differ */
+            const int n7[7] = { dim, dim, dim, lq, dim, lh, dim };
+            const int d7[7] = { q35 ? 2 * lq : lq, lkv, lkv, dim, lh, dim, lh };
             ns[l] = n7[i];
             ds[l] = d7[i];
         }
         ref_matrices(fs[i], ts[i], L, ns, ds);
         free(ns);
         free(ds);
+    }
+    if (c->ple_dim > 0 && w->g4) {
+        /* Gemma 4's per-layer embeddings: the tail's inp_gate and proj, and the model-wide
+         * projection, in the GPU's forms, in R's copy of the Gemma 4 tables. */
+        static Gemma4Weights g4r;
+        g4r = *w->g4;
+        int *ns = (int *)calloc((size_t)L, sizeof(int));
+        int *ds = (int *)calloc((size_t)L, sizeof(int));
+        tn_i8 **mp = g4r.model_proj;
+        int *mpt = g4r.model_proj_type;
+        const int pw = L * c->ple_dim;
+        ref_matrices(&mp, &mpt, 1, &dim, &pw);
+        g4r.model_proj[0] = mp[0];
+        g4r.model_proj_type[0] = mpt[0];
+        free(mp);
+        free(mpt);
+        for (int l = 0; l < L; l++) { ns[l] = dim; ds[l] = c->ple_dim; }
+        ref_matrices(&g4r.gate, &g4r.gate_type, L, ns, ds);
+        for (int l = 0; l < L; l++) { ns[l] = c->ple_dim; ds[l] = dim; }
+        ref_matrices(&g4r.proj, &g4r.proj_type, L, ns, ds);
+        free(ns);
+        free(ds);
+        R.g4 = &g4r;
     }
     if (q35) {
         /* The Gated DeltaNet layers' projections (vk_model.c's upload_linear); the
@@ -388,6 +417,15 @@ static void cpu_weights_free(LoadedModel *M) {
                 if (qf[k][l] != qo[k][l]) free(qf[k][l]);
             free(qf[k]);
             free(R.q35_ssm_type[k]);
+        }
+        if (R.g4 && R.g4 != w->g4) {   /* Gemma 4's per-layer embedding copies */
+            const Gemma4Weights *g = w->g4, *r = R.g4;
+            for (int l = 0; l < M->config.n_layers; l++) {
+                if (r->gate[l] != g->gate[l]) free(r->gate[l]);
+                if (r->proj[l] != g->proj[l]) free(r->proj[l]);
+            }
+            if (r->model_proj[0] != g->model_proj[0]) free(r->model_proj[0]);
+            free(r->gate); free(r->gate_type); free(r->proj); free(r->proj_type);
         }
         if (bf_head && w->wcls == bf_head) w->wcls = NULL;
         free(bf_head);
@@ -678,6 +716,7 @@ static void part19_kv_io(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *t
     double worst = 0, scale = 0;
     for (int p = 0; ok && p < P; p++)
         for (int l = 0; l < L; l++) {
+            if (config_kv_source(c, l) != l) continue;   /* reads an earlier layer's KV */
             const int hd = config_layer_head_dim(c, hd0, wide ? mc->attn_head_dim_swa : 0, l);
             const int nk = wide ? config_layer_kv_heads(c, l) : c->n_kv_heads;
             for (int kv = 0; kv < 2; kv++)
@@ -1525,8 +1564,9 @@ static void supported_refusals(void) {
     }
     /* Gemma 4 31B (row 5-221): a final soft-cap, the V norm, the sliding layers' own head
      * width and the global layers' own KV head count, V from K (no attn_v) and
-     * layer_output_scale. E2B's and E4B's per-layer embeddings, shared KV and FFN widths,
-     * 26B-A4B's experts and Gemma 2's attention soft-cap stay refused (cases below). */
+     * layer_output_scale; 26B-A4B's experts (row 5-243 stage 2) and E2B's and E4B's
+     * per-layer embeddings, shared KV and FFN widths (stage 3). Gemma 2's attention soft-cap
+     * stays refused (cases below). */
     {
         Config cg = c0;
         TransformerWeights wg = w0;
@@ -1583,6 +1623,39 @@ static void supported_refusals(void) {
         TEST_ASSERT(why == NULL, m4);
         TEST_ASSERT(vk_model_supported_split(&cg, &wgm, &mgm, g4host) == NULL,
                     "vk_model_supported takes Gemma 4 26B-A4B beside the MoE split");
+        /* E2B and E4B (stage 3): layer 1 reads layer 0's KV, its FFN is twice as wide, and
+         * every layer takes a per-layer embedding (its table decoded on the host). */
+        static Gemma4Weights g4e;
+        static tn_i8 *g4e_w[SR_L];
+        static int g4e_t[SR_L], g4e_ffn[SR_L] = { 2 * SR_DIM, 4 * SR_DIM };
+        static float *g4e_n[SR_L];
+        static uint16_t g4e_tok[8 * SR_L * 32];
+        g4e = g4;
+        for (int l = 0; l < SR_L; l++) {
+            g4e_w[l] = sr_ws[l]; g4e_t[l] = WEIGHT_TYPE_F32; g4e_n[l] = sr_norm;
+        }
+        g4e.tok = g4e_tok; g4e.tok_type = GGUF_TYPE_F16;
+        g4e.model_proj[0] = sr_ws[0]; g4e.model_proj_type[0] = WEIGHT_TYPE_F32;
+        g4e.proj_norm = sr_norm;
+        g4e.gate = g4e.proj = g4e_w; g4e.gate_type = g4e.proj_type = g4e_t;
+        g4e.post_norm = g4e_n;
+        Config ce = cg;
+        ce.kv_layers = 1; ce.ple_dim = 32; ce.hidden_dim = 4 * SR_DIM;
+        TransformerWeights we = wg;
+        we.g4 = &g4e; we.ffn_dim = g4e_ffn;
+        why = vk_model_supported(&ce, &we, &mg);
+        snprintf(m4, sizeof(m4), "vk_model_supported takes E2B's shared KV, per-layer FFN "
+                 "widths and per-layer embeddings (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, m4);
+        Config cp = ce;
+        cp.ple_dim = 24;
+        TEST_ASSERT(vk_model_supported(&cp, &we, &mg) != NULL,
+                    "vk_model_supported refuses a per-layer embedding width not a multiple of 32");
+        TransformerWeights wf = we;
+        static int g4e_odd[SR_L] = { 2 * SR_DIM, 4 * SR_DIM - 16 };
+        wf.ffn_dim = g4e_odd;
+        TEST_ASSERT(vk_model_supported(&ce, &wf, &mg) != NULL,
+                    "vk_model_supported refuses a layer's FFN width not a multiple of 32");
     }
     TransformerWeights wt = w0;   /* BitNet: ternary projections and both sub-norms */
     static int tern_types[SR_L];
@@ -1609,8 +1682,11 @@ static void supported_refusals(void) {
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
         "-",   /* a shared expert's gate (Qwen2-MoE): row 5-232, taken above */
-        "layers reading an earlier layer's KV (Gemma 4)", "a V norm without the QK-norm",
-        "per-layer embeddings", "-", "per-layer FFN widths", "-",
+        "-",   /* layers reading an earlier layer's KV (Gemma 4 E2B/E4B): taken above */
+        "a V norm without the QK-norm",
+        "per-layer embeddings without their table", "-",
+        "-",   /* per-layer FFN widths (Gemma 4 E2B): taken above */
+        "-",
         "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
         "-",
         "a layer without attn_v outside the wide-head attention",
@@ -1822,8 +1898,15 @@ static void part_count_check(VkCtx *vk, LoadedModel *M) {
                                            rows, VK_KV_DEFAULT, attn, NULL, err, sizeof(err));
         if (!g) {
             printf("  part %d-%d at %d rows: %s (count not checked)\n", l0, n - 1, rows, err);
+            /* Gemma 4's per-layer embeddings come from the tokens: a part past layer 0
+             * cannot run (the CPU's parts refuse it too, cpu_backend.c). */
+            if (cfg->ple_dim > 0 && l0 > 0)
+                TEST_ASSERT(strstr(err, "per-layer embeddings") != NULL,
+                            "a Gemma 4 part past layer 0 is refused for its per-layer embeddings");
             continue;
         }
+        TEST_ASSERT(cfg->ple_dim == 0 || l0 == 0,
+                    "no Gemma 4 part with per-layer embeddings starts past layer 0");
         const size_t kv = vk_model_kv_bytes_per_pos(cfg, &M->moe_config, l0, n, VK_KV_DEFAULT) *
                           (size_t)seq;
         const size_t held = vk_model_device_bytes(g) - kv;

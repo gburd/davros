@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-18: Gemma 4 E2B and E4B on Vulkan (wip/w9-gemma4g3, row 5-243 stage 3)
+
+- What: vk_model.c takes Config.kv_layers, ple_dim and w->ffn_dim. A layer that reads an
+  earlier layer's KV (config_kv_source) has Layer.kv_src and kvd 0: no K or V projection, no
+  V norm, no kv_store, and its attention reads the source layer's kv_ofs; kv_runs and kv_io
+  skip it. Each layer's dense FFN takes its own width (Layer.hid). The per-layer embeddings:
+  the host decodes each row's per_layer_token_embd row and scales it (g4_tok_row, uploaded
+  with the step); record_g4_ple projects the embedding rows (per_layer_model_proj), norms
+  each layer's slice and adds the token rows; record_g4_tail runs GELU(inp_gate x) times the
+  layer's slice (silu_mul.comp's new row stride), proj, post_norm and the residual before
+  layer_output_scale. A part past layer 0 is refused, as the CPU's parts are.
+- Why: row 5-243 stage 3; E2B and E4B were refused on the GPU.
+- Tests: test_vk_model on a tiny E2B layout (g4e2.py: 8 layers, PLE 64, layers 4-7 reading
+  layers 2 and 3's KV, their FFN twice as wide) in F32, Q8_0 and Q4_K_M; its CPU reference
+  takes each layer's FFN width and the PLE tail in the GPU's forms. Five plants (the PLE
+  slice off by a layer, a shared layer reading the wrong KV, the FFN width of layer 0, the
+  token rows dropped, the tail dropped) each fail. test_backend_split checks both backends'
+  refusal of a part past layer 0.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/silu_mul.comp, tests/test_vk_model.c,
+  tests/test_vk_ops.c, tests/test_backend_split.c, CHANGELOG.md.
+
 ### 2026-12-17: Gemma 4 26B-A4B on CUDA (wip/w9-gemma4g, row 5-243)
 
 - What: cu_model.c runs gemma4_moe_ffn's layer on the device as the Vulkan entry below does:

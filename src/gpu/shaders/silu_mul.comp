@@ -1,17 +1,20 @@
 #version 450
 // g = silu(g) * u (act 0), relu(g)^2 * u (act 1) or gelu_tanh(g) * u (act 2, Gemma's GeGLU,
-// ffn.c's ffn_activate), n elements.
+// ffn.c's ffn_activate), n elements. With us > 0, g holds rows of w elements and u's rows are us
+// apart (Gemma 4's per-layer embedding gate reads one layer's slice of each row); else u is
+// laid out as g.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
-layout(push_constant, scalar) uniform P { uint64_t g, u; uint n, act; } p;
+layout(push_constant, scalar) uniform P { uint64_t g, u; uint n, act, w, us; } p;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= p.n) return;
     F32Buf G = F32Buf(p.g), U = F32Buf(p.u);
     float x = G.v[i];
+    uint j = p.us > 0u ? i / p.w * p.us + i % p.w : i;
     if (p.act == 3) {
         // GPT-OSS's clamped SwiGLU (moe_experts.c's swiglu_oai: alpha 1.702, limit 7).
-        float xc = min(x, 7.0), y = clamp(U.v[i], -7.0, 7.0);
+        float xc = min(x, 7.0), y = clamp(U.v[j], -7.0, 7.0);
         G.v[i] = xc / (1.0 + exp(-1.702 * xc)) * (y + 1.0);
         return;
     }
@@ -19,9 +22,9 @@ void main() {
         // tanh's argument clamped at 15 (tanh(15) rounds to 1 in f32): a driver's tanh as
         // (e^2t - 1) / (e^2t + 1) gives inf / inf past t ~ 44.
         float t = clamp(0.79788456080286535588 * x * (1.0 + 0.044715 * x * x), -15.0, 15.0);
-        G.v[i] = 0.5 * x * (1.0 + tanh(t)) * U.v[i];
+        G.v[i] = 0.5 * x * (1.0 + tanh(t)) * U.v[j];
         return;
     }
     float a = p.act == 1 ? (x > 0.0 ? x * x : 0.0) : x / (1.0 + exp(-x));
-    G.v[i] = a * U.v[i];
+    G.v[i] = a * U.v[j];
 }

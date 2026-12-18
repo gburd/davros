@@ -140,7 +140,7 @@ typedef struct {
 } PAttn;
 typedef char pattn_fits_check[sizeof(PAttn) <= 128 ? 1 : -1];
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; uint64_t blocks; } PAttnReduce;
-typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
+typedef struct { uint64_t g, u; uint32_t n, act, w, us; } PSilu;
 /* nv V heads after Q's and K's, normed without a weight (Gemma 4); nv 0: none. */
 typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; uint32_t nv;
                  uint64_t v; } PQkNorm;
@@ -408,6 +408,15 @@ typedef struct {
      * widths, and its KV's first element of a slot's position. kind 1: the sliding layers'
      * own width and KV heads (Gemma 4), which take the *_s attention pipelines. */
     int    hd, nk, qd, kvd, kv_ofs, kind;
+    /* A layer that reads an earlier layer's KV (Gemma 4's shared-KV layers, config_kv_source):
+     * kvd 0 (it holds no KV, so kv_ofs skips it), no K or V projection, and kv_src the
+     * source's index in the part, whose kv_ofs its attention reads. -1: its own KV. */
+    int    kv_src;
+    /* Gemma 4's per-layer embedding tail (gemma4_layer_tail), NULL: none: inp_gate [ple_dim]
+     * x [dim] and proj [dim] x [ple_dim] in their shader types, and post_norm [dim]. */
+    VkBuf *pg, *pp, *ppn;
+    int    tpg, tpp;
+    int    hid;               /* the dense FFN's width (Gemma 4's differ by layer: w->ffn_dim) */
     float  out_scale;         /* x *= it after the layer (Gemma 4's layer_output_scale); 0: none */
     /* A MoE layer (w1, w2, w3 NULL): the F32 router [ne][dim] and every
      * expert's gate, up and down stacked, expert e at e x the stride. */
@@ -619,6 +628,13 @@ struct VkModel {
     VkBuf *pemb, *pkey, *pval, *pgv, *pcn;
     int *q4_tok;
     VkPipe *p_hc_norm, *p_hc_elem, *p_ple_gate, *p_ple_conv;
+    /* Gemma 4's per-layer embeddings (gemma4_ple_rows), g4_pw = n_layers x ple_dim wide, 0:
+     * none. The model-wide projection g4_mp [g4_pw][dim] (shader type tg4_mp) and the slices'
+     * norm g4_pn [ple_dim], pre-scaled by 1 / sqrt(2); each row's per_layer_token_embd row,
+     * scaled by sqrt(ple_dim) / sqrt(2) on the host (g4_tok [R][g4_pw], uploaded with the
+     * step); the step's rows g4_ple [R][g4_pw] and each layer's gate g4_gate [R][ple_dim]. */
+    int g4_pw, tg4_mp;
+    VkBuf *g4_mp, *g4_pn, *g4_tok, *g4_ple, *g4_gate;
     /* Qwen4's sparse-attention indexer (the CUDA module's record_qsa): qsa_layers full
      * layers with one, keys of qsa_d by qsa_h query heads, blocks of qsa_ratio cells, picks of
      * qsa_top blocks (qsa_stride cells a row at most, the tail included), rotated over
@@ -662,9 +678,9 @@ static int q35_lin(const MoEConfig *mc, int l) {
 }
 
 /* Layer l's KV elements per position: its heads x width (none for a Gated
- * DeltaNet layer). */
+ * DeltaNet layer or a layer that reads an earlier layer's KV). */
 static size_t layer_kv_elems(const Config *cfg, const MoEConfig *mc, int l) {
-    if (q35_lin(mc, l)) return 0;
+    if (q35_lin(mc, l) || config_kv_source(cfg, l) != l) return 0;
     return (size_t)layer_nk(cfg, l) * (size_t)layer_hd(cfg, mc, l);
 }
 
@@ -1009,13 +1025,15 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         return "residual and logit scales (Granite) are not on the GPU path yet";
     if (cfg->qk_norm_full)
         return "a QK-norm over all heads (OLMo 2) is not on the GPU path yet";
-    if (cfg->kv_layers > 0)
-        return "layers that read an earlier layer's KV (Gemma 4) are not on the GPU path yet";
-    /* Gemma 4 31B's and 26B-A4B's pieces run: the V norm, per-layer head widths and KV head
-     * counts, V from K, layer_output_scale, and the experts beside the dense FFN. E2B's and
-     * E4B's per-layer embeddings and FFN widths do not. */
-    if (cfg->ple_dim > 0)
-        return "per-layer embeddings (Gemma 4) are not on the GPU path yet";
+    /* Gemma 4: the V norm, per-layer head widths and KV head counts, V from K,
+     * layer_output_scale, the experts beside the dense FFN, shared-KV layers, per-layer FFN
+     * widths and per-layer embeddings all run. A part's own layers must hold the KV its
+     * shared-KV layers read (vk_model_create_split). */
+    if (cfg->ple_dim > 0 && (!w->g4 || !w->g4->tok || !g_host->dequant ||
+                             gguf_row_bytes((GGUFType)w->g4->tok_type,
+                                            (size_t)cfg->n_layers * cfg->ple_dim) == 0))
+        return "per-layer embeddings in a table the host cannot decode";
+    if (cfg->ple_dim % 32) return "a per-layer embedding width that is not a multiple of 32";
     /* qk_norm.comp runs the V norm beside the QK-norm (Gemma 4 has both). */
     if (cfg->v_norm && !qk_norm(w, mc, 0, 0))
         return "a V norm without the per-head QK-norm";
@@ -1029,7 +1047,9 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     }
     if (w->ffn_sparsity)
         return "the FFN's activation sparsity (Gemma 3n) is not on the GPU path yet";
-    if (w->ffn_dim) return "per-layer FFN widths (Gemma 4) are not on the GPU path yet";
+    if (w->ffn_dim)
+        for (int l = 0; l < cfg->n_layers; l++)
+            if (w->ffn_dim[l] % 32) return "a layer's FFN width is not a multiple of 32";
     /* A table kept in the file (GPT-OSS's Q8_0 token_embd): each row decodes through the
      * host's dequant (embed_row), as the CPU's embed_token_raw. */
     if (w->embd_raw &&
@@ -1110,6 +1130,21 @@ static void embed_row(const VkModel *m, float *out, int t) {
     /* Gemma's sqrt(dim), as transformer_embed_token. */
     if (m->cfg->embd_scale > 0.0f)
         for (int i = 0; i < m->dim; i++) out[i] *= m->cfg->embd_scale;
+}
+
+/* Token t's row of Gemma 4's per_layer_token_embd into out (g4_pw floats), decoded by the
+ * host's dequant and scaled by sqrt(ple_dim) / sqrt(2), as gemma4_ple_rows' step 2 (a token
+ * outside the vocabulary takes token 0's row there too; a row that does not decode becomes
+ * zeros, as embed_token_raw's). */
+static void g4_tok_row(const VkModel *m, float *out, int t) {
+    const Gemma4Weights *g4 = m->w->g4;
+    const size_t pw = (size_t)m->g4_pw;
+    const size_t rb = gguf_row_bytes((GGUFType)g4->tok_type, pw);
+    const unsigned char *row =
+        (const unsigned char *)g4->tok + (size_t)(t >= 0 && t < m->vocab ? t : 0) * rb;
+    if (g_host->dequant(out, row, g4->tok_type, pw) != 0) memset(out, 0, pw * sizeof(float));
+    const float s = sqrtf((float)m->cfg->ple_dim) * (1.0f / sqrtf(2.0f));
+    for (size_t i = 0; i < pw; i++) out[i] *= s;
 }
 
 /* Qwen4's n-gram embedding rows of the step's row r: the table rows of token t's n-grams
@@ -1748,7 +1783,7 @@ static VkBuf *scratch(VkModel *m, size_t bytes) {
 static int upload_g4_moe(VkModel *m, Layer *y, int l) {
     const TransformerWeights *w = m->w;
     const Gemma4Weights *g = w->g4;
-    const int dim = m->dim, hid = m->hidden;
+    const int dim = m->dim, hid = y->hid;
     float *rs = (float *)malloc((size_t)dim * sizeof(float));
     if (!rs) return -1;
     const float inv = 1.0f / sqrtf((float)dim);
@@ -1796,7 +1831,7 @@ void vk_model_free(VkModel *m) {
                         y->c_e1, y->c_e3, y->c_e2, y->sh1, y->sh3, y->sh2, y->shg,
                         y->rsc, y->esc, y->pre2, y->pn1, y->pn2,
                         y->lqkv, y->lz, y->la, y->lb, y->lout, y->lconv, y->lssm_a, y->ldtb,
-                        y->lnorm, y->xk, y->xq, y->xkn, y->xqn };
+                        y->lnorm, y->xk, y->xq, y->xkn, y->xqn, y->pg, y->pp, y->ppn };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         free(y->slot_of);
         free(y->ex_of);
@@ -1818,7 +1853,8 @@ void vk_model_free(VkModel *m) {
                     m->res, m->xn, m->lo, m->lrb, m->gate, m->inj, m->ple_key, m->ple_val,
                     m->ple_nk, m->ple_nq, m->ple_nc, m->ple_conv, m->ple_hist, m->pemb, m->pkey,
                     m->pval, m->pgv, m->pcn, m->qsa_raw, m->qsa_pool, m->qsa_kr, m->qsa_q,
-                    m->qsa_score, m->qsa_sel, m->qsa_nsel };
+                    m->qsa_score, m->qsa_sel, m->qsa_nsel, m->g4_mp, m->g4_pn, m->g4_tok,
+                    m->g4_ple, m->g4_gate };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
     for (int j = 0; m->mix_down && j <= 2 * m->n_layers; j++) {
         vk_buf_free(c, m->mix_down[j]);
@@ -2019,9 +2055,9 @@ static void kq_shape_probe(VkModel *m, int wt, int slot, const char *tn) {
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
             { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
             { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
-            { ffn ? y->w1 : NULL, y->t1, m->dim, m->hidden, m->hb },
-            { ffn ? y->w2 : NULL, y->t2, m->hidden, m->dim, m->xb },
-            { ffn ? y->w3 : NULL, y->t3, m->dim, m->hidden, m->hb2 } };
+            { ffn ? y->w1 : NULL, y->t1, m->dim, y->hid, m->hb },
+            { ffn ? y->w2 : NULL, y->t2, y->hid, m->dim, m->xb },
+            { ffn ? y->w3 : NULL, y->t3, m->dim, y->hid, m->hb2 } };
         for (int i = 0; i < 7 && !w; i++)
             if (pr[i].w && pr[i].t == wt) {
                 w = pr[i].w; out = pr[i].out; n = pr[i].n; d = pr[i].d; at = l * 7 + i;
@@ -2100,9 +2136,9 @@ static void kq_cs_probe(VkModel *m) {
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
             { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
             { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
-            { ffn ? y->w1 : NULL, y->t1, m->dim, m->hidden, m->hb },
-            { ffn ? y->w2 : NULL, y->t2, m->hidden, m->dim, m->xb },
-            { ffn ? y->w3 : NULL, y->t3, m->dim, m->hidden, m->hb2 } };
+            { ffn ? y->w1 : NULL, y->t1, m->dim, y->hid, m->hb },
+            { ffn ? y->w2 : NULL, y->t2, y->hid, m->dim, m->xb },
+            { ffn ? y->w3 : NULL, y->t3, m->dim, y->hid, m->hb2 } };
         for (int i = 0; i < 7; i++) {
             uint32_t gx = ((uint32_t)pr[i].d + m->q8mm_bm - 1) / m->q8mm_bm;
             if (!pr[i].w || pr[i].t != WT_Q6K || gx * gy < KQ_WIDE_WGS ||
@@ -2152,6 +2188,13 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     if (!why && w->q4 && (l0 != 0 || l1 != cfg->n_layers))
         why = "a Qwen4 part holds every layer (the hc streams and the n-gram embedding do not "
               "cross parts yet)";
+    /* As the CPU's parts (cpu_backend.c's wide_range_why): Gemma 4's per-layer embeddings come
+     * from the tokens, and a shared-KV layer reads a layer of its own part. */
+    if (!why && cfg->ple_dim > 0 && l0 != 0)
+        why = "Gemma 4's per-layer embeddings come from the tokens: its GPU part starts at layer 0";
+    for (int l = l0; !why && l < l1; l++)
+        if (config_kv_source(cfg, l) < l0)
+            why = "a layer of the range reads the KV of a layer before it (Gemma 4's shared KV)";
     if (why) {
         if (err && err_cap) snprintf(err, err_cap, "%s", why);
         return NULL;
@@ -2204,6 +2247,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->n_layers = l1 - l0;
     m->first = l0 == 0;
     m->last = l1 == cfg->n_layers;
+    m->g4_pw = cfg->ple_dim > 0 ? cfg->n_layers * cfg->ple_dim : 0;   /* a first part's */
     /* Recordings name this model's buffers: a key from another model (or a
      * freed one at the same address) must never match. */
     static atomic_uint gens;
@@ -2441,7 +2485,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
     m->attn_kind = attn_at_create(attn, m->nq, min_kv_heads(cfg));
-    m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, 24, local, 1);
+    m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, (uint32_t)sizeof(PSilu), local,
+                              1);
     m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
     vk_pipe_set_name(m->p_qk_norm, "qk_norm");
     if (m->q35) {
@@ -2592,20 +2637,23 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         y->hd = layer_hd(cfg, mc, l);
         y->nk = layer_nk(cfg, l);
         y->qd = m->nq * y->hd;
-        y->kvd = y->lin ? 0 : y->nk * y->hd;
+        y->kvd = y->lin || config_kv_source(cfg, l) != l ? 0 : y->nk * y->hd;
+        y->kv_src = config_kv_source(cfg, l) != l ? config_kv_source(cfg, l) - l0 : -1;
         y->kind = m->p_attn_s && y->hd == hd1 && y->nk == nk1;
         if (!y->kind && (y->hd != hd0 || y->nk != nk0))
             FAIL("more than two attention shapes among the layers");
         y->kv_ofs = i == 0 ? 0 : m->L[i - 1].kv_ofs + m->L[i - 1].kvd;
+        y->hid = w->ffn_dim ? w->ffn_dim[l] : hid;
         /* Qwen3.5's wq is [Q | gate], twice the query width. */
         const int wqd = m->q35 ? 2 * y->qd : y->qd;
         if (!y->lin) {
             y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, wqd,
                                 tscale(w->sq, l));
-            y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, y->kvd,
-                                tscale(w->sk, l));
+            if (y->kvd > 0)
+                y->wk = upload_proj(m, y, 1, w->wk[l], w->wk_type[l], y->tk, dim, y->kvd,
+                                    tscale(w->sk, l));
             /* No attn_v (Gemma 4's global layers): V is K's projection (record_step). */
-            if (w->wv[l])
+            if (w->wv[l] && y->kvd > 0)
                 y->wv = upload_proj(m, y, 2, w->wv[l], w->wv_type[l], y->tv, dim, y->kvd,
                                     tscale(w->sv, l));
             y->wo = upload_proj(m, y, 3, w->wo[l], w->wo_type[l], y->to, y->qd, dim,
@@ -2658,11 +2706,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             if (g4_moe(w) && upload_g4_moe(m, y, l) != 0)
                 FAIL("out of device memory uploading Gemma 4's dense branch and expert scales");
         } else {
-            y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, hid,
+            y->w1 = upload_proj(m, y, 4, w->w1[l], w->w1_type[l], y->t1, dim, y->hid,
                                  tscale(w->s1, l));
-            y->w2 = upload_proj(m, y, 5, w->w2[l], w->w2_type[l], y->t2, hid, dim,
+            y->w2 = upload_proj(m, y, 5, w->w2[l], w->w2_type[l], y->t2, y->hid, dim,
                                  tscale(w->s2, l));
-            y->w3 = upload_proj(m, y, 6, w->w3[l], w->w3_type[l], y->t3, dim, hid,
+            y->w3 = upload_proj(m, y, 6, w->w3[l], w->w3_type[l], y->t3, dim, y->hid,
                                  tscale(w->s3, l));
         }
         /* Qwen4: the hyper-connection mixers are the norms (upload_q4). */
@@ -2673,7 +2721,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l])
             y->sub_att = upload(m, w->rms_attn_sub_norm[l], (size_t)qd * 4);
         if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l])
-            y->sub_ffn = upload(m, w->rms_ffn_sub_norm[l], (size_t)hid * 4);
+            y->sub_ffn = upload(m, w->rms_ffn_sub_norm[l], (size_t)y->hid * 4);
         if (w->rms_post_att_weight && w->rms_post_att_weight[l])
             y->post_att = upload(m, w->rms_post_att_weight[l], (size_t)dim * 4);
         if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l])
@@ -2687,10 +2735,23 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (w->bo && w->bo[l]) y->bo = upload(m, w->bo[l], (size_t)dim * 4);
         if (w->attn_sinks && w->attn_sinks[l])
             y->sinks = upload(m, w->attn_sinks[l], (size_t)m->nq * 4);
+        if (cfg->ple_dim > 0) {
+            const Gemma4Weights *g4 = w->g4;
+            const int pd = cfg->ple_dim;
+            y->tpg = map_type(g4->gate_type[l], q5);
+            y->tpp = map_type(g4->proj_type[l], q5);
+            y->pg = upload_w(m, g4->gate[l], g4->gate_type[l], y->tpg, dim, pd);
+            y->pp = upload_w(m, g4->proj[l], g4->proj_type[l], y->tpp, pd, dim);
+            y->ppn = upload(m, g4->post_norm[l], (size_t)dim * 4);
+            if (!y->pg || !y->pp || !y->ppn)
+                FAIL("out of device memory uploading the per-layer embedding tail");
+            m->wt_mask |= 1u << y->tpg | 1u << y->tpp;
+        }
         if (y->lin)
             m->wt_mask |= 1u << y->tqkv | 1u << y->tz | 1u << y->ta | 1u << y->tb | 1u << y->tout;
         else
-            m->wt_mask |= 1u << y->tq | 1u << y->tk | (y->wv ? 1u << y->tv : 0u) | 1u << y->to;
+            m->wt_mask |= 1u << y->tq | (y->wk ? 1u << y->tk : 0u) | (y->wv ? 1u << y->tv : 0u) |
+                          1u << y->to;
         /* Experts: moe_mm, one kernel; Gemma 4's dense branch beside them: these. */
         const int dense = m->ne == 0 || y->rsc;
         if (dense) m->wt_mask |= 1u << y->t1 | 1u << y->t2 | 1u << y->t3;
@@ -2698,7 +2759,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                             w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int k = 0; k < (dense ? 7 : 4); k++) m->q5k_n += lt[k] == WEIGHT_TYPE_Q5K;
         m->q5k_own = q5;
-        if ((!y->lin && (!y->wq || !y->wk || (w->wv[l] && !y->wv) || !y->wo)) ||
+        if ((!y->lin && (!y->wq || (y->kvd > 0 && !y->wk) || (y->kvd > 0 && w->wv[l] && !y->wv) ||
+                         !y->wo)) ||
             (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
             (!m->q4 && (!y->rms_att || !y->rms_ffn)) ||
             (qn && !y->qn) || (kn && !y->kn) || (w->bo && w->bo[l] && !y->bo) ||
@@ -2706,6 +2768,22 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             (w->rms_post_att_weight && w->rms_post_att_weight[l] && !y->post_att) ||
             (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l] && !y->post_ffn))
             FAIL("out of device memory uploading the weights");
+    }
+    if (m->g4_pw > 0) {
+        /* Gemma 4's per-layer embedding projection and its slices' norm, the norm's weight
+         * with gemma4_ple_rows' 1 / sqrt(2). */
+        const Gemma4Weights *g4 = w->g4;
+        const int pd = cfg->ple_dim;
+        m->tg4_mp = map_type(g4->model_proj_type[0], vk_q5k_native(vk));
+        m->g4_mp = upload_w(m, g4->model_proj[0], g4->model_proj_type[0], m->tg4_mp, dim,
+                            m->g4_pw);
+        float *pn = (float *)malloc((size_t)pd * sizeof(float));
+        for (int i = 0; pn && i < pd; i++) pn[i] = g4->proj_norm[i] * (1.0f / sqrtf(2.0f));
+        m->g4_pn = pn ? upload(m, pn, (size_t)pd * 4) : NULL;
+        free(pn);
+        if (!m->g4_mp || !m->g4_pn)
+            FAIL("out of device memory uploading the per-layer embedding projection");
+        m->wt_mask |= 1u << m->tg4_mp;
     }
     if (m->last) {
         /* Qwen4 has no output norm: the head's mixer is it (record_q4_head). */
@@ -2795,6 +2873,16 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (!m->rs || !m->cs || !m->sqkv || !m->sconv || !m->sz || !m->score || !m->sbeta ||
             !m->salpha || !m->qg || !m->rb_snap || !m->rb_rec || !m->rb_p0)
             FAIL("out of device memory (recurrent state or scratch)");
+    }
+    if (m->g4_pw > 0) {
+        /* Gemma 4's per-layer embeddings: the step's token rows (host-staged), the rows the
+         * projection and they make, and each layer's gate. */
+        m->g4_tok = vk_buf_new(vk, R * (size_t)m->g4_pw * 4, VK_BUF_UPLOAD);
+        m->g4_ple = scratch(m, R * (size_t)m->g4_pw * 4);
+        m->g4_gate = scratch(m, R * (size_t)cfg->ple_dim * 4);
+        if (!m->g4_tok || !m->g4_ple || !m->g4_gate)
+            FAIL("out of device memory (per-layer embedding scratch)");
+        m->device_bytes += vk_buf_size(m->g4_tok);
     }
     if (m->q4) {
         /* The step's streams and mixer scratch; the n-gram embedding's rows and each slot's
@@ -3005,7 +3093,8 @@ static size_t q35_linear_dev_bytes(const TransformerWeights *w, const MoEConfig 
 static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                               int l, int host, int q5k, size_t es, size_t *tr_big,
                               int *tr_wide) {
-    const int dim = cfg->dim, hid = cfg->hidden_dim, hd = layer_hd(cfg, mc, l);
+    const int dim = cfg->dim, hd = layer_hd(cfg, mc, l);
+    const int hid = w->ffn_dim ? w->ffn_dim[l] : cfg->hidden_dim;   /* as Layer.hid */
     const int qd = hd * cfg->n_heads, kvd = hd * layer_nk(cfg, l);
     const int moe = mc && mc->is_moe;
     const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
@@ -3020,9 +3109,12 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     if (lin) b += q35_linear_dev_bytes(w, mc, l, dim, q5k);
     for (int i = 0; i < 7; i++) {
         if (ty[i] == WEIGHT_TYPE_TRELLIS && nin[i] > *tr_wide) *tr_wide = nin[i];
-        /* No attn_v: V from K (Gemma 4); none of the four on a Gated DeltaNet layer; a MoE
-         * layer's dense branch only on Gemma 4's GPU layers (upload_g4_moe). */
-        if ((i >= 4 && moe && (host || !g4_moe(w))) || !src[i] || (i < 4 && lin)) continue;
+        /* No attn_v: V from K (Gemma 4); none of the four on a Gated DeltaNet layer, no K or
+         * V on a layer that reads another's KV; a MoE layer's dense branch only on Gemma 4's
+         * GPU layers (upload_g4_moe). */
+        if ((i >= 4 && moe && (host || !g4_moe(w))) || !src[i] || (i < 4 && lin) ||
+            ((i == 1 || i == 2) && config_kv_source(cfg, l) != l))
+            continue;
         b += proj_dev_bytes(src[i], ty[i], q5k, nin[i], dout[i]);
         if (ty[i] == WEIGHT_TYPE_TRELLIS) {
             const TrMatrix *tm = (const TrMatrix *)src[i];
@@ -3066,6 +3158,12 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     if (w->attn_sinks && w->attn_sinks[l]) b += (size_t)cfg->n_heads * 4;
     if (qk_norm(w, mc, l, 0)) b += (size_t)hd * 4;
     if (qk_norm(w, mc, l, 1)) b += (size_t)hd * 4;
+    if (cfg->ple_dim > 0) {   /* the per-layer embedding tail (inp_gate, proj, post_norm) */
+        const Gemma4Weights *g4 = w->g4;
+        b += proj_dev_bytes(g4->gate[l], g4->gate_type[l], q5k, dim, cfg->ple_dim);
+        b += proj_dev_bytes(g4->proj[l], g4->proj_type[l], q5k, cfg->ple_dim, dim);
+        b += (size_t)dim * 4;
+    }
     return b;
 }
 
@@ -3142,6 +3240,15 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
                                  &tr_wide);
     if (last) total += (w->q4 ? 0 : dim * 4) + head_dev_bytes(w, cfg->dim, cfg->vocab_size);
     if (w->q4) total += q4_dev_bytes(cfg, mc, w->q4, vk_q5k_native(vk), R, n_slots, max_seq);
+    if (cfg->ple_dim > 0 && l0 == 0) {
+        /* Gemma 4's per-layer embeddings: the projection and its norm, the step's token
+         * rows, its rows and a layer's gate (vk_model_create_split). */
+        const size_t pd = (size_t)cfg->ple_dim, pw = (size_t)cfg->n_layers * pd;
+        const Gemma4Weights *g4 = w->g4;
+        total += proj_dev_bytes(g4->model_proj[0], g4->model_proj_type[0], vk_q5k_native(vk),
+                                cfg->dim, (int)pw);
+        total += pd * 4 + 2 * R * pw * 4 + R * pd * 4;
+    }
     total += (size_t)rope_rot(cfg, mc, head_width(cfg, mc)) / 2 * 4;
     if (w->rope_freq_swa) total += (size_t)swa_width(cfg, mc) / 2 * 4;   /* freq_swa (Gemma 3, 4) */
     /* Step 2: the step scratch for R rows, as vk_model_create_split makes
@@ -3629,7 +3736,7 @@ static void record_shared(VkModel *m, const Layer *y, int n) {
     }
     vk_barrier(m->vk);
     PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * sh),
-                 (uint32_t)m->cfg->act_type };
+                 (uint32_t)m->cfg->act_type, 0, 0 };
     vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * sh + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
     quant_x(m, m->hb, sh, n, reads_xq(m, y->tsh2, n));
@@ -3656,7 +3763,7 @@ static void record_moe(VkModel *m, const Layer *y, int n) {
  * dense layers' tail in record_step). */
 static void record_g4_moe(VkModel *m, const Layer *y, int n) {
     static const int GU[2] = { 4, 6 }, DOWN[1] = { 5 };
-    const int dim = m->dim, hid = m->hidden;
+    const int dim = m->dim, hid = y->hid;
     /* The dense branch, as record_step's dense FFN. */
     norm_x(m, y->rms_ffn, n, reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n));
     tr_rotate(m, y, GU, 2, m->xb, dim, n);
@@ -3664,7 +3771,7 @@ static void record_g4_moe(VkModel *m, const Layer *y, int n) {
     mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
     vk_barrier(m->vk);
     PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid),
-                 (uint32_t)m->cfg->act_type };
+                 (uint32_t)m->cfg->act_type, 0, 0 };
     vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
     quant_x(m, m->hb, hid, n, reads_xq(m, y->t2, n));
@@ -3717,7 +3824,8 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
         if (y->eb3) moe_bias(m, m->eh2, y->eb3, E, m->ehid, 0);
         vk_barrier(m->vk);
     }
-    PSilu pa = { vk_buf_addr(m->eh), vk_buf_addr(m->eh2), (uint32_t)(E * m->ehid), (uint32_t)cfg->act_type };
+    PSilu pa = { vk_buf_addr(m->eh), vk_buf_addr(m->eh2), (uint32_t)(E * m->ehid),
+                 (uint32_t)cfg->act_type, 0, 0 };
     vk_dispatch(m->vk, m->p_silu, &pa, (uint32_t)((E * m->ehid + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
     moe_mm(m, y->e2, y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
@@ -3941,30 +4049,33 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
                         uint64_t pos_addr, uint64_t slot_addr) {
     const Config *cfg = m->cfg;
     const int dim = m->dim;
-    /* The layer's own shape (Gemma 4's layers differ in head width and KV heads). */
-    const int qd = y->qd, kvd = y->kvd, hd = y->hd, nk = y->nk;
+    /* The layer's own shape (Gemma 4's layers differ in head width and KV heads). A layer that
+     * reads an earlier layer's KV (kv_src) computes Q alone: its K stays as it is (the rope
+     * below rotates it unread) and its attention reads the source's cells. */
+    const int qd = y->qd, kvd = y->kvd, hd = y->hd, nk = y->nk, own_kv = y->kv_src < 0;
+    const int kv_ofs = own_kv ? y->kv_ofs : m->L[y->kv_src].kv_ofs;
     const float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)hd);
     static const int QKV[3] = { 0, 1, 2 }, O[1] = { 3 };
     block_in(m, y->rms_att, n,
-             reads_xq(m, y->tq, n) || reads_xq(m, y->tk, n) ||
+             reads_xq(m, y->tq, n) || (y->wk && reads_xq(m, y->tk, n)) ||
                  (y->wv && reads_xq(m, y->tv, n)));
-    tr_rotate(m, y, QKV, y->wv ? 3 : 2, m->xb, dim, n);
+    tr_rotate(m, y, QKV, !own_kv ? 1 : y->wv ? 3 : 2, m->xb, dim, n);
     /* Qwen3.5: wq gives each head's Q and its output gate, split here. */
     mmw(m, y, 0, y->wq, y->tq, m->xb, m->q35 ? m->qg : m->q, dim, m->q35 ? 2 * qd : qd, n, 0);
-    mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
+    if (own_kv) mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
     if (y->wv) mmw(m, y, 2, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
     vk_barrier(m->vk);
     if (m->q35) q35_gate(m, y, n, 0);
     /* A layer without attn_v (Gemma 4's global ones) takes V from K's projection, before
      * K's norm and RoPE (qwen3moe_attention.c's order). */
-    if (!y->wv) {
+    if (own_kv && !y->wv) {
         vk_copy(m->vk, m->k, 0, m->v, 0, (size_t)n * (size_t)kvd * 4);
         vk_barrier(m->vk);
     }
     if (y->bq) { add_bias(m, m->q, y->bq, n, qd); add_bias(m, m->k, y->bk, n, kvd); add_bias(m, m->v, y->bv, n, kvd); vk_barrier(m->vk); }
     if (y->qn) {   /* both norms or neither (the loader's pair) */
         /* Gemma 4's V norm (no weight) rides along as nv more heads. */
-        const uint32_t nv = cfg->v_norm ? (uint32_t)nk : 0u;
+        const uint32_t nv = cfg->v_norm && own_kv ? (uint32_t)nk : 0u;
         PQkNorm pq = { vk_buf_addr(m->q), vk_buf_addr(m->k), vk_buf_addr(y->qn), vk_buf_addr(y->kn), (uint32_t)n,
                        (uint32_t)m->nq, (uint32_t)nk, (uint32_t)hd, cfg->rms_norm_eps, nv,
                        vk_buf_addr(m->v) };
@@ -3988,15 +4099,18 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
                  m->yarn_corr[1], (uint32_t)(own ? hd : m->rot) };
     vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
-    PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
-               (uint32_t)n, (uint32_t)nk, (uint32_t)hd, (uint32_t)m->max_seq,
-               (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, kv_addr(m->kcs), kv_addr(m->vcs) };
-    vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
-    vk_barrier(m->vk);
+    if (own_kv) {
+        PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc),
+                   pos_addr, slot_addr, (uint32_t)n, (uint32_t)nk, (uint32_t)hd,
+                   (uint32_t)m->max_seq, (uint32_t)kv_ofs, (uint32_t)m->pos_elems,
+                   kv_addr(m->kcs), kv_addr(m->vcs) };
+        vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
+        vk_barrier(m->vk);
+    }
     PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
                  vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq, (uint32_t)nk,
                  swa ? (uint32_t)cfg->swa_window : 0u,
-                 (uint32_t)m->max_seq, (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, scale, 0, 0,
+                 (uint32_t)m->max_seq, (uint32_t)kv_ofs, (uint32_t)m->pos_elems, scale, 0, 0,
                  vk_buf_addr(m->attn_part), 0, kv_addr(m->kcs), kv_addr(m->vcs),
                  kv_addr(y->sinks) };
     VkPipe *p_attn = y->kind ? m->p_attn_s : m->p_attn;
@@ -4157,6 +4271,43 @@ static void record_q4_post(VkModel *m, int n) {
     hc_elem(m, HC_COMBINE, m->res, m->x, m->inj, (uint32_t)(n * m->wide));
 }
 
+/* Gemma 4's per-layer embedding rows of the step (gemma4_ple_rows) into g4_ple: the
+ * model-wide projection of the scaled embeddings x, each layer's slice RMS-normed (the norm's
+ * weight carries the 1 / sqrt(2); its eps is rms_norm_eps x dim, the CPU's form of
+ * llama.cpp's norm of proj / sqrt(dim)), plus the row's token embedding the host staged in
+ * g4_tok, already scaled. Then a barrier. */
+static void record_g4_ple(VkModel *m, int n) {
+    const Config *cfg = m->cfg;
+    const int pd = cfg->ple_dim, nl = cfg->n_layers;
+    quant_x(m, m->x, m->dim, n, reads_xq(m, m->tg4_mp, n));
+    mm(m, m->g4_mp, m->tg4_mp, m->x, m->g4_ple, m->dim, m->g4_pw, n, n, 0);
+    vk_barrier(m->vk);
+    PRms pr = { vk_buf_addr(m->g4_ple), vk_buf_addr(m->g4_pn), vk_buf_addr(m->g4_ple),
+                (uint32_t)pd, (uint32_t)(n * nl), cfg->rms_norm_eps * (float)m->dim };
+    vk_dispatch(m->vk, m->p_rms, &pr, (uint32_t)(n * nl), 1, 1);
+    vk_barrier(m->vk);
+    add_rows(m, m->g4_ple, m->g4_tok, n * m->g4_pw);
+}
+
+/* Gemma 4's per-layer embedding tail of layer y, part layer l, for n rows of x
+ * (gemma4_layer_tail before its output scale): gate = GELU(inp_gate . x) * ple[l], then
+ * x += post_norm(proj . gate). Ends with a barrier. */
+static void record_g4_tail(VkModel *m, const Layer *y, int l, int n) {
+    const int dim = m->dim, pd = m->cfg->ple_dim;
+    quant_x(m, m->x, dim, n, reads_xq(m, y->tpg, n));
+    mm(m, y->pg, y->tpg, m->x, m->g4_gate, dim, pd, n, n, 0);
+    vk_barrier(m->vk);
+    PSilu ps = { vk_buf_addr(m->g4_gate), vk_buf_addr(m->g4_ple) + (uint64_t)l * pd * 4,
+                 (uint32_t)(n * pd), 2u, (uint32_t)pd, (uint32_t)m->g4_pw };
+    vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * pd + LOCAL - 1) / LOCAL), 1, 1);
+    vk_barrier(m->vk);
+    quant_x(m, m->g4_gate, pd, n, reads_xq(m, y->tpp, n));
+    mm(m, y->pp, y->tpp, m->g4_gate, m->xb, pd, dim, n, n, 0);
+    vk_barrier(m->vk);
+    sub_norm(m, m->xb, y->ppn, dim, n);
+    add_rows(m, m->x, m->xb, n * dim);
+}
+
 /* Records one step, or with the MoE split one segment of it: the part's
  * layers from part layer `from` for n rows (x from meta's rows: the step's
  * input, or the host's FFN output), then (last part) the final norm and
@@ -4171,7 +4322,7 @@ static void record_q4_post(VkModel *m, int n) {
 static int record_step(VkModel *m, int n, const unsigned char *want, int split, int chunk,
                        uint64_t pos_addr, uint64_t slot_addr, int from, int *stop) {
     const Config *cfg = m->cfg;
-    int dim = m->dim, hid = m->hidden;
+    int dim = m->dim;
     *stop = -1;
     m->trh_used = 0;
     if (m->st_lead >= 0) {
@@ -4198,6 +4349,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
          * host's FFN output, which the streams take. */
         if (m->q4 && from == 0) hc_elem(m, HC_FILL, m->res, m->x, NULL, (uint32_t)(n * m->wide));
         else if (m->q4) record_q4_post(m, n);
+        if (m->g4_pw > 0 && from == 0) record_g4_ple(m, n);
     }
     static const int GU[2] = { 4, 6 }, DOWN[1] = { 5 };
     for (int l = from; l < m->n_layers; l++) {
@@ -4232,11 +4384,13 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             if (m->q4) record_q4_post(m, n);
             continue;
         }
+        const int hid = y->hid;   /* Gemma 4's FFN widths differ by layer */
         tr_rotate(m, y, GU, 2, m->xb, dim, n);
         mmw(m, y, 4, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
         mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
         vk_barrier(m->vk);
-        PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid), (uint32_t)cfg->act_type };
+        PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid),
+                     (uint32_t)cfg->act_type, 0, 0 };
         vk_dispatch(m->vk, m->p_silu, &ps, (uint32_t)((n * hid + LOCAL - 1) / LOCAL), 1, 1);
         vk_barrier(m->vk);
         if (y->sub_ffn) sub_norm(m, m->hb, y->sub_ffn, hid, n);
@@ -4252,7 +4406,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
             vk_barrier(m->vk);
         }
-        /* Gemma 4: x *= layer_output_scale after the FFN's residual (gemma4_layer_tail). */
+        /* Gemma 4: the per-layer embedding's tail, then x *= layer_output_scale after the
+         * FFN's residual (gemma4_layer_tail). */
+        if (y->pg) record_g4_tail(m, y, l, n);
         if (y->out_scale != 0.0f) scale_rows(m, m->x, n * dim, 0, y->out_scale);
     }
     /* A part that does not end the model: its rows' hidden states out. */
@@ -4927,7 +5083,7 @@ static void record_cached_half(VkModel *m, int i, int r0, int rn) {
     moe_mm(m, vk_buf_addr(y->c_e3), y->te13, y->s13, m->xb, m->eh2, dim, m->ehid, E, 1, 0);
     vk_barrier(m->vk);
     PSilu pa = { vk_buf_addr(m->eh), vk_buf_addr(m->eh2), (uint32_t)(E * m->ehid),
-                 (uint32_t)cfg->act_type };
+                 (uint32_t)cfg->act_type, 0, 0 };
     vk_dispatch(m->vk, m->p_silu, &pa, (uint32_t)((E * m->ehid + LOCAL - 1) / LOCAL), 1, 1);
     vk_barrier(m->vk);
     moe_mm(m, vk_buf_addr(y->c_e2), y->te2, y->s2, m->eh, m->ey, m->ehid, dim, E, 0, 1);
@@ -5309,12 +5465,14 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     int *slotb = posb + m->max_rows;
     if (!m->first) memcpy(xh, x, (size_t)n * dim * 4);
     float *pemb = m->ple >= 0 ? (float *)vk_buf_map(m->pemb) : NULL;
+    float *g4t = m->g4_pw > 0 ? (float *)vk_buf_map(m->g4_tok) : NULL;
     for (int r = 0; r < n; r++) {
         if (m->first) {
             int t = tokens[r];
             if (t < 0 || t >= m->vocab) memset(xh + (size_t)r * dim, 0, (size_t)dim * 4);
             else embed_row(m, xh + (size_t)r * dim, t);
             if (pemb) stage_ngram(m, pemb + (size_t)r * m->ple_w, t, pos[r], slot[r]);
+            if (g4t) g4_tok_row(m, g4t + (size_t)r * m->g4_pw, t);
         }
         posb[r] = pos[r];
         slotb[r] = slot[r];
@@ -5563,7 +5721,7 @@ static size_t kv_runs(const VkModel *m, int what, int sl, int p0, int p1, VkRun 
     const size_t ms = (size_t)m->max_seq, q0 = (size_t)p0;
     size_t c = 0;
     for (int l = 0; l < m->n_layers; l++)
-        for (int h = 0; h < m->L[l].nk; h++) {
+        for (int h = 0; m->L[l].kvd > 0 && h < m->L[l].nk; h++) {   /* kvd 0: no KV */
             const size_t hd = (size_t)m->L[l].hd;
             /* In elements; the head's scales start at base / 16 bytes. */
             const size_t base = head_base(m, sl, l, h);
@@ -5639,6 +5797,7 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
     size_t reg = 0, lay = 0;
     for (int l = 0; rc == 0 && l < m->n_layers; l++) {
         const Layer *y = &m->L[l];
+        if (y->kvd == 0) continue;   /* a layer that reads another's KV */
         const size_t row = kv_row_bytes(m, (size_t)y->hd), half = (size_t)y->nk * row;
         for (int h = 0; h < y->nk; h++) {
             for (int is_k = 1; is_k >= 0; is_k--) {

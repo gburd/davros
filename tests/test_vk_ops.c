@@ -570,7 +570,7 @@ static void test_gpt_oss_moe(VkCtx *vk) {
     typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
                      uint64_t bias, escale; } PRoute;
     typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PBias;
-    typedef struct { uint64_t g, u; uint32_t n, act; } PSilu;
+    typedef struct { uint64_t g, u; uint32_t n, act, w, us; } PSilu;
     enum { R = 5, NE = 32, K = 4, D = 24, E = R * K, N = 64 };
     const uint32_t loc[1] = { 64 };
     VkPipe *pr = vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, sizeof(PRoute), loc, 1);
@@ -602,7 +602,7 @@ static void test_gpt_oss_moe(VkCtx *vk) {
                      vk_buf_addr(bbias), 0 };
         PBias b = { vk_buf_addr(by), vk_buf_addr(beb), vk_buf_addr(bi),
                     vk_buf_addr(bi) + sizeof(eid), E, D, (uint32_t)scatter };
-        PSilu c = { vk_buf_addr(bg), vk_buf_addr(bu), N, 3 };
+        PSilu c = { vk_buf_addr(bg), vk_buf_addr(bu), N, 3, 0, 0 };
         vk_begin(vk);
         vk_dispatch(vk, pr, &a, R, 1, 1);   /* a workgroup per row */
         vk_dispatch(vk, pb, &b, (E * D + 63) / 64, 1, 1);
