@@ -1,11 +1,14 @@
 # Design: the engine in a child process (`--isolate-engine`, option B), 2026-12-19
 
-Status: design only (phase 1). The owner approved option B on 2026-12-18: under
+Status: phase 2 (implementation) since the lead's review of 2026-12-19, which settled the
+open points (one child for `--engines N`, CPU isolation, the two-deaths 503 with its reason,
+admission in the child's engine, the flag's name) and added the request traces, crash dumps,
+the child's argument vector, the `/metrics` merge, `/health` at startup and libxtc report
+44's delivery delay below. The owner approved option B on 2026-12-18: under
 `--isolate-engine` the whole engine runs in a supervised child process, and the parent keeps
 HTTP. The same ruling reverses the 2026-12-01 rule (row 2-19) that isolation implies
 `--placement single`: every placement (single, data, layers, auto and the MoE split) runs under
-isolation as it runs in process. Nothing here is built until the lead's review of this file.
-The baselines that phase 2 must beat are in section 8.
+isolation as it runs in process. The baselines that phase 2 must beat are in section 8.
 
 ## 1. The boundary
 
@@ -145,7 +148,9 @@ engine already gathers a step's pieces per job (`flush_core_pieces()` after each
 step); the parent link coalesces whatever is in its mailbox into one `EP_PIECES` frame
 before it sends, so one step of 16 jobs is one frame, not 16. A single send writes the
 frame with one `sendmsg(2)`; the cost per step is one frame each way at most, off the
-device's path (the next step is already submitted while the frame goes out).
+device's path (the next step is already submitted while the frame goes out). The frame's
+way into the parent is not free of waits, though: it is relayed by libxtc's shadow proc,
+which can hold it for up to 20 ms (libxtc report 44, section 10).
 
 **Bulk data** goes in shared memory, as `XTC_XPROC_MSG_MAX` (1 MiB) intends: each engine
 child has one shared region (a memfd on Linux, `SHM_ANON` on FreeBSD, as
@@ -239,8 +244,10 @@ today; switching to the body later changes only the link's start.
   left of its `--queue-timeout`. A job whose `EP_STARTED` the dead child never delivered was
   invisible to its client (no piece can precede `STARTED`), so running it again from the
   start is correct;
-- a job that was in the child, not started, at two consecutive deaths is answered 503 too:
-  it may be the cause, and re-admitting it forever would spend the restart budget on it;
+- a job that was in the child, not started, at two consecutive deaths is answered 503 too,
+  with the reason in the body ("the engine process died twice while this request was
+  queued"), so an operator can tell it from a restart's 503: it may be the cause, and
+  re-admitting it forever would spend the restart budget on it;
 - the shared-region spans of every job the dead child held are freed.
 
 A fault in the link itself (a bug in its own code) ends its child through the exit hook, and
@@ -307,10 +314,19 @@ wait for a step:
 (step seconds, device handoff, pool waits, step rows, idle gaps, GPU gaps) are recorded on
 the engine and device threads, so under isolation they live in the child's registry. The
 child renders them with `xtc_metrics_write_prometheus` into the shared region on each
-scrape's `EP_CALL`, and the parent appends that text to its own render. Two processes each
-write their own families, so no name collides: the parent's HTTP and request families, the
-child's engine families. A scrape during a step costs the child one render on its blocking
-pool, not a step.
+scrape's `EP_CALL`, and the parent merges that text with its own render. Both registries are
+the process-wide libxtc one, and libxtc registers no families of its own (only davros does),
+but davros registers some in both processes: `davros_stats_init()` creates the six
+`rt_stats` histograms in every process that starts the runtime. The child skips
+`metrics_init()` (it serves no HTTP, so it has no connection or request families), and the
+parent's mirrors of engine state read the snapshot, so the families both pages can hold are
+those six. Of them the parent records only `davros_blocking_pool_wait_seconds` (its
+tokenization and grammar compiles run on its own blocking pool), so the merge rule is: a
+family only one page holds is copied; a family both hold is written once, with each sample
+summed (the two histograms have the same bounds, made by the same code). A page with a
+family twice is invalid for Prometheus, so the ported e2e checks one scrape with `grep '^#
+TYPE' | sort | uniq -d` (nothing) under `--isolate-engine`. A scrape during a step costs the
+child one render on its blocking pool, not a step.
 
 **`/ready`** is 200 when the parent runs, the engine link runs, the last snapshot says
 neither `hung` nor `recovering` nor `shutdown`, and the link has had its child's `EP_HELLO`.
@@ -332,6 +348,27 @@ whose memory the prompt store holds, and sends the engine `ENGINE_MEM_PRESSURE` 
 **The restart count** (`davros_engine_restarts_total`, from `xtc_sup_child_restarts()`)
 reads the link's nested supervisor instead of the app's: the link restarts once per child
 death, and the child's engine procs' own restarts come in the snapshot and are added.
+
+**Request traces** (`--trace-requests`: `/debug/trace?id=` and the OTLP span's
+`davros.trace.steps` and `step_rows`). `req_trace_collect()` walks the process's tail ring and
+gives each `DV_TAIL_STEP` record (written on the device thread when the batch core plans a
+step, with the step's rows and its core's trace id) to every request that was running on that
+core at the time. Under isolation the steps are in the child's ring and the request's own
+events in the parent's. A read of the child's ring by `EP_CALL` would serve `/debug/trace`,
+but not the OTLP exporter, which is a plain thread (`exporter_main()`, otlp.c) that cannot
+wait for a proc's reply, and it would match two rings' timestamps against each other. So the
+child counts instead: the engine adds each collected step to every batched job it carried
+(`GenerationStats.trace_steps` and `trace_rows`; an exclusive job counts its forward passes),
+`EP_DONE` returns them, and the parent's request proc writes them into its own ring as two
+records (`DV_TAIL_STEPS`, `DV_TAIL_STEP_ROWS`) before its `DV_TAIL_DONE`. `req_trace.c` adds
+those records to `n_steps` and `step_rows` as it adds `DV_TAIL_STEP` records now, so the OTLP
+attributes and `/debug/trace`'s `steps.count` and `steps.rows` mean the same in both modes.
+`steps.list` (each step's time and device thread) stays in process only: under isolation it
+is empty, which `/debug/trace` documents. In process nothing changes: the engine fills the
+fields but the request proc writes the records only when its engine is a link.
+`tests/e2e_server_io.sh`'s first `/debug/trace` check (count and rows) and
+`tests/e2e_otlp.sh` (`davros.trace.steps > 0`) each run once more under `--isolate-engine`
+(commit 4).
 
 ## 5. The other modes
 
@@ -363,7 +400,10 @@ runs one engine link for the child, registered under every engine's name (`engin
 `engine1`, ...), so request routing (`engine_route_pick()` over each engine's load, read
 from the snapshot) and each engine's queue stay as they are, and each job's frames carry its
 engine's index. Today `--isolate-engine` needs a GPU `--device`; with the whole engine in
-the child that rule has no reason left, so isolation works for CPU models too.
+the child that rule has no reason left, so isolation works for CPU models too. The cost of
+one child for N engines: a hard crash (one that ends the process, not one a proc's fault
+guard contains) restarts every engine together, and the restart budget is shared, as
+WEBUI_GUIDE says.
 
 **The CLI** (`--prompt`, the REPL, batch mode): stays in process. Its engine is the server's
 (`cli/cli_app.h`, row 5-11 runs `--prompt` on a GPU through it), with one request proc on
@@ -411,6 +451,16 @@ proc there) restarts that proc in the child under the child's own supervisor, wi
 engine's restart contract as today, and the parent sees only `EP_REJECTED` for the running
 jobs: no process restart for what an in-process server would also survive.
 
+**Crash dumps.** The child's entry installs libxtc's crash handler and fault guard before
+anything else (`xtc_crash_handler_install()`, `xtc_fault_guard_install()`, as the server's
+`guard_main()` does in process, with the same sanitizer exception), and the child's stderr is
+the parent's (the spawn passes fds 0 to 2 through), so an abort, a SIGSEGV on a device thread
+or one on the SIMD pool's threads leaves the same banner, backtrace and loop and proc listing
+in the server's log as in process, written by the process that faulted. The parent then logs
+the child's end and restarts it. `tests/e2e_crash_dump.sh`'s three faults run once more under
+`--isolate-engine` (commit 4), where the server lives on and the checks read the child's dump
+from the shared log instead of the server's exit status.
+
 **A hung step** (`--step-timeout`): the watchdog stays in the engine, in the child, because
 that is where a step's age is known (`check_hang()` counts from the oldest device job's
 submit, or an exclusive job's last progress). Under isolation its action becomes "end this
@@ -453,13 +503,32 @@ checkpoint write in progress is lost with it, as it would be if the server itsel
 
 **Startup.** The parent parses arguments, loads the tokenizer, template and `Config` it
 needs (section 1), binds the listener, then starts the link, which spawns the child with
-the arguments that matter to it (the argument vector itself, re-parsed in the child by the
-same `parse_args()`, so no option is forgotten in a second encoding). The child loads the
-model, places it, probes if auto asks, starts its engine, and sends `EP_HELLO`. `/health`
-is 200 once the listener runs; `/ready` is 503 until the first `EP_HELLO`, and again
-during each restart (section 4). Requests that arrive before the first `EP_HELLO` are held
-as during a restart, so a client that connects early waits for the model as it would for
-a busy server, up to its queue timeout.
+the arguments that matter to it: the argument vector as `davros_config_prepare_argv()`
+returned it (main.c, the config file and the `DAVROS_*` environment already merged into
+flags), re-parsed in the child by the same `parse_args()`, so no option is forgotten in a
+second encoding. The vector travels in the spawn's argument bytes (the first frame on the
+channel, never the child's command line), and the child's entry does not call
+`davros_config_prepare_argv()` again and runs with `--no-config` semantics, so it cannot
+read a config file or an environment different from the parent's: a restart an hour later
+runs with the start-time values even if the file changed on disk. The child serves no HTTP,
+so the vector leaves out the values it must never hold: `--api-key`, `--tls-key` and
+`--tls-cert` (and `--watermark-key`, whose derived key each job's `JobSpec` already
+carries). The child loads the
+model, places it, probes if auto asks, starts its engine, and sends `EP_HELLO`.
+
+`/health` keeps its meaning at startup: it answers once the model is loaded, as in process,
+where the model loads before the socket is bound. Under isolation the parent binds the socket
+early (a port in use fails the start before a model of many gigabytes loads), but its
+listener proc accepts nothing until the link has had the first `EP_HELLO`; a client that
+connects meanwhile waits in the kernel's accept queue and is served once the model is up.
+So the e2e scripts' start polls (`curl .../health && break`, inline in about 36 scripts),
+the web UI's and every operator script's, mean what they meant, and nothing about `/health`
+changes for an isolated server. The alternative, accepting at once with `/health` 200 and
+`/ready` 503 until the hello, is what a load balancer's readiness probe wants, but `/ready`
+already gives it during restarts, and changing what a 200 from `/health` means at startup
+would silently break every script that waits on it. After the first hello the two differ as
+in process: during a child's restart `/health` stays 200 (the server is alive) and `/ready`
+is 503 (section 4).
 
 **Shutdown** (SIGTERM, the drain): the app's shutdown message reaches the link, which
 forwards it to the child; the child's engine drains as now (every admitted job finishes,
@@ -614,7 +683,10 @@ the arms could show (isolated against in process, paired: 0.95x [0.93-1.08] at c
 owner's laptop, with the powersave governor and its thermals, and davros alone keeps 10 of
 its cores busy; it is not a CPU benchmark host and may not be tuned. Phase 2 measures the
 CPU on a daisy c7i (pinned, A/A first, as the benchmarking rules ask), where under option B
-the isolated arm is the ordinary CPU engine in the child, Qwen3.5 included.
+the isolated arm is the ordinary CPU engine in the child, Qwen3.5 included. That run has three
+arms while the old proxy still exists (before commit 5): in process, the new isolation, and
+`cpu-isolated` behind the old proxy (SmolLM2 only, since the proxy's CPU parts refuse
+Qwen3.5).
 
 ## 9. The commit plan
 
@@ -661,10 +733,14 @@ the old code back, see the check fail, restore).
    SIGSEGV, a hang, a stuck child, the queued request kept, the restart budget and exit 70,
    SIGTERM, the shared region unnamed, `/v1/config`'s restart count, `/ready` 503 only between
    a death and the next hello, `/metrics` and `/v1/config` answering within their bounds during
-   steps and during a restart) on `--device cpu`, and on a GPU in the CUDA and Vulkan legs;
-   `e2e_gpu_step_fail.sh`'s lost-device case. Plants: the link exits before answering the
+   steps and during a restart, `/metrics` with no family twice) on `--device cpu`, and on a GPU
+   in the CUDA and Vulkan legs; `e2e_gpu_step_fail.sh`'s lost-device case;
+   `e2e_crash_dump.sh`'s three faults, `e2e_otlp.sh` and `e2e_server_io.sh`'s `/debug/trace`
+   check, each once under `--isolate-engine`; a config file that sets a model-side option,
+   changed on disk after the start, then a child crash: the new child runs with the
+   start-time value. Plants: the link exits before answering the
    started jobs; the child's watchdog left in its in-process mode (`_exit` replaced by setting
-   `hung`).
+   `hung`); the child's entry calling `davros_config_prepare_argv()`.
 5. **Remove the proxy**, which has no caller after commit 4: isolate.c, isolate.h,
    `cpu-isolated`, isolate_stub.c, `EngineShared.isolated` and `device_live_since`, the
    proxy-only e2e checks. Tests: the whole matrix with no `cpu-isolated` and no isolate.o in
@@ -702,7 +778,7 @@ procs find the engine link by the engine's name and follow its restarts with
 for the child's histograms. Fibers park on a full channel rather than block the loop, so the
 only sender toward the child never stalls other procs.
 
-One thing is missing, drafted as
+Two things in libxtc stand in the way. The first is missing, drafted as
 libxtc report 56 (draft, `56-xproc-sup-recv-to-never-sees-the-down.md`): the
 supervised process child (`xtc_xproc_sup_t`) sends its frames to `recv_to` but monitors the
 child in its body, so the long-lived proc that receives the frames never learns that it has
@@ -711,6 +787,21 @@ until libxtc adds it the link spawns, receives and monitors the child itself, as
 relay does today, and gives up the body's exit hook and drain forwarding, which it repeats
 in a few lines each. The report asks for a `notify_down` field that copies the child's DOWN
 to `recv_to` after the frames.
+
+The second dependency is a defect already filed, report 44 (open on libxtc main `084bf3b2` and
+the vendored `c71819c4`): the parent's shadow proc for an `xtc_xproc` child alternates a 20 ms
+read of the channel with a 20 ms wait for the child's exit that does not watch the channel
+(`__shadow_relay_step()`, orc/xproc.c), so a frame that arrives during the exit wait waits for
+the rest of that slice. No step crosses under this design, but every `EP_PIECES` frame does,
+child to parent, through that shadow: a client's tokens can arrive up to 20 ms late whenever
+the child has been quiet for a slice, which is the first token after an idle gap at c1 and
+any step longer than about 20 ms (the MoE split's 30 ms decode steps, long prefill chunks).
+davros does not work around it (no keepalive frames, no polling). Phase 2 measures it as a
+per-token delivery delay: the parent link stamps each `EP_PIECES` frame with its send time
+and the engine link records its receive time, both on `CLOCK_MONOTONIC` (`xtc_clock_mono()`,
+one clock for both processes on one host), into a histogram, over a c1 and a c16 run on the
+MoE split and on Qwen3.5-0.8B. If the delay costs more than the A/A noise, the result is
+reported against report 44, with the numbers added to its draft.
 
 Windows stays refused because of report 50 (a Windows parent never receives a live
 child's `xtc_xproc_parent_send`), which this design does not change.
