@@ -112,6 +112,7 @@
  */
 #include "backend/backend.h"
 #include "engine/engine.h"
+#include "engine/engine_link.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -286,6 +287,57 @@ static void req_free(EngineJob *job) {
     atomic_fetch_add(&r->freed, 1);
 }
 
+/* ── The engine across a process boundary (DST_LINK=1) ─────────────────
+ * The engines run behind engine/engine_link's two procs, as under
+ * --isolate-engine, with the process boundary simulated: each "child" is a
+ * set of procs on the app's loops with engines, devices and a fake core
+ * of its own (the requests' EngineShared P[k] belong to the parent's
+ * link), and a relay proc stands in for libxtc's shadow, which forwards
+ * the child's frames to the link and reports the child's death after the
+ * last of them. A child incarnation is made before the run (its device
+ * workers are OS threads); the chaos proc kills whole children. */
+#define MAX_INC 6
+typedef struct ChildInc {
+    EngineShared  E[MAX_ENG];
+    EngineChild   C;
+    engine_child_ops_t ops;     /* CHILD_OPS with this child as ud */
+    xtc_reg_t    *reg;
+    /* The child's supervisor: a nested one (xtc_sup_child_main) whose
+     * children are the engines; it releases itself when it ends. */
+    xtc_sup_opts_t    sup_opts;
+    xtc_child_spec_t  sup_kids[MAX_ENG];
+    xtc_sup_child_t   sup_arg;
+    xtc_pid_t     sup, root, relay;
+    int           dead;         /* its parent link ended: no frame crosses any more */
+    int           killed;       /* its procs were ended (child_kill), as a process exit does */
+    int           chaos_killed; /* by the chaos proc (not the stop) */
+    int           engine_kills; /* its engines the chaos proc killed */
+    uint64_t      last_admit;   /* EP_ADMIT ids this child got, increasing (L2) */
+} ChildInc;
+static int g_kills;              /* the chaos proc's kills this run */
+static int g_link;               /* this run goes through the link */
+static ChildInc g_inc[MAX_INC];
+static int g_n_inc, g_next_inc;
+static EngineShared P[MAX_ENG];  /* the parent's side of each engine */
+static EngineLink g_el;
+static atomic_int g_child_kills, g_admit_unordered, g_double_start;
+static int g_link_runs;
+static long long g_link_child_kills, g_link_engine_restarts;
+
+/* DST_LINK=1: every run goes through the link (make check-dst runs both
+ * sweeps, so the in-process runs keep their schedules). */
+static int link_mode(void) {
+    const char *v = getenv("DST_LINK");
+    return v && strcmp(v, "1") == 0;
+}
+
+/* A job in a child: the request it stands for. */
+typedef struct { EngineJob job; Req *r; ChildInc *inc; } ChildReq;
+
+static Req *req_of(EngineJob *job) {
+    return g_link ? ((ChildReq *)job)->r : (Req *)job;
+}
+
 /* Exclusive jobs run, and stopped by a cancel after some of their pieces
  * (device threads; read after the workers are joined). */
 static long long g_excl_runs, g_excl_mid_stops;
@@ -323,8 +375,11 @@ static int watchdog_run(uint64_t seed) {
  * cancel lands: job->cancel is set as cancel_job() sets it for a running
  * job, so the engine's path from there is the server's. */
 static void run_one_exclusive(EngineJob *job) {
-    Req *r = (Req *)job;
-    if (atomic_load(&r->answered)) atomic_store(&r->ran_after_answer, 1);
+    Req *r = req_of(job);
+    /* A dead child's device may finish a step after the next child
+     * answered the request: that is a process dying, not I6. */
+    int dead = g_link && ((ChildReq *)job)->inc->dead;
+    if (atomic_load(&r->answered) && !dead) atomic_store(&r->ran_after_answer, 1);
     g_excl_runs++;
     job->stats.finish_reason = GEN_FINISH_LENGTH;
     for (int i = 0; i < r->pieces; i++) {
@@ -441,7 +496,8 @@ static void request_main(void *arg) {
         if (kind == ENGINE_PIECES) {
             for (size_t k = 1; k < sz; k++) r->got_pieces += ((const char *)msg)[k] == '\0';
         } else if (kind == ENGINE_STARTED) {
-            r->start_order = atomic_fetch_add(&g_start_seq, 1);
+            if (r->start_order) atomic_fetch_add(&g_double_start, 1);   /* L1 */
+            r->start_order = atomic_fetch_add(&g_start_seq, 1) + 1;
             fp_add(2, (uint64_t)r->idx);
         } else if (kind == ENGINE_DONE || kind == ENGINE_REJECTED) {
             atomic_fetch_add(&r->terminals, 1);
@@ -466,9 +522,281 @@ static void request_main(void *arg) {
     }
 }
 
+/* ── The simulated child process (DST_LINK=1) ─────────────────────────── */
+
+/* A job the child releases: answered (the engine gave its buffers back),
+ * or still in a dead child's engine at the end of the run, whose buffers
+ * a real process would take with it. */
+static void child_req_free(void *ud, EngineJob *job) {
+    (void)ud;
+    free(job->ex_out);
+    free(job->core.out);
+    free(job);
+}
+
+/* The builder: a child job standing for the request the spec came from
+ * (its public id names it), with the request's device work. */
+static EngineJob *child_build(void *ud, int eng, const EngineJob *spec, JobSpecRead *rd) {
+    (void)eng; (void)rd;
+    ChildInc *inc = (ChildInc *)ud;
+    int idx = -1;
+    if (sscanf(spec->public_id, "r%d", &idx) != 1 || idx < 0 || idx >= g_n_req) return NULL;
+    ChildReq *c = (ChildReq *)calloc(1, sizeof(*c));
+    if (!c) return NULL;
+    c->job = *spec;
+    c->r = &g_req[idx];
+    c->inc = inc;
+    c->job.gp.max_tokens = c->r->pieces;
+    return &c->job;
+}
+
+/* The child's frames to the parent: through the relay, which stands for
+ * libxtc's shadow proc. */
+static int child_send(void *ud, const void *frame, size_t len) {
+    ChildInc *inc = (ChildInc *)ud;
+    if (inc->dead) return -1;
+    return xtc_send_wait(inc->relay, frame, len, -1) == XTC_OK ? 0 : -1;
+}
+
+static const engine_child_ops_t CHILD_OPS = { child_send, child_build, child_req_free, NULL };
+
+/* EP_ADMIT ids reach one child in increasing order (L2): held jobs are sent
+ * oldest first, and a new job's id is above every held one's. */
+static void check_admit(const void *frame, size_t len, ChildInc *inc) {
+    const unsigned char *p = (const unsigned char *)frame;
+    size_t off = 0;
+    while (off + 16 <= len) {
+        uint8_t kind = p[off];
+        uint32_t n;
+        uint64_t id;
+        memcpy(&n, p + off + 4, sizeof(n));
+        memcpy(&id, p + off + 8, sizeof(id));
+        if (kind == EP_ADMIT) {
+            if (id <= inc->last_admit) atomic_fetch_add(&g_admit_unordered, 1);
+            inc->last_admit = id;
+        }
+        off += 16 + n + (8 - n % 8) % 8;
+    }
+}
+
+/* The parent's frames to the child: to its root, as xtc_xproc's pump
+ * delivers them. */
+static int link_send(void *ud, const void *frame, size_t len) {
+    (void)ud;
+    ChildInc *inc = &g_inc[g_next_inc - 1];
+    if (g_next_inc == 0 || inc->dead) return -1;
+    check_admit(frame, len, inc);
+    return xtc_send_wait(inc->root, frame, len, -1) == XTC_OK ? 0 : -1;
+}
+
+/* libxtc's shadow: every frame of the child to the link, in order, then
+ * the child's death, after the last. The child's frames come from its
+ * parent link, whose death ends the child (the root's end, a kill). */
+typedef struct { ChildInc *inc; xtc_pid_t to; } RelayArg;
+static RelayArg g_relay_arg[MAX_INC];
+
+static void relay_main(void *arg) {
+    RelayArg *ra = (RelayArg *)arg;
+    ChildInc *inc = ra->inc;
+    uint64_t ref;
+    (void)xtc_monitor(inc->root, &ref);
+    int watching_link = 0;
+    for (;;) {
+        void *m = NULL;
+        size_t n = 0;
+        if (xtc_recv(&m, &n, -1) != XTC_OK) continue;
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        if (xtc_down_decode_ex(m, n, &di) == XTC_OK) {
+            xtc_free(m);
+            int link_down = watching_link && xtc_pid_eq(di.pid, inc->C.link_pid);
+            if (xtc_pid_eq(di.pid, inc->root) && !watching_link &&
+                !xtc_pid_is_none(inc->C.link_pid) && xtc_monitor(inc->C.link_pid, &ref) == XTC_OK) {
+                watching_link = 1;   /* the root ended first: the link's frames may follow */
+                continue;
+            }
+            if (link_down || xtc_pid_eq(di.pid, inc->root)) break;
+            continue;
+        }
+        if (!watching_link && !xtc_pid_is_none(inc->C.link_pid)) {
+            (void)xtc_monitor(inc->C.link_pid, &ref);
+            watching_link = 1;
+        }
+        (void)xtc_send_wait(ra->to, m, n, -1);
+        xtc_free(m);
+    }
+    inc->dead = 1;
+    (void)xtc_exit_self(9);   /* the child's death, as its DOWN */
+}
+
+/* A child's engines' supervisor and registry, the root on the app's loop. */
+static xtc_pid_t link_start(void *ud) {
+    (void)ud;
+    if (g_next_inc >= g_n_inc) return XTC_PID_NONE;
+    ChildInc *inc = &g_inc[g_next_inc++];
+    inc->sup_opts = (xtc_sup_opts_t)XTC_SUP_OPTS_INIT;
+    inc->sup_opts.max_restarts = 100;
+    inc->sup_opts.period_ns = 60LL * 1000 * MS;
+    inc->sup_opts.registry = inc->reg;
+    for (int k = 0; k < g_n_eng; k++) {
+        xtc_child_spec_t *c = &inc->sup_kids[k];
+        *c = (xtc_child_spec_t)XTC_CHILD_SPEC_INIT;
+        c->name = c->reg_name = ENG_NAME[k];
+        c->fn = engine_main;
+        c->arg = &inc->E[k];
+        c->policy = XTC_RESTART_TRANSIENT;
+        c->mailbox_cap = 65536;
+    }
+    inc->sup_arg = (xtc_sup_child_t)XTC_SUP_CHILD_INIT;
+    inc->sup_arg.opts = &inc->sup_opts;
+    inc->sup_arg.children = inc->sup_kids;
+    inc->sup_arg.n_children = g_n_eng;
+    if (xtc_proc_spawn(xtc_proc_loop(), xtc_sup_child_main, &inc->sup_arg, NULL, &inc->sup) != XTC_OK)
+        return XTC_PID_NONE;
+    for (int k = 0; k < g_n_eng; k++) {
+        xtc_pid_t p = XTC_PID_NONE;
+        for (int i = 0; i < 1000 && xtc_pid_is_none(p); i++) {
+            p = xtc_atomic_pid_load(&inc->E[k].pid);
+            if (xtc_pid_is_none(p)) (void)xtc_proc_sleep(1 * MS);
+        }
+    }
+    if (xtc_proc_spawn(xtc_proc_loop(), engine_child_root, &inc->C, NULL, &inc->root) != XTC_OK)
+        return XTC_PID_NONE;
+    RelayArg *ra = &g_relay_arg[inc - g_inc];
+    ra->inc = inc;
+    ra->to = xtc_self();
+    uint64_t ref;
+    if (xtc_proc_spawn(xtc_proc_loop(), relay_main, ra, NULL, &inc->relay) != XTC_OK ||
+        xtc_monitor(inc->relay, &ref) != XTC_OK)
+        return XTC_PID_NONE;
+    fp_add(0x11, (uint64_t)(inc - g_inc));
+    return inc->relay;
+}
+
+/* Ends a child: its engines (and their fence waiters, which would otherwise
+ * park on their fences for ever) and its root. */
+static void child_kill(ChildInc *inc) {
+    inc->dead = 1;   /* no more frames either way */
+    if (inc->killed) return;
+    inc->killed = 1;
+    if (!xtc_pid_is_none(inc->sup)) (void)xtc_exit_pid(inc->sup, 99);   /* and its engines */
+    for (int k = 0; k < g_n_eng; k++) {
+        char wname[48];
+        snprintf(wname, sizeof(wname), "%s.gpu-fence", ENG_NAME[k]);
+        xtc_pid_t w = XTC_PID_NONE;
+        if (xtc_reg_get(inc->reg, k ? wname : "gpu-fence", &w) == XTC_OK) (void)xtc_exit_pid(w, 99);
+    }
+    if (!xtc_pid_is_none(inc->root)) (void)xtc_exit_pid(inc->root, 99);
+    if (!xtc_pid_is_none(inc->C.link_pid)) (void)xtc_exit_pid(inc->C.link_pid, 99);
+}
+
+static void link_stop(void *ud) {
+    (void)ud;
+    if (g_next_inc > 0) child_kill(&g_inc[g_next_inc - 1]);
+}
+
+static void link_refs(void *ud, const EngineJob *job, JobSpecRefs *refs) {
+    (void)ud; (void)job; (void)refs;
+}
+
+static const engine_link_ops_t LINK_OPS = { link_send, link_start, link_stop, link_refs, NULL, NULL };
+
+/* Makes the run's child incarnations: each child's engines take the
+ * in-process engines' settings, with devices and a fake core of their
+ * own. The parent's engines (P) hold only what the link reads. */
+static int link_prepare(const BatchCoreOptions *bo, const char *const *dev_name) {
+    memset(g_inc, 0, sizeof(g_inc));
+    memset(P, 0, sizeof(P));
+    memset(&g_el, 0, sizeof(g_el));
+    g_n_inc = g_kills + 2;
+    g_next_inc = 0;
+    for (int k = 0; k < g_n_eng; k++) {
+        P[k].capacity = E[k].capacity;
+        P[k].max_waiting = E[k].max_waiting;
+        P[k].queue_timeout_s = E[k].queue_timeout_s;
+        P[k].reg_name = E[k].reg_name;
+        g_el.eng[k] = &P[k];
+    }
+    g_el.n_eng = g_n_eng;
+    g_el.ops = &LINK_OPS;
+    for (int i = 0; i < g_n_inc; i++) {
+        ChildInc *inc = &g_inc[i];
+        if (xtc_reg_create(&inc->reg) != XTC_OK) return -1;
+        inc->ops = CHILD_OPS;
+        inc->ops.ud = inc;
+        inc->C.ops = &inc->ops;
+        inc->C.n_eng = g_n_eng;
+        inc->sup = inc->root = inc->relay = inc->C.link_pid = XTC_PID_NONE;
+        for (int k = 0; k < g_n_eng; k++) {
+            EngineShared *sh = &inc->E[k];
+            sh->capacity = E[k].capacity;
+            sh->max_waiting = E[k].max_waiting;
+            sh->queue_timeout_s = E[k].queue_timeout_s;
+            sh->step_timeout_s = E[k].step_timeout_s;
+            sh->on_hang = E[k].on_hang;
+            sh->run_exclusive = E[k].run_exclusive;
+            sh->reg_name = E[k].reg_name;
+            sh->reg = inc->reg;
+            sh->link_child = 1;
+            for (int d = 0; d < g_n_dev; d++) {
+                sh->device[d] = device_worker_start(dev_name[d]);
+                if (!sh->device[d]) return -1;
+            }
+            sh->core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, bo);
+            if (!sh->core) return -1;
+            fake_core_bind(sh->core, sh->device);
+            inc->C.eng[k] = sh;
+        }
+    }
+    return 0;
+}
+
+/* After the run: every child's devices idle (else *busy), then freed. */
+static void link_teardown(int *busy) {
+    for (int i = 0; i < g_n_inc; i++) {
+        ChildInc *inc = &g_inc[i];
+        for (int k = 0; k < g_n_eng; k++)
+            for (int d = 0; d < g_n_dev; d++) {
+                if (!inc->E[k].device[d]) continue;
+                device_worker_set_loop(inc->E[k].device[d], NULL);
+                if (!device_worker_idle(inc->E[k].device[d])) *busy = 1;
+                device_worker_stop_join(inc->E[k].device[d]);
+                inc->E[k].device[d] = NULL;
+            }
+        /* The cores first: what they still hold points into the jobs. */
+        for (int k = 0; k < g_n_eng; k++) {
+            engine_shared_fini(&inc->E[k]);
+            batch_core_destroy(inc->E[k].core);
+            inc->E[k].core = NULL;
+        }
+        engine_child_fini(&inc->C);
+        if (inc->reg) xtc_reg_destroy(inc->reg);
+        inc->reg = NULL;
+    }
+    engine_link_fini(&g_el);
+    g_n_inc = g_next_inc = 0;
+}
+
+/* The link runs' own checks; NULL when they hold. */
+static const char *link_invariants(int link_restarts, char *why, size_t cap) {
+    if (atomic_load(&g_double_start)) {
+        snprintf(why, cap, "L1: %d requests got ENGINE_STARTED twice", atomic_load(&g_double_start));
+        return why;
+    }
+    if (atomic_load(&g_admit_unordered)) {
+        snprintf(why, cap, "L2: a child got %d EP_ADMITs out of admission order",
+                 atomic_load(&g_admit_unordered));
+        return why;
+    }
+    if (link_restarts != atomic_load(&g_child_kills)) {
+        snprintf(why, cap, "L3: the link restarted %d times for %d child deaths", link_restarts,
+                 atomic_load(&g_child_kills));
+        return why;
+    }
+    return NULL;
+}
+
 /* ── Chaos and the coordinator ──────────────────────────────────────────── */
 
-static int g_kills;
 static atomic_int g_stopping;
 static long long g_waiter_kills;
 
@@ -482,10 +810,22 @@ static void chaos_main(void *arg) {
         /* Only while the app serves: a kill after the coordinator stopped the
          * app races the supervisor's own shutdown kill, and nothing restarts. */
         if (atomic_load(&g_stopping)) return;
+        if (g_link && (g_next_inc == 0 || g_inc[g_next_inc - 1].dead)) continue;   /* restarting */
+        /* Link runs: the whole child process, sometimes, else one of its
+         * engines (a proc fault the child survives). */
+        if (g_link && g_next_inc > 0 && !g_inc[g_next_inc - 1].dead && draw(2) == 0) {
+            g_inc[g_next_inc - 1].chaos_killed = 1;
+            child_kill(&g_inc[g_next_inc - 1]);
+            atomic_fetch_add(&g_child_kills, 1);
+            fp_add(0x12, (uint64_t)k);
+            continue;
+        }
         /* Sometimes the GPU fence waiter instead: the engine must hand the
          * fence it holds to a new one. */
         xtc_pid_t w = XTC_PID_NONE;
-        EngineShared *sh = &E[g_n_eng > 1 ? (int)draw((uint64_t)g_n_eng) : 0];
+        EngineShared *eng = g_link ? (g_next_inc > 0 ? g_inc[g_next_inc - 1].E : NULL) : E;
+        if (!eng) continue;
+        EngineShared *sh = &eng[g_n_eng > 1 ? (int)draw((uint64_t)g_n_eng) : 0];
         char wname[48];
         snprintf(wname, sizeof(wname), "%s%s", sh->reg_name ? sh->reg_name : "",
                  sh->reg_name ? ".gpu-fence" : "gpu-fence");
@@ -497,8 +837,27 @@ static void chaos_main(void *arg) {
         xtc_pid_t p = xtc_atomic_pid_load(&sh->pid);
         if (!xtc_pid_is_none(p) && xtc_exit_pid(p, 99) == XTC_OK) {
             atomic_fetch_add(&g_kills_hit, 1);
+            if (g_link) g_inc[g_next_inc - 1].engine_kills++;
             fp_add(7, (uint64_t)k);
         }
+    }
+}
+
+/* Sends msg (when set) to pid and waits a bounded while for its DOWN. */
+static void wait_down(xtc_pid_t pid, const void *msg, size_t n) {
+    uint64_t ref;
+    if (xtc_pid_is_none(pid) || xtc_monitor(pid, &ref) != XTC_OK) return;
+    /* The drain request is never refused for a full mailbox (xtc_app's own
+     * send), so it waits for room rather than give up on a spurious full. */
+    if (msg) (void)xtc_send_wait(pid, msg, n, 5000 * MS);
+    for (;;) {
+        void *m = NULL;
+        size_t sz = 0;
+        if (xtc_recv(&m, &sz, 5000 * MS) != XTC_OK) return;
+        xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+        int down = xtc_down_decode_ex(m, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, pid);
+        xtc_free(m);
+        if (down) return;
     }
 }
 
@@ -509,6 +868,18 @@ static void coordinator_main(void *arg) {
     (void)xtc_proc_sleep(100 * MS);          /* let late frees and restarts settle */
     atomic_store(&g_stopping, 1);
     (void)xtc_proc_sleep(1 * MS);            /* a chaos proc mid-kill finishes first */
+    /* A link run ends with the server's drain: the link tells the child,
+     * whose engines drain and whose parent link then ends, and the link
+     * returns (no restart). Then the child's supervisor, which ends after
+     * its engines, so its exit completes inside the run. */
+    if (g_link) {
+        xtc_pid_t lk = xtc_atomic_pid_load(&P[0].pid);
+        wait_down(lk, XTC_APP_SHUTDOWN_MSG, sizeof(XTC_APP_SHUTDOWN_MSG));
+        for (int i = 0; i < g_next_inc; i++) {
+            child_kill(&g_inc[i]);
+            wait_down(g_inc[i].sup, NULL, 0);
+        }
+    }
     (void)xtc_app_stop(g_app);
 }
 
@@ -621,6 +992,9 @@ static RunResult run_one(uint64_t seed) {
     atomic_store(&g_reqs_done, 0);
     atomic_store(&g_kills_hit, 0);
     atomic_store(&g_stopping, 0);
+    atomic_store(&g_child_kills, 0);
+    atomic_store(&g_admit_unordered, 0);
+    atomic_store(&g_double_start, 0);
     g_fp = seed;
     g_seed = seed;
 
@@ -656,6 +1030,7 @@ static RunResult run_one(uint64_t seed) {
     static const char *const DEV_NAME[MAX_DEV] = { "cpu0", "gpu0", "gpu1", "gpu2" };
     for (int k = 0; k < g_n_eng; k++)
         for (int d = 0; d < g_n_dev; d++) E[k].device[d] = device_worker_start(DEV_NAME[d]);
+    g_link = link_mode();
     g_n_req = 6 + (int)draw(MAX_REQ - 6);
     g_kills = (int)draw(3);
     /* Paged runs (half): 8 slots, mostly batched requests of 16-30 pieces,
@@ -667,7 +1042,7 @@ static RunResult run_one(uint64_t seed) {
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         r->idx = i;
-        r->sh = &E[i % g_n_eng];
+        r->sh = g_link ? &P[i % g_n_eng] : &E[i % g_n_eng];
         r->job.kind = draw(paged ? 8 : 2) ? ENGINE_JOB_BATCHED
                       : encoder ? ENGINE_JOB_ENCODER : ENGINE_JOB_EXCLUSIVE;
         snprintf(r->job.public_id, sizeof(r->job.public_id), "r%d", i);
@@ -702,6 +1077,10 @@ static RunResult run_one(uint64_t seed) {
         E[k].core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
         fake_core_bind(E[k].core, E[k].device);
     }
+    if (g_link && link_prepare(&bo, DEV_NAME) != 0) {
+        snprintf(res.why, sizeof(res.why), "link run: child incarnations failed to start");
+        return res;
+    }
 
     xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
@@ -718,6 +1097,12 @@ static RunResult run_one(uint64_t seed) {
         for (int d = 0; d < g_n_dev; d++) devs_ok &= E[k].device[d] != NULL;
         devs_ok &= E[k].core != NULL;
     }
+    int n_kids = g_n_eng;
+    if (g_link) {   /* the link in the engines' place, under the first engine's name */
+        kids[0].fn = engine_link_main;
+        kids[0].arg = &g_el;
+        n_kids = 1;
+    }
     if (!devs_ok || xtc_app_create(&ao, &g_app) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app or device workers failed to start");
         return res;
@@ -729,7 +1114,17 @@ static RunResult run_one(uint64_t seed) {
             device_worker_set_loop(E[k].device[d], xtc_app_loop(g_app));
         E[k].loop = xtc_app_loop(g_app);
     }
-    if (xtc_app_start(g_app, kids, g_n_eng) != XTC_OK) {
+    for (int i = 0; g_link && i < g_n_inc; i++)
+        for (int k = 0; k < g_n_eng; k++) {
+            for (int d = 0; d < g_n_dev; d++)
+                device_worker_set_loop(g_inc[i].E[k].device[d], xtc_app_loop(g_app));
+            g_inc[i].E[k].loop = xtc_app_loop(g_app);
+        }
+    if (g_link) {
+        g_el.reg = xtc_app_registry(g_app);
+        for (int k = 0; k < g_n_eng; k++) P[k].reg = g_el.reg;
+    }
+    if (xtc_app_start(g_app, kids, n_kids) != XTC_OK) {
         snprintf(res.why, sizeof(res.why), "app start failed");
         return res;
     }
@@ -745,12 +1140,13 @@ static RunResult run_one(uint64_t seed) {
     (void)xtc_proc_spawn(xtc_app_loop(g_app), chaos_main, NULL, NULL, NULL);
     (void)xtc_proc_spawn(xtc_app_loop(g_app), coordinator_main, NULL, NULL, NULL);
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
-    int restarts = 0;   /* engine k is child k */
-    for (int k = 0; k < g_n_eng; k++) {
+    int restarts = 0;   /* engine k is child k; in a link run the link is child 0 */
+    for (int k = 0; k < n_kids; k++) {
         int n = -1000;
         (void)xtc_sup_child_restarts(xtc_app_supervisor(g_app), k, &n);
         restarts += n;
     }
+    for (int i = 0; g_link && i < g_next_inc; i++) g_link_engine_restarts += g_inc[i].engine_kills;
     fp_add(11, xtc_sim_state_hash(xtc_app_exec(g_app)));   /* the runtime's own state */
     for (int k = 0; k < g_n_eng; k++)
         for (int d = 0; d < g_n_dev; d++) device_worker_set_loop(E[k].device[d], NULL);
@@ -780,6 +1176,17 @@ static RunResult run_one(uint64_t seed) {
             device_worker_stop_join(E[k].device[d]);
             E[k].device[d] = NULL;
         }
+    int child_busy = 0;
+    char link_why[160];
+    const char *link_bad = g_link ? link_invariants(restarts, link_why, sizeof(link_why)) : NULL;
+    if (g_link) {
+        g_link_runs++;
+        g_link_child_kills += atomic_load(&g_child_kills);
+        /* A dead child's device thread may still hold a step; a live one's
+         * must be idle once its last job was answered. */
+        link_teardown(&child_busy);
+        dev_idle &= !child_busy;
+    }
 
     /* ── Invariants ── */
     res.fp = g_fp;
@@ -839,18 +1246,21 @@ static RunResult run_one(uint64_t seed) {
                      batch_core_preemptions(E[k].core));
             goto out;
         }
-    for (int k = 0; k < g_n_eng; k++)
-        if (atomic_load(&E[k].in_use) != 0 || atomic_load(&E[k].waiting) != 0) {
+    for (int k = 0; k < g_n_eng; k++) {
+        EngineShared *sh = g_link ? &P[k] : &E[k];   /* the link publishes the parent's */
+        if (atomic_load(&sh->in_use) != 0 || atomic_load(&sh->waiting) != 0) {
             snprintf(res.why, sizeof(res.why), "I3: engine %d in_use %d waiting %d at the end", k,
-                     atomic_load(&E[k].in_use), atomic_load(&E[k].waiting));
+                     atomic_load(&sh->in_use), atomic_load(&sh->waiting));
             goto out;
         }
-    if (restarts != atomic_load(&g_kills_hit)) {
+    }
+    if (link_bad) { snprintf(res.why, sizeof(res.why), "%s", link_bad); goto out; }
+    if (!g_link && restarts != atomic_load(&g_kills_hit)) {
         snprintf(res.why, sizeof(res.why), "I5: %d restarts for %d kills", restarts,
                  atomic_load(&g_kills_hit));
         goto out;
     }
-    if (atomic_load(&g_kills_hit) == 0) {
+    if (atomic_load(&g_kills_hit) == 0 && atomic_load(&g_child_kills) == 0) {
         /* I4: with no restart, the engine grants jobs by priority, then in
          * admission order (among the jobs it granted). x must start before
          * y when x came first and y's value is not lower, or when x's value
@@ -960,6 +1370,9 @@ int main(int argc, char **argv) {
     printf("  encoder jobs: %d runs, %lld groups of two or more, %lld riders\n", g_enc_runs,
            g_enc_groups, g_enc_riders);
     printf("  --engines 2: %d of %d runs\n", g_two_engine_runs, n);
+    if (g_link_runs)
+        printf("  engine link (DST_LINK=1): %d runs, %lld child processes killed, %lld engine "
+               "restarts inside a child\n", g_link_runs, g_link_child_kills, g_link_engine_restarts);
     printf("  pipeline shapes (parts x groups):");
     for (int p = 2; p <= MAX_DEV; p++)
         for (int g = 2; g <= p; g++) printf(" %dx%d %d", p, g, g_shape_runs[p][g]);

@@ -64,7 +64,8 @@ enum {
     ENGINE_KV_LOADED,         /* checkpoint read -> engine: wake-up (reads in sh->kv_loaded) */
     ENGINE_QUEUED = 0x20,     /* engine -> request: EngineQueuedMsg */
     ENGINE_STARTED,           /* engine -> request: EngineJobMsg */
-    ENGINE_PIECES,            /* engine/device -> request: kind byte, then NUL-separated pieces */
+    ENGINE_PIECES,            /* engine/device -> request: kind byte, then NUL-separated pieces
+                               * (in --isolate-engine's child, the job's link_id first) */
     ENGINE_DONE,              /* engine -> request: EngineJobMsg; the job is the request's again */
     ENGINE_REJECTED,          /* engine -> request: EngineJobMsg (job->reject_status/why) */
     ENGINE_REPLY              /* engine -> request: EngineReplyMsg */
@@ -151,6 +152,14 @@ struct EngineJob {
      * one and runs in the first one's run_exclusive call (a NULL-terminated
      * list from the first; read by the device thread while it runs). */
     EngineJob        *ride;
+    /* --isolate-engine (engine/engine_link.h): the parent's id for the job,
+     * which every frame about it carries (0 in process), and in the parent
+     * the child deaths it waited through unstarted. */
+    uint64_t          link_id;
+    int               link_deaths;
+    /* Its --queue-timeout counted from the first admission (xtc_clock_mono,
+     * 0 = none): a child's engine keeps it instead of starting a new one. */
+    int64_t           link_deadline_ns;
 };
 
 typedef struct { uint8_t kind; EngineJob *job; } EngineJobMsg;
@@ -259,6 +268,10 @@ typedef struct EngineShared {
      * engine's own comes from its child spec). NULL = the loop's plain
      * FIFO class. */
     xtc_exec_class_t          sched_class;
+    /* --isolate-engine's child (engine/engine_link.h): every job's
+     * requester is the one parent link, so ENGINE_PIECES names its job:
+     * the kind byte, then the job's link_id (8 bytes), then the pieces. */
+    int                       link_child;
 
     /* Engine-owned tables (jobs, queue, device state). Allocated by the first
      * engine_main, kept across restarts, freed by engine_shared_fini. */

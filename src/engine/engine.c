@@ -188,13 +188,15 @@ static int send_job_msg(xtc_pid_t to, uint8_t kind, EngineJob *job) {
 /* Sends pending NUL-separated pieces as one ENGINE_PIECES message. On a full
  * mailbox the bytes stay buffered (the next flush retries). Returns the send
  * result (XTC_OK when nothing was pending). */
-static int flush_pieces(xtc_pid_t to, char **buf, size_t *len) {
+static int flush_pieces(const EngineJob *job, char **buf, size_t *len) {
     if (*len == 0) return XTC_OK;
-    char *m = (char *)xtc_malloc(*len + 1);
+    const size_t head = job->eng && job->eng->link_child ? 1 + sizeof(job->link_id) : 1;
+    char *m = (char *)xtc_malloc(*len + head);
     if (!m) return XTC_E_NOMEM;
     m[0] = ENGINE_PIECES;
-    memcpy(m + 1, *buf, *len);
-    int rc = xtc_send_owned(to, m, *len + 1);
+    if (head > 1) memcpy(m + 1, &job->link_id, sizeof(job->link_id));
+    memcpy(m + head, *buf, *len);
+    int rc = xtc_send_owned(job->requester, m, *len + head);
     if (rc != XTC_OK) { xtc_free(m); return rc; }
     *len = 0;
     return XTC_OK;
@@ -222,7 +224,7 @@ int engine_job_piece(EngineJob *job, const char *piece) {
         atomic_store(&job->cancel, 1);
         return 1;
     }
-    (void)flush_pieces(job->requester, &job->ex_out, &job->ex_len);
+    (void)flush_pieces(job, &job->ex_out, &job->ex_len);
     return 0;
 }
 
@@ -331,7 +333,7 @@ static void free_job(EngineJob *job) {
 static int deliver(Engine *e, EngineJob *job) {
     if (job->orphaned) { list_remove(e, job); free_job(job); return 1; }
     if (decision_site("davros.engine.deliver", &e->bug_flip[0])) return 0;   /* as if its mailbox were full */
-    int rc = flush_pieces(job->requester, &job->ex_out, &job->ex_len);
+    int rc = flush_pieces(job, &job->ex_out, &job->ex_len);
     if (rc == XTC_OK) {
         list_remove(e, job);
         /* Freed first: once DONE / REJECTED is sent, the request owns the job. */
@@ -996,7 +998,7 @@ static void flush_job_pieces(EngineJob *j) {
         cj->out_len = 0;
         cj->out_pieces = 0;
     }
-    if (!j->orphaned) (void)flush_pieces(j->requester, &j->ex_out, &j->ex_len);
+    if (!j->orphaned) (void)flush_pieces(j, &j->ex_out, &j->ex_len);
     if (j->ex_len > ENGINE_SLOW_CLIENT_BYTES) atomic_store(&j->cancel, 1);
 }
 
@@ -1237,7 +1239,8 @@ static void on_admit(Engine *e, EngineJob *job) {
                                                     : "Another generation is already in flight");
         return;
     }
-    job->deadline_ns = sh->queue_timeout_s > 0
+    job->deadline_ns = job->link_deadline_ns ? job->link_deadline_ns
+                     : sh->queue_timeout_s > 0
                        ? xtc_clock_mono() + (int64_t)sh->queue_timeout_s * 1000000000LL : 0;
     queue_push(e, job);
     if (queue_it) e->grant_skipped = 1;   /* grant it on the next pass */
@@ -1709,6 +1712,16 @@ static void drain_inbox(Engine *e) {
 
 void engine_shared_fini(EngineShared *sh) {
     if (!sh) return;
+    /* An engine killed while it handled a message (an app stop, a process
+     * child's end) left it for a successor that never came. */
+    if (sh->state && sh->state->cur_msg) xtc_free(sh->state->cur_msg);
+    /* Reads that came back to an engine that never took them. */
+    for (EngineFetch *ef = (EngineFetch *)atomic_exchange(&sh->kv_loaded, (uintptr_t)0); ef; ) {
+        EngineFetch *nx = ef->next;
+        batch_core_fetch_free(ef->f);
+        free(ef);
+        ef = nx;
+    }
     if (sh->state && sh->state->fence.fd >= 0) close(sh->state->fence.fd);
     free(sh->state);
     sh->state = NULL;

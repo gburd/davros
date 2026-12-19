@@ -110,6 +110,7 @@ typedef struct {
     int32_t  kind, priority, best_of, use_cache, prompt_tokens;
     uint32_t want;
     char     public_id[48];
+    int64_t  link_deadline_ns;
 } JsHeader;
 
 int job_spec_write(const EngineJob *job, const JobSpecRefs *refs, unsigned char **out,
@@ -132,6 +133,7 @@ int job_spec_write(const EngineJob *job, const JobSpecRefs *refs, unsigned char 
     h.want = (gp->kv_store ? JOB_SPEC_WANT_KV_STORE : 0u) |
              (gp->pool_out ? JOB_SPEC_WANT_POOL_OUT : 0u);
     memcpy(h.public_id, job->public_id, sizeof(h.public_id));
+    h.link_deadline_ns = job->link_deadline_ns;
     GenerationParams g = *gp;
     MctsOptions m = job->mcts;
     clear_pointers(&g, &m);
@@ -256,6 +258,7 @@ static int read_header(Dec *d, EngineJob *job, JobSpecRead *rd) {
     job->prompt_tokens = h.prompt_tokens;
     memcpy(job->public_id, h.public_id, sizeof(job->public_id));
     job->public_id[sizeof(job->public_id) - 1] = '\0';
+    job->link_deadline_ns = h.link_deadline_ns;
     rd->want = h.want;
     get(d, &job->gp, sizeof(job->gp));
     get(d, &job->mcts, sizeof(job->mcts));

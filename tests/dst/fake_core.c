@@ -246,6 +246,11 @@ static int begin_fence(BatchCore *bc, int g, DvFence *f) {
 
 void batch_core_destroy(BatchCore *bc) {
     if (!bc) return;
+    /* Reads no engine took (it was killed with the run's child process). */
+    for (BatchCoreJob *j = (BatchCoreJob *)atomic_load(&bc->fetching); j; j = j->next) {
+        free(j->fetch);
+        j->fetch = NULL;
+    }
     for (int g = 0; g < bc->n_groups; g++)
         if (bc->grp[g].in_flight) {
             fence_withdraw(bc, bc->grp[g].fence_rd);

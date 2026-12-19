@@ -69,6 +69,7 @@ static void fixture(Fixture *f) {
     j->prompt_tokens = 33;
     j->priority = -2;
     j->best_of = 3;
+    j->link_deadline_ns = 123456789;
     mcts_options_defaults(&j->mcts);
     j->mcts.simulations = 5;
     j->mcts.step_delim = "\n\n";
@@ -225,7 +226,8 @@ static void test_round_trip(void) {
     if (rc != 0) { free(buf); return; }
     const GenerationParams *a = &f.job.gp, *b = &j.gp;
     TEST_ASSERT(j.kind == ENGINE_JOB_BATCHED && j.use_cache == 1 && j.prompt_tokens == 33 &&
-                j.priority == -2 && j.best_of == 3, "job scalars");
+                j.priority == -2 && j.best_of == 3 && j.link_deadline_ns == 123456789,
+                "job scalars");
     TEST_ASSERT(strcmp(j.public_id, "chatcmpl-test-1") == 0, "public id");
     TEST_ASSERT(str_eq(j.prompt, "Blue") && in_arena(&rd, len, j.prompt), "prompt");
     TEST_ASSERT(j.mcts.simulations == 5 && j.mcts.expand == f.job.mcts.expand &&
@@ -332,6 +334,7 @@ static void m_cache(Fixture *f) { f->job.use_cache = 0; }
 static void m_ptok(Fixture *f) { f->job.prompt_tokens = 34; }
 static void m_prio(Fixture *f) { f->job.priority = 1; }
 static void m_best(Fixture *f) { f->job.best_of = 2; }
+static void m_dl(Fixture *f) { f->job.link_deadline_ns = 5; }
 static void m_mcts(Fixture *f) { f->job.mcts.max_depth = 99; }
 static void m_delim(Fixture *f) { f->job.mcts.step_delim = "\n"; }
 static void m_temp(Fixture *f) { f->job.gp.sampler.min_p = 0.25f; }
@@ -363,7 +366,8 @@ static void test_each_field_crosses(void) {
     static const struct { const char *name; Mutate fn; } muts[] = {
         { "prompt", m_prompt }, { "kind", m_kind }, { "public_id", m_id },
         { "use_cache", m_cache }, { "prompt_tokens", m_ptok }, { "priority", m_prio },
-        { "best_of", m_best }, { "mcts", m_mcts }, { "mcts.step_delim", m_delim },
+        { "best_of", m_best }, { "link_deadline_ns", m_dl }, { "mcts", m_mcts },
+        { "mcts.step_delim", m_delim },
         { "sampler", m_temp }, { "grammar_trigger", m_trig }, { "roles", m_role },
         { "contents", m_content }, { "messages_json", m_msgs }, { "tools_json", m_tools },
         { "template_kwargs", m_kwargs }, { "system_prompt", m_sys },
@@ -459,7 +463,7 @@ static void test_malformed(void) {
     fixture(&f);
     if (job_spec_write(&f.job, &f.refs, &buf, &len) != 0) { TEST_ASSERT(0, "write"); return; }
     GenerationParams g;
-    size_t goff = 8 * ((sizeof(uint32_t) * 4 + sizeof(int32_t) * 5 + 4 + 48 + 7) / 8);
+    size_t goff = 8 * ((sizeof(uint32_t) * 4 + sizeof(int32_t) * 5 + 4 + 48 + 8 + 7) / 8);
     memcpy(&g, buf + goff, sizeof(g));
     g.n_bias = 3;
     memcpy(buf + goff, &g, sizeof(g));

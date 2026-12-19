@@ -1034,7 +1034,8 @@ DST_XTC_CFLAGS = $$($(XTC_SIM_PC) --cflags xtc-sim | sed -E 's/(^| )-I/\1-isyste
 # callers link tests/dst/isolate_stub.c): the rest never see xtc_config.h.
 # The CLI app and the modes that run through it (cli_app.o calls the
 # server's api_engine_set_loop) are left out too: only main.o calls them.
-DST_OBJS    := $(filter-out build/engine/engine.o build/engine/device_worker.o build/api/http_server.o \
+DST_OBJS    := $(filter-out build/engine/engine.o build/engine/engine_link.o build/engine/device_worker.o \
+               build/api/http_server.o \
                build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o \
                build/backend/isolate.o build/cli/cli_app.o build/cli/repl.o build/cli/eval_cmd.o \
                build/cli/quantize_cmd.o build/agent/agent_loop.o,$(LIB_OBJS))
@@ -1058,8 +1059,8 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 
 # tests/dst/fake_core.c stands in for the batch core: 2 to 4 parts on as
 # many devices, 2 groups up to one per part, no model.
-DST_XTC_SRCS := src/engine/engine.c src/engine/device_worker.c src/api/conn_io.c tests/dst/fake_core.c \
-                tests/dst/isolate_stub.c
+DST_XTC_SRCS := src/engine/engine.c src/engine/engine_link.c src/engine/device_worker.c \
+                src/api/conn_io.c tests/dst/fake_core.c tests/dst/isolate_stub.c
 
 # Compiled as C, linked by the C++ driver, as the test binaries are: chat_template.o is C++, and
 # clang's UBSan needs its C++ runtime (vptr checks), which `clang ... -lstdc++` does not link
@@ -1103,6 +1104,7 @@ test-objs:
 
 check-dst: $(DST_BUILD)/engine_bug0 $(DST_BUILD)/kvstore_bug0
 	$(DST_BUILD)/engine_bug0 $(DST_SEEDS)
+	DST_LINK=1 $(DST_BUILD)/engine_bug0 $(DST_SEEDS)
 	DST_KV_DIR=$(DST_BUILD)/kvstore-dir $(DST_BUILD)/kvstore_bug0 $(DST_SEEDS)
 
 # `make check-eval [EVAL="tests/eval/x.json ..."]` (ROADMAP 1.8): the
@@ -1118,11 +1120,21 @@ DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 # kvstore_put_abort keeps its bytes, 22 a 'P' or 'D' a dead server never saw is freed unread,
 # 23 a scan skips the header hash (caught by S6 through the DST's model_key flips, row 3-104).
 DST_KV_BUGS := 16 17 18 19 20 21 22 23
+# The engine link's (src/engine/engine_link.c, under DST_LINK=1): 24 a job the server saw start
+# goes to the next child, 25 held jobs go to the next child newest first, 26 a child's death
+# leaves its unstarted jobs in it.
+DST_LINK_BUGS := 24 25 26
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \
 	    shape=; [ $$b = 10 ] && shape=2x2; \
 	    if DST_SHAPE=$$shape $(DST_BUILD)/engine_bug$$b $(DST_SEEDS) > $(DST_BUILD)/bug$$b.log 2>&1; then \
+	        echo "planted bug $$b: NOT caught in $(DST_SEEDS) seeds"; exit 1; \
+	    else echo "planted bug $$b: caught -- $$(grep -m1 FAIL $(DST_BUILD)/bug$$b.log)"; fi; \
+	done
+	@for b in $(DST_LINK_BUGS); do \
+	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \
+	    if DST_LINK=1 $(DST_BUILD)/engine_bug$$b $(DST_SEEDS) > $(DST_BUILD)/bug$$b.log 2>&1; then \
 	        echo "planted bug $$b: NOT caught in $(DST_SEEDS) seeds"; exit 1; \
 	    else echo "planted bug $$b: caught -- $$(grep -m1 FAIL $(DST_BUILD)/bug$$b.log)"; fi; \
 	done
