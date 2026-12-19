@@ -435,8 +435,8 @@ class UtilSampler:
       - GPU: `nvidia-smi --query-gpu=utilization.gpu,utilization.memory --format=csv`
         every 100 ms when nvidia-smi exists (NVIDIA only; the share of time a kernel
         ran, as the driver reports it);
-      - CPU: the server process's user+system CPU time from /proc/<pid>/stat before and
-        after, as cores used over the wall time.
+      - CPU: the user+system CPU time of the server process and its descendants
+        from /proc/<pid>/stat before and after, as cores used over the wall time.
     """
 
     def __init__(self, pid, gpu):
@@ -444,12 +444,30 @@ class UtilSampler:
         self.samples, self._stop = [], False
 
     def _cpu_ticks(self):
-        try:
-            with open(f"/proc/{self.pid}/stat") as f:
-                fields = f.read().rsplit(")", 1)[1].split()
-            return int(fields[11]) + int(fields[12])   # utime + stime
-        except (OSError, IndexError, ValueError):
+        # The server and its descendants (davros --isolate-engine runs its device or engine
+        # process as a child), utime + stime of each.
+        stats = {}
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                stats[int(d)] = (int(fields[1]), int(fields[11]) + int(fields[12]))
+            except (OSError, IndexError, ValueError):
+                continue
+        if self.pid not in stats:
             return None
+        tree, total, grew = {self.pid}, 0, True
+        while grew:
+            grew = False
+            for p, (ppid, _) in stats.items():
+                if ppid in tree and p not in tree:
+                    tree.add(p)
+                    grew = True
+        for p in tree:
+            total += stats[p][1]
+        return total
 
     def _gpu_loop(self):
         while not self._stop:
