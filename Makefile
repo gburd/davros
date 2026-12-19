@@ -1122,8 +1122,8 @@ DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 DST_KV_BUGS := 16 17 18 19 20 21 22 23
 # The engine link's (src/engine/engine_link.c, under DST_LINK=1): 24 a job the server saw start
 # goes to the next child, 25 held jobs go to the next child newest first, 26 a child's death
-# leaves its unstarted jobs in it.
-DST_LINK_BUGS := 24 25 26
+# leaves its unstarted jobs in it, 27 a child's death keeps its last snapshot.
+DST_LINK_BUGS := 24 25 26 27
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

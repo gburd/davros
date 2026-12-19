@@ -272,6 +272,11 @@ typedef struct EngineShared {
      * requester is the one parent link, so ENGINE_PIECES names its job:
      * the kind byte, then the job's link_id (8 bytes), then the pieces. */
     int                       link_child;
+    /* --isolate-engine's parent: the link that stands for this engine, and
+     * the engine's index in it (NULL in process). engine_counters() reads
+     * the child's snapshot through it. */
+    struct EngineLink        *link;
+    int                       link_index;
 
     /* Engine-owned tables (jobs, queue, device state). Allocated by the first
      * engine_main, kept across restarts, freed by engine_shared_fini. */

@@ -315,12 +315,13 @@ typedef struct ChildInc {
     uint64_t      last_admit;   /* EP_ADMIT ids this child got, increasing (L2) */
 } ChildInc;
 static int g_kills;              /* the chaos proc's kills this run */
+static atomic_int g_stopping;    /* the coordinator is stopping the run */
 static int g_link;               /* this run goes through the link */
 static ChildInc g_inc[MAX_INC];
 static int g_n_inc, g_next_inc;
 static EngineShared P[MAX_ENG];  /* the parent's side of each engine */
 static EngineLink g_el;
-static atomic_int g_child_kills, g_admit_unordered, g_double_start;
+static atomic_int g_child_kills, g_admit_unordered, g_double_start, g_stale_snap;
 static int g_link_runs;
 static long long g_link_child_kills, g_link_engine_restarts;
 
@@ -700,6 +701,20 @@ static void link_refs(void *ud, const EngineJob *job, JobSpecRefs *refs) {
 
 static const engine_link_ops_t LINK_OPS = { link_send, link_start, link_stop, link_refs, NULL, NULL };
 
+/* Reads the link's snapshot as the server's /ready and /metrics do: while
+ * no child serves (child_up 0) there must be none (L4), else a dead
+ * child's state would pass for a live one's. */
+static void snap_reader_main(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_stopping)) {
+        EpSnapshot snap;
+        int up = atomic_load(&g_el.child_up);
+        if (!up && engine_link_snapshot(&g_el, &snap) == 0 && !atomic_load(&g_el.child_up))
+            atomic_fetch_add(&g_stale_snap, 1);
+        (void)xtc_proc_sleep(3 * MS);
+    }
+}
+
 /* Makes the run's child incarnations: each child's engines take the
  * in-process engines' settings, with devices and a fake core of their
  * own. The parent's engines (P) hold only what the link reads. */
@@ -782,6 +797,11 @@ static const char *link_invariants(int link_restarts, char *why, size_t cap) {
         snprintf(why, cap, "L1: %d requests got ENGINE_STARTED twice", atomic_load(&g_double_start));
         return why;
     }
+    if (atomic_load(&g_stale_snap)) {
+        snprintf(why, cap, "L4: %d reads saw a snapshot while no child served",
+                 atomic_load(&g_stale_snap));
+        return why;
+    }
     if (atomic_load(&g_admit_unordered)) {
         snprintf(why, cap, "L2: a child got %d EP_ADMITs out of admission order",
                  atomic_load(&g_admit_unordered));
@@ -797,7 +817,6 @@ static const char *link_invariants(int link_restarts, char *why, size_t cap) {
 
 /* ── Chaos and the coordinator ──────────────────────────────────────────── */
 
-static atomic_int g_stopping;
 static long long g_waiter_kills;
 
 static void chaos_main(void *arg) {
@@ -995,6 +1014,7 @@ static RunResult run_one(uint64_t seed) {
     atomic_store(&g_child_kills, 0);
     atomic_store(&g_admit_unordered, 0);
     atomic_store(&g_double_start, 0);
+    atomic_store(&g_stale_snap, 0);
     g_fp = seed;
     g_seed = seed;
 
@@ -1138,6 +1158,7 @@ static RunResult run_one(uint64_t seed) {
         (void)xtc_proc_spawn(i % 2 ? l1 : l2, request_main, &g_req[i], &po, NULL);
     }
     (void)xtc_proc_spawn(xtc_app_loop(g_app), chaos_main, NULL, NULL, NULL);
+    if (g_link) (void)xtc_proc_spawn(l1, snap_reader_main, NULL, NULL, NULL);
     (void)xtc_proc_spawn(xtc_app_loop(g_app), coordinator_main, NULL, NULL, NULL);
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
     int restarts = 0;   /* engine k is child k; in a link run the link is child 0 */

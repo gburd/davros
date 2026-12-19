@@ -119,6 +119,7 @@
 #include <stdatomic.h>
 #include "tokenizer/vocab_trie.h"
 #include "engine/engine.h"
+#include "engine/engine_link.h"
 #include "engine/batch_core.h"
 #include "transformer/gen_session.h"
 #include "engine/spec_policy.h"
@@ -835,16 +836,16 @@ static EngineTotals engine_totals(ApiContext *ctx) {
         t.pressure_drops += atomic_load(&sh->pressure_drops);
         t.admit_waits += atomic_load(&sh->admit_waits);
         t.kv_committed += (long long)atomic_load(&sh->kv_committed);
-        t.preemptions += batch_core_preemptions(sh->core);
-        BatchCoreDemotes dm;
-        batch_core_demotes(sh->core, &dm);
-        t.demotes += dm.done;
-        t.demotes_abandoned += dm.abandoned;
-        t.demotes_wasted += dm.wasted;
-        t.demotes_refused += dm.refused;
-        t.demotes_lost += dm.lost;
-        t.spec_proposed += batch_core_spec_proposed(sh->core);
-        t.spec_accepted += batch_core_spec_accepted(sh->core);
+        EpEngineSnap ec;   /* the core's counters, in process or from the child */
+        engine_counters(sh, &ec);
+        t.preemptions += ec.preemptions;
+        t.demotes += ec.demotes[0];
+        t.demotes_abandoned += ec.demotes[1];
+        t.demotes_lost += ec.demotes[2];
+        t.demotes_wasted += ec.demotes[3];
+        t.demotes_refused += ec.demotes[4];
+        t.spec_proposed += ec.spec_proposed;
+        t.spec_accepted += ec.spec_accepted;
     }
     long long sp, sa;
     served_models_spec(ctx, &sp, &sa);
@@ -1085,14 +1086,15 @@ static void parts_mirror(ApiContext *ctx) {
         const char *lv[1] = { ctx->prefill_name ? ctx->prefill_name : "" };
         metrics_mirror(m, MX_PREFILL_BUSY, lv, (long long)pf_ns);
         metrics_mirror(m, MX_PREFILL_CHUNKS, NULL, (long long)pf_chunks);
-        metrics_mirror(m, MX_PREFILL_ROWS, NULL, batch_core_prefill_rows(ctx->engine.core));
-        metrics_mirror(m, MX_PREFILL_DECLINED, NULL,
-                       batch_core_prefill_declined(ctx->engine.core));
+        EpEngineSnap ec;
+        engine_counters(&ctx->engine, &ec);
+        metrics_mirror(m, MX_PREFILL_ROWS, NULL, ec.prefill_rows);
+        metrics_mirror(m, MX_PREFILL_DECLINED, NULL, ec.prefill_declined);
         /* Prompt chunks by what ran them (row 5-48: the device, or the CPU
          * while it was off, under its floor or declined). */
         const char *dv[1] = { "device" }, *cv[1] = { "cpu" };
-        metrics_mirror(m, MX_PREFILL_BY, dv, batch_core_prefill_chunks(ctx->engine.core, 0));
-        metrics_mirror(m, MX_PREFILL_BY, cv, batch_core_prefill_chunks(ctx->engine.core, 1));
+        metrics_mirror(m, MX_PREFILL_BY, dv, ec.prefill_chunks[0]);
+        metrics_mirror(m, MX_PREFILL_BY, cv, ec.prefill_chunks[1]);
     }
     if (ctx->n_parts <= 1) return;
     const int data = ctx->placement && strcmp(ctx->placement, "data") == 0;
@@ -1120,18 +1122,17 @@ static void devices_metrics_mirror(ApiContext *ctx) {
     simd_pools_mirror(ctx);
     gpus_mirror(ctx);
     parts_mirror(ctx);
-    if (ctx->engine.core && batch_core_groups(ctx->engine.core) > 1 && ctx->placement &&
-        strcmp(ctx->placement, "data") == 0) {
-        for (int g = 0; g < batch_core_groups(ctx->engine.core); g++) {
+    EpEngineSnap ec;
+    engine_counters(&ctx->engine, &ec);
+    if (ec.n_groups > 1 && ctx->placement && strcmp(ctx->placement, "data") == 0) {
+        for (int g = 0; g < ec.n_groups; g++) {
             const char *lv[1] = { ctx->part_device[g] ? "gpu0" : "cpu0" };
-            metrics_mirror(&ctx->metrics, MX_PLACEMENT_REQUESTS, lv,
-                           batch_core_started(ctx->engine.core, g));
+            metrics_mirror(&ctx->metrics, MX_PLACEMENT_REQUESTS, lv, ec.started[g]);
         }
     }
     if (kvstore_enabled(&ctx->kv_store)) {
         metrics_mirror(&ctx->metrics, MX_KV_DISK_LOADS, NULL, atomic_load(&ctx->kv_store.loads));
-        metrics_mirror(&ctx->metrics, MX_KV_DISK_LOAD_SKIPS, NULL,
-                       batch_core_kv_disk_skips(ctx->engine.core));
+        metrics_mirror(&ctx->metrics, MX_KV_DISK_LOAD_SKIPS, NULL, ec.kv_disk_skips);
         metrics_mirror(&ctx->metrics, MX_KV_DISK_WRITES, NULL, atomic_load(&ctx->kv_store.puts));
         for (int c = 0; c < KV_DROP_N; c++) {
             const char *lv[1] = { kvstore_drop_cause[c] };

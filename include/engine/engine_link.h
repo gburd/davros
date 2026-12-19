@@ -69,10 +69,12 @@ enum {
     EP_PIECES,         /* payload: the ENGINE_PIECES bytes after the kind byte */
     EP_DONE,           /* payload: EpDone */
     EP_REJECTED,       /* payload: EpRejected */
-    EP_REPLY           /* payload: EpReply */
+    EP_REPLY,          /* payload: EpReply */
+    EP_SNAPSHOT        /* payload: EpSnapshot */
 };
 
 #define EP_MAX_ENGINES 16     /* the engines one child runs (--engines N) */
+#define EP_MAX_GROUPS  BATCH_CORE_MAX_GROUPS   /* batch core groups a snapshot counts */
 #define EP_PROTOCOL    1
 
 typedef struct { uint32_t protocol; int32_t n_engines; int32_t capacity[EP_MAX_ENGINES]; } EpHello;
@@ -98,6 +100,40 @@ typedef struct { int32_t status; int32_t retry_after_s; char why[160]; } EpRejec
 /* The child engine's sequences for the job (EngineJob.admit_seq and
  * grant_seq) and the units it holds. */
 typedef struct { long long admit_seq, grant_seq; int32_t units, pad; } EpStarted;
+
+/* What the server reads of one engine without a message (docs/design/
+ * engine-process.md section 4): EngineShared's published atomics and the
+ * batch core's counters, filled from the engine in process by
+ * engine_snapshot_fill() and, under isolation, sent by the child as
+ * EP_SNAPSHOT at most every EP_SNAPSHOT_NS while it holds work, at once
+ * when a state flag changes, and once a second when idle. */
+typedef struct {
+    int32_t   in_use, waiting, capacity, recovering, hung, lost, shutdown, pressure_drops;
+    int64_t   kv_committed, queued_tokens, admit_waits, cancelled_total, fence_waits;
+    int64_t   preemptions, spec_proposed, spec_accepted, kv_disk_skips;
+    int64_t   prefill_rows, prefill_declined, prefill_chunks[2];
+    int64_t   demotes[5];   /* BatchCoreDemotes: done, abandoned, lost, wasted, refused */
+    int64_t   idle_with_work_ns[ENGINE_MAX_DEVICES];
+    int32_t   n_groups, pad;
+    int64_t   started[EP_MAX_GROUPS];   /* batch_core_started() per group (data placement) */
+} EpEngineSnap;
+
+typedef struct {
+    int64_t       sent_ns;   /* the child's xtc_clock_mono at the send */
+    int32_t       n_engines, seq;
+    EpEngineSnap  eng[EP_MAX_ENGINES];
+} EpSnapshot;
+
+#define EP_SNAPSHOT_NS (100LL * 1000 * 1000)
+
+/* Fills one engine's snapshot from the engine itself (any thread). */
+void engine_snapshot_fill(const EngineShared *sh, EpEngineSnap *s);
+
+/* What the server reads of an engine's batch core (its counters, which
+ * EngineShared does not publish): from the core in process, from the
+ * child's last snapshot under --isolate-engine (EngineShared.link; zero
+ * while no child serves). Any thread. */
+void engine_counters(const EngineShared *sh, EpEngineSnap *out);
 
 /* ── The parent's side ────────────────────────────────────────────────── */
 
@@ -134,7 +170,16 @@ typedef struct EngineLink {
     atomic_int                child_up;         /* the current child said hello */
     atomic_int                child_deaths;
     atomic_llong              held;             /* jobs held for the next child */
+    /* The current child's last snapshot (snap_seq even: stable; odd: being
+     * written), zeroed at each child's death. Read with
+     * engine_link_snapshot(). */
+    atomic_uint               snap_seq;
+    EpSnapshot                snap;
 } EngineLink;
+
+/* A consistent copy of the link's last snapshot (any thread); 0, or -1 when
+ * no child has sent one since its start. */
+int engine_link_snapshot(EngineLink *l, EpSnapshot *out);
 
 /* The link proc's body (an xtc_child_spec fn, TRANSIENT, in each engine's
  * place); arg is the EngineLink. Returns after XTC_APP_SHUTDOWN_MSG once

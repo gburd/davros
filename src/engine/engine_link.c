@@ -26,6 +26,7 @@
 #define DST_BUG_LINK_READMIT_STARTED 24   /* a job the parent saw start goes to the next child */
 #define DST_BUG_LINK_HELD_UNORDERED  25   /* held jobs go to the next child newest first */
 #define DST_BUG_LINK_UNSTARTED_LOST  26   /* a child's death leaves its unstarted jobs in it */
+#define DST_BUG_LINK_SNAPSHOT_KEPT   27   /* a child's death keeps its last snapshot */
 
 #define EP_ALIGN 8u
 #define EP_SLOW_CLIENT_BYTES (1u << 20)   /* as engine.c's ENGINE_SLOW_CLIENT_BYTES */
@@ -84,6 +85,74 @@ static int for_each_rec(const void *frame, size_t len, RecFn fn, void *ud) {
         off += sizeof(r) + r.len + pad;
     }
     return 0;
+}
+
+/* ── Snapshots ────────────────────────────────────────────────────────── */
+
+void engine_snapshot_fill(const EngineShared *sh, EpEngineSnap *s) {
+    memset(s, 0, sizeof(*s));
+    s->in_use = atomic_load(&sh->in_use);
+    s->waiting = atomic_load(&sh->waiting);
+    s->capacity = sh->capacity;
+    s->recovering = atomic_load(&sh->recovering);
+    s->hung = atomic_load(&sh->hung);
+    s->lost = atomic_load(&sh->lost);
+    s->shutdown = atomic_load(&sh->shutdown);
+    s->pressure_drops = atomic_load(&sh->pressure_drops);
+    s->kv_committed = atomic_load(&sh->kv_committed);
+    s->queued_tokens = atomic_load(&sh->queued_tokens);
+    s->admit_waits = atomic_load(&sh->admit_waits);
+    s->cancelled_total = atomic_load(&sh->cancelled_total);
+    s->fence_waits = (int64_t)atomic_load(&sh->fence_waits);
+    s->preemptions = batch_core_preemptions(sh->core);
+    s->spec_proposed = batch_core_spec_proposed(sh->core);
+    s->spec_accepted = batch_core_spec_accepted(sh->core);
+    s->kv_disk_skips = batch_core_kv_disk_skips(sh->core);
+    s->prefill_rows = batch_core_prefill_rows(sh->core);
+    s->prefill_declined = batch_core_prefill_declined(sh->core);
+    s->prefill_chunks[0] = batch_core_prefill_chunks(sh->core, 0);
+    s->prefill_chunks[1] = batch_core_prefill_chunks(sh->core, 1);
+    BatchCoreDemotes dm;
+    memset(&dm, 0, sizeof(dm));
+    batch_core_demotes(sh->core, &dm);
+    s->demotes[0] = dm.done;
+    s->demotes[1] = dm.abandoned;
+    s->demotes[2] = dm.lost;
+    s->demotes[3] = dm.wasted;
+    s->demotes[4] = dm.refused;
+    for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+        s->idle_with_work_ns[d] = atomic_load(&sh->idle_with_work_ns[d]);
+    s->n_groups = sh->core ? batch_core_groups(sh->core) : 0;
+    if (s->n_groups > EP_MAX_GROUPS) s->n_groups = EP_MAX_GROUPS;
+    for (int g = 0; g < s->n_groups; g++) s->started[g] = batch_core_started(sh->core, g);
+}
+
+void engine_counters(const EngineShared *sh, EpEngineSnap *out) {
+    if (!sh->link) { engine_snapshot_fill(sh, out); return; }
+    EpSnapshot snap;
+    if (engine_link_snapshot(sh->link, &snap) == 0 && sh->link_index < snap.n_engines)
+        *out = snap.eng[sh->link_index];
+    else
+        memset(out, 0, sizeof(*out));
+}
+
+int engine_link_snapshot(EngineLink *l, EpSnapshot *out) {
+    for (int tries = 0; tries < 1000; tries++) {
+        unsigned a = atomic_load(&l->snap_seq);
+        if (a & 1) continue;
+        memcpy(out, &l->snap, sizeof(*out));
+        /* A zeroed snapshot (none yet, or the child died) has no engines. */
+        if (atomic_load(&l->snap_seq) == a) return out->n_engines > 0 ? 0 : -1;
+    }
+    return -1;
+}
+
+/* The link proc is the only writer: an odd sequence while it writes. */
+static void snap_store(EngineLink *l, const EpSnapshot *s) {
+    atomic_fetch_add(&l->snap_seq, 1);
+    if (s) memcpy(&l->snap, s, sizeof(l->snap));
+    else memset(&l->snap, 0, sizeof(l->snap));
+    atomic_fetch_add(&l->snap_seq, 1);
 }
 
 /* ── The parent's engine link ─────────────────────────────────────────── */
@@ -163,6 +232,31 @@ static void publish(EngineLink *l) {
     }
     atomic_store(&l->held, held);
     atomic_store(&l->child_up, s->hello);
+}
+
+/* Copies a snapshot's engine state into the parent-side EngineShared the
+ * server reads (in_use and waiting excepted: publish() counts those from
+ * the link's own table, which is fresher). With s NULL (no child serves)
+ * the engines read as recovering, as an engine reads while it restarts. */
+static void publish_snapshot(EngineLink *l, const EpSnapshot *snap) {
+    for (int k = 0; k < l->n_eng; k++) {
+        EngineShared *sh = l->eng[k];
+        EpEngineSnap z;
+        memset(&z, 0, sizeof(z));
+        const EpEngineSnap *e = snap && k < snap->n_engines ? &snap->eng[k] : &z;
+        atomic_store(&sh->recovering, snap ? e->recovering : 1);
+        atomic_store(&sh->hung, e->hung);
+        atomic_store(&sh->lost, e->lost);
+        atomic_store(&sh->pressure_drops, e->pressure_drops);
+        atomic_store(&sh->kv_committed, e->kv_committed);
+        atomic_store(&sh->queued_tokens, e->queued_tokens);
+        atomic_store(&sh->admit_waits, e->admit_waits);
+        atomic_store(&sh->cancelled_total, (int)e->cancelled_total);
+        atomic_store(&sh->fence_waits, (unsigned long long)e->fence_waits);
+        for (int d = 0; d < ENGINE_MAX_DEVICES; d++)
+            atomic_store(&sh->idle_with_work_ns[d], e->idle_with_work_ns[d]);
+        if (snap) sh->capacity = e->capacity;
+    }
 }
 
 
@@ -445,12 +539,26 @@ static void on_rec(const EpRec *r, const unsigned char *p, void *ud) {
         EpHello h;
         memset(&h, 0, sizeof(h));
         memcpy(&h, p, r->len < sizeof(h) ? r->len : sizeof(h));
-        if (h.protocol == EP_PROTOCOL) c->hello = 1;
-        else DLOG_ERROR("[engine-link] the engine process speaks protocol {}, not {}",
-                        (unsigned)h.protocol, EP_PROTOCOL);
+        if (h.protocol != EP_PROTOCOL) {
+            DLOG_ERROR("[engine-link] the engine process speaks protocol {}, not {}",
+                       (unsigned)h.protocol, EP_PROTOCOL);
+            return;
+        }
+        /* Published before any snapshot that follows is stored: a reader
+         * that sees a snapshot while child_up is 0 sees a dead child's. */
+        c->hello = 1;
+        atomic_store(&c->l->child_up, 1);
         return;
     }
     if (r->kind == EP_REPLY) { on_reply(s, r->id, p, r->len); return; }
+    if (r->kind == EP_SNAPSHOT) {
+        if (r->len < sizeof(EpSnapshot) || !atomic_load(&c->l->child_up)) return;
+        EpSnapshot snap;
+        memcpy(&snap, p, sizeof(snap));
+        snap_store(c->l, &snap);
+        publish_snapshot(c->l, &snap);
+        return;
+    }
     EngineJob *job = find_job(s, r->id);
     if (!job) return;   /* answered already (a cancel raced its end) */
     switch (r->kind) {
@@ -494,6 +602,13 @@ static void on_child_death(EngineLink *l) {
     s->hello = 0;
     s->child_live = 0;
     s->n_calls = 0;   /* their callers' engine_call monitors see the link's DOWN */
+    /* The dead child's state goes before child_up does, so a reader that
+     * sees child_up 0 never finds it. */
+    if (!LINK_DST_BUG(DST_BUG_LINK_SNAPSHOT_KEPT)) {
+        snap_store(l, NULL);
+        publish_snapshot(l, NULL);
+    }
+    atomic_store(&l->child_up, 0);
     atomic_fetch_add(&l->child_deaths, 1);
     EngineJob *next;
     for (EngineJob *j = s->jobs; j; j = next) {
@@ -716,6 +831,7 @@ void engine_link_main(void *arg) {
     s->out.n = 0;   /* records for a dead child */
     s->hello = 0;
     s->sender = XTC_PID_NONE;
+    publish_snapshot(l, NULL);   /* until the child's first snapshot */
     if (!xtc_pid_is_none(prev)) recover(l);
     if (xtc_proc_at_exit(link_at_exit, l) != XTC_OK ||
         xtc_proc_spawn_monitor(xtc_proc_loop(), sender_main, (void *)l->ops, NULL, &s->sender,
@@ -914,6 +1030,7 @@ enum {
     PL_POKE = 0x01,   /* the shared out buffer has records: send them */
     PL_BYE,           /* the engines drained: send the rest and return */
     PL_HELLO,         /* EpHello follows */
+    PL_SNAPSHOT,      /* EpSnapshot follows */
 };
 
 static void pl_rec(EngineChildState *s, uint8_t kind, int eng, uint64_t id, const void *p,
@@ -930,6 +1047,10 @@ static int pl_handle(EngineChild *ch, const uint8_t *m, size_t sz) {
     if (kind == PL_HELLO && sz >= 1 + sizeof(EpHello)) {
         pl_rec(s, EP_HELLO, 0, 0, m + 1, sizeof(EpHello));
         s->hello = 1;
+        return 0;
+    }
+    if (kind == PL_SNAPSHOT && sz >= 1 + sizeof(EpSnapshot)) {
+        pl_rec(s, EP_SNAPSHOT, 0, 0, m + 1, sizeof(EpSnapshot));
         return 0;
     }
     if (kind == EP_REPLY && sz >= 1 + sizeof(uint64_t) + sizeof(EpReply)) {
@@ -1016,6 +1137,52 @@ void engine_child_link(void *arg) {
     }
 }
 
+/* The child's snapshot proc: every EP_SNAPSHOT_NS while an engine holds
+ * work or a state flag changed since the last, else once a second, the
+ * engines' state to the parent link. It never waits for a step. */
+static int snap_busy(const EpSnapshot *s) {
+    for (int k = 0; k < s->n_engines; k++)
+        if (s->eng[k].in_use || s->eng[k].waiting) return 1;
+    return 0;
+}
+
+static int snap_flags_differ(const EpSnapshot *a, const EpSnapshot *b) {
+    for (int k = 0; k < a->n_engines; k++) {
+        const EpEngineSnap *x = &a->eng[k], *y = &b->eng[k];
+        if (x->recovering != y->recovering || x->hung != y->hung || x->lost != y->lost ||
+            x->shutdown != y->shutdown)
+            return 1;
+    }
+    return 0;
+}
+
+static void child_snap_main(void *arg) {
+    EngineChild *ch = (EngineChild *)arg;
+    uint8_t m[1 + sizeof(EpSnapshot)];
+    EpSnapshot prev, cur;
+    memset(&prev, 0, sizeof(prev));
+    int64_t last = 0;
+    for (int32_t seq = 1;; seq++) {
+        memset(&cur, 0, sizeof(cur));
+        cur.n_engines = ch->n_eng;
+        for (int k = 0; k < ch->n_eng; k++) engine_snapshot_fill(ch->eng[k], &cur.eng[k]);
+        int64_t now = xtc_clock_mono();
+        int due = snap_busy(&cur) || snap_busy(&prev) || snap_flags_differ(&cur, &prev) ||
+                  now - last >= 10 * EP_SNAPSHOT_NS;
+        if (due) {
+            cur.sent_ns = now;
+            cur.seq = seq;
+            m[0] = PL_SNAPSHOT;
+            memcpy(m + 1, &cur, sizeof(cur));
+            if (xtc_send(ch->link_pid, m, sizeof(m)) == XTC_OK) {
+                prev = cur;
+                last = now;
+            }
+        }
+        (void)xtc_proc_sleep(EP_SNAPSHOT_NS);
+    }
+}
+
 void engine_child_root(void *arg) {
     EngineChild *ch = (EngineChild *)arg;
     if (!ch->state) ch->state = (EngineChildState *)calloc(1, sizeof(EngineChildState));
@@ -1038,6 +1205,10 @@ void engine_child_root(void *arg) {
     hello[0] = PL_HELLO;
     memcpy(hello + 1, &h, sizeof(h));
     (void)xtc_send_wait(ch->link_pid, hello, sizeof(hello), -1);
+    /* Linked: the snapshots end with the root. */
+    xtc_pid_t snap = XTC_PID_NONE;
+    if (xtc_proc_spawn_link(xtc_proc_loop(), child_snap_main, ch, NULL, &snap) != XTC_OK)
+        DLOG_WARN("[engine-child] no snapshot proc: the server's view of the engine stays empty");
     int shutdown = 0, drained_sent = 0;
     for (;;) {
         if (shutdown && !s->jobs) break;
@@ -1067,6 +1238,10 @@ void engine_child_root(void *arg) {
             uint8_t poke = PL_POKE;
             (void)xtc_send_wait(ch->link_pid, &poke, 1, -1);
         }
+    }
+    if (!xtc_pid_is_none(snap)) {
+        (void)xtc_unlink(snap);
+        (void)xtc_exit_pid(snap, 0);
     }
     /* Every job has been answered: the parent link sends what is left and
      * returns; the child ends after it. */
