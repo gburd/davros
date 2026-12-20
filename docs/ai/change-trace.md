@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: Vulkan draft undo refuses the MoE split, keeps Qwen4's rings (wip/w9-cudaundo, row 5-260)
+
+- What: vk_model_seq_arm returns -1 on a MoE split part (host set), a disarm too;
+  batch_core_spec_refusal probes it once at create (a disarm of slot 0) and keeps the note in
+  BatchCore.spec_why, which batch_core_spec_note returns. vk_model_seq_settle returns -1 when
+  it must replay a step that took no snapshot of the slot (rb_snapped). The whole-model undo
+  also snapshots Qwen4's n-gram conv ring (ple_hist's slot, rb_ple) and token ring (q4_tok,
+  rb_tok) and writes the kept rows' entries back at settle.
+- Why: forward_split returns before plan_rb, so a split step took no snapshot and recorded no
+  rows, yet seq_arm armed and seq_settle replayed from an rb_snap never written: Qwen4-35B
+  --cpu-moe with --spec ngram lost the prompt after the first rejected draft (10 of 18 replies
+  garbage on floki). The rings are keyed by position, so rejected drafts overwrite entries
+  the next rows read (P+2's conv entry is P-8's with 3 drafts and kr 10).
+- Tests: test_vk_model part 21 runs Qwen4 at P 12, D 8 (keep 0, 1, 2, 8) and settles a
+  slot its step took no snapshot of (-1); test_backend_split's MoE split refuses seq_arm;
+  test_batch_core_preempt's refusal names row 5-266 when seq_arm refuses a disarm.
+- Follow-up: the split's undo is row 5-266.
+
 ### 2026-12-20: test_vk_model's cooperative-matrix bounds for the tinies (wip/w9-tests3, row 1-63)
 
 - What: kl_cm (an f32-activation 24-row prompt step on cooperative matrices against f32) is

@@ -604,9 +604,16 @@ struct VkModel {
      * copies the slot's rs and cs into rb_snap ([slot][rs | cs], q35_state_bytes a slot)
      * before its first layer, and each linear layer's qkv, beta and alpha rows of the slot
      * into rb_rec ([slot][li][row][conv + 2 nv], up to VK_Q35_RB_ROWS rows from the slot's
-     * first row of the step: rb_pos[s] its position, rb_rows[s] its rows). */
-    VkBuf *rb_snap, *rb_rec;
-    int *rb_p0, *rb_n, *rb_pos, *rb_rows, *rb_step;
+     * first row of the step: rb_pos[s] its position, rb_rows[s] its rows). rb_snapped[s]: that
+     * step took slot s's snapshot, the one thing a settle that replays may start from.
+     * Qwen4's n-gram embedding keeps two rings by position, which drafts overwrite: rb_ple
+     * holds each armed slot's conv ring ([slot][kr][hc * dim], the ple_hist slot's copy) and
+     * the conv inputs of its rows ([slot][row][hc * dim], VK_Q35_RB_ROWS rows), rb_tok the
+     * token ring before the step and the step's tokens of the slot ([slot][Q4_TOKS +
+     * VK_Q35_RB_ROWS], host side). A MoE split part (host set)
+     * has no undo: its steps never record (forward_split), so seq_arm refuses. */
+    VkBuf *rb_snap, *rb_rec, *rb_ple;
+    int *rb_p0, *rb_n, *rb_pos, *rb_rows, *rb_step, *rb_snapped, *rb_tok;
     int rb_on;                            /* the step being recorded has armed slots */
     /* Qwen4 (q4 set; transformer/qwen4.h, the CUDA module's record_q4_* order): the step's
      * hc residual streams res [R][hc * dim] and the mixers' scratch (xn [R][hc * dim], lo
@@ -1849,7 +1856,7 @@ void vk_model_free(VkModel *m) {
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
                     m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
                     m->c_stage, m->shy, m->shl, m->g4a, m->g4b, m->rs, m->cs, m->sqkv, m->sconv,
-                    m->sz, m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec,
+                    m->sz, m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec, m->rb_ple,
                     m->res, m->xn, m->lo, m->lrb, m->gate, m->inj, m->ple_key, m->ple_val,
                     m->ple_nk, m->ple_nq, m->ple_nc, m->ple_conv, m->ple_hist, m->pemb, m->pkey,
                     m->pval, m->pgv, m->pcn, m->qsa_raw, m->qsa_pool, m->qsa_kr, m->qsa_q,
@@ -1867,6 +1874,7 @@ void vk_model_free(VkModel *m) {
     free(m->tmix_down);
     free(m->tmix_up);
     free(m->q4_tok);
+    free(m->rb_tok);
     vk_pipe_free(c, m->p_hc_norm);
     vk_pipe_free(c, m->p_hc_elem);
     vk_pipe_free(c, m->p_ple_gate);
@@ -2864,10 +2872,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->rb_snap = scratch(m, q35_state_bytes(mc, l0, l1) * (size_t)n_slots);
         m->rb_rec = scratch(m, (size_t)n_slots * (size_t)m->n_lin * VK_Q35_RB_ROWS *
                                    (size_t)(m->conv + 2 * m->nv) * 4);
-        m->rb_p0 = (int *)calloc((size_t)n_slots * 5, sizeof(int));
+        m->rb_p0 = (int *)calloc((size_t)n_slots * 6, sizeof(int));
         if (m->rb_p0) {
             m->rb_n = m->rb_p0 + n_slots; m->rb_pos = m->rb_n + n_slots;
             m->rb_rows = m->rb_pos + n_slots; m->rb_step = m->rb_rows + n_slots;
+            m->rb_snapped = m->rb_step + n_slots;
             for (int sl = 0; sl < n_slots; sl++) m->rb_step[sl] = -1;
         }
         if (!m->rs || !m->cs || !m->sqkv || !m->sconv || !m->sz || !m->score || !m->sbeta ||
@@ -2916,8 +2925,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             m->ple_hist = scratch(m, (size_t)n_slots * kr * W * 4);
             m->pemb = vk_buf_new(vk, R * (size_t)m->ple_w * 4, VK_BUF_UPLOAD);
             m->q4_tok = (int *)calloc((size_t)n_slots * Q4_TOKS, sizeof(int));
+            /* The draft undo's copies of both rings (rb_ple, rb_tok). */
+            m->rb_ple = scratch(m, (size_t)n_slots * (kr + VK_Q35_RB_ROWS) * W * 4);
+            m->rb_tok = (int *)calloc((size_t)n_slots * (Q4_TOKS + VK_Q35_RB_ROWS), sizeof(int));
             if (!m->pkey || !m->pval || !m->pgv || !m->pcn || !m->ple_hist || !m->pemb ||
-                !m->q4_tok)
+                !m->q4_tok || !m->rb_ple || !m->rb_tok)
                 FAIL("out of device memory (n-gram embedding scratch)");
             m->device_bytes += vk_buf_size(m->pemb);
             const size_t hb = (size_t)n_slots * kr * W * 4;
@@ -3192,6 +3204,7 @@ static size_t q4_dev_bytes(const Config *cfg, const MoEConfig *mc, const Qwen4We
         b += (3 + (size_t)q->conv_k) * W * 4;               /* the norms and conv taps */
         b += R * (3 * W + dim + pw) * 4;                     /* pkey, pgv, pcn, pval, pemb */
         b += (size_t)n_slots * kr * W * 4;                   /* the conv rings */
+        b += (size_t)n_slots * (kr + VK_Q35_RB_ROWS) * W * 4;   /* their undo copies */
     }
     const int ql = q->qsa ? qsa_layer_count(mc, 0, cfg->n_layers) : 0;
     for (int l = 0; ql > 0 && l < cfg->n_layers; l++) {
@@ -3887,6 +3900,34 @@ static void q35_gate(VkModel *m, const Layer *y, int n, int mode) {
     vk_barrier(m->vk);
 }
 
+/* Qwen4's conv ring rows a slot (ple_hist's kr: the dilated conv's reach plus the row). */
+static size_t ple_ring_rows(const VkModel *m) {
+    return (size_t)(m->q4->conv_k - 1) * (size_t)m->q4->ngram + 1;
+}
+
+/* Byte offset in rb_ple of slot sl's ring copy (row 0) or its row j's recorded conv input
+ * (row 1 + j). */
+static size_t rb_ple_at(const VkModel *m, int sl, int row) {
+    const size_t kr = ple_ring_rows(m), per = kr + VK_Q35_RB_ROWS;
+    return ((size_t)sl * per + (row ? kr + (size_t)row - 1 : 0)) * (size_t)m->wide * 4;
+}
+
+/* Qwen4's n-gram embedding layer's conv inputs (pcn) of armed slots' rows into their records
+ * (rb_ple after the ring copy), as q35_rb_record does for a linear layer. */
+static void q4_rb_record(VkModel *m) {
+    const size_t rb = (size_t)m->wide * 4;
+    int any = 0;
+    if (!m->rb_on) return;
+    for (int sl = 0; sl < m->n_slots; sl++) {
+        if (m->rb_step[sl] < 0) continue;
+        for (int j = 0; j < m->rb_rows[sl]; j++)
+            vk_copy(m->vk, m->pcn, ((size_t)m->rb_step[sl] + (size_t)j) * rb, m->rb_ple,
+                    rb_ple_at(m, sl, 1 + j), rb);
+        any = 1;
+    }
+    if (any) vk_barrier(m->vk);
+}
+
 /* The draft undo's step half (vk_model_seq_arm): rb_step[s] is the first row of armed slot
  * s in this step (-1: none, plan_rb()), rb_rows[s] its rows. Layer y's qkv, beta and alpha of
  * those rows into the slot's record (rb_rec [slot][li][row][conv + 2 nv]). */
@@ -3910,8 +3951,9 @@ static void q35_rb_record(VkModel *m, const Layer *y) {
     if (any) vk_barrier(m->vk);
 }
 
-/* The draft undo's snapshot: armed slots' rs and cs regions into rb_snap, at the start of the
- * step that runs their drafts (before its first layer reads them). */
+/* The draft undo's snapshot: armed slots' rs and cs regions into rb_snap, and Qwen4's conv
+ * ring into rb_ple, at the start of the step that runs their drafts (before its first layer
+ * reads them). The token ring was copied at seq_arm: begin writes it before this. */
 static void q35_rb_snapshot(VkModel *m) {
     const size_t rsb = (size_t)m->n_lin * (size_t)m->nv * (size_t)m->ss * (size_t)m->ss * 4;
     const size_t csb = (size_t)m->n_lin * (size_t)(m->ck - 1) * (size_t)m->conv * 4;
@@ -3920,6 +3962,11 @@ static void q35_rb_snapshot(VkModel *m) {
         if (m->rb_step[sl] < 0) continue;
         vk_copy(m->vk, m->rs, (size_t)sl * rsb, m->rb_snap, (size_t)sl * (rsb + csb), rsb);
         vk_copy(m->vk, m->cs, (size_t)sl * csb, m->rb_snap, (size_t)sl * (rsb + csb) + rsb, csb);
+        if (m->ple >= 0) {
+            const size_t hb = ple_ring_rows(m) * (size_t)m->wide * 4;
+            vk_copy(m->vk, m->ple_hist, (size_t)sl * hb, m->rb_ple, rb_ple_at(m, sl, 0), hb);
+        }
+        m->rb_snapped[sl] = 1;
         any = 1;
     }
     if (any) vk_barrier(m->vk);
@@ -3927,9 +3974,11 @@ static void q35_rb_snapshot(VkModel *m) {
 
 /* For the step about to run (n rows at pos, slot): each armed slot's first row and row count
  * (rb_step, rb_rows), or rb_step -1. A slot armed with drafts its step does not hold (the
- * rows past p0 + n, or none of them) is disarmed: settle then leaves it as the step left it.
- * Returns whether any slot is armed. */
-static int plan_rb(VkModel *m, const int *pos, const int *slot, int n) {
+ * rows past p0 + n, or none of them) gets no snapshot: its settle then fails, unless every
+ * draft is kept. Qwen4's armed rows' tokens go into rb_tok after the ring copy seq_arm made
+ * (tokens NULL: a part past the first, which holds no n-gram layer). Returns whether any slot
+ * is armed. */
+static int plan_rb(VkModel *m, const int *tokens, const int *pos, const int *slot, int n) {
     int any = 0;
     m->rb_on = 0;
     if (!m->q35) return 0;   /* rb_* exist for Qwen3.5 parts only */
@@ -3949,7 +3998,10 @@ static int plan_rb(VkModel *m, const int *pos, const int *slot, int n) {
         const int ok = m->rb_step[sl] >= 0 && m->rb_rows[sl] <= VK_Q35_RB_ROWS &&
                        m->rb_pos[sl] + m->rb_rows[sl] == m->rb_p0[sl] + m->rb_n[sl] &&
                        m->rb_p0[sl] > m->rb_pos[sl];
-        if (!ok) { m->rb_n[sl] = 0; m->rb_step[sl] = -1; continue; }
+        if (!ok) { m->rb_step[sl] = -1; continue; }
+        for (int j = 0; m->ple >= 0 && tokens && j < m->rb_rows[sl]; j++)
+            m->rb_tok[(size_t)sl * (Q4_TOKS + VK_Q35_RB_ROWS) + Q4_TOKS + (size_t)j] =
+                tokens[m->rb_step[sl] + j];
         any = 1;
     }
     m->rb_on = any;
@@ -4245,6 +4297,7 @@ static void record_q4_ple(VkModel *m, int n, uint64_t pos_addr, uint64_t slot_ad
                     (uint32_t)m->q4->ngram };
     vk_dispatch(m->vk, m->p_ple_conv, &pc, (uint32_t)(W + LOCAL - 1) / LOCAL, 1, 1);
     vk_barrier(m->vk);
+    q4_rb_record(m);
 }
 
 /* Qwen4's layer l up to its FFN's input (qwen4.c qwen4_forward_rows step 3): the n-gram
@@ -5513,7 +5566,7 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
         return forward_split(m, n, want, split, chunk, pos_addr, slot_addr, slot, fence_fd);
     /* Armed draft rows (vk_model_seq_arm) record what an undo needs: such a step is recorded
      * afresh, never replayed. */
-    const int armed = plan_rb(m, pos, slot, n);
+    const int armed = plan_rb(m, m->first ? tokens : NULL, pos, slot, n);
     uint64_t key = m->n_blocks > 0 || armed ? 0 : step_key(m, n, want, split, chunk);
     if (m->cut_on) key = 0;   /* a replay would run only the last cut's recording */
     int rep = vk_begin_cached(m->vk, key);
@@ -5524,18 +5577,46 @@ int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, cons
     return submit_last(m, nw, fence_fd);
 }
 
-/* Draft rows' undo for Qwen3.5's recurrent state (row 5-215). */
+/* Draft rows' undo for Qwen3.5's recurrent state (row 5-215). A MoE split part refuses (a
+ * disarm too): forward_split records nothing to undo from. */
 int vk_model_seq_arm(VkModel *m, int slot, int p0, int n) {
-    if (!m || !m->q35 || slot < 0 || slot >= m->n_slots || n < 0 || n >= VK_Q35_RB_ROWS)
+    if (!m || !m->q35 || m->host || slot < 0 || slot >= m->n_slots || n < 0 ||
+        n >= VK_Q35_RB_ROWS)
         return -1;
     m->rb_p0[slot] = p0;
     m->rb_n[slot] = n;
+    m->rb_snapped[slot] = 0;
+    /* Qwen4's token ring before the step: begin overwrites it at each row's position. */
+    if (n > 0 && m->ple >= 0)
+        memcpy(m->rb_tok + (size_t)slot * (Q4_TOKS + VK_Q35_RB_ROWS),
+               m->q4_tok + (size_t)slot * Q4_TOKS, Q4_TOKS * sizeof(int));
     return 0;
+}
+
+/* Qwen4's two rings of slot as rows [0, rows) of its armed step alone leave them (queued on
+ * the open command buffer for the conv ring): the copies taken before the step, then each
+ * replayed row's conv input and token at its position, the step's own writes. */
+static void q4_rb_restore(VkModel *m, int slot, int rows) {
+    const size_t kr = ple_ring_rows(m), rb = (size_t)m->wide * 4;
+    vk_copy(m->vk, m->rb_ple, rb_ple_at(m, slot, 0), m->ple_hist, (size_t)slot * kr * rb, kr * rb);
+    vk_barrier(m->vk);
+    int *tok = m->q4_tok + (size_t)slot * Q4_TOKS;
+    const int *rec = m->rb_tok + (size_t)slot * (Q4_TOKS + VK_Q35_RB_ROWS);
+    memcpy(tok, rec, Q4_TOKS * sizeof(int));
+    for (int r = 0; r < rows; r++) {
+        const int p = m->rb_pos[slot] + r;
+        vk_copy(m->vk, m->rb_ple, rb_ple_at(m, slot, 1 + r), m->ple_hist,
+                ((size_t)slot * kr + (size_t)p % kr) * rb, rb);
+        if (rec[Q4_TOKS + r] >= 0 && rec[Q4_TOKS + r] < m->vocab)   /* as stage_ngram */
+            tok[p % Q4_TOKS] = rec[Q4_TOKS + r];
+    }
 }
 
 /* One step that replays rows [0, rows) of slot's record from its snapshot, through each
  * linear layer's conv and recurrence (the step's own kernels, so the same bits), writing
- * the slot's rs and cs; the outputs land in scratch nobody reads. 0, or -1. */
+ * the slot's rs and cs; the outputs land in scratch nobody reads. Qwen4's rings go back to
+ * their copies with the replayed rows' entries written over, as the step wrote them. 0, or
+ * -1. */
 static int q35_rb_replay(VkModel *m, int slot, int rows) {
     const size_t rsb = (size_t)m->n_lin * (size_t)m->nv * (size_t)m->ss * (size_t)m->ss * 4;
     const size_t csb = (size_t)m->n_lin * (size_t)(m->ck - 1) * (size_t)m->conv * 4;
@@ -5548,6 +5629,7 @@ static int q35_rb_replay(VkModel *m, int slot, int rows) {
     if (vk_begin(m->vk) != 0) return -1;
     vk_copy(m->vk, m->rb_snap, (size_t)slot * (rsb + csb), m->rs, (size_t)slot * rsb, rsb);
     vk_copy(m->vk, m->rb_snap, (size_t)slot * (rsb + csb) + rsb, m->cs, (size_t)slot * csb, csb);
+    if (m->ple >= 0) q4_rb_restore(m, slot, rows);
     vk_barrier(m->vk);
     for (int i = 0; i < m->n_layers; i++) {
         const Layer *y = &m->L[i];
@@ -5583,6 +5665,10 @@ int vk_model_seq_settle(VkModel *m, int slot, int keep) {
     const int n = m->rb_n[slot];
     m->rb_n[slot] = 0;
     if (n <= 0 || keep >= n) return 0;   /* nothing armed, or every draft kept */
+    /* A step that took no snapshot of the slot (plan_rb found its drafts elsewhere) has
+     * nothing to replay from. */
+    if (!m->rb_snapped[slot]) return -1;
+    m->rb_snapped[slot] = 0;
     if (keep < 0) keep = 0;
     /* The slot's rows before its drafts (its decode row) and the kept drafts. */
     return q35_rb_replay(m, slot, m->rb_p0[slot] - m->rb_pos[slot] + keep);

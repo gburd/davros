@@ -678,6 +678,12 @@ static Trace moe_split_case_c(const DvBackendOps *vk, const Trace *a, size_t who
     split.ops[0] = vk;
     split.dev[0] = d;
     split.n = 1;
+    /* A recurrent model's split part records nothing to undo drafts from: it refuses an arm,
+     * a disarm too (batch_core_spec_refusal's probe). */
+    if (M.moe_config.has_linear_attn && dv_op_has(vk, seq_arm))
+        TEST_ASSERT(vk->seq_arm(split.part[0], 0, 0, 0) == -1 &&
+                    vk->seq_arm(split.part[0], 0, 4, 2) == -1,
+                    "the MoE split part refuses the draft undo (seq_arm)");
     size_t split_b = vk->part_memory(split.part[0]);
     int nh = host_ffn_count(&h);
     printf("  MoE split, the experts of %d of %d layers on the host: GPU %.1f MB (whole model "

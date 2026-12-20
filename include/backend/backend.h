@@ -625,8 +625,10 @@ typedef struct DvBackendOps {
      * 8, after the slot's decode row. seq_settle after that step: the slot's
      * state as if only the first keep drafts had run. On the part's device
      * thread, between steps. 0, or -1 (the next step's text would then not
-     * be the one without drafts: the host ends the slot's job). ABI
-     * DV_ABI_SEQ_ROLLBACK. */
+     * be the one without drafts: the host ends the slot's job). A part that
+     * cannot undo (the Vulkan MoE split's) fails every seq_arm, a disarm
+     * too: the host probes it with a disarm of slot 0 before the first step.
+     * ABI DV_ABI_SEQ_ROLLBACK. */
     int (*seq_arm)(DvPart *p, int slot, int p0, int n);
     int (*seq_settle)(DvPart *p, int slot, int keep);
 } DvBackendOps;

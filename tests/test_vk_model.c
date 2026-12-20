@@ -2392,27 +2392,30 @@ static void part22_qsa_sparse(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
 }
 
 /* Part 21 (row 5-215): a recurrent model's draft undo (vk_model_seq_arm, seq_settle). Slot 0
- * reads a 6-token prompt, then one step runs its decode row and 3 draft rows; settle keeps
+ * reads a P-token prompt, then one step runs its decode row and D draft rows; settle keeps
  * `keep` of them. The next step (one more token, on slot 0) must give the logits slot 1 gives
  * after reading the same prompt and then, in one step, the decode token and the kept drafts:
- * the undo leaves the state of the rows kept, the conv history included. keep 3 settles
- * nothing (every draft kept). Bit for bit where 1 to 4 rows run the same kernels. */
+ * the undo leaves the state of the rows kept, the conv history included. keep D settles
+ * nothing (every draft kept). Bit for bit where 1 to D + 1 rows run the same kernels. Qwen4
+ * runs P 12 and D 8: its n-gram conv ring (10 rows) and token ring (8) by position take the
+ * rejected drafts' entries over the ones the next rows read, which the undo must put back.
+ * Last, a settle that must replay a step that took no snapshot fails (-1). */
 static void part21_draft_undo(VkCtx *vk, LoadedModel *M) {
-    enum { P = 6, D = 3 };
+    const int q4 = M->weights.q4 != NULL, P = q4 ? 12 : 6, D = q4 ? 8 : 3;
     if (!M->moe_config.has_linear_attn) return;
     char err[256] = "";
     const int V = M->config.vocab_size;
-    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 64, 8, err,
+    VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 64, 16, err,
                                  sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (draft undo)");
-    float *a = (float *)malloc((size_t)8 * V * sizeof(float));
-    float *b = (float *)malloc((size_t)8 * V * sizeof(float));
-    int ok = g && a && b, tok[P + D + 2];
+    float *a = (float *)malloc((size_t)16 * V * sizeof(float));
+    float *b = (float *)malloc((size_t)16 * V * sizeof(float));
+    int ok = g && a && b, tok[12 + 8 + 2];
     for (int i = 0; i < P + D + 2; i++) tok[i] = 3 + (57 * i + 11) % 7000;
     double worst = 0;
-    for (int keep = 0; ok && keep <= D; keep++) {
-        int ps[8], sl[8];
-        unsigned char wt[8];
+    for (int keep = 0; ok && keep <= D; keep = keep < 2 ? keep + 1 : keep < D ? D : D + 1) {
+        int ps[16], sl[16];
+        unsigned char wt[16];
         /* Slot 0: the prompt, then its decode row and D drafts in one step, armed. */
         for (int i = 0; i < P; i++) { ps[i] = i; sl[i] = 0; wt[i] = i == P - 1; }
         ok = vk_model_forward(g, tok, ps, sl, wt, P, a) == 0;
@@ -2433,12 +2436,20 @@ static void part21_draft_undo(VkCtx *vk, LoadedModel *M) {
         ok = ok && vk_model_forward(g, &t, &p, &s1, &w1, 1, b) == 0;
         const double e = ok ? rel_l2(a, b, V) : 1.0;
         if (e > worst) worst = e;
-        printf("  draft undo: 3 drafts, %d kept: next step relative L2 %.2e vs a slot fed only the "
-               "kept rows\n", keep, e);
+        printf("  draft undo: %d drafts, %d kept: next step relative L2 %.2e vs a slot fed only "
+               "the kept rows\n", D, keep, e);
     }
     const int same = vk_model_same_kernel_rows(g, 1) >= 1 + D;
     TEST_ASSERT(ok && (same ? worst == 0.0 : worst < 1e-3),
-                "draft undo: the state after settle is the kept rows' (each keep 0-3)");
+                "draft undo: the state after settle is the kept rows' (each keep)");
+    /* Slot 0 armed with drafts its next step does not hold (the step runs one row elsewhere):
+     * no snapshot, so a settle that keeps fewer must refuse rather than replay. */
+    int t0 = tok[0], p0 = 0, s0 = 0;
+    unsigned char w0 = 1;
+    int fail_ok = g && vk_model_seq_arm(g, 0, P + 1, D) == 0 &&
+                  vk_model_forward(g, &t0, &p0, &s0, &w0, 1, a) == 0 &&
+                  vk_model_seq_settle(g, 0, 0) == -1;
+    TEST_ASSERT(fail_ok, "draft undo: settling a slot its step took no snapshot of fails");
     free(a);
     free(b);
     vk_model_free(g);

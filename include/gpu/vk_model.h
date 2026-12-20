@@ -264,10 +264,11 @@ int vk_model_kv_write(VkModel *m, int slot, int p0, int p1, const void *src);
 /* Draft rows' undo for a part with Qwen3.5's Gated DeltaNet layers (DvBackendOps.seq_arm and
  * seq_settle). seq_arm: the next step's rows of slot at positions [p0, p0 + n) are drafts (n
  * 0: none; at most 8, after at least one row of the slot before p0). That step keeps what an
- * undo needs (the slot's state before it and its rows' inputs). seq_settle, after that step:
- * the slot's state as if only its rows before p0 and the first keep drafts had run (every
- * draft kept: as it is). Both between steps, no step in flight. 0, or -1 (no such state, a
- * slot out of range, n too large, a device error). */
+ * undo needs (the slot's state before it and its rows' inputs; Qwen4's n-gram rings too).
+ * seq_settle, after that step: the slot's state as if only its rows before p0 and the first
+ * keep drafts had run (every draft kept: as it is). Both between steps, no step in flight. 0,
+ * or -1 (no such state, a slot out of range, n too large, a device error, a MoE split part:
+ * seq_arm, even to disarm; a settle that must replay a step that took no snapshot). */
 int vk_model_seq_arm(VkModel *m, int slot, int p0, int n);
 int vk_model_seq_settle(VkModel *m, int slot, int keep);
 /* The context the model runs on (for vk_busy and the device name). */

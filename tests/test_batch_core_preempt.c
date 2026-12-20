@@ -415,6 +415,11 @@ static int fake_seq_settle(DvPart *p, int slot, int keep) {
     (void)p; (void)slot; (void)keep;
     return 0;
 }
+/* A part that cannot undo (the Vulkan MoE split's) refuses even a disarm. */
+static int fake_seq_arm_refuses(DvPart *p, int slot, int p0, int n) {
+    (void)p; (void)slot; (void)p0; (void)n;
+    return -1;
+}
 
 int main(void) {
     tn_simd_init();
@@ -525,7 +530,9 @@ int main(void) {
                     "a recurrent model drafts on the CPU (its rollback record)");
         DvBackendOps undo = *dv_backend_cpu();
         const DvBackendOps *one[2] = { &undo, &undo };
+        DvPart *const parts[2] = { NULL, NULL };   /* the fakes touch no part */
         o.ops = one;
+        o.part = parts;
         o.n_parts = 1;
         why = batch_core_spec_refusal(&q35, &o);
         TEST_ASSERT(why && strstr(why, "undo"), "a recurrent model on a part without seq_arm "
@@ -534,6 +541,12 @@ int main(void) {
         undo.seq_settle = fake_seq_settle;
         TEST_ASSERT(batch_core_spec_refusal(&q35, &o) == NULL,
                     "a recurrent model on one part with seq_arm and seq_settle drafts");
+        undo.seq_arm = fake_seq_arm_refuses;
+        why = batch_core_spec_refusal(&q35, &o);
+        TEST_ASSERT(why && strstr(why, "5-266"), "a recurrent model on a part that refuses "
+                                                 "a disarm (the MoE split) drafts nothing, "
+                                                 "with the reason");
+        undo.seq_arm = fake_seq_arm;
         o.n_parts = 2;
         why = batch_core_spec_refusal(&q35, &o);
         TEST_ASSERT(why && strstr(why, "one part"), "a recurrent model over two parts drafts "

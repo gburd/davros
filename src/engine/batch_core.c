@@ -264,6 +264,7 @@ struct BatchCore {
     atomic_llong spec_proposed, spec_accepted;
     int          greedy_ids;   /* greedy rows want 2: the last part's end_ids (row 5-193) */
     int          part_undo;    /* a recurrent state's drafts undo on the part (seq_arm) */
+    const char  *spec_why;     /* batch_core_spec_refusal at create: /v1/config's spec_note */
     /* Demote ahead (row 3-62): the next sequence the block cache will
      * evict is copied to the disk store a piece a step, before its blocks
      * are needed (demote_step). put NULL: none under way. */
@@ -342,13 +343,15 @@ struct BatchCore {
 };
 
 const char *batch_core_spec_note(const BatchCore *bc) {
-    return bc ? batch_core_spec_refusal(bc->mc, &bc->opt) : NULL;
+    return bc ? bc->spec_why : NULL;
 }
 
 const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
     /* A recurrent state on a device part undoes rejected draft rows through
      * the part's seq_arm and seq_settle (part_rollbacks): one part holding
-     * every layer, whose module has them. */
+     * every layer, whose module has them, and which takes a disarm of slot 0
+     * (a part that cannot undo, the MoE split's, refuses one: it touches no
+     * device state, so the probe is safe before the first step). */
     if (!moe_is_recurrent(mc) || !opt || opt->n_parts == 0) return NULL;
     if (opt->n_parts > 1 || opt->routes > 1)
         return "speculative decoding is off: a recurrent model (Qwen3.5/3.6) drafts on a GPU "
@@ -357,6 +360,9 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
         !opt->ops[0]->seq_arm || !opt->ops[0]->seq_settle)
         return "speculative decoding is off: this device (or --isolate-engine) cannot undo a "
                "recurrent model's (Qwen3.5/3.6) rejected draft rows";
+    if (opt->ops[0]->seq_arm(opt->part[0], 0, 0, 0) != 0)
+        return "speculative decoding is off: a recurrent model's (Qwen3.5/3.6, Qwen4) rejected "
+               "draft rows have no undo on the MoE split yet (row 5-266)";
     return NULL;
 }
 
@@ -3749,7 +3755,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     int depth = spec_depth_max(bc);
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
-    bc->spec_ok = transformer_spec_rollback(mc) && !batch_core_spec_refusal(mc, opt);
+    bc->spec_why = batch_core_spec_refusal(mc, opt);
+    bc->spec_ok = transformer_spec_rollback(mc) && !bc->spec_why;
     bc->part_undo = bc->spec_ok && opt->n_parts > 0 && moe_is_recurrent(mc);
     bc->paged = batch_core_paged(mc, opt);
     bc->recurrent = moe_is_recurrent(mc);
