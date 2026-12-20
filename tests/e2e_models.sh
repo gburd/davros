@@ -580,19 +580,29 @@ print(c, json.loads(b).get("error", {}).get("param"))'
 }
 j=$(errof junk)
 run 1 '[["first",1]]' > /dev/null   # loaded before the long request holds it
-# The holder must outlast the load of "second" (a 300-token reply could end
-# first on a fast host, and the budget then evicts the idle model: 200). The
-# client hangs up once the 409 is in, which stops the request.
+# The holder must outlast the load of "second": once it ends, "first" is
+# idle and the budget evicts it, and the load answers 200, as it should.
+# That load reads 1.8 GB and repacks it, 13-15 s on a c7i.4xlarge (2000
+# tokens of the holder took 14 s there, and lost the race whenever the
+# file had left the page cache). 6000 tokens take about 40 s. The client
+# hangs up once the 409 is in, which stops the request.
 curl -s -o /dev/null "$URL/v1/chat/completions" -H "Content-Type: application/json" \
     -d '{"model":"first","messages":[{"role":"user","content":"Tell a long story."}],
-        "max_tokens":2000,"ignore_eos":true}' &
+        "max_tokens":6000,"ignore_eos":true}' &
 LP=$!
 sleep 1
 b=$(errof second)
+held=$(kill -0 "$LP" 2>/dev/null && echo held || echo ended)
 kill "$LP" 2>/dev/null
 wait $LP 2>/dev/null
-[ "$j" = "422 model" ] && [ "$b" = "409 model" ] && pass "a model in --models-dir that fails to load: 422 (bad file), 409 (budget), naming model" \
-    || fail "failed loads answered '$j' (junk), '$b' (over budget)"
+if [ "$j" = "422 model" ] && [ "$b" = "409 model" ]; then
+    pass "a model in --models-dir that fails to load: 422 (bad file), 409 (budget), naming model"
+elif [ "$held" = ended ]; then
+    fail "over budget: the request holding first ended before second's load was answered" \
+         "('$j' junk, '$b'): the check proves nothing on a host this slow"
+else
+    fail "failed loads answered '$j' (junk), '$b' (over budget)"
+fi
 cat > "$TMP/evict.py" <<'PY'
 import json, sys, threading, time, urllib.request, urllib.error
 port, pid, ref = int(sys.argv[1]), int(sys.argv[2]), json.load(open(sys.argv[3]))
