@@ -589,7 +589,8 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
      * config_layer_kv_heads): another one would not fit its weights, so it keeps its own. */
     if (M->moe_config.attn_head_dim_swa <= 0 && M->config.kv_heads_global <= 0)
         M->config.swa_pattern = 2;
-    float **keep_bo[2], **keep_as[2];   /* the loader's (calloc'd, freed with the weights) */
+    /* The loader's (calloc'd, freed with the weights). */
+    float **keep_bo[2] = { NULL, NULL }, **keep_as[2] = { NULL, NULL };
     for (int i = 0; i < 2; i++) {
         if (!ws[i]) continue;
         keep_bo[i] = ws[i]->bo; keep_as[i] = ws[i]->attn_sinks;
@@ -1219,7 +1220,11 @@ static void part12_drafts(LoadedModel *M) {
         for (int s = 0; s < S; s++) {
             for (int i0 = 0; i0 < P; i0 += R) {
                 int n = P - i0 < R ? P - i0 : R;
-                for (int i = 0; i < n; i++) { tk[i] = 1 + (31 * (i0 + i) + 7 * s) % 900; ps[i] = i0 + i; sl[i] = s; wt[i] = i0 + i == P - 1; }
+                memset(wt, 0, sizeof(wt));
+                wt[n - 1] = i0 + n == P;
+                for (int i = 0; i < n; i++) {
+                    tk[i] = 1 + (31 * (i0 + i) + 7 * s) % 900; ps[i] = i0 + i; sl[i] = s;
+                }
                 TEST_ASSERT(vk_model_forward(g, tk, ps, sl, wt, n, a) == 0, "drafts: prompt step");
             }
         }
@@ -2175,9 +2180,9 @@ static void part16_gqa_ctx(VkCtx *vk, LoadedModel *M) {
         unsigned char wt[32];
         for (int p0 = 0; p0 < 300 && ok; p0 += 32) {
             int n = 300 - p0 < 32 ? 300 - p0 : 32;
-            for (int i = 0; i < n; i++) {
-                tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; sl[i] = 0; wt[i] = i == n - 1;
-            }
+            memset(wt, 0, sizeof(wt));
+            wt[n - 1] = 1;
+            for (int i = 0; i < n; i++) { tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; sl[i] = 0; }
             ok = vk_model_forward(g, tk, ps, sl, wt, n, out[k]) == 0;
         }
         TEST_ASSERT(ok, "GQA steps at a fitted context");
@@ -2761,7 +2766,11 @@ int main(void) {
             for (int i = 24; i < 300; i++) seq300[i] = 100 + i % 500;
             for (int p0 = 0; p0 < 300; p0 += 32) {
                 int n = 300 - p0 < 32 ? 300 - p0 : 32;
-                for (int i = 0; i < n; i++) { tk[i] = seq300[p0 + i]; ps[i] = p0 + i; s0[i] = 1; wt[i] = i == n - 1; }
+                memset(wt, 0, sizeof(wt));
+                wt[n - 1] = 1;
+                for (int i = 0; i < n; i++) {
+                    tk[i] = seq300[p0 + i]; ps[i] = p0 + i; s0[i] = 1;
+                }
                 TEST_ASSERT(vk_model_forward(gm, tk, ps, s0, wt, n, gl) == 0, "gpu GQA attention step");
             }
             vk_model_set_attention(gm, VK_ATTN_HEAD);
