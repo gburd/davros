@@ -637,8 +637,8 @@ ok = {
               and all(e["parent_block_hash"] in hashes | {None} for e in stored)
               and first[0]["parent_block_hash"] is None,
     "snapshot": {b[0] for eng in snap1["engines"] for b in eng["blocks"]} == first_h,
-    "second": s2 == 200 and len(held) == len(set(held)) and set(held) == hashes - removed
-              and not (first_h & removed),
+    "second": s2 == 200 and len(held) == len(set(held)) and set(held) == hashes - removed,
+    "kept": not (first_h & removed),
     "cleared": any(e["type"] == "AllBlocksCleared" for b in got for e in b["events"]),
 }
 for k, v in ok.items(): print(k, "ok" if v else "bad")
@@ -649,9 +649,22 @@ kv1() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv1.out"; }
     && pass "--parallel 1 --kv-events: the prompt's full blocks are stored, chained, medium CPU,"\
 " and /v1/kv_blocks holds them" \
     || fail "--parallel 1 kv events: $(tail -5 "$TMP/kv1.out")"
-[ "$(kv1 second)" = ok ] \
-    && pass "--parallel 1: a second prompt keeps the snapshot's blocks; each is held once" \
-    || fail "--parallel 1 second prompt: $(grep detail "$TMP/kv1.out")"
+# A memory-pressure event empties the prompt store by design. libxtc's
+# unprivileged PSI listener reports one in its first seconds on a host whose
+# stall total since boot passed 150 ms, stalling or not (libxtc report 38):
+# the first prompt's snapshot is then gone and its blocks are removed. The
+# stream and /v1/kv_blocks must agree either way.
+drop=$(grep -m1 -o '\[engine\] memory pressure: .*' "$TMP/server.log")
+if [ "$(kv1 second)" != ok ]; then
+    fail "--parallel 1 second prompt: $(grep detail "$TMP/kv1.out")"
+elif [ "$(kv1 kept)" = ok ]; then
+    pass "--parallel 1: a second prompt keeps the snapshot's blocks; each is held once"
+elif [ -n "$drop" ]; then
+    echo "  [SKIP] --parallel 1: a second prompt keeps the snapshot's blocks:" \
+         "the store was dropped (\"$drop\")"
+else
+    fail "--parallel 1 second prompt removed the snapshot's blocks: $(grep detail "$TMP/kv1.out")"
+fi
 [ "$(kv1 cleared)" = ok ] && pass "--parallel 1: clearing the cache is AllBlocksCleared" \
     || fail "--parallel 1 clear: $(grep detail "$TMP/kv1.out")"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
