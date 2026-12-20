@@ -1275,13 +1275,15 @@ static const char *const SCRIPT_VOCAB[] = {
     "<tool_call>", "</tool_call>", "\n", "{{", "{", "}}}}", "}}", "}", "\"name\"", ": ",
     "\"get_time\"", ", ", "\"arguments\"", "\"tz\"", "\"CET\"", "It is ", "21 C.",
     "<function=", "get_time", ">", "<parameter=", "zone", "tz", "CET", "</parameter>",
-    "</function>", "<eos>",
+    "</function>", "<think>", "</think>", "<eos>",
 };
 #define SCRIPT_N ((int)(sizeof(SCRIPT_VOCAB) / sizeof(SCRIPT_VOCAB[0])))
 
 typedef struct {
     ToolFormat fmt;                /* the lazy grammar's format; 0: Hermes */
     const char *tmpl;              /* its chat template (bare_calls), or NULL */
+    const GbnfGrammar *own;        /* a constraint of the request's own instead, or NULL */
+    int think_prompt;              /* the prompt ends by opening <think> */
     const char *want, *fallback;
     size_t at_want, at_fallback;   /* bytes of each written so far */
     char out[512];
@@ -1329,9 +1331,10 @@ static int script_run(Script *s, Tokenizer *t, int lazy, int ids) {
     gp.sampler.temperature = 0.0f;
     gp.seed = 1;
     gp.raw_prompt = true;
-    static const int prompt[] = { 15 };
+    static const int prompt[] = { 15, SCRIPT_N - 3 };
     gp.prompt_ids = prompt;
-    gp.n_prompt_ids = 1;
+    gp.n_prompt_ids = s->think_prompt ? 2 : 1;
+    gp.grammar = s->own;
     GrammarRef *r = NULL;
     if (lazy) {
         const ToolFormat f = s->fmt ? s->fmt : TOOL_FMT_HERMES;
@@ -1460,6 +1463,22 @@ static void test_lazy_session(void) {
     if (ts.n_calls != 1) printf("    ids %d, wrote: %s\n", n_ids, s.out);
     free(content);
     tool_stream_free(&ts);
+    /* A constraint of the request's own (here a choice) under a prompt that
+     * opened <think>: the reply thinks freely, and the answer after
+     * </think> is the constrained one. */
+    char err[128];
+    GrammarRef *own = grammar_ref_from_choices("[\"CET\", \"tz\"]", err, sizeof(err));
+    TEST_ASSERT(own != NULL, "a choice compiles");
+    memset(&s, 0, sizeof(s));
+    s.own = own ? own->grammar : NULL;
+    s.think_prompt = 1;
+    s.want = "It is 21 C.</think>CET";
+    s.fallback = "";
+    script_run(&s, &t, 0, 0);
+    TEST_ASSERT(strcmp(s.out, s.want) == 0,
+                "a choice after the <think> the prompt opened: free reasoning, then the choice");
+    if (strcmp(s.out, s.want) != 0) printf("    wrote: %s\n", s.out);
+    grammar_ref_release(own);
     tokenizer_free(&t);
 }
 

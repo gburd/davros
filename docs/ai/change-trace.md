@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: A request's constraint waits for the reasoning block the prompt opened (wip/w9-p0ev, row 5-263)
+
+- What: gen_session_begin holds a request's own constraint (a GBNF grammar that is not a tool
+  call's, or json_mode) when the prompt ended by opening a reasoning block (`<think>` or Gemma
+  4's `<|channel>thought`): GenSession.held_gbnf / held_json, released when the reply's last
+  bytes (held_tail) contain the block's end tag, so the grammar starts on the answer. Tool
+  grammars keep their own optional block (grammar_think) and are not held.
+- Why: Qwen4's template (and Qwen3.5/3.6's with thinking on) opens `<think>` in the generation
+  prompt; the json_schema grammar then constrained the reply from its first token, the JSON
+  went to reasoning_content and content was empty on every device (row 5-263's e2e_tools on
+  the GPU). llama.cpp's response_format parser follows its reasoning parser the same way.
+- Tests: test_tool_calls' scripted session gains a choice after a prompt-opened `<think>`
+  (the plant, the hold off, writes the choice at once: "tz"). e2e_tools' schema checks send
+  reasoning_budget_tokens 64; the budget-with-required check uses half the free reasoning's
+  tokens when that is under 16 (Qwen4 thinks 6 tokens there).
+- Affected: src/transformer/gen_session.c, include/transformer/gen_session.h,
+  tests/test_tool_calls.c, tests/e2e_tools.py, CHANGELOG.md.
+
 ### 2026-12-20: a recurrent state's draft undo on CUDA (wip/w9-cudaundo, row 5-260)
 
 - What: cu_model_seq_arm and cu_model_seq_settle (DvBackendOps seq_arm, seq_settle; ABI 25,
@@ -139,7 +157,6 @@
   copy.
 - Affected: tools/changelog.py, tools/test_changelog.py, CHANGELOG.md,
   docs/ai/changelog-guidance.md.
-
 ### 2026-12-18: Gemma 4 E2B and E4B on CUDA (wip/w9-gemma4g3, row 5-243 stage 3)
 
 - What: cu_model.c takes Config.kv_layers, ple_dim and w->ffn_dim, as the Vulkan commit

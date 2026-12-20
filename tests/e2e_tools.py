@@ -90,8 +90,12 @@ PERSON = {
 def schema_checks():
     rf = {"type": "json_schema", "json_schema": {"name": "person", "schema": PERSON, "strict": True}}
     msgs = [{"role": "user", "content": "Describe a fictional person who lives in a big city, as JSON."}]
+    # A template that opens <think> in the prompt (Qwen3.5, Qwen4) thinks
+    # first and the schema holds from </think> on: a budget bounds the
+    # thinking so the answer fits.
+    think = {"reasoning_budget_tokens": 64}
     r = client.chat.completions.create(model="m", messages=msgs, max_tokens=200, temperature=0,
-                                       seed=SEED, response_format=rf)
+                                       seed=SEED, response_format=rf, extra_body=think)
     text = r.choices[0].message.content
     try:
         jsonschema.validate(json.loads(text), PERSON)
@@ -103,7 +107,8 @@ def schema_checks():
 
     parts = []
     for chunk in client.chat.completions.create(model="m", messages=msgs, max_tokens=200, temperature=0.8,
-                                                seed=SEED, response_format=rf, stream=True):
+                                                seed=SEED, response_format=rf, stream=True,
+                                                extra_body=think):
         if chunk.choices and chunk.choices[0].delta.content:
             parts.append(chunk.choices[0].delta.content)
     text = "".join(parts)
@@ -343,6 +348,15 @@ def tool_checks():
               "responses, strict with a schema the grammar cannot take: 400 naming it", str(e))
 
 
+def n_tokens(text):
+    """The server's token count of text (POST /tokenize, no BOS)."""
+    body = json.dumps({"prompt": text, "add_special_tokens": False}).encode()
+    req = urllib.request.Request(BASE.rsplit("/v1", 1)[0] + "/tokenize", body,
+                                 {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)["count"]
+
+
 def has_tag(text):
     return any(t in (text or "") for t in TAGS)
 
@@ -400,20 +414,22 @@ def reasoning_checks():
         # The budget holds under the grammar that forces a tool call too: the
         # forced "</think>" goes into the grammar, and the call follows.
         # Without it Qwen3-0.6B thinks the same 437 characters either way.
-        calls = {}
-        for budget in (None, 16):
-            extra = dict(THINK, **({} if budget is None else {"reasoning_budget_tokens": budget}))
+        # The budget is 16 tokens, or half the free reasoning when that is
+        # shorter (Qwen4 thinks 6 tokens here), so that it cuts.
+        def required(extra):
             r = client.chat.completions.create(model="m", messages=ASK, tools=[WEATHER],
                                                tool_choice="required", max_tokens=300,
                                                temperature=0, seed=SEED, extra_body=extra)
-            calls[budget] = r.choices[0].message
-        r_free = getattr(calls[None], "reasoning_content", None) or ""
-        r_cut = getattr(calls[16], "reasoning_content", None) or ""
-        ok, why = (valid_call(calls[16].tool_calls[0], WEATHER) if calls[16].tool_calls
-                   else (False, repr(calls[16])))
+            return r.choices[0].message
+        free = required(THINK)
+        r_free = getattr(free, "reasoning_content", None) or ""
+        budget = max(1, min(16, n_tokens(r_free) // 2))
+        cut = required({**THINK, "reasoning_budget_tokens": budget})
+        r_cut = getattr(cut, "reasoning_content", None) or ""
+        ok, why = valid_call(cut.tool_calls[0], WEATHER) if cut.tool_calls else (False, repr(cut))
         check(0 < len(r_cut) < len(r_free) and ok,
-              "reasoning budget 16 with tool_choice required: shorter reasoning, then a valid call",
-              f"{len(r_cut)} vs {len(r_free)} characters: {why}")
+              f"reasoning budget {budget} with tool_choice required: shorter reasoning, then a "
+              "valid call", f"{len(r_cut)} vs {len(r_free)} characters: {why}")
     try:
         client.chat.completions.create(model="m", messages=ask, max_tokens=8,
                                        extra_body={"reasoning_format": "auto"})

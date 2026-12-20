@@ -325,6 +325,19 @@ int gen_session_prepare(GenSession *g, const Config *cfg, const TransformerWeigh
     int n_prompt = g->n_prompt;
     const int open = prompt_think_open(g);
     g->think = open ? 1 : 0;
+    /* The prompt opened the reply's reasoning block (Qwen3.5's and Qwen4's
+     * templates do unless thinking is off): a constraint of the request's
+     * own (json_schema, json_object, a regex or choice) is for the answer,
+     * so it waits for the block's end, as llama.cpp's response_format
+     * parser follows its reasoning parser. A tool call's grammar has the
+     * block in it (grammar_think) and is not held. */
+    if (open && !gp->grammar_think && (g->gbnf || g->json_mode)) {
+        g->held_gbnf = g->gbnf;
+        g->held_json = g->json_mode;
+        g->held_close = open == THINK_OPEN_THINK ? "</think>" : "<channel|>";
+        g->gbnf = NULL;
+        g->json_mode = 0;
+    }
     /* The prompt opened the reply's <think> block (Qwen3.5's and Qwen4's
      * templates do): a grammar that starts with the block (tool_grammar's)
      * is moved past the tag the prompt wrote, as llama.cpp feeds the
@@ -736,9 +749,10 @@ static int prompt_think_open(const GenSession *g) {
 }
 
 /* --reasoning-budget: the "</think>" tokens the session writes once the
- * budget is spent. A grammar-constrained reply (json_schema, tools) has no
- * budget: a forced token would bypass the grammar's state. Returns 0, or
- * -1 out of memory. */
+ * budget is spent. A reply under json_mode from its first token has no
+ * budget: a forced token would bypass the FSM's state (a grammar takes the
+ * tag through budget_forced_grammar_token, and a constraint held for the
+ * block does not see it). Returns 0, or -1 out of memory. */
 static int reasoning_budget_prepare(GenSession *g) {
     if (g->json_mode) return 0;
     int buf[16];
@@ -832,6 +846,34 @@ static void prompt_checkpoint(GenSession *g) {
     }
     (void)kvstore_put_state(g->kvs, g->pcache->key, g->s, g->pcache->tokens, g->n_prompt,
                             KV_DISK_COLD);
+}
+
+/* A token of the reply while a constraint is held: once the reply has
+ * written the end of the reasoning block the prompt opened, the request's
+ * constraint applies from the next token on, from its start (the block's
+ * bytes are not the answer's, so neither state was fed them). */
+static void held_watch(GenSession *g, const char *piece) {
+    char *tail = g->held_tail;
+    const size_t cap = sizeof(g->held_tail) - 1;
+    size_t n = strlen(piece), have = strlen(tail);
+    if (n >= cap) {
+        memcpy(tail, piece + n - cap, cap);
+        have = cap;
+    } else {
+        if (have + n > cap) {
+            memmove(tail, tail + have + n - cap, cap - n);
+            have = cap - n;
+        }
+        memcpy(tail + have, piece, n);
+        have += n;
+    }
+    tail[have] = '\0';
+    if (!strstr(tail, g->held_close)) return;
+    g->held_close = NULL;
+    g->json_mode = g->held_json;
+    g->gbnf = g->held_gbnf;
+    g->held_gbnf = NULL;
+    if (g->gbnf) (void)gbnf_state_prefetch(g->gbnf, tokenizer_vocab_trie(g->tok));
 }
 
 /* Lazy grammar (row 3-108): a token sampled in free text, given to the
@@ -1089,6 +1131,7 @@ static int consume_row(GenSession *g, float *logits, int id) {
         if (tagged && gp->token_logprobs && raw)
             stop_requested = emit_logprob_record(g, g->next, raw, g->step_lse);
         const char *piece = tokenizer_decode(tok, g->prev_token, g->next);
+        if (g->held_close && piece) held_watch(g, piece);
         if (g->lazy_on && !g->gbnf && piece && lazy_watch(g, piece) != 0) return 0;
         if (piece && !stop_requested) stop_requested = tn_utf8_hold_emit(&g->utf8, piece, 0, session_text, g);
         if (g->gen_history && g->n_history < g->max_tokens) g->gen_history[g->n_history++] = g->next;
@@ -1132,8 +1175,10 @@ void gen_session_end(GenSession *g) {
     free(g->force);
     g->force = NULL;
     gbnf_state_free(g->gbnf);
+    gbnf_state_free(g->held_gbnf);
     g->gen_history = NULL; g->raw_logits = NULL; g->prompt_tokens = NULL; g->chat_stops = NULL;
     g->gbnf = NULL;
+    g->held_gbnf = NULL;
     if (!g->started) return;
     memset(&g->s->steer, 0, sizeof(g->s->steer));   /* the next user of the state starts unsteered */
 

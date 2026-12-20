@@ -104,6 +104,15 @@ typedef struct {
      * of samples once the budget is spent. */
     int think, think_tokens, think_sent;
     int *force, n_force, i_force;
+    /* The request's own constraint (a grammar that is not a tool call's,
+     * or json_mode) held back while the reply is inside a reasoning block
+     * the prompt opened: held_gbnf / held_json until the reply writes
+     * held_close, the block's end tag (NULL when nothing is held), looked
+     * for in held_tail, the reply's last bytes (a tag split over tokens). */
+    struct GbnfState *held_gbnf;
+    int held_json;
+    const char *held_close;
+    char held_tail[24];
     GenFinishReason finish;
     int64_t gen_start_us;
     int started;                   /* begin succeeded (end must flush/save) */
