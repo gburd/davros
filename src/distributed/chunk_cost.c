@@ -22,7 +22,14 @@ void chunk_cost_add(ChunkCost *c, int k, double t) {
     }
     if (best >= 0 && 4 * dist >= (k > c->k[best] ? k : c->k[best])) {
         const double s = (t - c->t[best]) / (double)(k - c->k[best]);
-        if (s > 0.0) c->r = s;
+        /* A slope from two close counts is mostly the noise of two times:
+         * one chunk that ran fast read a slope near 0, and the next chunk,
+         * sized by it, took twice the cap (sizes 9, 25, 7). So a point
+         * lowers a held slope at most to half; a host that really sped up
+         * gets there in a few chunks. A rising slope (smaller chunks) and
+         * the first one are taken whole: before a slope, t / k counts the
+         * weight pass in every row. */
+        if (s > 0.0) c->r = s < c->r / 2.0 ? c->r / 2.0 : s;
     }
     /* Step 2: the point itself, over the oldest when the ring is full. */
     c->k[c->head] = k;

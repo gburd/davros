@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: remote-layers chunk slope, MoE argmax near ties, ISA split (wip/w9-tests3, rows 1-61, 1-64, 1-65)
+
+- What: chunk_cost_add lowers a held slope at most to half per point (the first slope whole);
+  test_cu_model part 18 keeps the CPU's argmax only on rows whose top two logits are farther
+  apart than SPLIT_MAX_REL of the logits' RMS.
+- Why: one chunk that ran fast read a slope near 0 and sized the next past twice the 5 s cap
+  (sizes 9, 25, 7; a 10 s flight on meh). The tiny Qwen4 Q4_K_M's three argmax changes were
+  its three closest top-two pairs (0.54-0.71 apart against a per-logit error of about 1.5).
+  arnold's and meh's CPU forward of the tiny qwen4exp part at position 292 (row 1-64) because
+  the router's 8th and 9th experts at layer 3 tie to 3e-8, which AVX2+FMA (arnold) and the
+  scalar tier (meh, which has no AVX2) break differently: an ISA tier is part of the device in
+  the invariance rule, so no code changes.
+- Affected: src/distributed/chunk_cost.c, tests/test_tensor_rpc.c, tests/test_cu_model.c,
+  CHANGELOG.md.
+
 ### 2026-12-20: changelog.py check flags repeated [Unreleased] entries (wip/w9-tests3, row 1-62)
 
 - What: `check` reports two entries of one version that start with the same 60 characters,

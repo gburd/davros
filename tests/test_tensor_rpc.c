@@ -907,6 +907,19 @@ static void test_rows_fixed_plus_per_row(void) {
     printf("    a 7.1 s weight pass: %d chunks, then at most %.2f s\n", r.chunks, worst);
     TEST_ASSERT(r.chunks > 8 && worst <= 1.5 * CHUNK_CAP_S,
                 "a bump never takes a frame past 1.5 caps");
+    /* One fast chunk (e2e_remote_layers' slow coordinator under load: sizes
+     * 6 6 9 25 7): rows cost 0.3 s, and 8 rows took 1.85 s beside 6 rows'
+     * 1.8. Their slope, 0.025 s a row, sized the next chunk at 32 rows (9.6
+     * s, near the worker's 10 s TCP user timeout). */
+    ChunkCost lo;
+    memset(&lo, 0, sizeof(lo));
+    chunk_cost_add(&lo, 4, 1.2);
+    for (int i = 0; i < CHUNK_COST_POINTS; i++) chunk_cost_add(&lo, 6, 1.8);
+    chunk_cost_add(&lo, 8, 1.85);
+    const ChunkCost none = { 0 };
+    const int after = chunk_cost_next(&lo, &none, NULL, 8, RPC_ROWS_MAX);
+    printf("    one fast chunk of 8 rows: then %d rows (%.1f s)\n", after, after * 0.3);
+    TEST_ASSERT(after * 0.3 <= CHUNK_CAP_S, "one fast chunk does not size the next past the cap");
 }
 
 int main(void) {
