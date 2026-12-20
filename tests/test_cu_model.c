@@ -2472,7 +2472,8 @@ static void qsa_sparse(CuDev *d, LoadedModel *M, ThreadPool *tp) {
  * expert kernels (row 5-18): cu_model_fixed_bytes plus the KV covers the
  * part as in part 12 (without copies); 8 single rows of slot 0 against the
  * CPU's forward pass, the median within SPLIT_MAX_REL (a near tie in the
- * router may move a row, as part 14) and the argmax at 6 of 8 or more; then
+ * router may move a row, as part 14) and the argmax kept at every row whose
+ * top two logits are not a near tie, at least 3 such rows; then
  * S = cu_model_same_kernel_rows(1) slots in S-row steps against each slot in
  * 1-row steps, on F32 and on 8-bit activations, the same bits: an entry's
  * expert result does not depend on the step's other rows, the router runs
@@ -2513,7 +2514,7 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     cu_model_set_q8_activations(p, 0);
     static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
     double e[8];
-    int same_top = 0;
+    int same_top = 0, clear = 0, clear_same = 0;
     M->state->current_pos = 0;
     for (int pos = 0; pos < 8; pos++) {
         int slot = 0;
@@ -2523,12 +2524,27 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         const float *cl = cpu_step(M, tp, toks[pos], pos);
         e[pos] = rel_l2(one, cl, V);
         same_top += argmax(one, V) == argmax(cl, V);
+        /* A row whose CPU top two are farther apart than SPLIT_MAX_REL of
+         * its logits' RMS (the error the median bound accepts, spread over
+         * every logit) must keep its argmax; a closer pair may part. */
+        const int top = argmax(cl, V);
+        double ss = 0, second = -1e30;
+        for (int i = 0; i < V; i++) {
+            ss += (double)cl[i] * cl[i];
+            if (i != top && cl[i] > second) second = cl[i];
+        }
+        if (cl[top] - second > SPLIT_MAX_REL * sqrt(ss / V)) {
+            clear++;
+            clear_same += argmax(one, V) == top;
+        }
     }
     qsort(e, 8, sizeof(e[0]), cmp_double);
     printf("  MoE on the device, single rows vs the CPU: relative L2 median %.2e, worst %.2e; "
-           "argmax the same at %d of 8\n", e[4], e[7], same_top);
+           "argmax the same at %d of 8 (%d of the %d without a near tie)\n", e[4], e[7],
+           same_top, clear_same, clear);
     TEST_ASSERT(e[4] < SPLIT_MAX_REL, "MoE on the device: the median row within SPLIT_MAX_REL");
-    TEST_ASSERT(same_top >= 6, "MoE on the device: the CPU's argmax at 6 of 8 rows or more");
+    TEST_ASSERT(clear >= 3 && clear_same == clear,
+                "MoE on the device: the CPU's argmax at every row without a near tie, 3 or more");
     int S = cu_model_same_kernel_rows(p, 1);
     if (S > S_MAX) S = S_MAX;   /* the slots */
     TEST_ASSERT(S >= 1 && S <= S_MAX, "MoE on the device: same_kernel_rows within the part's rows");
