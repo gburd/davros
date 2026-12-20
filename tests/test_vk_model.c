@@ -94,6 +94,20 @@ static double kl_div(const float *p, const float *q, int n) {
     return s;
 }
 
+/* Whether the model holds a 2-D weight in a type other than F32, F16 or
+ * BF16, i.e. a projection or expert the 8-bit paths (matvec_q8, matmul_q8,
+ * matvec_kq) can run. Without one, every matmul of a prompt step past
+ * MV_ROWS_CM rows is the f16 cooperative-matrix matmul. */
+static int has_8bit_weights(const LoadedModel *M) {
+    const GGUFHeader *h = &M->gguf_hdr;
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        const GGUFTensor *t = &h->tensors[i];
+        if (t->n_dims >= 2 && t->type != GGUF_TYPE_F32 && t->type != GGUF_TYPE_F16 &&
+            t->type != GGUF_TYPE_BF16)
+            return 1;
+    }
+    return 0;
+}
 /* Largest |a[i] - b[i]|, as a fraction of the range of b (the reference):
  * logits of larger models spread wider, and so do their rounding errors. */
 static double max_diff(const float *a, const float *b, int n) {
@@ -1128,9 +1142,34 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
                (size_t)V * sizeof(float));
     double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
     double e0 = rel_l2(gl, ref0, V), e1 = rel_l2(gl + V, ref1, V);
-    printf("  mixed runs and a lone row: lone row relative L2 %.2e, run's last row %.2e vs the CPU\n", e0, e1);
-    TEST_ASSERT(e0 < bound && argmax(gl, V) == argmax(ref0, V), "mixed step: the lone row matches the CPU");
+    /* The lone row's history, slot 0's 8-row prefill, ran on cooperative matrices (f16
+     * inputs) where the device has them. A recurrent state (Gated DeltaNet) carries that
+     * rounding into every later row: on the tiny qwen35moe one-row steps put the lone row
+     * 8e-6 from the CPU, the 8-row prefill 1.7e-2. So the mix is checked against the same
+     * history on the GPU without it (that prefill, then one 1-row step) at the bound, and
+     * a recurrent model's lone row against the CPU at 5e-2 there, a fixed bound that the
+     * device's own error does not set. */
+    float *solo = (float *)malloc((size_t)V * sizeof(float));
+    VkModel *h = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 64, 24, err,
+                                 sizeof(err));
+    int one = lone, p1 = 8, s1 = 0;
+    unsigned char w1 = 1;
+    for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 0; wt[i] = 0; }
+    const int ok = solo && h && vk_model_forward(h, toks, ps, sl, wt, 8, NULL) == 0 &&
+                   vk_model_forward(h, &one, &p1, &s1, &w1, 1, solo) == 0;
+    TEST_ASSERT(ok, "gpu 8-row prefill and a 1-row step (the lone row's history alone)");
+    vk_model_free(h);
+    const double es = ok ? rel_l2(gl, solo, V) : 1.0, eh = ok ? rel_l2(solo, ref0, V) : 1.0;
+    const double b0 = moe_is_recurrent(&M->moe_config) && vk_has_coopmat(vk) ? 5e-2 : bound;
+    printf("  mixed runs and a lone row: lone row relative L2 %.2e vs the same history alone "
+           "(%.2e from the CPU), %.2e vs the CPU (bound %.0e); run's last row %.2e\n", es, eh, e0,
+           b0, e1);
+    TEST_ASSERT(es < bound && argmax(gl, V) == argmax(solo, V),
+                "mixed step: the lone row matches its history run alone");
+    TEST_ASSERT(e0 < b0 && argmax(gl, V) == argmax(ref0, V),
+                "mixed step: the lone row matches the CPU");
     TEST_ASSERT(e1 < bound && argmax(gl + V, V) == argmax(ref1, V), "mixed step: the split run matches the CPU");
+    free(solo);
     free(ref0); free(ref1); free(gl);
     vk_model_free(g);
 }
@@ -2216,8 +2255,19 @@ static void part20_recurrent_slots(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
     if (!M->moe_config.has_linear_attn) return;
     char err[256] = "";
     const int V = M->config.vocab_size;
+    /* Every step holds up to 8 rows. With cooperative matrices past 4 rows they would run on
+     * f16 inputs, which a recurrent state carries forward (slot 1 of the tiny qwen4exp Q8_0:
+     * 7.2e-2 from the CPU, 2.5e-6 on the matvec): this part checks each slot's state, so
+     * its steps keep to the matvec and the f32 bound. */
+    const char *old = getenv("DAVROS_VK_MV_ROWS");
+    char keep[32] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_VK_MV_ROWS", "8", 1);
     VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, S, 64, 16, err,
                                  sizeof(err));
+    /* vk_model_create reads the variable into a static whenever it is set, so a later
+     * model needs it back as it was, or at the default (4) when it was unset. */
+    setenv("DAVROS_VK_MV_ROWS", old ? keep : "4", 1);
     TEST_ASSERT(g != NULL, "upload the model (recurrent slots)");
     float *gl = (float *)malloc((size_t)16 * V * sizeof(float));
     float *last = (float *)malloc((size_t)S * V * sizeof(float));
@@ -2269,7 +2319,7 @@ static void part20_recurrent_slots(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
     }
     printf("  recurrent slots: 4 slots interleaved, a 5-row chunked prompt, a reused slot: "
            "worst relative L2 %.2e vs the CPU, argmax %s\n", worst, same ? "same" : "differs");
-    TEST_ASSERT(ok && worst < (vk_has_coopmat(vk) ? 1e-2 : 1e-3) && same,
+    TEST_ASSERT(ok && worst < 1e-3 && same,
                 "each slot's state is its own: interleaved, chunked and reused slots match the "
                 "CPU");
     free(gl);
@@ -2493,10 +2543,36 @@ static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) 
                                  &M->moe_config, tp);
     if (ok && cl) {
         double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3, e = rel_l2(gl, cl, V);
+        /* With cooperative matrices every 32-row step runs on f16 inputs, and a recurrent
+         * state (Gated DeltaNet) carries that rounding over 1100 positions: slot 1 alone in
+         * the same steps sat 1.2e-2 from the CPU on the tiny qwen4exp Q8_0, 7e-4 from the
+         * mixed step. As part 10: the mix against slot 1's steps run alone at the bound, and
+         * a recurrent model against the CPU at a fixed 5e-2. */
+        float *solo = (float *)malloc((size_t)V * sizeof(float));
+        setenv("DAVROS_VK_ROWS_SPLIT", "64,64", 1);
+        VkModel *h = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 1200, 2 * C,
+                                     err, sizeof(err));
+        unsetenv("DAVROS_VK_ROWS_SPLIT");
+        int okh = solo && h;
+        /* The same chunks as slot 1's above: up to LONG - C, then the last C. */
+        for (int p0 = 0, k = 0; okh && p0 < LONG; p0 += k) {
+            k = p0 < LONG - C && LONG - C - p0 < C ? LONG - C - p0 : C;
+            for (int i = 0; i < k; i++) {
+                tk[i] = 100 + (p0 + i) % 500; ps[i] = p0 + i; sl[i] = 1; wt[i] = p0 + i == LONG - 1;
+            }
+            okh = vk_model_forward(h, tk, ps, sl, wt, k, solo) == 0;
+        }
+        vk_model_free(h);
+        TEST_ASSERT(okh, "gpu steps (the long block alone)");
+        const double es = okh ? rel_l2(gl, solo, V) : 1.0;
+        const double bc = moe_is_recurrent(&M->moe_config) && vk_has_coopmat(vk) ? 5e-2 : bound;
         printf("  a block of %d positions beside a split one of %d: relative L2 %.2e vs the "
-               "CPU\n", LONG, SHORT, e);
-        TEST_ASSERT(e < bound && argmax(gl, V) == argmax(cl, V),
+               "block alone, %.2e vs the CPU (bound %.0e)\n", LONG, SHORT, es, e, bc);
+        TEST_ASSERT(es < bound && argmax(gl, V) == argmax(solo, V),
+                    "a long block beside a split one matches the block run alone");
+        TEST_ASSERT(e < bc && argmax(gl, V) == argmax(cl, V),
                     "a long block beside a split one matches the CPU");
+        free(solo);
     }
     free(gl);
     vk_model_free(g);
@@ -2914,7 +2990,43 @@ int main(void) {
         if (g8 && ref && !run7)
             printf("  (integer dots emulated on this GPU, a large head) matmul_q8 prompt step "
                    "skipped\n");
-        for (int cm = 0; g8 && ref && run7 && cm < 1 + vk_has_coopmat_s8(vk8); cm++) {
+        /* kl_cm: the same 24 tokens as one prompt step on vk (f32 activations), which with
+         * cooperative matrices runs the dense matmuls on f16 inputs: the model's own f16
+         * rounding error. It is checked on its own against a cap that does not depend on the
+         * device, and it scales 7b's bound for a model with no CPU 8-bit reference below, so
+         * a broken cooperative-matrix path cannot loosen that bound past the cap. */
+        double kl_cm = -1;
+        const int q8w = has_8bit_weights(&M);
+        if (ref && vk_has_coopmat(vk)) {
+            VkModel *gc = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32,
+                                          err, sizeof(err));
+            float *all = (float *)malloc((size_t)24 * V * sizeof(float));
+            int ps[24], sl[24], agree = 0;
+            unsigned char wt[24];
+            for (int p = 0; p < 24; p++) { ps[p] = p; sl[p] = 0; wt[p] = 1; }
+            TEST_ASSERT(gc && all && vk_model_forward(gc, seq, ps, sl, wt, 24, all) == 0,
+                        "gpu 24-row step on the f16 cooperative-matrix matmul");
+            if (gc && all) {
+                kl_cm = 0;
+                for (int p = 0; p < 24; p++) {
+                    kl_cm += kl_div(ref + (size_t)p * V, all + (size_t)p * V, V) / 24;
+                    agree += argmax(all + (size_t)p * V, V) == argmax(ref + (size_t)p * V, V);
+                }
+                printf("  f16 cooperative-matrix 24-row prompt step vs f32: kl_cm %.2e nats, "
+                       "argmax %d/24 (cap 1e-2, 18/24)\n", kl_cm, agree);
+                TEST_ASSERT(kl_cm < 1e-2 && agree >= 18,
+                            "f16 cooperative matrices: a prompt step's mean KL under 1e-2 nats, "
+                            "argmax at 18 of 24 or more");
+            }
+            free(all);
+            vk_model_free(gc);
+        }
+        /* Without 8-bit weights 7b's step is that same f16 matmul, and its number kl_cm. */
+        const int only_cm = !q8w && kl_cm >= 0;
+        if (g8 && ref && run7 && only_cm)
+            printf("  matmul_q8(_cm): no 8-bit projections in this model (the step is the f16 "
+                   "coopmat path, checked as kl_cm)\n");
+        for (int cm = 0; g8 && ref && run7 && !only_cm && cm < 1 + vk_has_coopmat_s8(vk8); cm++) {
             /* cm: the same on matmul_q8_cm, int8 cooperative matrices (2026-11-30). */
             const char *kern = cm ? "matmul_q8_cm" : "matmul_q8";
             setenv("DAVROS_VK_Q8MM", cm ? "cm" : "1", 1);
@@ -2946,9 +3058,13 @@ int main(void) {
                     kl += kl_div(ref + (size_t)p * V, all + (size_t)p * V, V) / 24;
                     agree += argmax(all + (size_t)p * V, V) == argmax(ref + (size_t)p * V, V);
                 }
+                /* A CPU 8-bit path that rounds nothing (KL 0) gives no scale for the f16
+                 * matmuls the step also runs: there the device's own kl_cm does, capped. */
+                double b7 = 2 * kl_cpu7 + 1e-4;
+                if (kl_cpu7 == 0 && kl_cm >= 0) b7 = fmin(2 * kl_cm + 1e-4, 1e-2);
                 printf("  %s 24-row prompt step vs f32: GPU mean KL %.2e nats, argmax %d/24 "
-                       "(CPU 8-bit %.2e)\n",
-                       kern, kl, agree, kl_cpu7);
+                       "(CPU 8-bit %.2e, kl_cm %.2e, bound %.2e)\n",
+                       kern, kl, agree, kl_cpu7, kl_cm, b7);
                 /* As part 7, for a router-tie MoE as well. */
                 const int moe_ties = M.moe_config.is_moe && (agree_cpu7 < 18 || kl_cpu7 >= 1e-2);
                 /* The CPU's K-quant kernels round in 256-element blocks: part 7. */
@@ -2956,8 +3072,8 @@ int main(void) {
                     TEST_ASSERT(kl < 1e-2, "matmul_q8(_cm), K-quants: a prompt step's mean KL "
                                            "divergence under 1e-2 nats");
                 else
-                    TEST_ASSERT(kl <= 2 * kl_cpu7 + 1e-4, "matmul_q8(_cm): a prompt step within 2x "
-                                                          "the CPU 8-bit path's KL divergence");
+                    TEST_ASSERT(kl <= b7, "matmul_q8(_cm): a prompt step within 2x the CPU 8-bit "
+                                          "path's KL divergence (or kl_cm's, capped at 1e-2)");
                 const int floor7 = moe_ties && agree_cpu7 < 18 ? agree_cpu7 - 2 : 18;
                 TEST_ASSERT(agree >= floor7,
                             "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");

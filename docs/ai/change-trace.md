@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: test_vk_model's cooperative-matrix bounds for the tinies (wip/w9-tests3, row 1-63)
+
+- What: kl_cm (an f32-activation 24-row prompt step on cooperative matrices against f32) is
+  checked under a fixed cap (KL 1e-2, argmax 18/24); part 7b skips a model with no 8-bit weight
+  and, for one whose CPU 8-bit path rounds nothing, takes min(2 kl_cm + 1e-4, 1e-2). Parts 10
+  and 6c check the mixed step against the same steps run alone, and a recurrent model against
+  the CPU at 5e-2 with cooperative matrices; part 20 keeps its steps on the matvec.
+- Why: the random-weight tinies ran with DAVROS_VK_NO_COOPMAT=1 on the RTX because those
+  checks measured the f16 inputs (and a recurrent state carrying them), not a fault.
+- Affected: tests/test_vk_model.c.
+
 ### 2026-12-20: remote-layers chunk slope, MoE argmax near ties, ISA split (wip/w9-tests3, rows 1-61, 1-64, 1-65)
 
 - What: chunk_cost_add lowers a held slope at most to half per point (the first slope whole);
