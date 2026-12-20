@@ -1,6 +1,7 @@
 /*
  * tests/test_fit_measure.c: --fit-measure (quant/fit_measure.h) on a real
- * F16 model (DAVROS_TEST_MODEL or models/smollm2.gguf; skipped without one):
+ * F16 model (DAVROS_TEST_MODEL_F16 or models/smollm2.gguf; skipped without
+ * one, or when its weights are quantized):
  *   - the KL of two rows of logits against a double reference;
  *   - the whole model run from a layer's stored inputs gives the reference
  *     pass's bits (the floor is 0);
@@ -52,6 +53,14 @@ static double rec(const FitMeasureSet *s, const char *name, int type) {
     return -1;
 }
 
+/* The GGUF type of the source's tensor called name, or -1 if it has none. */
+static int src_tensor_type(const SrcModel *m, const char *name) {
+    SrcTensor t;
+    for (size_t i = 0; i < src_model_n_tensors(m); i++)
+        if (src_model_tensor(m, i, &t) == 0 && strcmp(t.name, name) == 0) return t.dtype;
+    return -1;
+}
+
 static int g_saves;
 
 /* The last progress call's share of would-differ picks. */
@@ -78,12 +87,24 @@ static void test_measure_model(void) {
         return;
     }
     fclose(f);
+    TEST_ASSERT(src_model_open(&m, path) == TN_OK, "source opens");
+    if (!m) return;
+    /* The KL checks below need a source wider than every type they try:
+     * from a Q8_0 file the Q8_0 option rewrites the tensor bit for bit and
+     * its KL is exactly 0. */
+    const int src_type = src_tensor_type(m, "blk.3.ffn_down.weight");
+    if (src_type != GGUF_TYPE_F32 && src_type != GGUF_TYPE_F16 && src_type != GGUF_TYPE_BF16) {
+        printf("  (%s: blk.3.ffn_down.weight is %s, not F32, F16 or BF16; set "
+               "DAVROS_TEST_MODEL_F16 to SmolLM2-135M-Instruct-f16.gguf) skipped\n",
+               path, src_type < 0 ? "missing" : gguf_type_name((GGUFType)src_type));
+        src_model_close(m);
+        return;
+    }
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
     static Tokenizer T;
     memset(&M, 0, sizeof(M));
     memset(&T, 0, sizeof(T));
-    TEST_ASSERT(src_model_open(&m, path) == TN_OK, "source opens");
     TEST_ASSERT(load_gguf_model(&M, path, false, 64, tp, false) == TN_OK &&
                     tokenizer_load_from_gguf(&T, &M.gguf_hdr) == TN_OK,
                 "model loads");
