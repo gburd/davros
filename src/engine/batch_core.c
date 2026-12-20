@@ -352,7 +352,14 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
      * every layer, whose module has them, and which takes a disarm of slot 0
      * (a part that cannot undo, the MoE split's, refuses one: it touches no
      * device state, so the probe is safe before the first step). */
-    if (!moe_is_recurrent(mc) || !opt || opt->n_parts == 0) return NULL;
+    if (!opt || opt->n_parts == 0) return NULL;
+    /* An MTP draft (Qwen4's sidecar, a nextn layer) reads the trunk's streams of every row,
+     * which only a CPU step hands back: on device parts it would propose nothing. */
+    const TransformerWeights *dw = opt->draft_cfg ? opt->draft_w : NULL;
+    if (dw && (dw->nextn || (dw->q4 && dw->q4->mtp_eh)))
+        return "speculative decoding is off: an MTP draft reads the model's hidden streams, "
+               "which a GPU part does not hand back yet (row 5-265)";
+    if (!moe_is_recurrent(mc)) return NULL;
     if (opt->n_parts > 1 || opt->routes > 1)
         return "speculative decoding is off: a recurrent model (Qwen3.5/3.6, Qwen4) drafts on a "
                "GPU only when one part holds every layer (row 5-266)";

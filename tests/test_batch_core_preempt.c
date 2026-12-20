@@ -553,6 +553,20 @@ int main(void) {
                                                     "nothing, with the reason");
         TEST_ASSERT(batch_core_spec_refusal(&M.moe_config, &o) == NULL,
                     "a dense model on device parts drafts");
+        /* Row 5-265: an MTP draft reads the trunk's streams, which no device part hands
+         * back, so on device parts it drafts nothing, with the reason. */
+        TransformerWeights mtp_w;
+        struct NextnWeights nx;
+        memset(&mtp_w, 0, sizeof(mtp_w));
+        memset(&nx, 0, sizeof(nx));
+        mtp_w.nextn = &nx;
+        o.draft_cfg = &M.config;
+        o.draft_w = &mtp_w;
+        why = batch_core_spec_refusal(&M.moe_config, &o);
+        TEST_ASSERT(why && strstr(why, "5-265"), "an MTP draft on device parts drafts "
+                                                 "nothing, with the reason");
+        o.draft_cfg = NULL;
+        o.draft_w = NULL;
     }
     /* ROADMAP 3.6: --max-batched-tokens 8 and --max-seqs 3 bound every
      * step, and the text is still each request's alone. */
