@@ -1,8 +1,21 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-18. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-20: changelog.py check flags repeated [Unreleased] entries (wip/w9-tests3, row 1-62)
+
+- What: `check` reports two entries of one version that start with the same 60 characters,
+  unless each ends with a different `<!-- id: name -->`. Eleven distinct master entries that
+  share an opening got ids; the older `--engines` text (still "one engine per NUMA node"),
+  kept beside its rewrite since 2026-11-21, is gone.
+- Why: merges kept an older and a newer text of one change 19 times since 2026-11-21, found
+  by hand each time. Run on the CHANGELOG before each of seven cleanup commits, 60 flags 19
+  of the 21 entries they removed; 100 would have missed four more and the live `--engines`
+  copy.
+- Affected: tools/changelog.py, tools/test_changelog.py, CHANGELOG.md,
+  docs/ai/changelog-guidance.md.
 
 ### 2026-12-18: Gemma 4 E2B and E4B on CUDA (wip/w9-gemma4g3, row 5-243 stage 3)
 

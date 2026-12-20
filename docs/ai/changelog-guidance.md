@@ -62,6 +62,10 @@
 - Each section is a plain bullet list. A release may start with **one** emphasised notice sentence
   (upgrade pointer, first release, yanked status); it never replaces the list.
 - Every version heading has a reference link at the bottom (compare view; tag page for the first).
+- Two entries of one version never start with the same 60 characters: that is how an older and a
+  newer text of one change look after a merge keeps both. When two different changes share an
+  opening (one sentence pattern per GPU or ISA), end each with its own `<!-- id: name -->`; a
+  copy keeps its id, so the check still flags it.
 
 ## 4. Writing an entry
 - **One line, imperative mood, self-describing without its heading** (Common Changelog):

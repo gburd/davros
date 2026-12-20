@@ -86,6 +86,33 @@ class SectionsAndYanked(unittest.TestCase):
         self.assertIn("- bug", changelog.notes(t, "0.1.0"))
 
 
+class RepeatedEntries(unittest.TestCase):
+    LONG = "With `--device vulkan`, mixture-of-experts models with Q5_0 experts run"
+
+    def entries(self, *tails):
+        lines = "".join(f"- {self.LONG}{t}\n" for t in tails)
+        return GOOD.replace("- new thing\n", "- new thing\n" + lines)
+
+    def test_two_texts_of_one_change(self):
+        errs = changelog.check(self.entries(" on the GPU.", " there, and faster."))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("line 9: entry starts like line 8", errs[0])
+        # A copy keeps its id, and one id alone does not tell two entries apart.
+        same_id = self.entries(" a <!-- id: x -->", " b <!-- id: x -->")
+        self.assertEqual(len(changelog.check(same_id)), 1)
+        self.assertEqual(len(changelog.check(self.entries(" a <!-- id: x -->", " b"))), 1)
+        self.assertEqual(len(changelog.check(self.entries(" a", " b", " c"))), 3)
+
+    def test_distinct_changes(self):
+        two_ids = self.entries(" a <!-- id: x -->", " b <!-- id: y -->")
+        self.assertEqual(changelog.check(two_ids), [])
+        # Same opening words, but they part before DUP_PREFIX characters.
+        self.assertEqual(changelog.check(self.entries("", "").replace("Q5_0", "Q4_K", 1)), [])
+        # The same text in two versions is not a repeat.
+        t = GOOD.replace("- new thing", "- " + self.LONG).replace("- renamed", "- " + self.LONG)
+        self.assertEqual(changelog.check(t), [])
+
+
 class Notes(unittest.TestCase):
     def test_extract_with_v_prefix_and_link(self):
         out = changelog.notes(GOOD, "v0.2.0")
