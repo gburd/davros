@@ -449,6 +449,12 @@ int cu_hx_experts(void *st, const void *w1, const void *w3, size_t s13, const vo
                   int q6, const void *xq, const int *slot, const int *row, int entries, int dim,
                   int eh, float *g, float *u, void *hq, float *y, int poly);
 size_t cu_hx_q8k_bytes(void);
+/* Row 5-257: nb Q6_K blocks of a matrix (GGUF's 210-byte blocks, as the
+ * MoE split's expert cache holds them) into the layout cu_model.c's
+ * plain_host gives a streamed set (the 192 bytes of every block, then each
+ * block's 16 scales and d as f32), on the stream: the bytes st_fill would
+ * have written, so a step's bits do not depend on where they came from. */
+int cu_q6k_plain(void *st, const void *src, void *dst, int nb);
 
 #ifdef __cplusplus
 }

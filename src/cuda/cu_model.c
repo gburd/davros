@@ -716,6 +716,7 @@ struct CuModel {
     int hc_poly;              /* the host's SiLU: 1 its AVX-512 polynomial, 0 glibc's expf */
     int hc_steps;             /* steps since create, for the hit counts' decay */
     unsigned long long hc_picks, hc_dev;   /* picks the cache layers saw, and ran here */
+    unsigned long long st_gathered;       /* streamed experts taken from the slots (5-257) */
     void *hc_in;              /* device: a step's Q8_K rows, slots, rows; then g, u, hq, y */
     unsigned char *hc_host;   /* pinned: the same lists in, y out */
     cudaEvent_t hc_ev;        /* the device's picks are back in hc_host */
@@ -2697,6 +2698,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
 size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0; }
 
 unsigned long long cu_model_hc_device_picks(const CuModel *m) { return m ? m->hc_dev : 0; }
+unsigned long long cu_model_st_gathered(const CuModel *m) { return m ? m->st_gathered : 0; }
 size_t cu_model_arena_unused(const CuModel *m) { return m ? m->arena_cap - m->arena_used : 0; }
 int cu_model_small_allocs(const CuModel *m) { return m ? m->small_allocs : 0; }
 
@@ -4627,6 +4629,7 @@ typedef struct {
     int            l;          /* the model's layer */
     const CuStLay *y;
     unsigned char *dst;
+    const unsigned char *skip; /* [ne] experts not to fill (the cache's slots); NULL: none */
     atomic_int     bad;        /* an expert's layout failed (out of memory) */
 } CuStFill;
 
@@ -4640,6 +4643,7 @@ static void st_fill_task(void *arg, int i0, int i1) {
     const int t2 = expert_loader_type(w->expert_w2_quant_per_layer[l]);
     const size_t ne = (size_t)m->ne, eh = (size_t)m->ehid, dim = (size_t)m->dim;
     for (int e = i0; e < i1; e++) {
+        if (f->skip && e < m->ne && f->skip[e]) continue;   /* st_gather takes it */
         if (e == m->ne) {
             memcpy(f->dst + y->router, w->moe_gate_w[l], ne * dim * 4);
             if (y->rb != NO_PIECE) memcpy(f->dst + y->rb, w->moe_gate_b[l], ne * 4);
@@ -4657,26 +4661,80 @@ static void st_fill_task(void *arg, int i0, int i1) {
     }
 }
 
-/* Part layer i's set into st_host[b], on the host's threads. 0 or -1. */
+/* Whether part layer i's streamed set takes some experts from the cache's
+ * slots (row 5-257: st_gather) rather than from the host. */
+static int st_cached(const CuModel *m, int i) {
+    return m->st_rows > 0 && m->hc && m->hc[i].n > 0;
+}
+
+/* Part layer i's set into st_host[b], on the host's threads, but for the
+ * experts in its cache's slots. 0 or -1. */
 static int st_fill(CuModel *m, int i, int b) {
     CuStFill f;
     f.m = m;
     f.l = m->l0 + i;
     f.y = &m->st_lay[i];
     f.dst = m->st_host[b];
+    f.skip = st_cached(m, i) ? m->hc[i].on_dev : NULL;
     atomic_init(&f.bad, 0);
     m->host->par(m->host->ud, st_fill_task, &f, m->ne + 1);
     return atomic_load(&f.bad) ? -1 : 0;
+}
+
+/* st_copy for a layer with cache slots (row 5-257): the router, each run
+ * of uncached experts of gate, up and down, and the biases from st_host[b];
+ * the slots' experts from the device's own copies: Q4_K as they are (the
+ * GEMV's layout is GGUF's), Q6_K down through cu_q6k_plain. So st_dev holds
+ * the bytes st_fill would have given every expert. The slots change only
+ * between steps (hc_refill), so ex_of is the slots' content here. */
+static void st_copy_uncached(CuModel *m, int i, int b) {
+    cudaStream_t s = m->dev->stream;
+    const CuStLay *y = &m->st_lay[i];
+    const CuHotLayer *c = &m->hc[i];
+    const unsigned char *src = m->st_host[b];
+    unsigned char *dst = (unsigned char *)m->st_dev;
+    const size_t off[3] = { y->e1, y->e3, y->e2 }, per[3] = { y->s13, y->s13, y->s2 };
+    const size_t tail = y->e2 + (size_t)m->ne * y->s2;
+    int ok = cudaMemcpyAsync(dst, src, y->e1, cudaMemcpyHostToDevice, s) == cudaSuccess &&
+             cudaMemcpyAsync(dst + tail, src + tail, y->bytes - tail, cudaMemcpyHostToDevice, s) ==
+                 cudaSuccess;
+    for (int z = 0; ok && z < 3; z++)
+        for (int e = 0; ok && e < m->ne;) {
+            if (c->on_dev[e]) { e++; continue; }
+            int e1 = e + 1;
+            while (e1 < m->ne && !c->on_dev[e1]) e1++;
+            const size_t o = off[z] + (size_t)e * per[z];
+            ok = cudaMemcpyAsync(dst + o, src + o, (size_t)(e1 - e) * per[z],
+                                 cudaMemcpyHostToDevice, s) == cudaSuccess;
+            e = e1;
+        }
+    const unsigned char *w[3] = { c->w1, c->w3, c->w2 };
+    const size_t cs[3] = { c->s13, c->s13, c->s2 };
+    for (int k = 0; ok && k < c->n; k++) {
+        const int e = c->ex_of[k];
+        if (e < 0) continue;
+        for (int z = 0; ok && z < 3; z++) {
+            unsigned char *to = dst + off[z] + (size_t)e * per[z];
+            const unsigned char *from = w[z] + (size_t)k * cs[z];
+            ok = z == 2 && c->q6 ? cu_q6k_plain(s, from, to, (int)(cs[z] / 210)) == 0
+                 : cudaMemcpyAsync(to, from, per[z], cudaMemcpyDeviceToDevice, s) == cudaSuccess;
+        }
+        m->st_gathered++;
+    }
+    if (!ok) m->failed = 1;
 }
 
 /* Queues the copy of part layer i's set from st_host[b] into st_dev, and
  * st_ev[b] after it: the host may fill st_host[b] again once it passed. */
 static void st_copy(CuModel *m, int i, int b) {
     cudaStream_t s = m->dev->stream;
-    if (cudaMemcpyAsync(m->st_dev, m->st_host[b], m->st_lay[i].bytes, cudaMemcpyHostToDevice,
-                        s) != cudaSuccess ||
-        cudaEventRecord(m->st_ev[b], s) != cudaSuccess)
+    if (st_cached(m, i)) {
+        st_copy_uncached(m, i, b);
+    } else if (cudaMemcpyAsync(m->st_dev, m->st_host[b], m->st_lay[i].bytes,
+                               cudaMemcpyHostToDevice, s) != cudaSuccess) {
         m->failed = 1;
+    }
+    if (cudaEventRecord(m->st_ev[b], s) != cudaSuccess) m->failed = 1;
 }
 
 /* Part layer i's FFN for n rows of m->x from the set in st_dev: its norm

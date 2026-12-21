@@ -292,9 +292,9 @@ fi
 # log-probabilities within LP_TOL, the greedy text compared and reported,
 # moe_cache names the departure. /v1/config names the cache's size.
 # (No whole-model reference is needed: the uncached split is the reference.)
-# Both servers stream no prompt step: the threshold the device measures at
-# create (st_probe) depends on timing, and a streamed step's experts run on
-# the GPU's kernels, so two starts of one config could differ.
+# Both servers stream no prompt step (DAVROS_MOE_STREAM_ROWS=0), so the
+# comparison is the cache's own picks; test_cu_model part 21 checks a
+# streamed prompt step with the cache (row 5-257).
 if { [ "$KIND" = vulkan ] || [ "$KIND" = cuda ]; } &&
    DAVROS_MOE_STREAM_ROWS=0 start_server --device "$DEV" --cpu-moe; then
     lp_probe "$TMP/nocache_lp.json"

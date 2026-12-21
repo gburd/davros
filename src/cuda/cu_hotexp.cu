@@ -307,6 +307,37 @@ __global__ void hx_down_kernel(const uint8_t *w2, size_t stride, int q6, const H
 
 extern "C" size_t cu_hx_q8k_bytes(void) { return sizeof(HxQ8K); }
 
+/* Q6_K's 210-byte GGUF blocks into plain_host's layout: every block's 192
+ * bytes of ql and qh, then a 20-byte tail each, its 16 scales and d as f32
+ * (exact). A thread an output byte of the first part, so a warp reads and
+ * writes consecutive bytes; the tails' bytes the same way. */
+__global__ void q6k_plain_kernel(const uint8_t *src, uint8_t *dst, int nb) {
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t body = (size_t)nb * 192, tails = (size_t)nb * 20;
+    if (t < body) {
+        dst[t] = src[t / 192 * 210 + t % 192];
+    } else if (t < body + tails) {
+        const size_t u = t - body, i = u / 20, j = u % 20;
+        const uint8_t *b = src + i * 210;
+        if (j < 16) {
+            dst[t] = b[192 + j];
+        } else {
+            const float d = hx_h2f((uint16_t)(b[208] | (b[209] << 8)));
+            uint32_t v;
+            memcpy(&v, &d, 4);
+            dst[t] = (uint8_t)(v >> (8 * (j - 16)));
+        }
+    }
+}
+
+extern "C" int cu_q6k_plain(void *st, const void *src, void *dst, int nb) {
+    if (nb <= 0) return 0;
+    const size_t n = (size_t)nb * 212;
+    q6k_plain_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>((const uint8_t *)src,
+                                                                        (uint8_t *)dst, nb);
+    return LAUNCHED();
+}
+
 extern "C" int cu_hx_experts(void *st, const void *w1, const void *w3, size_t s13, const void *w2,
                              size_t s2, int q6, const void *xq, const int *slot, const int *row,
                              int entries, int dim, int eh, float *g, float *u, void *hq, float *y,

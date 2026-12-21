@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: streamed prompt steps take the cache's experts from its slots (wip/w9-kernels, row 5-257)
+
+- What: on CUDA, a streamed prompt step's cache layer (st_cached) fills and copies only the
+  experts without a slot (st_fill's skip, st_copy_uncached's runs of host-to-device copies)
+  and copies the slots' experts into the streamed set on the device: Q4_K as they are,
+  Q6_K down through cu_q6k_plain (src/cuda/cu_hotexp.cu), which lays GGUF's 210-byte
+  blocks out as plain_host does, d as f32. st_dev then holds the bytes st_fill would have
+  written, so the step's bits are the uncached streamed step's.
+- Why: row 5-257. Every streamed layer copied all its experts, cached or not.
+- Measured: floki RTX 3070 Ti Laptop, Qwen3-30B-A3B Q4_K_M --cpu-moe --moe-cache-mib auto
+  (3582 MB, about 24 of 128 experts a layer), 256-word prompts, A master: first token at one
+  request 1660-1665 ms, the branch 1418-1427 (four rounds, interleaved); at four requests
+  3563/3733 against 2939/3292. A first version that gathered with a thread per block
+  (uncoalesced) gained nothing (1690 ms).
+- Tests: test_cu_model part 21's streamed run (both parts stream from 16 rows; half the
+  experts cached): the cached part's logits keep the uncached streamed part's bits, and
+  some experts came from the slots. Planted: no gather, and Q6_K copied raw: each fails.
+- Affected: src/cuda/cu_model.c, src/cuda/cu_hotexp.cu, include/cuda/cu_kernels.h,
+  include/cuda/cu_model.h, tests/test_cu_model.c.
+
 ### 2026-12-20: a fixed stream threshold for the MoE split (wip/w9-kernels, row 5-259)
 
 - What: DvHostFfn.stream_rows' default is DV_STREAM_FIXED (-2); the part takes

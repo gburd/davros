@@ -2638,14 +2638,19 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
  * refill between steps, and some picks ran on the device. Then the check at
  * create refuses a cache whose kernels differ (DAVROS_CU_HC_PLANT=1 offsets
  * the device's down outputs by one ulp): no slots, cache_why names the
- * first differing output, and the part runs as without one. */
+ * first differing output, and the part runs as without one. With prompt
+ * steps streamed from 16 rows (row 5-257) the cached part's prompt step
+ * takes its slots' experts from them, and keeps the uncached streamed
+ * part's bits. */
 /* One run of part 21: a split part with a cache of `share` of each layer's
  * experts (1: all) against the part without one, a PR-row prompt step of
- * slot 0 then 8 one-row steps; returns the first step whose logits differ
+ * slot 0 then 8 one-row steps, both parts streaming prompt steps from
+ * `stream` rows (0: never); returns the first step whose logits differ
  * (-1: none; -5: none, but the part did not report its cache exact through
- * cache_exact), and the picks the device ran in *dev. */
-static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
-                         unsigned long long *dev, size_t *used_out) {
+ * cache_exact; -6: the part did not stream as asked), the picks the device
+ * ran in *dev, and the streamed experts taken from the slots in *gathered. */
+static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share, int stream,
+                         unsigned long long *dev, size_t *used_out, unsigned long long *gathered) {
     enum { PR = 40, ND = 8 };
     const Config *c = &M->config;
     const MoEConfig *mc = &M->moe_config;
@@ -2654,7 +2659,7 @@ static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
     if (host_ffn_init(&h, c, &M->weights, mc, tp, 64, L) != 0 ||
         host_ffn_init(&h0, c, &M->weights, mc, tp, 64, L) != 0)
         return -2;
-    h.stream_rows = h0.stream_rows = 0;
+    h.stream_rows = h0.stream_rows = stream;
     size_t used = 0;
     const char *why = NULL;
     int exact = 0;
@@ -2694,7 +2699,9 @@ static int hot_cache_run(CuDev *d, LoadedModel *M, ThreadPool *tp, double share,
                 first = k + 1;
         }
         *dev = cu_model_hc_device_picks(s) - d0;
+        *gathered = cu_model_st_gathered(s);
         if (first == -1 && exact != 1) first = -5;
+        if (stream > 0 && h.stream_rows != stream) first = -6;
     } else if (why) {
         printf("  (cache: %s)\n", why);
     }
@@ -2752,19 +2759,28 @@ static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         host_ffn_free(&h);
         return;
     }
-    for (int k = 0; k < 2; k++) {
-        const double share = k ? 1.0 : 0.5;
-        unsigned long long dev = 0;
+    /* Then (row 5-257) both parts stream prompt steps from 16 rows: the
+     * cached part's 40-row prompt step takes its slots' experts from them,
+     * and its logits keep the uncached streamed part's bits. */
+    for (int k = 0; k < 3; k++) {
+        const double share = k == 1 ? 1.0 : 0.5;
+        const int stream = k == 2 ? 16 : 0;
+        unsigned long long dev = 0, gathered = 0;
         size_t used = 0;
-        const int first = hot_cache_run(d, M, tp, share, &dev, &used);
-        printf("  expert cache of %.0f%% of each layer's experts (%.1f MB): %s; %llu picks ran on "
-               "the device\n", share * 100, (double)used / 1e6,
+        const int first = hot_cache_run(d, M, tp, share, stream, &dev, &used, &gathered);
+        printf("  expert cache of %.0f%% of each layer's experts (%.1f MB)%s: %s; %llu picks ran "
+               "on the device, %llu streamed experts from its slots\n", share * 100,
+               (double)used / 1e6, stream ? ", prompt steps streamed" : "",
                first == -1 ? "every step has the uncached part's bits"
                : first == -5 ? "the uncached part's bits, but cache_exact not set"
-               : first >= 0 ? "a step differs" : "not run", dev);
+               : first == -6 ? "not streamed"
+               : first >= 0 ? "a step differs" : "not run", dev, gathered);
         if (first >= 0) printf("  the first differing step: %d (0: the prompt step)\n", first);
         TEST_ASSERT(first == -1 && dev > 0, "the cache changes no bit of the split's logits, "
                     "and the part says so (cache_exact)");
+        if (stream)
+            TEST_ASSERT(first == -1 && gathered > 0, "a streamed prompt step takes the cache's "
+                        "experts from its slots, with the uncached streamed step's bits");
     }
     HostFfn h;
     if (host_ffn_init(&h, c, &M->weights, mc, tp, 8, L) != 0) return;
