@@ -45,7 +45,9 @@
  * (DvPartSpec.host_ffn, engine/host_ffn) on the Vulkan device, the FFN of
  * every routed-expert layer on the host (--cpu-moe) and of the first half
  * (--n-cpu-moe n/2), against the whole model on the GPU: the median row's
- * logits within 2e-2 (trace_match), the same picks wherever the whole
+ * logits within 2e-2, or within the CPU's own whole model's distance from
+ * the GPU's where the CPU's parts take the model and that is larger
+ * (trace_match, cpu_whole_bound), the same picks wherever the whole
  * model's are not near ties, less device memory, and the host ran each of
  * its layers once per step. Both slots decode (two rows a step) on the
  * whole model's tokens, each slot is compared alone, and every row the
@@ -484,17 +486,22 @@ static void test_split_text(const DvBackendOps *ops, int k) {
     tokenizer_free(&T);
 }
 
+/* The median row's bound in slot_match, per slot: 2e-2, or the CPU's own
+ * whole model's median distance from the GPU's where that is larger
+ * (cpu_whole_bound). */
+static double g_split_bound[2] = { 2e-2, 2e-2 };
+
 /* The MoE split's logits against the whole model on the GPU, each slot
  * alone, on the whole model's tokens (trace_rows' force): the median
- * row's relative L2 within 2e-2, and the same pick wherever the whole
- * model's top two are more than TIE_MARGIN apart. Not every row within
- * 2e-2: the host's experts run on 8-bit activations (Q8_K) and the GPU's
- * on f32, so a near-tied router pick flips now and then and moves that
- * row's logits by 1e-1 (TinyMixtral: 1 to 6 of the 34 rows above 1e-2,
- * the median 7e-3). A segment wired wrong moves every row; a row handed
- * over wrong moves that slot's rows (both slots decode, so the second row
- * of each step is one). The host's rows are checked bit for bit apart
- * (RowCheck). */
+ * row's relative L2 within g_split_bound, and the same pick wherever the
+ * whole model's top two are more than TIE_MARGIN apart. Not every row
+ * within it: the host's experts run on 8-bit activations (Q8_K) and the
+ * GPU's on f32, so a near-tied router pick flips now and then and moves
+ * that row's logits by 1e-1 (TinyMixtral: 1 to 6 of the 34 rows above
+ * 1e-2, the median 7e-3). A segment wired wrong moves every row; a row
+ * handed over wrong moves that slot's rows (both slots decode, so the
+ * second row of each step is one). The host's rows are checked bit for
+ * bit apart (RowCheck). */
 static void slot_match(const Trace *a, const Trace *b, int k, const char *what) {
     const float *da = k ? a->decode1 : a->decode, *db = k ? b->decode1 : b->decode;
     double e[1 + DECODE];
@@ -512,10 +519,45 @@ static void slot_match(const Trace *a, const Trace *b, int k, const char *what) 
     }
     qsort(e, 1 + DECODE, sizeof(e[0]), cmp_double);
     double median = e[(1 + DECODE) / 2];
-    printf("  %s, slot %d: relative L2 median %.2e, worst %.2e; %d other pick%s at a near tie\n",
-           what, k, median, e[DECODE], ties, ties == 1 ? "" : "s");
-    TEST_ASSERT(median < 2e-2, "the median row's logits within 2e-2 of the whole model on the GPU");
+    printf("  %s, slot %d: relative L2 median %.2e (bound %.2e), worst %.2e; %d other pick%s at "
+           "a near tie\n", what, k, median, g_split_bound[k], e[DECODE], ties,
+           ties == 1 ? "" : "s");
+    TEST_ASSERT(median < g_split_bound[k],
+                "the median row's logits within the split's bound of the whole model on the GPU");
     TEST_ASSERT(clear == 0, "the whole model's picks wherever its top two are TIE_MARGIN apart");
+}
+
+/* Sets g_split_bound from the CPU's own whole model (its parts, where they
+ * take the model) against a, the GPU's whole: each slot's median row
+ * distance, when above 2e-2. The split runs its host layers' experts as
+ * the CPU's whole model does (8-bit activations) and the rest as the GPU's,
+ * so it lies between the two, and over many layers the CPU's whole model
+ * sits far from the GPU's with no fault in either (Qwen3-0.9B-A0.6B, 28
+ * layers: 6.2e-2, the split 4.2e-2 at most). A split that runs the wrong
+ * layer's FFN, or whose host rows are 2% off, still lands past it (row
+ * 1-49). */
+static void cpu_whole_bound(const Trace *a) {
+    Placement cw = { 0 };
+    if (dv_backend_cpu()->supported(NULL, &M.config, &M.weights, &M.moe_config) != NULL ||
+        place(&cw, dv_backend_cpu(), 0, M.config.n_layers) != 0) {
+        placement_free(&cw);
+        return;
+    }
+    Trace c = trace_rows(&cw, 1, a);
+    placement_free(&cw);
+    for (int k = 0; c.ok && c.decode1 && k < 2; k++) {
+        const float *da = k ? a->decode1 : a->decode, *dc = k ? c.decode1 : c.decode;
+        double e[1 + DECODE];
+        for (int i = 0; i <= DECODE; i++)
+            e[i] = i ? rel_l2(dc + (size_t)(i - 1) * V, da + (size_t)(i - 1) * V, V)
+                     : rel_l2(c.prefill + (size_t)k * V, a->prefill + (size_t)k * V, V);
+        qsort(e, 1 + DECODE, sizeof(e[0]), cmp_double);
+        const double median = e[(1 + DECODE) / 2];
+        if (median > g_split_bound[k]) g_split_bound[k] = median;
+        printf("  the CPU's whole model vs the GPU's, slot %d: relative L2 median %.2e\n", k,
+               median);
+    }
+    trace_free(&c);
 }
 
 static void trace_match(const Trace *a, const Trace *b, const char *what) {
@@ -843,6 +885,7 @@ static void test_moe_split(const DvBackendOps *vk) {
     size_t whole_b = vk->part_memory(whole.part[0]);
     Trace a = trace_rows(&whole, 1, NULL);
     placement_free(&whole);
+    cpu_whole_bound(&a);
     setenv("DAVROS_VK_MOE_GROUPS", "0", 1);
     for (int half = 0; half < 2; half++) {
         int n_first = half ? n / 2 : n;

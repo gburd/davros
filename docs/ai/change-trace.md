@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: the MoE split's bound from the CPU's whole model (wip/w9-tests4, row 1-49)
+
+- What: slot_match's median bound is per slot: 2e-2, or the CPU's whole model's median row
+  distance from the GPU's whole where that is larger (cpu_whole_bound).
+- Why: the split's host experts run on 8-bit activations as the CPU's whole model does, so the
+  split sits between the two wholes; on Qwen3-0.9B-A0.6B (28 layers, no router choice) the
+  CPU's whole is 6.2e-2 from the GPU's and the split up to 4.7e-2, past the flat 2e-2.
+- Affected: tests/test_backend_split.c.
+
 ### 2026-12-21: test_vk_model's position 299 against the scalar tier too (wip/w9-tests4, row 1-70)
 
 - What: part 5's three position-299 checks that miss the CPU on the run's own tier recompute
