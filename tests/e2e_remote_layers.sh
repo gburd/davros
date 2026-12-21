@@ -550,7 +550,8 @@ $BIN "${COMMON[@]}" "${REMOTE0[@]}" --max-tokens 8 --temperature 0 < "$TMP/repl.
 repl_pid=$!
 exec 7> "$TMP/repl.in"
 echo "Hi" >&7
-for _ in $(seq 1 600); do grep -q 'tok/s' "$TMP/repl.out" && break; sleep 0.1; done
+# The first reply's end: its "[gen] N tok/s" line (not the banner's "ceiling N tok/s").
+for _ in $(seq 1 600); do grep -q '^\[gen\] .*tok/s' "$TMP/repl.out" && break; sleep 0.1; done
 kill_worker
 echo "/agent Count to five." >&7
 echo "/quit" >&7

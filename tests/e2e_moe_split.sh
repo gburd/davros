@@ -20,6 +20,8 @@
 #     --parallel-batch 48 keeps 48;
 #   - where prompt steps stream is fixed (row 5-259): the same count at
 #     1 thread and at the default, no probe, the same bits past it;
+#   - stdout is line-buffered: under stdbuf -o64 no stderr warning lands in the
+#     middle of a stdout line (row 1-49);
 #   - --cpu-moe without a GPU --device, and on a dense model (E2E_DENSE_MODEL,
 #     default models/smollm2-q8_0.gguf, when it exists), is refused at start.
 # Where the GPU runs the whole model (Vulkan), the split's next-token
@@ -605,10 +607,14 @@ fi
 # The host shape takes the VRAM its experts freed as context (review F5):
 # taken by force (DAVROS_TEST_MOE_HOST_ALL=1), its context is at least the
 # fitted split's, and more when the fit had cut that short of the context
-# wanted.
+# wanted. The server runs with a 64-byte stdout buffer where stdbuf exists,
+# and stderr's warnings must still start their own lines: stdout is line
+# buffered (row 1-49: a 4 KB buffer's boundary inside the [placement] line
+# once let the context cut's warning land in the middle of it).
 export DAVROS_TEST_FREE_RAM=${E2E_MOE_FREE_RAM:-500000000}
+small_out=; command -v stdbuf > /dev/null && small_out="stdbuf -o64"
 if [ "$KIND" = vulkan ] &&
-   DAVROS_TEST_MOE_HOST_ALL=1 start_server --device "$DEV" --parallel 1; then
+   DAVROS_TEST_MOE_HOST_ALL=1 BIN="$small_out $BIN" start_server --device "$DEV" --parallel 1; then
     unset DAVROS_TEST_FREE_RAM
     got=$(ask)
     ctx=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
@@ -616,6 +622,13 @@ print(json.load(sys.stdin)["model"]["context_length"])')
     stop_server
     pat="^\[placement\] auto: every layer's routed experts on the CPU"
     line=$(grep -m1 "$pat" "$TMP/server.log")
+    mid=$(grep -c '.Warning: ' "$TMP/server.log")
+    if [ -n "$small_out" ] && [ "$mid" != 0 ]; then
+        fail "a warning in the middle of a stdout line: $(grep -m1 -o '.\{40\}Warning: ' \
+            "$TMP/server.log")"
+    elif [ -n "$small_out" ]; then
+        pass "stdout is line-buffered: no warning in the middle of a line ($small_out)"
+    fi
     n3='\([0-9]*\)'
     re="s/.*, $n3 positions a request (the fitted split: $n3 of $n3).*/\\1 \\2 \\3/p"
     read -r all fitted wanted <<< "$(echo "$line" | sed -n "$re")"

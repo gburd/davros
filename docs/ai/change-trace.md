@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: stdout line-buffered (wip/w9-tests4, row 1-49)
+
+- What: main() sets stdout line-buffered; e2e_moe_split runs its host-shape server under
+  stdbuf -o64 and fails when a "Warning: " does not start a line of the log.
+- Why: with stdout fully buffered and stderr not, a buffer boundary inside a stdout line let
+  a stderr warning land in its middle when both go to one file, which failed
+  e2e_moe_split's "the host shape's context" on some masters (arnold's UHD). e2e_remote_layers'
+  REPL check waited for "tok/s", which the start-up banner now writes at once; it waits for
+  the "[gen] N tok/s" line of a finished reply.
+- Affected: src/cli/main.c, tests/e2e_moe_split.sh, tests/e2e_remote_layers.sh, CHANGELOG.md.
+
 ### 2026-12-21: bench_pp --batch on hybrid-stack models (wip/w9-tests4, row 1-56)
 
 - What: bench_pp gives each extra --batch sequence a NemotronHState (one row), as the batch

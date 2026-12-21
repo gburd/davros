@@ -702,6 +702,10 @@ static void cli_device_down(ApiContext *c) {
 }
 
 int main(int argc, char **argv) {
+    /* Line-buffer stdout: a server's log usually takes stdout and stderr in
+     * one file or pipe, where a fully buffered stdout writes its lines late
+     * and cut at buffer boundaries, around stderr's warnings. */
+    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
     tn_isa_require();   /* also a constructor where the compiler has them */
     /* --isolate-engine's device process is this binary re-exec'd by
      * libxtc: register its entry and let libxtc take the run when this is
