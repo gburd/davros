@@ -68,9 +68,10 @@ if ! grep -q "^[0-9]* $want device" "$TMP/devices.txt"; then
     exit 0
 fi
 
-start_server() {   # extra args...
-    timeout 600 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check "$@" \
-        > "$TMP/server.log" 2>&1 &
+start_server() {   # extra args... (and E2E_SERVER_ARGS, e.g. --isolate-engine)
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+    timeout 600 $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
+        ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0

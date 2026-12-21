@@ -15,7 +15,7 @@
 #   - with E2E_SPLIT_MODEL (the first file of this model split by llama.cpp's
 #     gguf-split), the split model streamed through the small cache gives the
 #     one-file model's text;
-#   - refusals: a dense model, a --device list, --isolate-engine, --fit and
+#   - refusals: a dense model, a --device list, --fit and
 #     DAVROS_MOE_FUSED=0.
 # Usage: tests/e2e_expert_stream.sh <moe-model.gguf>
 #   (e.g. TinyMixtral-4x248M Q4_K_M, or Qwen3-30B-A3B Q4_K_M)
@@ -217,7 +217,7 @@ if [ -f "$DENSE" ]; then
 fi
 # Beside a GPU --device it runs as the MoE split only (e2e_moe_split); what
 # it cannot run beside is refused before any device opens.
-for bad in "--device vulkan:0,vulkan:1" "--device vulkan --isolate-engine"; do
+for bad in "--device vulkan:0,vulkan:1"; do
     # shellcheck disable=SC2086  # $bad is two or three words on purpose
     timeout 60 "$BIN" --model "$MODEL" --server --port "$PORT" --no-update-check --expert-stream \
         $bad > "$TMP/dev.txt" 2>&1 < /dev/null

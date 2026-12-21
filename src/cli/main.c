@@ -983,7 +983,6 @@ static int davros_main(int argc, char **argv) {
         const int es_gpu = args.expert_stream && args.device && strcmp(args.device, "cpu") != 0;
         const char *es_no = !args.expert_stream ? NULL
                           : es_gpu && strchr(args.device, ',') ? "a --device list"
-                          : es_gpu && args.isolate_engine ? "--isolate-engine"
                           : args.imatrix_collect ? "--imatrix-collect"
                           : args.fit ? "--fit"
                           : args.remote_layers ? "--remote-layers"

@@ -420,12 +420,14 @@ static void test_tensor_parallel(void) {
     TEST_ASSERT(parse_args(&args, 8, a6) != TN_OK,
                 "--tensor-parallel 2 with one device is refused");
     TEST_ASSERT(parse_args(&args, 6, a7) == TN_OK, "--tensor-parallel 1 needs no device list");
-    TEST_ASSERT(parse_args(&args, 9, a8) != TN_OK,
-                "--tensor-parallel 2 with --isolate-engine is refused");
+    TEST_ASSERT(parse_args(&args, 9, a8) == TN_OK && args.tensor_parallel == 2,
+                "--tensor-parallel 2 with --isolate-engine is taken (the ranks run in the engine "
+                "process together)");
 }
 
-/* --isolate-engine (2026-12-01): implies --placement single, so the isolated
- * GPU serves every step; any other placement is refused. */
+/* --isolate-engine runs the whole engine in a child process (2026-12-19,
+ * the owner's ruling of 2026-12-18): every placement runs there as in
+ * process, and the flag leaves the placement as given. */
 static void test_isolate_placement(void) {
     char *a1[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan",
                   "--isolate-engine"};
@@ -437,15 +439,14 @@ static void test_isolate_placement(void) {
                   "--placement", "data", "--isolate-engine"};
     char *a5[] = {"prog", "--model", "m.gguf", "--server", "--device", "vulkan"};
     CliArgs args;
-    TEST_ASSERT(parse_args(&args, 7, a1) == TN_OK && args.placement &&
-                strcmp(args.placement, "single") == 0,
-                "--isolate-engine alone: placement single");
+    TEST_ASSERT(parse_args(&args, 7, a1) == TN_OK && args.placement == NULL,
+                "--isolate-engine alone: the placement stays unset (auto)");
     TEST_ASSERT(parse_args(&args, 9, a2) == TN_OK && strcmp(args.placement, "single") == 0,
                 "--isolate-engine --placement single is taken");
-    TEST_ASSERT(parse_args(&args, 9, a3) != TN_OK,
-                "--isolate-engine --placement auto is refused");
-    TEST_ASSERT(parse_args(&args, 9, a4) != TN_OK,
-                "--placement data before --isolate-engine is refused");
+    TEST_ASSERT(parse_args(&args, 9, a3) == TN_OK && strcmp(args.placement, "auto") == 0,
+                "--isolate-engine --placement auto is taken");
+    TEST_ASSERT(parse_args(&args, 9, a4) == TN_OK && strcmp(args.placement, "data") == 0,
+                "--placement data with --isolate-engine is taken");
     TEST_ASSERT(parse_args(&args, 6, a5) == TN_OK && args.placement == NULL,
                 "without --isolate-engine the placement stays unset (auto)");
 }

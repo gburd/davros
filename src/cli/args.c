@@ -1721,26 +1721,6 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             return TN_ERR_INVALID_CONFIG;
         }
     }
-    /* The device process holds one GPU, and its ops table (isolate.c) has
-     * no tensor-parallel ops. */
-    if (args->tensor_parallel > 1 && args->isolate_engine) {
-        fprintf(stderr, "Error: --tensor-parallel %d cannot be combined with --isolate-engine, "
-                "whose device process runs one GPU\n", args->tensor_parallel);
-        return TN_ERR_INVALID_CONFIG;
-    }
-    /* The device process is there to contain the GPU, so the GPU serves every
-     * step: auto could pick the in-process CPU and leave the child idle, and
-     * data and layers would run the CPU beside a child that cannot overlap
-     * with it (no fence crosses the process boundary). */
-    if (args->isolate_engine) {
-        if (args->placement && strcmp(args->placement, "single") != 0) {
-            fprintf(stderr, "Error: --placement %s cannot be combined with --isolate-engine, "
-                    "which runs every step on the isolated GPU (--placement single)\n",
-                    args->placement);
-            return TN_ERR_INVALID_CONFIG;
-        }
-        args->placement = "single";
-    }
     if (args->tensor_parallel > 1 && (!args->device || !strchr(args->device, ','))) {
         fprintf(stderr, "Error: --tensor-parallel %d needs a --device list of that many GPUs or "
                 "more (cuda:0,cuda:1,...)\n", args->tensor_parallel);
@@ -1760,11 +1740,6 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
                 "--device; give --device cuda or vulkan\n");
         return TN_ERR_INVALID_CONFIG;
     }
-    if (args->cpu_moe != CPU_MOE_UNSET && args->isolate_engine) {
-        fprintf(stderr, "Error: --cpu-moe and --n-cpu-moe cannot be combined with "
-                "--isolate-engine: the device process cannot call the host's experts\n");
-        return TN_ERR_INVALID_CONFIG;
-    }
     if (args->n_override_tensor > 0) {
         char err[512];
         if (!args->device || strcmp(args->device, "cpu") == 0 || strchr(args->device, ',')) {
@@ -1780,11 +1755,6 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
         if (args->cpu_moe != CPU_MOE_UNSET) {
             fprintf(stderr, "Error: --override-tensor and --cpu-moe / --n-cpu-moe both say which "
                     "layers' experts run on the CPU; give one\n");
-            return TN_ERR_INVALID_CONFIG;
-        }
-        if (args->isolate_engine) {
-            fprintf(stderr, "Error: --override-tensor cannot be combined with --isolate-engine: "
-                    "the device process cannot call the host's experts\n");
             return TN_ERR_INVALID_CONFIG;
         }
         if (args->placement && strcmp(args->placement, "auto") != 0 &&
