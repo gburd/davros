@@ -3757,7 +3757,8 @@ static TernaryError df_alloc(BatchCore *bc, int max_seq) {
     const struct DflashWeights *d = bc->df_w.dflash;
     const int n = bc->opt.n_slots, rows = bc->opt.max_batch_rows, bs = d->block_size;
     const size_t vocab = (size_t)dc->vocab_size;
-    bc->df_taps = (float *)malloc((size_t)rows * (size_t)d->n_taps * (size_t)dc->dim * sizeof(float));
+    bc->df_taps = (float *)malloc((size_t)rows * (size_t)d->n_taps * (size_t)dc->dim *
+                                  sizeof(float));
     bc->df_logits = (float *)malloc((size_t)n * (size_t)(bs - 1) * vocab * sizeof(float));
     bc->df_drafts = (int *)malloc((size_t)n * (size_t)(bs - 1) * sizeof(int));
     bc->df_anchor = (int *)malloc((size_t)n * 3 * sizeof(int));

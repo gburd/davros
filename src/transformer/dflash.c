@@ -70,8 +70,10 @@ static void inject_layer(const float *ctx, float *kb, float *vb, const int *pos_
         const int p = sw_map_position(&s->sw, pos_arr[k]);
         for (int h = 0; h < nkv; h++) {
             const size_t at = ((size_t)h * (size_t)s->max_seq_len + (size_t)p) * hd;
-            memcpy(s->qwen3moe_key_cache[l] + at, kr + (size_t)h * hd, (size_t)hd * sizeof(float));
-            memcpy(s->qwen3moe_value_cache[l] + at, vr + (size_t)h * hd, (size_t)hd * sizeof(float));
+            memcpy(s->qwen3moe_key_cache[l] + at, kr + (size_t)h * hd,
+                   (size_t)hd * sizeof(float));
+            memcpy(s->qwen3moe_value_cache[l] + at, vr + (size_t)h * hd,
+                   (size_t)hd * sizeof(float));
         }
     }
 }

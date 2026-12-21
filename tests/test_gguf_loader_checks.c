@@ -1700,7 +1700,8 @@ static void test_dflash_draft_matches_reference(void) {
     tc.n_layers = 3;
     TEST_ASSERT(dflash_check(&L.cfg, &bw, &tc) == NULL, "dflash_check takes its target");
     tc.n_layers = 2;
-    TEST_ASSERT(dflash_check(&L.cfg, &bw, &tc) != NULL, "a tap past the target's layers is refused");
+    TEST_ASSERT(dflash_check(&L.cfg, &bw, &tc) != NULL,
+                "a tap past the target's layers is refused");
 
     enum { NP = 5, NB = 2 };
     static float taps[NB][NP][2 * DFT];
