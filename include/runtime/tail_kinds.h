@@ -24,6 +24,10 @@ enum {
     DV_TAIL_DONE,       /* the engine handed a finished choice back; detail = its index */
     DV_TAIL_REJECTED,   /* the engine refused a choice; detail = the HTTP status */
     DV_TAIL_END,        /* the request's reply is over; detail = the HTTP status */
+    /* --isolate-engine: a finished choice's steps, counted in the engine
+     * process (GenerationStats.trace_steps), whose ring holds their
+     * DV_TAIL_STEP records; detail = DV_TAIL_STEP_DETAIL(rows, steps). */
+    DV_TAIL_STEPS,
     DV_TAIL_KINDS
 };
 

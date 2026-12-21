@@ -1039,13 +1039,15 @@ DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200
 DST_XTC_CFLAGS = $$($(XTC_SIM_PC) --cflags xtc-sim | sed -E 's/(^| )-I/\1-isystem /g')
 # The objects that include libxtc headers are rebuilt against the sim build
 # (engine) or left out (server, runtime, the --isolate-engine child, whose
-# callers link tests/dst/isolate_stub.c): the rest never see xtc_config.h.
+# callers link tests/dst/isolate_stub.c, and the engine process's
+# transport): the rest never see xtc_config.h.
 # The CLI app and the modes that run through it (cli_app.o calls the
 # server's api_engine_set_loop) are left out too: only main.o calls them.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/engine_link.o build/engine/device_worker.o \
                build/api/http_server.o \
                build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o \
-               build/backend/isolate.o build/cli/cli_app.o build/cli/repl.o build/cli/eval_cmd.o \
+               build/backend/isolate.o build/api/engine_child.o \
+               build/cli/cli_app.o build/cli/repl.o build/cli/eval_cmd.o \
                build/cli/quantize_cmd.o build/agent/agent_loop.o,$(LIB_OBJS))
 
 # Accel support as in the real build (Linux, FreeBSD), so the engine's GPU
@@ -1130,8 +1132,9 @@ DST_BUGS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 DST_KV_BUGS := 16 17 18 19 20 21 22 23
 # The engine link's (src/engine/engine_link.c, under DST_LINK=1): 24 a job the server saw start
 # goes to the next child, 25 held jobs go to the next child newest first, 26 a child's death
-# leaves its unstarted jobs in it, 27 a child's death keeps its last snapshot.
-DST_LINK_BUGS := 24 25 26 27
+# leaves its unstarted jobs in it, 27 a child's death keeps its last snapshot, 28 a refusal
+# the engine process queues as a frame's first record is overwritten by the frame's stamp.
+DST_LINK_BUGS := 24 25 26 27 28
 check-dst-bugs: $(XTC_SIM_LIB)
 	@for b in $(DST_BUGS); do \
 	    $(MAKE) --no-print-directory $(DST_BUILD)/engine_bug$$b >/dev/null || exit 1; \

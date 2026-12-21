@@ -55,6 +55,8 @@
 # end each set model answers the reference requests once on the device
 # and once on the CPU, and the two must agree within those tolerances
 # (embeddings 1e-4, rerank scores 1e-3, systemone log probabilities 1e-3).
+# E2E_SERVER_ARGS: extra flags for every server ("--isolate-engine": the
+# same checks with the encoder in the engine process).
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -87,8 +89,10 @@ start() {
     local m=$1 dev=${E2E_DEVICE:-}
     shift
     [ "${CPU_ONLY:-0}" = 1 ] && dev=
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
     $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check \
-        ${dev:+--device "$dev" --placement single} "$@" > "$TMP/server.log" 2>&1 &
+        ${dev:+--device "$dev" --placement single} ${E2E_SERVER_ARGS:-} "$@" \
+        > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         if curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; then

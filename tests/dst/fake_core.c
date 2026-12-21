@@ -646,6 +646,11 @@ long long batch_core_kv_budget(const BatchCore *bc) { (void)bc; return 0; }
 int batch_core_prefill_floor(const BatchCore *bc) { (void)bc; return 0; }   /* no prefill device */
 int batch_core_prefill_off(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_prefill_chunks(const BatchCore *bc, int cpu) { (void)bc; (void)cpu; return 0; }
+/* api/engine_child.c (the engine process's transport) is left out of the
+ * simulation; api_info.o, which the DST keeps, asks whether it runs in an
+ * engine process. It does not. */
+int engine_child_is(void) { return 0; }
+
 /* Read by the engine link's snapshots (engine_snapshot_fill): none here. */
 long long batch_core_prefill_rows(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_prefill_declined(const BatchCore *bc) { (void)bc; return 0; }

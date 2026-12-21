@@ -23,6 +23,11 @@ static const double WAIT_BOUNDS_NS[] = { 1e3, 2.5e3, 5e3, 1e4, 2.5e4, 5e4, 1e5, 
                                          2.5e6, 5e6, 1e7, 2.5e7, 5e7, 1e8, 2.5e8, 5e8, 1e9 };
 static const double GAP_BOUNDS[] = { 0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001,
                                        0.0025, 0.005, 0.01, 0.025, 0.05, 0.1 };
+/* --isolate-engine's delivery delay: fine steps to 50 ms, so a delay that
+ * waits out libxtc's 20 ms relay slice (libxtc report 44) shows as such. */
+static const double DELIVERY_BOUNDS[] = { 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.003,
+                                          0.005, 0.0075, 0.01, 0.0125, 0.015, 0.0175, 0.02, 0.0225,
+                                          0.025, 0.03, 0.04, 0.05, 0.1 };
 /* Rows per step: vLLM's iteration-token bounds (vllm:iteration_tokens_total)
  * plus 2 and 4, the batch sizes of a small --parallel. */
 static const double ROW_BOUNDS[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
@@ -80,6 +85,11 @@ int davros_stats_init(void) {
             "Per GPU step that followed another: seconds the GPU sat idle from the previous "
             "step's end to this one's start (GPU clock): fence wake-up, collect, sampling, "
             "planning, submit.", GAP_BOUNDS, N_OF(GAP_BOUNDS), &davros_stats.gpu_gap);
+    if (rc == XTC_OK)
+        rc = davros_hist_create("davros_engine_delivery_seconds",
+            "--isolate-engine: per frame of tokens, seconds from the engine process sending it "
+            "to the server reading it (one monotonic clock).", DELIVERY_BOUNDS,
+            N_OF(DELIVERY_BOUNDS), &davros_stats.delivery);
     if (rc == XTC_OK) {
         const char *w = getenv("DAVROS_POOL_WINDOW");
         int n = w && atoi(w) > 0 ? atoi(w) : DAVROS_POOL_WINDOW_DEFAULT;
@@ -96,6 +106,7 @@ void davros_stats_fini(void) {
     xtc_hist_destroy(davros_stats.step_rows);
     xtc_hist_destroy(davros_stats.idle_gap);
     xtc_hist_destroy(davros_stats.gpu_gap);
+    xtc_hist_destroy(davros_stats.delivery);
     if (davros_stats.pool_credit) xtc_credit_destroy(davros_stats.pool_credit);
     memset(&davros_stats, 0, sizeof(davros_stats));
 }

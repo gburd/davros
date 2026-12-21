@@ -50,7 +50,7 @@
 #include <stddef.h>
 
 /* What the writer needs besides the job, because the job cannot give it. */
-typedef struct {
+typedef struct JobSpecRefs {
     const char *grammar_text;   /* GBNF of job->gp.grammar; NULL iff no grammar */
     const char *lora_name;      /* the adapter of job->gp.lora; NULL iff none */
     const char *model_id;       /* the served model the job runs; NULL: the primary */
@@ -65,7 +65,7 @@ typedef struct {
 
 /* What job_spec_read() found that the caller resolves, and the storage the
  * job's pointers refer to. Zero it before the first read. */
-typedef struct {
+typedef struct JobSpecRead {
     const char *lora_name;      /* NULL: base model */
     const char *steer_name;     /* NULL: no steering; "": the default sum */
     const char *model_id;       /* NULL: the primary */

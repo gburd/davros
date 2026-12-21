@@ -537,11 +537,22 @@ static void child_req_free(void *ud, EngineJob *job) {
 
 /* The builder: a child job standing for the request the spec came from
  * (its public id names it), with the request's device work. */
+/* About one link run in four refuses to build one request in eight, chosen
+ * by its index: a hash, so no draw of the run's stream moves. */
+static int unbuildable(uint64_t seed, int idx) {
+    uint64_t h = (seed ^ 0xB0D1ULL ^ (uint64_t)idx * 0x9E3779B97F4A7C15ULL) * 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 31;
+    return (int)(((seed * 0xBF58476D1CE4E5B9ULL) >> 41) % 4 == 0 && (h >> 13) % 8 == 0);
+}
+
 static EngineJob *child_build(void *ud, int eng, const EngineJob *spec, JobSpecRead *rd) {
     (void)eng; (void)rd;
     ChildInc *inc = (ChildInc *)ud;
     int idx = -1;
     if (sscanf(spec->public_id, "r%d", &idx) != 1 || idx < 0 || idx >= g_n_req) return NULL;
+    /* A request the engine process cannot build (malformed inputs, out of
+     * memory): the parent's request must still get its one REJECTED (I1). */
+    if (unbuildable(g_seed, idx)) return NULL;
     ChildReq *c = (ChildReq *)calloc(1, sizeof(*c));
     if (!c) return NULL;
     c->job = *spec;
@@ -559,7 +570,7 @@ static int child_send(void *ud, const void *frame, size_t len) {
     return xtc_send_wait(inc->relay, frame, len, -1) == XTC_OK ? 0 : -1;
 }
 
-static const engine_child_ops_t CHILD_OPS = { child_send, child_build, child_req_free, NULL };
+static const engine_child_ops_t CHILD_OPS = { child_send, child_build, child_req_free, NULL, NULL };
 
 /* EP_ADMIT ids reach one child in increasing order (L2): held jobs are sent
  * oldest first, and a new job's id is above every held one's. */

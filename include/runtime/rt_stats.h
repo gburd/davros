@@ -38,6 +38,7 @@ typedef struct {
     xtc_hist_t *step_rows;  /* davros_iteration_tokens, tokens */
     xtc_hist_t *idle_gap;   /* davros_device_idle_gap_seconds, seconds */
     xtc_hist_t *gpu_gap;    /* davros_gpu_step_gap_seconds, seconds */
+    xtc_hist_t *delivery;   /* davros_engine_delivery_seconds, seconds (--isolate-engine) */
     xtc_credit_t *pool_credit;   /* davros_blocking_run's window */
 } DavrosStats;
 

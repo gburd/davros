@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: the whole engine in the --isolate-engine child (wip/w9-engproc, option B)
+
+- What: --isolate-engine re-runs davros as an engine process (xtc_xproc_spawn_entry, the
+  server's prepared argv minus its secrets) that loads and places the model and runs the
+  engines, batch core and devices as in process; the server keeps HTTP. engine/job_spec turns a
+  job's request half into bytes; engine/engine_link carries the ENGINE_* messages across (the
+  parent's link proc in the engine's place, the child's root and parent link), holds unstarted
+  jobs over a child's death and answers started ones 503; EP_SNAPSHOT feeds the parent's
+  EngineShared and engine_counters(); EP_CONFIG and EP_TEXT_CALL give /v1/config and /metrics
+  from the child; traces count steps in the child (DV_TAIL_STEPS). Encoder jobs and pooled rows
+  cross with their inputs and come back with their outputs after the EpDone (api/job_wire.c);
+  frames past 512 KiB cross as EP_CHUNK pieces, sent from the blocking pool (libxtc report 57).
+  It runs --placement single for now (commit 6 lifts the refusals); the device proxy goes in
+  the next commit.
+- Why: owner ruling 2026-12-18 (option B; the 2-19 rule that isolation implies --placement
+  single is reversed). Today's proxy cost 9-16% on Qwen3.5-0.8B and could not run the split.
+- Tests: tests/dst/engine.c DST_LINK=1 (L1-L4, plants 24-28); test_job_spec;
+  tests/e2e_engine_process.sh (replaces e2e_isolate_engine.sh); e2e_crash_dump.sh and
+  e2e_otlp.sh isolated cases; an isolated section in e2e_rows_beside_gen; E2E_SERVER_ARGS in
+  e2e_encoders.
+- Affected: src/engine/{engine_link,engine}.c, src/api/{engine_child,http_server,api_info,
+  req_trace,job_wire,embeddings,rerank,systemone}.c, src/cli/{main,device_setup}.c, Makefile,
+  CMakeLists.txt, tests/, docs/design/engine-process.md, CHANGELOG.md.
+
 ### 2026-12-22: GPU test bounds from each device's own error (wip/w9-tests4, rows 1-69, 1-71, 1-72, 1-52, 1-54, 5-267)
 
 - What: test_vk_model part 8 skips the logit bound at a CPU router near tie (MoERouteFix RECORD's

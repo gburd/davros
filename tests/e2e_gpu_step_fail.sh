@@ -17,13 +17,13 @@
 #   - with --parallel-batch 8, a failed prompt chunk before the prompt's
 #     last row (no logits to return either way; row 5-159): 500, and the
 #     same prompt again a 200 that reuses nothing from the prefix cache;
-#     in process and under --isolate-engine (the child's reply carries the
-#     step's failure to the parent);
+#     in process and under --isolate-engine (the engine process's reply
+#     carries the step's failure to the server);
 #   - DAVROS_TEST_VK_LOST_FILE (the same, and the device marked lost, as a
 #     GPU reset leaves it; row 5-132): the request gets a retryable 503,
 #     the log says to restart or use --isolate-engine, and the server exits
 #     70; under --isolate-engine the request gets the 503 and, once a new
-#     device process is up, the next request a 200 naming Paris;
+#     engine process is up, the next request a 200 naming Paris;
 #   - a step in several submits (a MoE model, E2E_STEP_FAIL_MOE, default
 #     models/tinymixtral.gguf when it exists, with --cpu-moe: the host runs
 #     the experts between them) whose earlier submit the kernel cancelled
@@ -238,8 +238,9 @@ else
     fail "a lost device: no restart advice in the log"
 fi
 
-# The same under --isolate-engine: the device process ends on a lost
-# device, a new one starts on a fresh device, and the server stays up.
+# The same under --isolate-engine: the engine process ends on a lost
+# device (as an in-process server would), a new one opens the device
+# afresh, and the server stays up.
 start_server "$TMP/iso.log" --isolate-engine
 ask "$TMP/iso-before" false
 fail_case "$TMP/iso" false 4 "$LOSTF"
@@ -255,15 +256,15 @@ for _ in $(seq 1 120); do
     sleep 0.5
 done
 if [ -n "$got" ] && grep -q Paris "$TMP/iso-after.out"; then
-    pass "--isolate-engine, after a lost device: a new device process serves 200 naming Paris"
+    pass "--isolate-engine, after a lost device: a new engine process serves 200 naming Paris"
 else
     fail "--isolate-engine, after a lost device: [$(cat "$TMP/iso-after.code")]"
     head -c 200 "$TMP/iso-after.out"
 fi
-if grep -q 'ending the device process for a new one' "$TMP/iso.log"; then
-    pass "--isolate-engine: the device process logged its end"
+if grep -q 'the engine process ended' "$TMP/iso.log"; then
+    pass "--isolate-engine: the server logged the engine process's end"
 else
-    fail "--isolate-engine: no device-process end in the log"
+    fail "--isolate-engine: no engine-process end in the log"
 fi
 stop_server
 if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP"/*.log; then

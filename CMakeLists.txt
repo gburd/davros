@@ -566,6 +566,7 @@ set(CLI_SOURCES
 set(API_SOURCES
     src/api/chat_compile.c
     src/api/http_server.c
+    src/api/engine_child.c
     src/api/http_request.c
     src/api/json_parse.c
     src/api/sse_stream.c
@@ -594,6 +595,7 @@ set(API_SOURCES
     src/api/api_info.c
     src/api/watermark_endpoint.c
     src/api/embeddings.c
+    src/api/job_wire.c
     src/api/systemone.c
     src/api/rerank.c
     src/api/tokenize_endpoint.c
@@ -1184,7 +1186,8 @@ if(ENABLE_TESTS)
         add_dependencies(xtc_sim xtc_sim_build)
         set(DST_LIB_SOURCES ${LIB_SOURCES})
         list(FILTER DST_LIB_SOURCES EXCLUDE REGEX
-             ".*/(api/http_server|runtime/xtc_rt|engine/batch_core|cli/batch_cmd|backend/isolate)\\.c$")
+             ".*/(api/http_server|api/engine_child|runtime/xtc_rt|engine/batch_core|cli/batch_cmd)\\.c$")
+        list(FILTER DST_LIB_SOURCES EXCLUDE REGEX ".*/backend/isolate\\.c$")
         list(FILTER DST_LIB_SOURCES EXCLUDE REGEX
              ".*/(cli/cli_app|cli/repl|cli/eval_cmd|cli/quantize_cmd|agent/agent_loop)\\.c$")
         add_executable(dst_engine tests/dst/engine.c tests/dst/fake_core.c tests/dst/isolate_stub.c

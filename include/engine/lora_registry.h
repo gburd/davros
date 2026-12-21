@@ -112,4 +112,8 @@ int  lora_registry_count(LoraRegistry *r);
 int  lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default,
                         char sha256[65]);
 
+/* The name an adapter w (from lora_registry_acquire, still held) is
+ * loaded under. */
+const char *lora_registry_name_of(const LoRAWeights *w);
+
 #endif /* DAVROS_ENGINE_LORA_REGISTRY_H */

@@ -555,14 +555,20 @@ print(struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<i", b, 52)[0])' "$
     [ "$lt" -eq 0 ] && [ "$l_sha" = "$cold_sha" ] &&
         pass "a CPU server loads none of the device's checkpoints, answers as a cold one" ||
         fail "CPU after --device: loaded=$lt, $l_sha vs $cold_sha"
-    # --isolate-engine: the device process keeps no checkpoints, and the
-    # notice names the flag, not the module (review w8-api8c-3 F7).
+    # --isolate-engine: the engine process keeps the parts' checkpoints as
+    # an in-process server does, and a new isolated server loads them.
     if [ "${KDEV%%:*}" != openvino ]; then
+        clear_dir
         start "$PORT" "$TMP/m.log" --device "$KDEV" --gpu-layers all --isolate-engine || exit 1
+        read -r _ mi_sha < <(chat "$PORT" 1)
         stop "$SPID"
-        grep -q 'kv-disk-dir is ignored with --device: --isolate-engine keeps no' "$TMP/m.log" &&
-            pass "--isolate-engine: --kv-disk-dir's notice names the flag" ||
-            fail "--isolate-engine notice: $(grep -m1 'kv-disk' "$TMP/m.log" | cut -c1-160)"
+        start "$PORT" "$TMP/m2.log" --device "$KDEV" --gpu-layers all --isolate-engine || exit 1
+        read -r _ mw_sha < <(chat "$PORT" 1)
+        lt=$(disk "$PORT" loaded_tokens)
+        stop "$SPID"
+        [ "$lt" -ge 400 ] && [ "$mw_sha" = "$mi_sha" ] &&
+            pass "--isolate-engine --device $KDEV: a new server loads $lt, the same reply" ||
+            fail "--isolate-engine --device $KDEV: loaded=$lt reply $mw_sha vs $mi_sha"
     fi
 else
     echo "  (--device $KDEV checks skipped: no $KDEV device)"

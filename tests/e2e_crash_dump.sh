@@ -15,6 +15,9 @@
 #   - the process ends by the signal (exit status 134 / 139), not a hang;
 #   - stderr has libxtc's dump: the "xtc fatal signal N" banner, a thread
 #     backtrace, and the loop and proc listing.
+# Then abort, segv and pool-segv again with --isolate-engine: the engine
+# process ends instead, its dump is in the server's log, and the server
+# lives on.
 # Run with a release build: under ASan the sanitizer's own handlers own the
 # signals and the fault guard is off (the script then says so and exits 0).
 # Usage: tests/e2e_crash_dump.sh <model.gguf>
@@ -74,6 +77,41 @@ crash_case segv 11
 # Four pool threads: three workers fault, so two wait on the first's dump.
 crash_case pool-segv 11 --threads 4
 crash_case blocking-segv 11
+
+# --isolate-engine: the same faults end the engine process, not the server.
+# Its dump reaches the server's log (the child shares its stderr), and the
+# server stays up and restarts it (tests/e2e_engine_process.sh covers the
+# restart's answers).
+iso_case() {  # iso_case <fault> <signal number> [<server flag>...]
+    local fault=$1 sig=$2
+    shift 2
+    DAVROS_TEST_FAULT=$fault $BIN --model "$MODEL" --port "$PORT" --server --web-ui off \
+        --no-update-check --isolate-engine "$@" > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 240); do
+        curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+        sleep 0.5
+    done
+    curl -s -o /dev/null -m 60 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d '{"messages":[{"role":"user","content":"Hello @@davros-crash-engine@@"}],
+             "max_tokens":8,"temperature":0}'
+    sleep 1
+    kill -0 "$SERVER_PID" 2>/dev/null \
+        && pass "isolated $fault: the server outlives the engine process" \
+        || fail "isolated $fault: the server ended"
+    grep -q "\*\*\* xtc fatal signal $sig \*\*\*" "$TMP/server.log" &&
+        grep -q 'thread backtrace' "$TMP/server.log" && grep -q '^procs:' "$TMP/server.log" \
+        && pass "isolated $fault: the engine process's crash banner, backtrace and proc listing" \
+        || fail "isolated $fault: no crash dump from the engine process"
+    kill -TERM "$SERVER_PID" 2>/dev/null
+    wait "$SERVER_PID" 2>/dev/null
+    SERVER_PID=
+}
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) iso_case abort 6; iso_case segv 11; iso_case pool-segv 11 --threads 4 ;;
+esac
 echo
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" = 0 ]

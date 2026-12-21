@@ -271,6 +271,11 @@ int lora_registry_count(LoraRegistry *r) {
     return n;
 }
 
+const char *lora_registry_name_of(const LoRAWeights *w) {
+    /* w is the entry's first member. */
+    return w ? ((const LoraEntry *)(const void *)w)->name : NULL;
+}
+
 int lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default,
                        char sha256[65]) {
     if (!r || !r->wmu || i < 0) return -1;

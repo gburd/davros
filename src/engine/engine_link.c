@@ -6,6 +6,7 @@
 #include "engine/engine_link.h"
 
 #include "core/log.h"
+#include "runtime/rt_stats.h"
 
 #include <xtc_app.h>
 #include <xtc_proc.h>
@@ -27,8 +28,13 @@
 #define DST_BUG_LINK_HELD_UNORDERED  25   /* held jobs go to the next child newest first */
 #define DST_BUG_LINK_UNSTARTED_LOST  26   /* a child's death leaves its unstarted jobs in it */
 #define DST_BUG_LINK_SNAPSHOT_KEPT   27   /* a child's death keeps its last snapshot */
+#define DST_BUG_LINK_REJECT_UNSTAMPED 28  /* a frame's first record is a REJECTED, not the stamp */
 
 #define EP_ALIGN 8u
+/* A frame longer than this crosses as EP_CHUNK records of this many bytes,
+ * one per message, well under xtc_xproc's XTC_XPROC_MSG_MAX (1 MiB): a
+ * long prompt's spec can reach API_MAX_BODY_BYTES. */
+#define EP_CHUNK_BYTES (512u * 1024u)
 #define EP_SLOW_CLIENT_BYTES (1u << 20)   /* as engine.c's ENGINE_SLOW_CLIENT_BYTES */
 /* A frame the parent link sends holds at most this many bytes of records
  * (xtc_xproc's XTC_XPROC_MSG_MAX is 1 MiB; a record past it goes alone). */
@@ -44,6 +50,17 @@ typedef struct {
     uint32_t len;
     uint64_t id;
 } EpRec;
+
+/* A proc's text call to the link (engine_link_text) and the answer the
+ * link sends it: the bytes after the kind byte and the tag. */
+#define LINK_TEXT_REQ 0x0E
+#define LINK_TEXT_ANS 0x0F
+typedef struct {
+    uint8_t kind, what;
+    uint8_t pad[6];
+    xtc_pid_t reply_to;
+    uint64_t tag;
+} LinkTextReq;
 
 /* ── Records ──────────────────────────────────────────────────────────── */
 
@@ -85,6 +102,60 @@ static int for_each_rec(const void *frame, size_t len, RecFn fn, void *ud) {
         off += sizeof(r) + r.len + pad;
     }
     return 0;
+}
+
+/* Sends one frame through send(): as it is, or past EP_CHUNK_BYTES as
+ * consecutive EP_CHUNK messages, each a record holding the next piece and
+ * the frame's whole length. Each direction has one sender, so the pieces
+ * arrive together and in order. Returns send()'s code. */
+static int send_frame(int (*send)(void *, const void *, size_t), void *ud, const void *frame,
+                      size_t len) {
+    if (len <= EP_CHUNK_BYTES) return send(ud, frame, len);
+    unsigned char *m = (unsigned char *)malloc(sizeof(EpRec) + EP_CHUNK_BYTES);
+    if (!m) return -1;
+    int rc = 0;
+    for (size_t off = 0; rc == 0 && off < len; off += EP_CHUNK_BYTES) {
+        size_t n = len - off < EP_CHUNK_BYTES ? len - off : EP_CHUNK_BYTES;
+        size_t pad = (EP_ALIGN - n % EP_ALIGN) % EP_ALIGN;
+        EpRec r = { EP_CHUNK, 0, 0, (uint32_t)n, (uint64_t)len };
+        memcpy(m, &r, sizeof(r));
+        memcpy(m + sizeof(r), (const unsigned char *)frame + off, n);
+        memset(m + sizeof(r) + n, 0, pad);
+        rc = send(ud, m, sizeof(r) + n + pad);
+    }
+    free(m);
+    return rc;
+}
+
+/* Takes one received message: a whole frame (*frame = msg, 1), or a piece
+ * of a chunked one, kept in *in until the last arrives (*frame = in->p,
+ * 1; 0 before then). -1 on a malformed piece, which drops what was kept. */
+static int frame_take(Buf *in, const void *msg, size_t sz, const void **frame, size_t *len) {
+    EpRec r;
+    memset(&r, 0, sizeof(r));
+    if (sz >= sizeof(r)) memcpy(&r, msg, sizeof(r));
+    if (r.kind != EP_CHUNK) {
+        *frame = msg;
+        *len = sz;
+        return 1;
+    }
+    if ((size_t)r.len > sz - sizeof(r) || r.id > UINT32_MAX || in->n + r.len > r.id) {
+        in->n = 0;
+        return -1;
+    }
+    if (in->n + r.len > in->cap) {
+        unsigned char *np = (unsigned char *)realloc(in->p, (size_t)r.id);
+        if (!np) { in->n = 0; return -1; }
+        in->p = np;
+        in->cap = (size_t)r.id;
+    }
+    memcpy(in->p + in->n, (const unsigned char *)msg + sizeof(r), r.len);
+    in->n += r.len;
+    if (in->n < r.id) return 0;
+    *frame = in->p;
+    *len = in->n;
+    in->n = 0;   /* the caller reads the frame before the next take */
+    return 1;
 }
 
 /* ── Snapshots ────────────────────────────────────────────────────────── */
@@ -136,6 +207,75 @@ void engine_counters(const EngineShared *sh, EpEngineSnap *out) {
         memset(out, 0, sizeof(*out));
 }
 
+typedef struct EpConfigOld { char *doc; struct EpConfigOld *next; } EpConfigOld;
+
+char *engine_link_config(EngineLink *l) {
+    const char *c = (const char *)atomic_load(&l->config_doc);
+    return c ? strdup(c) : NULL;
+}
+
+typedef struct { uint64_t tag, ref; xtc_pid_t link; } TextMatch;
+
+static int match_text(const xtc_msg_info_t *msg, void *ud) {
+    const TextMatch *tm = (const TextMatch *)ud;
+    const uint8_t *d = (const uint8_t *)msg->data;
+    if (msg->data_size >= 1 + sizeof(uint64_t) && d[0] == LINK_TEXT_ANS) {
+        uint64_t tag;
+        memcpy(&tag, d + 1, sizeof(tag));
+        return tag == tm->tag;
+    }
+    xtc_down_info_t di = XTC_DOWN_INFO_INIT;
+    return (msg->flags & XTC_MSG_SYS) &&
+           xtc_down_info(msg->data, msg->data_size, &di) == XTC_OK &&
+           xtc_pid_eq(di.pid, tm->link);
+}
+
+static atomic_ullong g_text_tag;
+
+char *engine_link_text(EngineLink *l, uint8_t what, int64_t timeout_ns) {
+    if (!atomic_load(&l->child_up) || !l->n_eng) return NULL;
+    xtc_pid_t link = engine_lookup(l->eng[0]);
+    TextMatch tm = { atomic_fetch_add(&g_text_tag, 1) + (1ULL << 62), 0, link };
+    uint64_t mark = 0;
+    if (xtc_pid_is_none(link) || xtc_recv_mark(&mark) != XTC_OK ||
+        xtc_monitor(link, &tm.ref) != XTC_OK)
+        return NULL;
+    LinkTextReq q;
+    memset(&q, 0, sizeof(q));
+    q.kind = LINK_TEXT_REQ;
+    q.what = what;
+    q.reply_to = xtc_self();
+    q.tag = tm.tag;
+    void *r = NULL;
+    size_t rs = 0;
+    char *out = NULL;
+    if (xtc_send(link, &q, sizeof(q)) == XTC_OK &&
+        xtc_recv_match_info(mark, match_text, &tm, &r, &rs, NULL, timeout_ns) == XTC_OK &&
+        rs >= 1 + sizeof(uint64_t) && ((uint8_t *)r)[0] == LINK_TEXT_ANS) {
+        size_t n = rs - 1 - sizeof(uint64_t);
+        out = (char *)malloc(n + 1);
+        if (out) {
+            memcpy(out, (char *)r + 1 + sizeof(uint64_t), n);
+            out[n] = '\0';
+        }
+    }
+    xtc_free(r);
+    (void)xtc_demonitor(tm.ref, XTC_DEMONITOR_FLUSH);
+    return out;
+}
+
+/* On the link proc only. */
+static void config_store(EngineLink *l, const unsigned char *p, size_t n) {
+    char *c = (char *)malloc(n + 1);
+    EpConfigOld *o = (EpConfigOld *)malloc(sizeof(*o));
+    if (!c || !o) { free(c); free(o); return; }
+    memcpy(c, p, n);
+    c[n] = '\0';
+    o->doc = (char *)atomic_exchange(&l->config_doc, (uintptr_t)c);
+    o->next = l->config_old;
+    l->config_old = o;
+}
+
 int engine_link_snapshot(EngineLink *l, EpSnapshot *out) {
     for (int tries = 0; tries < 1000; tries++) {
         unsigned a = atomic_load(&l->snap_seq);
@@ -177,7 +317,13 @@ typedef struct EngineLinkState {
     struct LinkCall { uint64_t tag; xtc_pid_t reply_to; } calls[32];
     int        n_calls;
     Buf        out;             /* records waiting for the sender */
+    Buf        in;              /* a chunked frame from the child, as far as it came */
     xtc_pid_t  sender;          /* the proc that writes the channel */
+    /* Each sender's arg (sender_main), one per incarnation, kept here
+     * until engine_link_fini(): its exit hook runs after its function
+     * returned (and maybe after the next sender started), and a proc the
+     * loop's teardown frees runs none. */
+    struct SenderCell *senders;
     xtc_pid_t  child;           /* where the child's frames and death come from */
     xtc_pid_t  self_pid;        /* this incarnation (the next drops its names) */
 } EngineLinkState;
@@ -278,15 +424,32 @@ static void out_flush(EngineLinkState *s) {
 
 /* The sender: writes every message it gets to the channel, in order, so
  * the link never parks on a full channel. Linked to the link: a channel
- * that broke ends both, and the link's end ends the sender. */
+ * that broke ends both, and the link's end ends the sender, possibly while
+ * a send is parked, so the message it holds is freed by an exit hook (or,
+ * when the loop's teardown frees the proc, by engine_link_fini()). */
+typedef struct SenderCell {
+    const engine_link_ops_t *ops;
+    void                    *held;
+    struct SenderCell       *next;
+} SenderCell;
+
+static void sender_free_held(void *arg) {
+    SenderCell *c = (SenderCell *)arg;
+    xtc_free(c->held);
+    c->held = NULL;
+}
+
 static void sender_main(void *arg) {
-    const engine_link_ops_t *ops = (const engine_link_ops_t *)arg;
+    SenderCell *c = (SenderCell *)arg;
+    const engine_link_ops_t *ops = c->ops;
+    void **held = &c->held;
+    if (xtc_proc_at_exit(sender_free_held, c) != XTC_OK) return;
     for (;;) {
-        void *m = NULL;
         size_t n = 0;
-        if (xtc_recv(&m, &n, -1) != XTC_OK) continue;
-        int rc = ops->send(ops->ud, m, n);
-        xtc_free(m);
+        if (xtc_recv(held, &n, -1) != XTC_OK) continue;
+        int rc = send_frame(ops->send, ops->ud, *held, n);
+        xtc_free(*held);
+        *held = NULL;
         if (rc != 0) { (void)xtc_exit_self(2); return; }
     }
 }
@@ -470,7 +633,18 @@ static void drain_inboxes(EngineLink *l) {
 }
 
 /* A record from the child. */
-typedef struct { EngineLink *l; int hello; } RecCtx;
+typedef struct { EngineLink *l; int hello; int64_t sent_ns, pieces; } RecCtx;
+
+static void on_pieces(EngineLinkState *s, EngineJob *job, const unsigned char *p, size_t n);
+
+/* A frame of pieces arrived: its delay from the child's send, in the
+ * server's davros_engine_delivery_seconds (the libxtc shadow's relay,
+ * libxtc report 44, is most of it). */
+static void delivery_record(const RecCtx *c) {
+    if (!c->sent_ns || !c->pieces) return;
+    int64_t d = xtc_clock_mono() - c->sent_ns;
+    if (d >= 0) xtc_hist_record_value(davros_stats.delivery, (double)d / 1e9);
+}
 
 static void on_pieces(EngineLinkState *s, EngineJob *job, const unsigned char *p, size_t n) {
     if (job->finishing) return;   /* answered */
@@ -497,7 +671,7 @@ static void on_done(EngineLink *l, EngineJob *job, const unsigned char *p, size_
     if (n < sizeof(EpDone)) return;
     EpDone d;
     memcpy(&d, p, sizeof(d));
-    if (l->ops->done) l->ops->done(l->ops->ud, job, &d);
+    if (l->ops->done) l->ops->done(l->ops->ud, job, &d, p + sizeof(d), n - sizeof(d));
     else {
         job->stats = d.stats;
         job->best_of_result = d.best_of_result;
@@ -532,6 +706,22 @@ static void on_reply(EngineLinkState *s, uint64_t tag, const unsigned char *p, s
     }
 }
 
+/* A child's text answer: to the proc that asked (its call slot names it). */
+static void on_text(EngineLinkState *s, uint64_t tag, const unsigned char *p, size_t n) {
+    for (int i = 0; i < s->n_calls; i++) {
+        if (s->calls[i].tag != tag) continue;
+        char *m = (char *)xtc_malloc(n + 1 + sizeof(tag));
+        if (m) {
+            m[0] = LINK_TEXT_ANS;
+            memcpy(m + 1, &tag, sizeof(tag));
+            memcpy(m + 1 + sizeof(tag), p, n);
+            if (xtc_send_owned(s->calls[i].reply_to, m, n + 1 + sizeof(tag)) != XTC_OK) xtc_free(m);
+        }
+        s->calls[i] = s->calls[--s->n_calls];
+        return;
+    }
+}
+
 static void on_rec(const EpRec *r, const unsigned char *p, void *ud) {
     RecCtx *c = (RecCtx *)ud;
     EngineLinkState *s = c->l->state;
@@ -544,6 +734,14 @@ static void on_rec(const EpRec *r, const unsigned char *p, void *ud) {
                        (unsigned)h.protocol, EP_PROTOCOL);
             return;
         }
+        if (!atomic_load(&c->l->have_hello)) {
+            c->l->hello = h;
+            atomic_store(&c->l->have_hello, 1);
+        }
+        if (h.slots != c->l->hello.slots)
+            DLOG_WARN("[engine-link] the engine process runs {} slots, its first ran {}", h.slots,
+                      c->l->hello.slots);
+        atomic_store(&c->l->child_slots, h.slots);
         /* Published before any snapshot that follows is stored: a reader
          * that sees a snapshot while child_up is 0 sees a dead child's. */
         c->hello = 1;
@@ -551,6 +749,12 @@ static void on_rec(const EpRec *r, const unsigned char *p, void *ud) {
         return;
     }
     if (r->kind == EP_REPLY) { on_reply(s, r->id, p, r->len); return; }
+    if (r->kind == EP_CONFIG) { config_store(c->l, p, r->len); return; }
+    if (r->kind == EP_TEXT) { on_text(s, r->id, p, r->len); return; }
+    if (r->kind == EP_SENT) {
+        if (r->id) c->sent_ns = (int64_t)r->id;
+        return;
+    }
     if (r->kind == EP_SNAPSHOT) {
         if (r->len < sizeof(EpSnapshot) || !atomic_load(&c->l->child_up)) return;
         EpSnapshot snap;
@@ -587,7 +791,7 @@ static void on_rec(const EpRec *r, const unsigned char *p, void *ud) {
         }
         break;
     }
-    case EP_PIECES: on_pieces(s, job, p, r->len); break;
+    case EP_PIECES: c->pieces++; on_pieces(s, job, p, r->len); break;
     case EP_DONE: on_done(c->l, job, p, r->len); break;
     case EP_REJECTED: on_rejected(s, job, p, r->len); break;
     default: break;
@@ -601,6 +805,7 @@ static void on_child_death(EngineLink *l) {
     EngineLinkState *s = l->state;
     s->hello = 0;
     s->child_live = 0;
+    s->in.n = 0;      /* a dead child's half-sent frame */
     s->n_calls = 0;   /* their callers' engine_call monitors see the link's DOWN */
     /* The dead child's state goes before child_up does, so a reader that
      * sees child_up 0 never finds it. */
@@ -610,6 +815,9 @@ static void on_child_death(EngineLink *l) {
     }
     atomic_store(&l->child_up, 0);
     atomic_fetch_add(&l->child_deaths, 1);
+    /* The model did not load or the device did not open: the server's
+     * start fails, as it does in process, instead of retrying. */
+    if (!atomic_load(&l->have_hello)) atomic_store(&l->start_failed, 1);
     EngineJob *next;
     for (EngineJob *j = s->jobs; j; j = next) {
         next = j->next;
@@ -762,7 +970,12 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
     EngineLinkState *s = l->state;
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
     if (xtc_down_info(msg, sz, &di) == XTC_OK && (info->flags & XTC_MSG_SYS)) {
-        if (xtc_pid_eq(di.pid, s->child)) { on_child_death(l); return 1; }
+        if (xtc_pid_eq(di.pid, s->child)) {
+            DLOG_WARN("[engine-link] the engine process ended (down kind {}, exit {}, signal {})",
+                      (int)di.kind, di.exit_code, di.signal);
+            on_child_death(l);
+            return 1;
+        }
         if (xtc_pid_eq(di.pid, s->sender)) {
             s->sender = XTC_PID_NONE;   /* the channel broke: the child's death follows */
             l->ops->stop(l->ops->ud);
@@ -775,13 +988,31 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
     if (xtc_room_decode(msg, sz, &room) == XTC_OK) { on_room(l, room.pid, room.ref); return 0; }
     if (xtc_app_is_shutdown_msg(msg, sz)) { begin_shutdown(l); return 0; }
     if (xtc_pid_eq(info->from, s->child)) {
-        RecCtx c = { l, 0 };
-        if (for_each_rec(msg, sz, on_rec, &c) != 0)
+        RecCtx c = { l, 0, 0, 0 };
+        const void *frame = NULL;
+        size_t len = 0;
+        int got = frame_take(&s->in, msg, sz, &frame, &len);
+        if (got <= 0) {
+            if (got < 0) DLOG_ERROR("[engine-link] a malformed chunk from the engine process");
+            return 0;
+        }
+        if (for_each_rec(frame, len, on_rec, &c) != 0)
             DLOG_ERROR("[engine-link] a malformed frame from the engine process");
+        delivery_record(&c);
         if (c.hello && !s->hello) {
             s->hello = 1;
             send_held(l);
         }
+        return 0;
+    }
+    if (sz == sizeof(LinkTextReq) && ((const uint8_t *)msg)[0] == LINK_TEXT_REQ) {
+        LinkTextReq q;
+        memcpy(&q, msg, sizeof(q));
+        if (!s->hello || s->n_calls >= (int)(sizeof(s->calls) / sizeof(s->calls[0]))) return 0;
+        s->calls[s->n_calls].tag = q.tag;
+        s->calls[s->n_calls].reply_to = q.reply_to;
+        s->n_calls++;
+        out_add(s, EP_TEXT_CALL, 0, q.tag, &q.what, 1);
         return 0;
     }
     if (sz >= sizeof(EngineCancelMsg)) {
@@ -833,8 +1064,14 @@ void engine_link_main(void *arg) {
     s->sender = XTC_PID_NONE;
     publish_snapshot(l, NULL);   /* until the child's first snapshot */
     if (!xtc_pid_is_none(prev)) recover(l);
-    if (xtc_proc_at_exit(link_at_exit, l) != XTC_OK ||
-        xtc_proc_spawn_monitor(xtc_proc_loop(), sender_main, (void *)l->ops, NULL, &s->sender,
+    SenderCell *cell = (SenderCell *)calloc(1, sizeof(*cell));
+    if (cell) {
+        cell->ops = l->ops;
+        cell->next = s->senders;
+        s->senders = cell;
+    }
+    if (!cell || xtc_proc_at_exit(link_at_exit, l) != XTC_OK ||
+        xtc_proc_spawn_monitor(xtc_proc_loop(), sender_main, cell, NULL, &s->sender,
                                NULL) != XTC_OK) {
         DLOG_ERROR("[engine-link] cannot start the sender");
         (void)xtc_exit_self(3);
@@ -872,13 +1109,31 @@ void engine_link_main(void *arg) {
 }
 
 void engine_link_fini(EngineLink *l) {
-    if (!l || !l->state) return;
+    if (!l) return;
+    free((char *)atomic_exchange(&l->config_doc, (uintptr_t)0));
+    while (l->config_old) {
+        EpConfigOld *o = l->config_old;
+        l->config_old = o->next;
+        free(o->doc);
+        free(o);
+    }
+    if (!l->state) return;
+    while (l->state->senders) {   /* a sender freed with its loop may hold a frame */
+        SenderCell *c = l->state->senders;
+        l->state->senders = c->next;
+        xtc_free(c->held);
+        free(c);
+    }
     free(l->state->out.p);
+    free(l->state->in.p);
     free(l->state);
     l->state = NULL;
 }
 
 /* ── The child's root and parent link ─────────────────────────────────── */
+
+void (*engine_child_hello_fill)(EpHello *h);
+char *(*engine_child_config_json)(void);
 
 /* A job the child holds, in its own table: the builder's job, the spec's
  * storage, and the parent's id. The root and the parent link run on one
@@ -887,6 +1142,7 @@ void engine_link_fini(EngineLink *l) {
  * job. */
 typedef struct ChildJob {
     EngineJob       *job;
+    void           (*free_fn)(EngineJob *);   /* the builder's, kept from the engine */
     JobSpecRead      rd;
     uint64_t         id;
     int              eng;
@@ -897,6 +1153,7 @@ typedef struct EngineChildState {
     ChildJob *jobs;
     Buf       out;        /* the parent link's next frame */
     Buf       sending;    /* the frame a send is parked on */
+    Buf       in;         /* a chunked frame from the server, as far as it came */
     void     *cur_msg;    /* the frame the root handles; freed at fini if it died there */
     int       hello;      /* EP_HELLO sent */
 } EngineChildState;
@@ -915,10 +1172,14 @@ static void child_release(EngineChild *ch, ChildJob *c) {
     EngineChildState *s = ch->state;
     for (ChildJob **pp = &s->jobs; *pp; pp = &(*pp)->next)
         if (*pp == c) { *pp = c->next; break; }
+    c->job->free_fn = c->free_fn;
     ch->ops->job_free(ch->ops->ud, c->job);
     job_spec_release(&c->rd);
     free(c);
 }
+
+static void pl_rec(EngineChildState *s, uint8_t kind, int eng, uint64_t id, const void *p,
+                   size_t n);
 
 static void child_admit(EngineChild *ch, const EpRec *r, const unsigned char *p) {
     EngineChildState *s = ch->state;
@@ -932,7 +1193,7 @@ static void child_admit(EngineChild *ch, const EpRec *r, const unsigned char *p)
         rj.status = 500;
         snprintf(rj.why, sizeof(rj.why), "the engine process could not read the request: %s",
                  c ? err : "out of memory");
-        (void)buf_add(&s->out, EP_REJECTED, r->eng, r->id, &rj, sizeof(rj));
+        pl_rec(s, EP_REJECTED, r->eng, r->id, &rj, sizeof(rj));
         free(c);
         return;
     }
@@ -945,13 +1206,17 @@ static void child_admit(EngineChild *ch, const EpRec *r, const unsigned char *p)
         memset(&rj, 0, sizeof(rj));
         rj.status = 500;
         snprintf(rj.why, sizeof(rj.why), "the engine process could not build the request");
-        (void)buf_add(&s->out, EP_REJECTED, r->eng, r->id, &rj, sizeof(rj));
+        if (LINK_DST_BUG(DST_BUG_LINK_REJECT_UNSTAMPED))
+            (void)buf_add(&s->out, EP_REJECTED, r->eng, r->id, &rj, sizeof(rj));
+        else
+            pl_rec(s, EP_REJECTED, r->eng, r->id, &rj, sizeof(rj));
         job_spec_release(&c->rd);
         free(c);
         return;
     }
     c->job->link_id = r->id;
     c->job->requester = ch->link_pid;
+    c->free_fn = c->job->free_fn;
     c->job->free_fn = NULL;   /* the child's table owns it */
     c->next = s->jobs;
     s->jobs = c;
@@ -960,7 +1225,7 @@ static void child_admit(EngineChild *ch, const EpRec *r, const unsigned char *p)
         memset(&rj, 0, sizeof(rj));
         rj.status = 503;
         snprintf(rj.why, sizeof(rj.why), "Server is shutting down");
-        (void)buf_add(&s->out, EP_REJECTED, r->eng, r->id, &rj, sizeof(rj));
+        pl_rec(s, EP_REJECTED, r->eng, r->id, &rj, sizeof(rj));
         child_release(ch, c);
     }
 }
@@ -986,6 +1251,40 @@ static void child_call_main(void *arg) {
     memcpy(m + 1 + sizeof(cc->tag), &rp, sizeof(rp));
     (void)xtc_send(cc->ch->link_pid, m, sizeof(m));
     free(cc);
+}
+
+/* Messages the root and the call procs send the parent link, besides the
+ * engine's ENGINE_* ones. */
+enum {
+    PL_POKE = 0x01,   /* the shared out buffer has records: send them */
+    PL_BYE,           /* the engines drained: send the rest and return */
+    PL_HELLO,         /* EpHello follows */
+    PL_SNAPSHOT,      /* EpSnapshot follows */
+    PL_CONFIG,        /* the /v1/config document follows */
+    PL_TEXT,          /* a text call's tag (8 bytes) and its answer follow (child_text_main) */
+};
+
+char *(*engine_child_text)(uint8_t what);
+
+/* A text call: rendered on a proc of its own, sent through the parent link
+ * (PL_TEXT: the tag, then the text). The render may run on the blocking
+ * pool; the root goes on meanwhile. */
+typedef struct { EngineChild *ch; uint64_t tag; uint8_t what; } ChildText;
+
+static void child_text_main(void *arg) {
+    ChildText *ct = (ChildText *)arg;
+    char *t = engine_child_text ? engine_child_text(ct->what) : NULL;
+    size_t n = t ? strlen(t) : 0;
+    char *m = (char *)malloc(1 + sizeof(ct->tag) + n);
+    if (m) {
+        m[0] = PL_TEXT;
+        memcpy(m + 1, &ct->tag, sizeof(ct->tag));
+        if (n) memcpy(m + 1 + sizeof(ct->tag), t, n);
+        (void)xtc_send_wait(ct->ch->link_pid, m, 1 + sizeof(ct->tag) + n, 2000LL * 1000 * 1000);
+        free(m);
+    }
+    free(t);
+    free(ct);
 }
 
 typedef struct { EngineChild *ch; int shutdown; } ChildRecCtx;
@@ -1019,22 +1318,25 @@ static void child_on_rec(const EpRec *r, const unsigned char *p, void *ud) {
         if (xtc_proc_spawn(xtc_proc_loop(), child_call_main, cc, NULL, NULL) != XTC_OK) free(cc);
         break;
     }
+    case EP_TEXT_CALL: {
+        ChildText *ct = (ChildText *)calloc(1, sizeof(*ct));
+        if (!ct || r->len < 1) { free(ct); break; }
+        ct->ch = ch;
+        ct->tag = r->id;
+        ct->what = p[0];
+        if (xtc_proc_spawn(xtc_proc_loop(), child_text_main, ct, NULL, NULL) != XTC_OK) free(ct);
+        break;
+    }
     case EP_SHUTDOWN: x->shutdown = 1; break;
     default: break;
     }
 }
 
-/* Messages the root and the call procs send the parent link, besides the
- * engine's ENGINE_* ones. */
-enum {
-    PL_POKE = 0x01,   /* the shared out buffer has records: send them */
-    PL_BYE,           /* the engines drained: send the rest and return */
-    PL_HELLO,         /* EpHello follows */
-    PL_SNAPSHOT,      /* EpSnapshot follows */
-};
+
 
 static void pl_rec(EngineChildState *s, uint8_t kind, int eng, uint64_t id, const void *p,
                    size_t n) {
+    if (!s->out.n && buf_add(&s->out, EP_SENT, 0, 0, NULL, 0) != 0) return;   /* pl_send fills it */
     if (buf_add(&s->out, kind, eng, id, p, n) != 0)
         DLOG_ERROR("[engine-child] out of memory queueing a record for the server");
 }
@@ -1047,6 +1349,16 @@ static int pl_handle(EngineChild *ch, const uint8_t *m, size_t sz) {
     if (kind == PL_HELLO && sz >= 1 + sizeof(EpHello)) {
         pl_rec(s, EP_HELLO, 0, 0, m + 1, sizeof(EpHello));
         s->hello = 1;
+        return 0;
+    }
+    if (kind == PL_TEXT && sz >= 1 + sizeof(uint64_t)) {
+        uint64_t tag;
+        memcpy(&tag, m + 1, sizeof(tag));
+        pl_rec(s, EP_TEXT, 0, tag, m + 1 + sizeof(tag), sz - 1 - sizeof(tag));
+        return 0;
+    }
+    if (kind == PL_CONFIG) {
+        pl_rec(s, EP_CONFIG, 0, 0, m + 1, sz - 1);
         return 0;
     }
     if (kind == PL_SNAPSHOT && sz >= 1 + sizeof(EpSnapshot)) {
@@ -1091,7 +1403,21 @@ static int pl_handle(EngineChild *ch, const uint8_t *m, size_t sz) {
         d.stats = job->stats;
         d.best_of_result = job->best_of_result;
         d.mcts_result = job->mcts_result;
-        pl_rec(s, EP_DONE, c->eng, c->id, &d, sizeof(d));
+        void *out = NULL;
+        size_t out_len = 0;
+        if (ch->ops->output) ch->ops->output(ch->ops->ud, job, &out, &out_len);
+        unsigned char *rec = out_len ? (unsigned char *)malloc(sizeof(d) + out_len) : NULL;
+        if (rec) {
+            memcpy(rec, &d, sizeof(d));
+            memcpy(rec + sizeof(d), out, out_len);
+            pl_rec(s, EP_DONE, c->eng, c->id, rec, sizeof(d) + out_len);
+        } else {
+            /* No outputs, or no memory for them: the server's reader
+             * then finds none and fails the reply, not the process. */
+            pl_rec(s, EP_DONE, c->eng, c->id, &d, sizeof(d));
+        }
+        free(rec);
+        free(out);
     } else {
         EpRejected rj;
         memset(&rj, 0, sizeof(rj));
@@ -1113,7 +1439,12 @@ static int pl_send(EngineChild *ch) {
     s->sending = s->out;
     s->out = b;
     s->out.n = 0;
-    int rc = ch->ops->send(ch->ops->ud, s->sending.p, s->sending.n);
+    /* The send time, for the server's delivery-delay histogram: one host,
+     * one monotonic clock for both processes. Written over the frame's
+     * reserved first record (pl_rec puts one at the start of each frame). */
+    EpRec sent = { EP_SENT, 0, 0, 0, (uint64_t)xtc_clock_mono() };
+    if (s->sending.n >= sizeof(sent)) memcpy(s->sending.p, &sent, sizeof(sent));
+    int rc = send_frame(ch->ops->send, ch->ops->ud, s->sending.p, s->sending.n);
     s->sending.n = 0;
     return rc;
 }
@@ -1202,9 +1533,22 @@ void engine_child_root(void *arg) {
     h.protocol = EP_PROTOCOL;
     h.n_engines = ch->n_eng;
     for (int k = 0; k < ch->n_eng; k++) h.capacity[k] = ch->eng[k]->capacity;
+    if (engine_child_hello_fill) engine_child_hello_fill(&h);
     hello[0] = PL_HELLO;
     memcpy(hello + 1, &h, sizeof(h));
     (void)xtc_send_wait(ch->link_pid, hello, sizeof(hello), -1);
+    char *cfg = engine_child_config_json ? engine_child_config_json() : NULL;
+    if (cfg) {
+        size_t n = strlen(cfg);
+        char *m = (char *)malloc(n + 1);
+        if (m) {
+            m[0] = PL_CONFIG;
+            memcpy(m + 1, cfg, n);
+            (void)xtc_send_wait(ch->link_pid, m, n + 1, -1);
+            free(m);
+        }
+        free(cfg);
+    }
     /* Linked: the snapshots end with the root. */
     xtc_pid_t snap = XTC_PID_NONE;
     if (xtc_proc_spawn_link(xtc_proc_loop(), child_snap_main, ch, NULL, &snap) != XTC_OK)
@@ -1220,7 +1564,11 @@ void engine_child_root(void *arg) {
             shutdown = 1;
         } else {
             ChildRecCtx x = { ch, 0 };
-            if (for_each_rec(m, sz, child_on_rec, &x) != 0)
+            const void *frame = NULL;
+            size_t len = 0;
+            int got = frame_take(&s->in, m, sz, &frame, &len);
+            if (got < 0) DLOG_ERROR("[engine-child] a malformed chunk from the server");
+            if (got > 0 && for_each_rec(frame, len, child_on_rec, &x) != 0)
                 DLOG_ERROR("[engine-child] a malformed frame from the server");
             shutdown |= x.shutdown;
         }
@@ -1243,6 +1591,12 @@ void engine_child_root(void *arg) {
         (void)xtc_unlink(snap);
         (void)xtc_exit_pid(snap, 0);
     }
+    /* The engines drained: wait (bounded) for them to return, so their
+     * app's stop finds them gone. Then the parent link sends what is left
+     * and returns; the child ends after it. */
+    for (int k = 0; shutdown && k < ch->n_eng; k++)
+        for (int i = 0; i < 3000 && !xtc_pid_is_none(xtc_atomic_pid_load(&ch->eng[k]->pid)); i++)
+            (void)xtc_proc_sleep(10LL * 1000 * 1000);
     /* Every job has been answered: the parent link sends what is left and
      * returns; the child ends after it. */
     uint64_t ref = 0;
@@ -1265,6 +1619,7 @@ void engine_child_fini(EngineChild *c) {
     while (c->state->jobs) child_release(c, c->state->jobs);
     free(c->state->out.p);
     free(c->state->sending.p);
+    free(c->state->in.p);
     if (c->state->cur_msg) xtc_free(c->state->cur_msg);
     free(c->state);
     c->state = NULL;

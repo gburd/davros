@@ -36,6 +36,7 @@
 #include "api/metrics.h"
 #include "api/engine_route.h"
 #include "engine/engine.h"
+#include "engine/engine_link.h"
 #include "engine/host_ffn.h"
 #include "engine/placement.h"
 #include "engine/lora_registry.h"
@@ -84,6 +85,9 @@ typedef struct {
     int             n_engines;
     int             engine_threads;
     struct ApiEngine *xeng;           /* [n_engines - 1], made by api_server_start */
+    /* --isolate-engine's server: the link that stands for every engine,
+     * which run in the engine process (api/engine_child.h). */
+    EngineLink       elink;
     ThreadPool     *engine0_tp;       /* engine 0's batch core pool with N engines, else NULL */
     ThreadPool     *draft_tp;         /* --draft-threads: the draft model's own pool, else NULL */
     /* --engines N: engine k's CPUs at engine_cpus[k * engine_threads ..
@@ -364,6 +368,21 @@ TernaryError api_engine_setup(ApiContext *ctx);
 void api_engine_set_loop(ApiContext *ctx, xtc_loop_t *loop);
 /* Stops what api_engine_setup started, after the engine stopped. */
 void api_engine_teardown(ApiContext *ctx);
+
+/* --isolate-engine (api/engine_child.h). The names a job's JobSpec carries
+ * (its grammar's GBNF, its adapter's name) and the payload its exclusive
+ * body reads; and, in the engine process, the job built back from a spec
+ * (NULL when this server cannot run it there). */
+struct JobSpecRefs;
+struct JobSpecRead;
+void api_job_refs(ApiContext *ctx, const EngineJob *job, struct JobSpecRefs *refs);
+EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec,
+                             struct JobSpecRead *rd);
+/* The outputs a finished job hands back besides its EpDone (an encoder
+ * job's result, a pooled row's state: a malloc'd *out, NULL for none), in
+ * the engine process; and the server's read of them into its job. */
+void api_job_output(const EngineJob *job, void **out, size_t *len);
+void api_job_take_output(ApiContext *ctx, EngineJob *job, const void *out, size_t len);
 
 /* Signal the server to stop accepting new connections and
  * wait for the listener thread to exit. */

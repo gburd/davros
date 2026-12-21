@@ -6,12 +6,14 @@
  */
 #include "api/systemone.h"
 #include "api/api_info.h"
+#include "api/job_wire.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
 #include "tokenizer/chat_template.h"
 #include "transformer/encoder.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -563,6 +565,63 @@ SystemOneJob *api_systemone_parse(const ApiContext *ctx, const char *body, size_
 /* Rows of one encoder batch, at most: llama.cpp evaluates a laya prompt
  * in one ubatch; several questions share one pass up to this many rows. */
 #define SO_BATCH_ROWS 4096
+
+/* What the run reads: each question's type, prompt and marker rows. */
+void api_systemone_wire_in(const SystemOneJob *sj, JobWire *w) {
+    job_wire_int(w, sj->n);
+    job_wire_int(w, sj->step_timeout_s);
+    for (int i = 0; i < sj->n; i++) {
+        const SoQuestion *q = &sj->q[i];
+        job_wire_int(w, q->type);
+        job_wire_ints(w, q->ids, q->n_ids);
+        job_wire_ints(w, q->markers, q->n_opt);
+    }
+}
+
+EngineJob *api_systemone_from_wire(const ApiContext *ctx, JobWireRd *r) {
+    (void)ctx;
+    const int n = job_wire_get_int(r);
+    if (r->bad || n <= 0 || n > SYSTEMONE_MAX_STATES * SYSTEMONE_MAX_QUESTIONS) return NULL;
+    SystemOneJob *sj = (SystemOneJob *)calloc(1, sizeof(*sj));
+    if (!sj) return NULL;
+    sj->step_timeout_s = job_wire_get_int(r);
+    sj->q = (SoQuestion *)calloc((size_t)n, sizeof(SoQuestion));
+    int bad = !sj->q;
+    if (!bad) sj->n = sj->nq = n;
+    for (int i = 0; !bad && i < n; i++) {
+        SoQuestion *q = &sj->q[i];
+        q->type = job_wire_get_int(r);
+        q->ids = job_wire_get_ints(r, INT32_MAX, &q->n_ids);
+        q->markers = job_wire_get_ints(r, SYSTEMONE_MAX_OPTIONS, &q->n_opt);
+        q->scores = q->n_opt > 0 ? (float *)calloc((size_t)q->n_opt, sizeof(float)) : NULL;
+        bad = r->bad || !q->ids || !q->markers || !q->scores;
+    }
+    if (bad) { api_systemone_free(sj); return NULL; }
+    sj->job.request = (void *)&k_systemone_tag;
+    sj->job.free_fn = so_free_fn;
+    sj->err = TN_ERR_UNSUPPORTED;
+    return &sj->job;
+}
+
+/* The run's result: its error, why it stopped, and each question's scores. */
+void api_systemone_wire_out(const EngineJob *job, JobWire *w) {
+    const SystemOneJob *sj = (const SystemOneJob *)(const void *)job;
+    job_wire_int(w, (int)sj->err);
+    job_wire_int(w, sj->stopped);
+    job_wire_int(w, sj->n);
+    for (int i = 0; i < sj->n; i++) job_wire_floats(w, sj->q[i].scores, sj->q[i].n_opt);
+}
+
+int api_systemone_take_out(EngineJob *job, JobWireRd *r) {
+    SystemOneJob *sj = (SystemOneJob *)job;
+    sj->err = (TernaryError)job_wire_get_int(r);
+    sj->stopped = job_wire_get_int(r);
+    if (job_wire_get_int(r) != sj->n) r->bad = 1;
+    for (int i = 0; !r->bad && i < sj->n; i++)
+        job_wire_get_floats(r, sj->q[i].scores, sj->q[i].n_opt);
+    if (r->bad) sj->err = TN_ERR_INVALID_ARGS;
+    return r->bad ? -1 : 0;
+}
 
 static int so_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }
 

@@ -13,7 +13,10 @@
 #   - with a causal reranker (the second argument, optional, e.g.
 #     Qwen3-Reranker-0.6B): /v1/rerank at --parallel 4 gives the --parallel 1
 #     scores, alone and with 8 requests at once (each within 16 times one
-#     request's time, at least 60 s).
+#     request's time, at least 60 s);
+#   - under --isolate-engine, at --parallel 1 (an exclusive job) and 4 (rows
+#     beside generation, as batched steps of the engine process): the same
+#     vectors, and the same rerank scores when a reranker is given.
 # Usage: tests/e2e_rows_beside_gen.sh <decoder-embed.gguf> [causal-reranker.gguf]
 # E2E_PORT: the server port (default 8097).
 set -u
@@ -40,10 +43,12 @@ stop() {
 }
 trap 'stop; find "$TMP" -mindepth 0 -delete' EXIT
 
-# start <model> <parallel>: a server on PORT; 1 once /health answers.
+# start <model> <parallel> [flags...]: a server on PORT; 1 once /health answers.
 start() {
-    $BIN --model "$1" --port "$PORT" --server --web-ui off --no-update-check --threads 4 \
-        --parallel "$2" --queue-size 64 --metrics > "$TMP/server.log" 2>&1 &
+    local m=$1 par=$2
+    shift 2
+    $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check --threads 4 \
+        --parallel "$par" --queue-size 64 --metrics "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s --max-time 5 -o /dev/null "$URL/health" 2>/dev/null && return 0
@@ -157,5 +162,35 @@ print(sorted((r["index"], r["relevance_score"]) for r in d))' "$1"
 else
     echo "  (no causal reranker given: rerank checks skipped)"
 fi
+
+# 4. --isolate-engine: the engine process runs the same jobs, the exclusive
+# path at --parallel 1 and the rows beside generation at --parallel 4, and
+# the server gets their vectors and scores across the boundary.
+for par in 1 4; do
+    start "$EMB" "$par" --isolate-engine || { fail "isolated --parallel $par: no start"; continue; }
+    code=$(emb "$TMP/iso$par.json")
+    got=$(head -c 160 "$TMP/iso$par.json")
+    steps=$(curl -s --max-time 10 "$URL/metrics" |
+        awk '$1 == "davros_step_seconds_count" {print $2}')
+    [ "$code" = 200 ] && same_vectors "$TMP/ref.json" "$TMP/iso$par.json" \
+        && pass "--isolate-engine --parallel $par: embeddings 200, the in-process vectors" \
+        || fail "--isolate-engine --parallel $par embeddings: $code $got"
+    # The rows run as batched steps of the engine process's core.
+    if [ "$par" = 4 ]; then
+        [ "${steps:-0}" != 0 ] \
+            && pass "--isolate-engine --parallel 4: the rows ran as steps ($steps)" \
+            || fail "--isolate-engine --parallel 4: no batched step (${steps:-none})"
+    fi
+    if [ -n "$RR" ] && [ -f "$RR" ]; then
+        stop
+        start "$RR" "$par" --isolate-engine || { fail "isolated rerank: no start"; continue; }
+        code=$(rr "$TMP/rri$par.json")
+        got=$(head -c 160 "$TMP/rri$par.json")
+        [ "$code" = 200 ] && [ "$(scores "$TMP/rr1.json")" = "$(scores "$TMP/rri$par.json")" ] \
+            && pass "--isolate-engine --parallel $par: causal rerank, the in-process scores" \
+            || fail "--isolate-engine --parallel $par rerank: $code $got"
+    fi
+    stop
+done
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" = 0 ]

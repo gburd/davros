@@ -1051,6 +1051,14 @@ static void collect_core(Engine *e, int g) {
         note_pred_step(e, secs);
         int rows = batch_core_last_rows(sh->core, g);
         if (rows > 0) xtc_hist_record_value(davros_stats.step_rows, rows);
+        /* In the engine process the request's trace cannot read this
+         * process's tail ring: each running job counts the step as
+         * req_trace.c's walk would (every job running on the core). */
+        for (EngineJob *j = sh->link_child ? e->jobs : NULL; j; j = j->next)
+            if (j->kind == ENGINE_JOB_BATCHED && j->started && !j->finishing) {
+                j->stats.trace_steps++;
+                j->stats.trace_rows += rows > 0 ? rows : 0;
+            }
     }
     flush_core_pieces(e);
     start_fetches(e);   /* jobs the boundary sent out for their checkpoints */

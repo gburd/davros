@@ -12,7 +12,8 @@
 #   - the encoder routes (rerank, systemone) are spans too, and with an
 #     embedding model (DAVROS_EMBED_MODEL) /v1/embeddings with its tokens;
 #   - /v1/config names the endpoint; /metrics counts the exported spans;
-#   - with --trace-requests a span carries the request's events and counts;
+#   - with --trace-requests a span carries the request's events and counts,
+#     with --isolate-engine too (the engine process counts the steps);
 #   - SIGTERM with a request running: the request finishes, the process
 #     exits 0, and that request's span reaches the collector;
 #   - with the collector gone and its name taking 3 s to resolve
@@ -231,6 +232,29 @@ ok = ok and int(a["davros.trace.token_messages"]["intValue"]) > 0
 sys.exit(0 if ok else 1)
 PY
 stop_server "with --trace-requests" 10
+
+# The same under --isolate-engine: the steps run in the engine process,
+# which counts them for the request (its ring holds their records).
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ISO_OK= ;; *) ISO_OK=1 ;; esac
+if [ -n "$ISO_OK" ]; then
+    start_server "$TMP/server-tri.log" "" --trace-requests --parallel 2 --isolate-engine
+    : > "$TMP/spans.jsonl"
+    chat "$TMP/ti"
+    id=$(sed -n 's/.*"id":"\(chatcmpl-[0-9a-f]*\)".*/\1/p' "$TMP/ti.json")
+    wait_spans 1 || true
+    python3 - "$TMP/spans.jsonl" "$id" <<'PY' \
+        && pass "--isolate-engine: the span counts the engine process's steps" \
+        || fail "isolated traced span: $(tail -1 "$TMP/spans.jsonl" | head -c 400)"
+import json, sys
+spans = [json.loads(l) for l in open(sys.argv[1])]
+s = [x for x in spans if any(a["key"] == "gen_ai.response.id" and
+                             a["value"]["stringValue"] == sys.argv[2] for a in x["attributes"])][0]
+a = {x["key"]: x["value"] for x in s["attributes"]}
+steps, rows = int(a["davros.trace.steps"]["intValue"]), int(a["davros.trace.step_rows"]["intValue"])
+sys.exit(0 if steps > 0 and rows >= steps else 1)
+PY
+    stop_server "with --trace-requests --isolate-engine" 10
+fi
 
 # An embedding model (DAVROS_EMBED_MODEL, a bert GGUF; skipped when unset):
 # /v1/embeddings is a span with status 200, its id, the input tokens and

@@ -66,4 +66,13 @@ EngineJob **api_rerank_rows(const ApiContext *ctx, RerankJob *rj, int *n);
  * the scores, and rj's error for the reply. */
 void api_rerank_rows_done(const ApiContext *ctx, RerankJob *rj);
 
+/* --isolate-engine: a job's inputs and result as bytes, as
+ * api_embeddings_wire_in() and its siblings (api/embeddings.h). */
+struct JobWire;
+struct JobWireRd;
+void api_rerank_wire_in(const RerankJob *rj, struct JobWire *w);
+EngineJob *api_rerank_from_wire(const ApiContext *ctx, struct JobWireRd *r);
+void api_rerank_wire_out(const EngineJob *job, struct JobWire *w);
+int api_rerank_take_out(EngineJob *job, struct JobWireRd *r);
+
 #endif /* DAVROS_API_RERANK_H */

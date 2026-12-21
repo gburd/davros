@@ -805,3 +805,36 @@ reported against report 44, with the numbers added to its draft.
 
 Windows stays refused because of report 50 (a Windows parent never receives a live
 child's `xtc_xproc_parent_send`), which this design does not change.
+
+A third came up in phase 2, drafted as libxtc report 57
+(`57-xproc-send-from-fiber-fails-on-full-socket.md`): `xtc_xproc_send` and
+`xtc_xproc_parent_send` from a fiber fail on a full socket instead of parking, because the wait
+registers the channel's fd, which libxtc's own reader of it has registered already. Until it is
+fixed both directions send from a blocking-pool thread, where a full socket waits in `poll(2)`.
+
+## 11. As built (phase 2)
+
+Where the implementation departs from the sections above:
+
+- **No `engine/engine_view.h`** (section 4). Each `EP_SNAPSHOT` is copied into the parent-side
+  `EngineShared`'s published atomics, which the server's reads already use, and
+  `engine_counters()` returns an engine's batch core counters from the snapshot under
+  isolation; the readers in src/api did not change.
+- **No shared region** (section 2). A frame past 512 KiB crosses as consecutive `EP_CHUNK`
+  pieces of one frame (one sender each way, so the pieces arrive together), and an encoder
+  job's or a pooled row's outputs ride after the `EpDone` in its `EP_DONE` record
+  (`engine_child_ops_t.output`, `engine_link_ops_t.done`); their inputs ride in the
+  `JobSpec`'s payload, whose first byte names the job's kind (api/job_wire.h).
+- **State calls** (sections 2 and 5). Adapter and served-model loads and unloads are
+  `engine_link_state()` calls: the link keeps each one that succeeded on a replay list (an
+  unload drops the load it undoes) and sends the list to every new child before its first job,
+  so a request held over a restart that names a run-time model or adapter finds it.
+- **Served models** (section 5). The server keeps the registry and a shell of each model (its
+  mapped file, tokenizer, config, adapters' names and an `EngineShared` at a link index from 16
+  up); the engine process loads the model whole and runs its engine at that index. The engine
+  process keys a run-time load by name and index, so a swap's old model stays loaded there until
+  the server's registry frees its shell and sends the unload.
+- **The parent's weights.** The server maps the primary's weights as it does in process, for
+  its tokenizer, template and `Config`; its anonymous memory (the repacked rows) is a second
+  copy of the engine process's (about 400 MB for SmolLM2-1.7B Q8_0). A server that keeps only
+  the header and tokenizer is left for later.

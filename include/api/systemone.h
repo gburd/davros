@@ -104,4 +104,13 @@ char *api_systemone_reply(const ApiContext *ctx, SystemOneJob *sj, int *status);
 
 void api_systemone_free(SystemOneJob *sj);
 
+/* --isolate-engine: a job's inputs and result as bytes, as
+ * api_embeddings_wire_in() and its siblings (api/embeddings.h). */
+struct JobWire;
+struct JobWireRd;
+void api_systemone_wire_in(const SystemOneJob *sj, struct JobWire *w);
+EngineJob *api_systemone_from_wire(const ApiContext *ctx, struct JobWireRd *r);
+void api_systemone_wire_out(const EngineJob *job, struct JobWire *w);
+int api_systemone_take_out(EngineJob *job, struct JobWireRd *r);
+
 #endif /* DAVROS_API_SYSTEMONE_H */

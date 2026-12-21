@@ -34,6 +34,7 @@
 #include "cli/device_setup.h"
 #include "backend/backend.h"
 #include "backend/isolate.h"
+#include "api/engine_child.h"
 #include "api/otlp.h"
 #include <xtc_xproc.h>
 #include "sampling/watermark_text.h"
@@ -633,7 +634,8 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
                                batch_given, a->placement, a->placement_reprobe,
                                model_id, mm->tp->num_threads,
                                a->gpu_layer_list, a->gpu_layer_n, a->gpu_layers_str,
-                               a->isolate_engine, mm->loaded_cfg, mm->simd_forced,
+                               0 /* the old device proxy: the engine process runs the device */,
+                               mm->loaded_cfg, mm->simd_forced,
                                a->tensor_parallel, a->cpu_moe,
                                a->override_tensor, a->n_override_tensor,
                                mm->src_kind == SRC_KIND_GGUF ? mm->gguf_hdr : NULL,
@@ -701,17 +703,28 @@ static void cli_device_down(ApiContext *c) {
     metrics_fini(&c->metrics);   /* api_context_init's */
 }
 
+static int davros_main(int argc, char **argv);
+
 int main(int argc, char **argv) {
     /* Line-buffer stdout: a server's log usually takes stdout and stderr in
      * one file or pipe, where a fully buffered stdout writes its lines late
      * and cut at buffer boundaries, around stderr's warnings. */
     setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
     tn_isa_require();   /* also a constructor where the compiler has them */
-    /* --isolate-engine's device process is this binary re-exec'd by
-     * libxtc: register its entry and let libxtc take the run when this is
-     * that process (it never returns then). */
+    /* --isolate-engine's engine process is this binary re-exec'd by libxtc:
+     * register its entry and let libxtc take the run when this is that
+     * process (it never returns then; the entry runs davros_main() with
+     * the server's prepared arguments). */
     dv_isolate_register();
+    engine_child_register(davros_main);
     (void)xtc_xproc_win_child_maybe(argc, argv);
+    return davros_main(argc, argv);
+}
+
+/* The program, from the config merge on: main()'s, or in --isolate-engine's
+ * engine process the server's arguments as prepared there (the child reads
+ * no config file or DAVROS_* setting of its own: engine_child_args_set). */
+static int davros_main(int argc, char **argv) {
 #if defined(_WIN32)
     davros_rt_power_throttling_off();   /* before any thread starts */
 #endif
@@ -731,22 +744,33 @@ int main(int argc, char **argv) {
     const char *batch_in = NULL, *batch_out = NULL;
     int batch = batch_cmd_take_args(&argc, argv, &batch_in, &batch_out);
     if (batch < 0) return 1;
-    argc = davros_config_prepare_argv(argc, argv, &argv);
+    if (!engine_child_is()) argc = davros_config_prepare_argv(argc, argv, &argv);
     CliArgs args;
     if (parse_args(&args, argc, argv) != TN_OK) {
         return 1;
     }
-    if (args.isolate_engine) {
+    if (engine_child_is()) {
+        args.server_mode = 1;   /* the server's engines, without its listener */
+    } else if (args.isolate_engine) {
         const char *why = NULL;
-        if (!dv_isolate_supported(&why) ||
-            (why = (!args.server_mode && !batch) ? "--isolate-engine needs --server"
-                 : (!args.device || strcmp(args.device, "cpu") == 0)
-                     ? "--isolate-engine needs a GPU --device (vulkan, cuda or hip)" : NULL)) {
+        if (!engine_child_supported(&why) ||
+            (!args.server_mode && !batch ? (why = "--isolate-engine needs --server") : NULL) ||
+            (args.num_serve_models || args.models_dir
+                 ? (why = "--isolate-engine does not serve --serve-model or --models-dir yet")
+                 : NULL)) {
             fprintf(stderr, "Error: %s\n", why);
             return 1;
         }
-    } else if (args.device && strcmp(args.device, "cpu-isolated") == 0) {
-        fprintf(stderr, "Error: --device cpu-isolated (a test device) needs --isolate-engine\n");
+        if (engine_child_args_set(argc, argv) != 0) {
+            fprintf(stderr, "Error: out of memory\n");
+            return 1;
+        }
+    }
+    if (args.device && strcmp(args.device, "cpu-isolated") == 0) {
+        /* The proxy it tested is gone: --isolate-engine runs the CPU engine
+         * itself in the engine process. */
+        fprintf(stderr, "Error: --device cpu-isolated is gone; --isolate-engine with --device cpu "
+                        "runs the CPU engine in its own process\n");
         return 1;
     }
     if (batch) {
@@ -1839,17 +1863,23 @@ int main(int argc, char **argv) {
         /* --device vulkan: place the model's layers on the device (and the
          * CPU, with --gpu-layers) and give the server's batch core one KV
          * region per --parallel request on each. */
-        if (args.device && strcmp(args.device, "cpu") != 0 &&
+        /* --isolate-engine's server places nothing: the engine process
+         * (this program re-run with the same arguments) does, as below. */
+        const int engines_here = !args.isolate_engine || engine_child_is();
+        if (engines_here && args.device && strcmp(args.device, "cpu") != 0 &&
             place_devices(&api_ctx, &args, &mm, batch_given) != 0)
             return 1;
         /* After the primary's parts: a served model on a device sizes its
          * own against what the device has free once the primary has its. */
-        if (server_models(&api_ctx, &args) != 0) return 1;
+        if (engines_here && server_models(&api_ctx, &args) != 0) return 1;
 
         /* The app runs on this thread; SIGINT/SIGTERM (on Windows Ctrl-C,
-         * Ctrl-Break and closing the console) drain it. */
+         * Ctrl-Break and closing the console) drain it. In the engine
+         * process the engines' app runs until the server drains it. */
         TernaryError api_err = TN_OK;
-        if (batch)
+        if (engine_child_is())
+            exit_code = api_engine_child_run(&api_ctx, engine_child_ready);
+        else if (batch)
             exit_code = batch_cmd_run(&api_ctx, batch_in, batch_out, args.parallel);
         else
             api_err = api_server_run(args.server_port, &api_ctx);

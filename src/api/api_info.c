@@ -4,6 +4,7 @@
 #include "api/systemone.h"
 #include "api/conn_io.h"
 #include "transformer/embed.h"
+#include <stdlib.h>
 #include <string.h>
 #include "api/json_write.h"
 #include "api/chat_compile.h"
@@ -14,7 +15,7 @@
 #include "sampling/watermark_text.h"
 #include "sampling/gbnf.h"
 #include "threading/cache_probe.h"
-#include "backend/isolate.h"
+#include "api/engine_child.h"
 #include "transformer/attn_tiled.h"
 #include <xtc_accel.h>
 #include "kv_cache/kv_quant_ops.h"
@@ -147,7 +148,46 @@ static void range(JsonBuf *jb, const char *key, double lo, double hi, double ste
     jb_raw(jb, "}");
 }
 
+static char *config_json_here(const ApiContext *ctx);
+
+/* The isolate_engine object, which the server keeps (the engine process
+ * cannot know its own restarts). */
+static void isolate_json(JsonBuf *jb, const ApiContext *ctx) {
+    int on = ctx && ctx->server_config.isolate_engine;
+    int restarts = on ? atomic_load(&((ApiContext *)ctx)->elink.child_deaths) : 0;
+    int down = on && !atomic_load(&((ApiContext *)ctx)->elink.child_up);
+    jb_key(jb, "isolate_engine"); jb_raw(jb, "{");
+    jb_key(jb, "on"); jb_bool(jb, on);
+    jb_raw(jb, ","); jb_key(jb, "restarts"); jb_int(jb, restarts);
+    jb_raw(jb, ","); jb_key(jb, "device_down"); jb_bool(jb, down);
+    /* The slots the current engine process said it runs (0: none up). */
+    jb_raw(jb, ","); jb_key(jb, "slots");
+    jb_int(jb, on && !down ? atomic_load(&((ApiContext *)ctx)->elink.child_slots) : 0);
+    jb_raw(jb, "}");
+}
+
+/* Under --isolate-engine the engine process's document (it places the
+ * model and runs the batch core, so its devices, placement, parallel and
+ * caches are the true ones; every setting comes from the same arguments),
+ * with the server's isolate_engine object in place of the child's. Until
+ * the first engine process sent one, the server's own view. */
 char *api_config_json(const ApiContext *ctx) {
+    char *child = ctx && ctx->server_config.isolate_engine && !engine_child_is()
+                  ? engine_link_config((EngineLink *)&ctx->elink) : NULL;
+    const char *k = child ? strstr(child, "\"isolate_engine\":{") : NULL;
+    const char *e = k ? strchr(k, '}') : NULL;   /* the object holds no nested object */
+    if (!e) { free(child); return config_json_here(ctx); }
+    JsonBuf jb;
+    jb_init(&jb);
+    child[k - child] = '\0';   /* the copy is ours: end the prefix there */
+    jb_raw(&jb, child);
+    isolate_json(&jb, ctx);
+    jb_raw(&jb, e + 1);
+    free(child);
+    return jb_finish(&jb);
+}
+
+static char *config_json_here(const ApiContext *ctx) {
     GenerationParams def;
     if (ctx) def = ctx->server_config.gen_defaults;
     else gen_params_default(&def);
@@ -398,16 +438,8 @@ char *api_config_json(const ApiContext *ctx) {
     }
     jb_raw(&jb, ","); jb_key(&jb, "step_timeout_s");
     jb_int(&jb, ctx ? ctx->server_config.step_timeout_s : DAVROS_STEP_TIMEOUT_DEFAULT);
-    {
-        int restarts = 0, down = 0;
-        int on = ctx && ctx->server_config.isolate_engine;
-        if (on) dv_isolate_stats(&restarts, &down);
-        jb_raw(&jb, ","); jb_key(&jb, "isolate_engine"); jb_raw(&jb, "{");
-        jb_key(&jb, "on"); jb_bool(&jb, on);
-        jb_raw(&jb, ","); jb_key(&jb, "restarts"); jb_int(&jb, restarts);
-        jb_raw(&jb, ","); jb_key(&jb, "device_down"); jb_bool(&jb, down);
-        jb_raw(&jb, "}");
-    }
+    jb_raw(&jb, ",");
+    isolate_json(&jb, ctx);
     /* Phase 23 stage 2b: requests served at once, what was asked for, and
      * why fewer when the model or memory cannot do it. */
     jb_raw(&jb, ","); jb_key(&jb, "parallel"); jb_raw(&jb, "{");

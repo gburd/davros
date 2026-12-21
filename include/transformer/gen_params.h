@@ -45,6 +45,10 @@ typedef struct {
     /* Why the chat template failed to render the prompt (its own message,
      * e.g. "line 17: 'undefined' has no method 'items'"); "" otherwise. */
     char            template_error[160];
+    /* --isolate-engine's request traces (api/req_trace.c): the engine's
+     * batched steps while the job ran and their rows, counted in the
+     * engine process, where the steps' trace records are. */
+    long long       trace_steps, trace_rows;
 } GenerationStats;
 
 /* "stop" | "length" | "cancelled" | "error" — OpenAI finish_reason strings. */

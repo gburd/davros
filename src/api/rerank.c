@@ -5,11 +5,14 @@
  */
 #include "api/rerank.h"
 #include "api/api_info.h"
+#include "api/embeddings.h"
+#include "api/job_wire.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
 #include "transformer/embed.h"
 #include "transformer/encoder.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -299,7 +302,7 @@ RerankJob *api_rerank_parse(const ApiContext *ctx, const char *body, size_t len,
 #define RR_BATCH_SEQS 64
 
 int api_rerank_batched(const ApiContext *ctx) {
-    return rr_decoder(ctx) && ctx->engine.core && ctx->parallel_slots > 1 && !ctx->n_parts;
+    return rr_decoder(ctx) && api_engine_pools_rows(ctx) && ctx->parallel_slots > 1;
 }
 
 EngineJob **api_rerank_rows(const ApiContext *ctx, RerankJob *rj, int *n) {
@@ -339,6 +342,53 @@ void api_rerank_rows_done(const ApiContext *ctx, RerankJob *rj) {
         rj->d[i].score = o[0];
     }
     free(o);
+}
+
+/* What the run reads: each pair's token ids. */
+void api_rerank_wire_in(const RerankJob *rj, JobWire *w) {
+    job_wire_int(w, rj->n);
+    job_wire_int(w, rj->step_timeout_s);
+    for (int i = 0; i < rj->n; i++) job_wire_ints(w, rj->d[i].ids, rj->d[i].n_ids);
+}
+
+EngineJob *api_rerank_from_wire(const ApiContext *ctx, JobWireRd *r) {
+    (void)ctx;
+    const int n = job_wire_get_int(r);
+    if (r->bad || n <= 0 || n > RERANK_MAX_DOCUMENTS) return NULL;
+    RerankJob *rj = (RerankJob *)calloc(1, sizeof(*rj));
+    if (!rj) return NULL;
+    rj->step_timeout_s = job_wire_get_int(r);
+    rj->d = (RrDoc *)calloc((size_t)n, sizeof(RrDoc));
+    int bad = !rj->d;
+    if (!bad) rj->n = n;
+    for (int i = 0; !bad && i < n; i++) {
+        rj->d[i].ids = job_wire_get_ints(r, INT32_MAX, &rj->d[i].n_ids);
+        bad = r->bad || !rj->d[i].ids;
+    }
+    if (bad) { api_rerank_free(rj); return NULL; }
+    rj->job.request = (void *)&k_rerank_tag;
+    rj->job.free_fn = rr_free_fn;
+    rj->err = TN_ERR_UNSUPPORTED;
+    return &rj->job;
+}
+
+/* The run's result: its error, why it stopped, and each pair's score. */
+void api_rerank_wire_out(const EngineJob *job, JobWire *w) {
+    const RerankJob *rj = (const RerankJob *)(const void *)job;
+    job_wire_int(w, (int)rj->err);
+    job_wire_int(w, rj->stopped);
+    job_wire_int(w, rj->n);
+    for (int i = 0; i < rj->n; i++) job_wire_floats(w, &rj->d[i].score, 1);
+}
+
+int api_rerank_take_out(EngineJob *job, JobWireRd *r) {
+    RerankJob *rj = (RerankJob *)job;
+    rj->err = (TernaryError)job_wire_get_int(r);
+    rj->stopped = job_wire_get_int(r);
+    if (job_wire_get_int(r) != rj->n) r->bad = 1;
+    for (int i = 0; !r->bad && i < rj->n; i++) job_wire_get_floats(r, &rj->d[i].score, 1);
+    if (r->bad) rj->err = TN_ERR_INVALID_ARGS;
+    return r->bad ? -1 : 0;
 }
 
 static int rr_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }

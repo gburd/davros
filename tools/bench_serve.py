@@ -533,6 +533,10 @@ def scrape_davros(base):
                     dev = line.split('device="', 1)[1].split('"', 1)[0]
                     what = "busy" if name.startswith("davros_device") else "part"
                     out["davros_%s_%s_seconds_total" % (dev, what)] = float(line.rsplit(" ", 1)[1])
+                # --isolate-engine's delivery delay, bucket by bucket
+                if name == "davros_engine_delivery_seconds_bucket":
+                    le = line.split('le="', 1)[1].split('"', 1)[0]
+                    out["delivery_le_" + le] = float(line.rsplit(" ", 1)[1])
     except (OSError, ValueError):
         pass
     return out
@@ -757,6 +761,10 @@ def main():
                                 d["davros_spec_accepted_total"] / d["davros_spec_proposed_total"], 3)
                             r["util"]["davros_spec_accepted_per_tok"] = round(
                                 d["davros_spec_accepted_total"] / max(1, r["output_tok_s"] * r["wall_s"]), 3)
+                        pre = "delivery_le_"
+                        dl = {k[len(pre):]: v for k, v in d.items() if k.startswith(pre)}
+                        if dl:
+                            r["util"]["davros_delivery_le"] = dl
                         if "davros_gpu_busy_seconds_total" in d:
                             r["util"]["davros_gpu_busy_frac"] = round(d["davros_gpu_busy_seconds_total"] / w, 3)
                         if "davros_device_idle_with_work_seconds_total" in d:

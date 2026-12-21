@@ -70,14 +70,37 @@ enum {
     EP_DONE,           /* payload: EpDone */
     EP_REJECTED,       /* payload: EpRejected */
     EP_REPLY,          /* payload: EpReply */
-    EP_SNAPSHOT        /* payload: EpSnapshot */
+    EP_SNAPSHOT,       /* payload: EpSnapshot */
+    EP_CONFIG,         /* payload: the child's /v1/config document (JSON), once per child */
+    EP_TEXT,           /* payload: a text call's answer (EP_TEXT_CALL's tag as the id) */
+    EP_SENT,           /* a frame's first record: id = the child's xtc_clock_mono at the send */
+    EP_CHUNK = 0x5F,   /* either way: a piece of a frame past the channel's cap; id = its length */
+    /* Parent to child: */
+    EP_TEXT_CALL = 0x48  /* payload: one byte, what (EP_TEXT_METRICS); answered by EP_TEXT */
 };
+
+#define EP_TEXT_METRICS 1   /* the child's /metrics page (its registry and device mirrors) */
 
 #define EP_MAX_ENGINES 16     /* the engines one child runs (--engines N) */
 #define EP_MAX_GROUPS  BATCH_CORE_MAX_GROUPS   /* batch core groups a snapshot counts */
 #define EP_PROTOCOL    1
 
-typedef struct { uint32_t protocol; int32_t n_engines; int32_t capacity[EP_MAX_ENGINES]; } EpHello;
+/* The child's hello: what the parent's server reads of the engines that is
+ * fixed for the child's life (its /v1/config, a job's kind, the slots). */
+typedef struct {
+    uint32_t protocol;
+    int32_t  n_engines;
+    int32_t  capacity[EP_MAX_ENGINES];
+    int32_t  has_core;        /* engine 0 has a batch core: chat jobs are batched */
+    int32_t  slots;           /* ApiContext.parallel_slots */
+    int32_t  kv_block, groups, paged, admission, drafts, drafts_mtp;
+    int32_t  prefill_floor, prefill_off;
+    int32_t  spec_ngram;      /* --spec as the child resolved it (auto: by its parts) */
+    int32_t  spec_draft;      /* ApiContext.spec_draft: the batch core drafts with a draft model */
+    int32_t  pool_rows;       /* engine 0 pools prompt-only rows beside generation (no parts) */
+    int64_t  kv_budget;
+    char     spec_note[96];   /* batch_core_spec_note(), "" for none */
+} EpHello;
 
 /* A call into the child: ENGINE_CANCEL_BY_ID or ENGINE_CLEAR_CACHES on
  * every engine of the child (a request names one engine, but every name
@@ -139,7 +162,7 @@ void engine_counters(const EngineShared *sh, EpEngineSnap *out);
 
 /* What the server gives the link. NB: every function runs on the link's
  * proc (a fiber of the server's loop). */
-typedef struct {
+typedef struct engine_link_ops {
     /* Sends one frame to the child: 0, or -1 when the channel is gone (the
      * child's death follows). May park the calling fiber. */
     int  (*send)(void *ud, const void *frame, size_t len);
@@ -153,8 +176,10 @@ typedef struct {
     /* Fills the JobSpecRefs of a job the request built. */
     void (*refs)(void *ud, const EngineJob *job, JobSpecRefs *refs);
     /* Copies a DONE's results into the request's job (the stats, best-of,
-     * tree search); NULL: engine_link's default, which copies them. */
-    void (*done)(void *ud, EngineJob *job, const EpDone *d);
+     * tree search, and the out_len bytes of the job's own outputs that
+     * follow the EpDone, as engine_child_ops_t.output wrote them); NULL:
+     * engine_link's default, which copies the EpDone's. */
+    void (*done)(void *ud, EngineJob *job, const EpDone *d, const void *out, size_t out_len);
     void  *ud;
 } engine_link_ops_t;
 
@@ -170,6 +195,18 @@ typedef struct EngineLink {
     atomic_int                child_up;         /* the current child said hello */
     atomic_int                child_deaths;
     atomic_llong              held;             /* jobs held for the next child */
+    /* The child's /v1/config document (EP_CONFIG, char *), 0 until one
+     * came. A new child's replaces it; the replaced ones are kept until
+     * engine_link_fini(), so a reader's pointer stays valid (one document
+     * per child start, a few KiB each). */
+    atomic_uintptr_t          config_doc;
+    struct EpConfigOld       *config_old;
+    /* The first child's hello (kept across restarts: a new child runs the
+     * same configuration). */
+    EpHello                   hello;
+    atomic_int                have_hello;
+    atomic_int                child_slots;      /* the current child's hello's slots */
+    atomic_int                start_failed;     /* the first child died before its hello */
     /* The current child's last snapshot (snap_seq even: stable; odd: being
      * written), zeroed at each child's death. Read with
      * engine_link_snapshot(). */
@@ -180,6 +217,22 @@ typedef struct EngineLink {
 /* A consistent copy of the link's last snapshot (any thread); 0, or -1 when
  * no child has sent one since its start. */
 int engine_link_snapshot(EngineLink *l, EpSnapshot *out);
+
+/* A copy (malloc'd) of the last child's /v1/config document, or NULL. */
+char *engine_link_config(EngineLink *l);
+
+/* Asks the current child for text (EP_TEXT_METRICS) and waits up to
+ * timeout_ns for it: the malloc'd answer, or NULL when no child serves or
+ * it did not answer in time. From a proc (it parks), not the link's. */
+char *engine_link_text(EngineLink *l, uint8_t what, int64_t timeout_ns);
+
+/* The child: renders the answer to a text call (malloc'd, or NULL). Runs
+ * on a proc of its own in the child. */
+extern char *(*engine_child_text)(uint8_t what);
+
+/* The child: its /v1/config document, sent once after the hello (NULL:
+ * none). Set before the root runs; the result is freed by the caller. */
+extern char *(*engine_child_config_json)(void);
 
 /* The link proc's body (an xtc_child_spec fn, TRANSIENT, in each engine's
  * place); arg is the EngineLink. Returns after XTC_APP_SHUTDOWN_MSG once
@@ -201,6 +254,10 @@ typedef struct {
      * job_free releases. */
     EngineJob *(*build)(void *ud, int eng, const EngineJob *spec, JobSpecRead *rd);
     void (*job_free)(void *ud, EngineJob *job);
+    /* A finished job's outputs besides the EpDone (an encoder job's
+     * vectors or scores), as a malloc'd buffer in *out (NULL: none); NULL
+     * when the server's jobs have none. */
+    void (*output)(void *ud, const EngineJob *job, void **out, size_t *len);
     void  *ud;
 } engine_child_ops_t;
 
@@ -211,6 +268,10 @@ typedef struct EngineChild {
     xtc_pid_t                 link_pid;   /* the parent link, once it runs */
     struct EngineChildState  *state;
 } EngineChild;
+
+/* The child fills the fixed part of its hello (EpHello beyond protocol,
+ * n_engines and capacity); NULL: nothing more. Set before the root runs. */
+extern void (*engine_child_hello_fill)(EpHello *h);
 
 /* The child's root: receives the parent's frames (as xtc_recv messages:
  * one frame each) and admits, cancels and calls. arg is the EngineChild;

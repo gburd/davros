@@ -2,6 +2,7 @@
  * api/embeddings.c — POST /v1/embeddings. See api/embeddings.h.
  */
 #include "api/embeddings.h"
+#include "api/job_wire.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
 #include "transformer/embed.h"
@@ -162,8 +163,14 @@ EmbedJob *api_embeddings_parse(const ApiContext *ctx, const char *body, size_t l
 }
 
 int api_embeddings_batched(const ApiContext *ctx) {
-    return ctx && !ctx->cfg->is_encoder && ctx->engine.core && ctx->parallel_slots > 1 &&
-           !ctx->n_parts;
+    return ctx && !ctx->cfg->is_encoder && api_engine_pools_rows(ctx) && ctx->parallel_slots > 1;
+}
+
+int api_engine_pools_rows(const ApiContext *ctx) {
+    if (ctx->engine.core) return !ctx->n_parts;
+    /* --isolate-engine: the engine process's hello says what its core does. */
+    const EngineLink *l = &ctx->elink;
+    return ctx->server_config.isolate_engine && atomic_load(&l->have_hello) && l->hello.pool_rows;
 }
 
 EngineJob **api_embeddings_rows(EmbedJob *ej, int *n) {
@@ -198,6 +205,56 @@ void api_embeddings_rows_done(const ApiContext *ctx, EmbedJob *ej, int ok) {
         }
         embed_pool_finish(ctx->cfg, ej->vecs + (size_t)i * ej->dim, ej->lens[i]);
     }
+}
+
+/* What the run reads: the token ids of each input and the pooling. */
+void api_embeddings_wire_in(const EmbedJob *ej, JobWire *w) {
+    job_wire_int(w, ej->n);
+    job_wire_int(w, ej->pooling);
+    job_wire_int(w, ej->step_timeout_s);
+    for (int i = 0; i < ej->n; i++) job_wire_ints(w, ej->ids[i], ej->lens[i]);
+}
+
+EngineJob *api_embeddings_from_wire(const ApiContext *ctx, JobWireRd *r) {
+    const int n = job_wire_get_int(r);
+    if (r->bad || n <= 0 || n > EMBED_MAX_INPUTS) return NULL;
+    EmbedJob *ej = (EmbedJob *)calloc(1, sizeof(*ej));
+    if (!ej) return NULL;
+    ej->n = n;
+    ej->dim = ej->out_dim = ctx->cfg->dim;
+    ej->pooling = job_wire_get_int(r);
+    ej->step_timeout_s = job_wire_get_int(r);
+    ej->ids = (int **)calloc((size_t)n, sizeof(int *));
+    ej->lens = (int *)calloc((size_t)n, sizeof(int));
+    ej->vecs = (float *)malloc((size_t)n * (size_t)ej->dim * sizeof(float));
+    int bad = !ej->ids || !ej->lens || !ej->vecs;
+    for (int i = 0; !bad && i < n; i++) {
+        ej->ids[i] = job_wire_get_ints(r, EMBED_MAX_TOKENS, &ej->lens[i]);
+        bad = r->bad || !ej->ids[i];
+    }
+    if (bad) { api_embeddings_free(ej); return NULL; }
+    ej->job.request = (void *)&k_embed_tag;
+    ej->job.free_fn = embed_free_fn;
+    ej->err = TN_ERR_UNSUPPORTED;
+    return &ej->job;
+}
+
+/* The run's result: its error, why it stopped, and on success the vectors
+ * (before the reply's pooling, which the server does). */
+void api_embeddings_wire_out(const EngineJob *job, JobWire *w) {
+    const EmbedJob *ej = (const EmbedJob *)(const void *)job;
+    job_wire_int(w, (int)ej->err);
+    job_wire_int(w, ej->stopped);
+    if (ej->err == TN_OK) job_wire_floats(w, ej->vecs, ej->n * ej->dim);
+}
+
+int api_embeddings_take_out(EngineJob *job, JobWireRd *r) {
+    EmbedJob *ej = (EmbedJob *)job;
+    ej->err = (TernaryError)job_wire_get_int(r);
+    ej->stopped = job_wire_get_int(r);
+    if (!r->bad && ej->err == TN_OK) job_wire_get_floats(r, ej->vecs, ej->n * ej->dim);
+    if (r->bad) ej->err = TN_ERR_INVALID_ARGS;
+    return r->bad ? -1 : 0;
 }
 
 static int job_aborted(void *job) { return engine_job_should_stop((EngineJob *)job) != 0; }

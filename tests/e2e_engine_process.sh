@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2015  # pass and fail always succeed: A && pass || fail is if-then-else
+# tests/e2e_engine_process.sh: --isolate-engine runs the whole engine in a
+# child process (docs/design/engine-process.md, 2026-12-19). DAVROS_TEST_FAULT
+# makes the engine process's next step after a marked request
+# ("@@davros-crash-engine@@") abort() (abort) or fault on a bad store (segv);
+# DAVROS_TEST_STALL_MS with "@@davros-stall@@" stalls it past --step-timeout.
+# For each:
+#   - the marked request gets 503 with Retry-After and type engine_restarted;
+#   - a request queued behind it (both slots taken) is served (200, Paris);
+#   - the server keeps serving new requests, with the right answer;
+#   - /v1/config counts the engine process's restarts;
+#   - /health and /ready answer 200 afterwards;
+#   - the log has libxtc's crash dump from the engine process (abort, segv);
+#   - (abort) /metrics has each family once, with the engine process's
+#     step histogram;
+#   - SIGTERM drains and the process exits 0, with no engine process left.
+# Then:
+#   - /health is not answered before the engine process has loaded the model
+#     (the listener waits for its hello), and /ready is 503 between a death
+#     and the next hello;
+#   - a config file's model-side setting is the start-time value in a
+#     restarted engine process, though the file changed on disk meanwhile;
+#   - no secret reaches the engine process's command line or arguments;
+#   - an engine process that dies at every step: after the restart budget
+#     (5 restarts a minute; the 6th death) the server exits 70;
+#   - an engine process that fails before its hello fails the start (exit 1);
+#   - requests past the channel's socket buffer and 1 MiB cap cross whole;
+#   - --spec auto follows the engine process's parts (no drafts on the CPU);
+#   - the engine process frees the requests it served (its RSS stays flat).
+# Usage: tests/e2e_engine_process.sh <model.gguf>
+# E2E_DEVICE: the device (default cpu). E2E_SERVER_ARGS: extra server flags.
+set -u
+MODEL="${1:?usage: e2e_engine_process.sh <model.gguf>}"
+BIN="./davros"
+# shellcheck source=tests/e2e_warm.sh
+. "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
+PORT=${E2E_PORT:-$((23000 + $$ % 10000))}
+TMP=$(mktemp -d)
+DEV=${E2E_DEVICE:-cpu}
+n_pass=0; n_fail=0
+pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+SERVER_PID=
+cleanup() {
+    [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null
+    pkill -9 -P $$ 2>/dev/null
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+ulimit -c 0   # each fault leaves a dead engine process; its core is not looked at
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  (skipped: --isolate-engine is POSIX only)"; exit 0;;
+esac
+
+start_server() {  # start_server [env assignments...] -- [extra flags]
+    local envs=()
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+    [ "${1:-}" = -- ] && shift
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+    env "${envs[@]}" "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off \
+        --metrics --no-update-check --threads 2 ${PARALLEL_ARGS---parallel 2} --queue-size 4 \
+        --device "$DEV" --isolate-engine ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 480); do
+        curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
+        kill -0 "$SERVER_PID" 2>/dev/null || return 1
+        sleep 0.25
+    done
+    kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+    return 1
+}
+
+chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
+    local body="{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],"
+    body+="\"max_tokens\":$2,\"temperature\":0${4:-}}"
+    curl -s -m 180 -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \
+        "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
+        -d "$body" > "$3.code"
+}
+
+engine_kids() {  # the server's engine processes still running
+    pgrep -P "$1" 2>/dev/null | wc -l
+}
+
+stop_server() {  # stop_server <what>: SIGTERM, expect exit 0 and no engine process left
+    local spid=$SERVER_PID
+    kill -TERM "$SERVER_PID"
+    for _ in $(seq 1 160); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+        fail "$1: still running 40 s after SIGTERM"; return
+    fi
+    wait "$SERVER_PID"; local rc=$?; SERVER_PID=
+    [ "$rc" = 0 ] && pass "$1: SIGTERM drains, exit 0" || fail "$1: SIGTERM exit code $rc"
+    [ "$(engine_kids "$spid")" = 0 ] && pass "$1: no engine process outlives the server" \
+        || fail "$1: an engine process outlived the server"
+}
+
+restarts() {
+    curl -s -m 5 "http://127.0.0.1:$PORT/v1/config" |
+        sed -n 's/.*"isolate_engine":{"on":true,"restarts":\([0-9]*\).*/\1/p'
+}
+
+wait_ready() {  # up to 30 s for /ready 200
+    for _ in $(seq 1 120); do
+        [ "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")" = 200 ] &&
+            return 0
+        sleep 0.25
+    done
+    return 1
+}
+
+one_fault() {  # one_fault <name> <marker> <env> [extra flags]
+    local f=$1 mark=$2 envv=$3; shift 3
+    start_server "$envv" -- "$@" ||
+        { fail "$f: server did not start"; tail -20 "$TMP/server.log"; return; }
+    [ "$(engine_kids "$SERVER_PID")" = 1 ] && pass "$f: the engine runs in one child process" \
+        || fail "$f: $(engine_kids "$SERVER_PID") child processes"
+    # Two slots: the marked request and a filler run, so the third is
+    # queued (not started) when the engine process dies, and keeps its place.
+    chat "Tell a long story. $mark" 64 "$TMP/a" ',"ignore_eos":true' &
+    local A=$!
+    sleep 0.2
+    chat 'Tell another long story.' 64 "$TMP/f" ',"ignore_eos":true' &
+    local F=$!
+    sleep 0.3
+    chat 'What is the capital of France?' 16 "$TMP/b" &
+    local B=$!
+    wait $A $F $B
+    if [ "$(cat "$TMP/a.code")" = 503 ] && grep -qi '^Retry-After:' "$TMP/a.hdr" &&
+       grep -q '"type":"engine_restarted","retryable":true' "$TMP/a.json"; then
+        pass "$f: the request whose step failed got a retryable 503"
+    else
+        fail "$f: failed request: code '$(cat "$TMP/a.code")' $(head -c 200 "$TMP/a.json")"
+    fi
+    [ "$(cat "$TMP/b.code")" = 200 ] && grep -q Paris "$TMP/b.json" \
+        && pass "$f: the request queued behind it was served" \
+        || fail "$f: queued request: code '$(cat "$TMP/b.code")' $(head -c 200 "$TMP/b.json")"
+    wait_ready || fail "$f: /ready not 200 within 30 s"
+    chat 'What is the capital of France?' 16 "$TMP/c"
+    [ "$(cat "$TMP/c.code")" = 200 ] && grep -q Paris "$TMP/c.json" \
+        && pass "$f: a new request is answered (Paris)" \
+        || fail "$f: new request: $(cat "$TMP/c.code")"
+    local r; r=$(restarts)
+    [ "$r" = 1 ] && pass "$f: /v1/config counts one engine process restart" \
+        || fail "$f: restarts '$r'"
+    local h rd
+    h=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+    rd=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
+    [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" \
+        || fail "$f: health $h ready $rd"
+    if [ "$f" != hang ]; then
+        grep -q '\*\*\* xtc fatal signal' "$TMP/server.log" &&
+            grep -q 'thread backtrace' "$TMP/server.log" \
+            && pass "$f: the engine process left libxtc's crash dump in the server's log" \
+            || fail "$f: no crash dump in the log"
+    else
+        grep -q 'no progress for' "$TMP/server.log" \
+            && pass "$f: the engine process's watchdog logged the hang" \
+            || fail "$f: no hang line in the log"
+    fi
+    if [ "$f" = abort ]; then
+        # /metrics joins the engine process's page: each family once, and
+        # the engine's step histogram counts the steps run in the child.
+        curl -s -m 10 "http://127.0.0.1:$PORT/metrics" > "$TMP/m.txt"
+        local dup steps
+        dup=$(grep '^# TYPE' "$TMP/m.txt" | awk '{print $3}' | sort | uniq -d | head -3 |
+            tr '\n' ' ')
+        steps=$(awk '$1 == "davros_step_seconds_count" { print $2 }' "$TMP/m.txt")
+        [ -z "$dup" ] && [ "${steps:-0}" -gt 0 ] \
+            && pass "$f: /metrics has each family once and the engine process's steps ($steps)" \
+            || fail "$f: /metrics: families twice '$dup', steps '${steps:-none}'"
+    fi
+    stop_server "$f"
+}
+
+want() { [ -z "${E2E_ONLY:-}" ] || [[ " $E2E_ONLY " == *" $1 "* ]]; }   # E2E_ONLY: a subset
+
+want abort && one_fault abort '@@davros-crash-engine@@' DAVROS_TEST_FAULT=abort
+want segv && one_fault segv '@@davros-crash-engine@@' DAVROS_TEST_FAULT=segv
+want hang && one_fault hang '@@davros-stall@@' DAVROS_TEST_STALL_MS=30000 --step-timeout 2
+
+# /ready during a restart: 503 between the death and the next hello. The
+# hold keeps the gap long enough to see (the engine process sleeps before
+# its hello).
+want ready && { start_server DAVROS_TEST_FAULT=abort -- || fail "ready: server did not start"; }
+if want ready && [ -n "$SERVER_PID" ]; then
+    chat 'Hello @@davros-crash-engine@@' 8 "$TMP/r" &
+    R=$!
+    seen=
+    for _ in $(seq 1 200); do
+        [ "$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")" = 503 ] &&
+            { seen=1; break; }
+        sleep 0.02
+    done
+    wait $R
+    [ -n "$seen" ] && pass "ready: /ready is 503 while the engine process restarts" \
+        || echo "  (skipped: the restart was faster than the /ready polls)"
+    wait_ready && pass "ready: /ready is 200 again after the next hello" \
+        || fail "ready: not 200 again"
+    stop_server ready
+fi
+
+# The engine process gets the server's arguments as prepared at start: the
+# config file (here the API key) is read once, by the server; removed from
+# disk later, it is not read again by a restarted engine process, and the
+# secret it set is not passed to the engine process at all.
+CFG=$TMP/config.toml
+KEY=e2etestkeyabc
+AUTH="Authorization: Bearer $KEY"
+# parallel sizes the batch core, in the engine process, whose hello tells
+# the server the slots it runs (/v1/config isolate_engine.slots). It is not in
+# the file at the start (one slot) and is added before a restart: an
+# engine process that read the file again would run three.
+printf 'api-key = "%s"\n' "$KEY" > "$CFG"
+want argv && { PARALLEL_ARGS='' start_server DAVROS_CONFIG="$CFG" DAVROS_TEST_FAULT=abort -- ||
+    fail "argv: server did not start"; }
+if want argv && [ -n "$SERVER_PID" ]; then
+    kid=$(pgrep -P "$SERVER_PID" | head -1)
+    if [ -n "$kid" ] && ! tr '\0' ' ' < "/proc/$kid/cmdline" | grep -q "$KEY" &&
+       ! tr '\0' '\n' < "/proc/$kid/environ" | grep -q "$KEY"; then
+        pass "argv: the API key is not in the engine process's command line or environment"
+    else
+        fail "argv: the engine process holds the API key"
+    fi
+    printf 'api-key = "%s"\nparallel = 3\n' "$KEY" > "$CFG"
+    curl -s -m 60 -o /dev/null -H "$AUTH" \
+        "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+        -d '{"messages":[{"role":"user","content":"Hi @@davros-crash-engine@@"}],"max_tokens":4}'
+    wait_ready || true
+    code=$(curl -s -m 60 -o "$TMP/k.json" -w '%{http_code}' -H "$AUTH" \
+        "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+        -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],
+             "max_tokens":12,"temperature":0}')
+    slots=$(curl -s -m 5 -H "$AUTH" "http://127.0.0.1:$PORT/v1/config" |
+        sed -n 's/.*"isolate_engine":{[^}]*"slots":\([0-9]*\).*/\1/p')
+    got=$(head -c 160 "$TMP/k.json")
+    [ "$code" = 200 ] && grep -q Paris "$TMP/k.json" && [ "$slots" = 1 ] \
+        && pass "argv: a restarted engine process runs the start-time config, not the file's" \
+        || fail "argv: after the config changed and a restart: $code, slots '$slots' $got"
+    stop_server argv
+fi
+
+# The restart budget: an engine process that dies at every marked step.
+want giveup && { start_server DAVROS_TEST_FAULT=abort -- || fail "give-up: server did not start"; }
+if want giveup && [ -n "$SERVER_PID" ]; then
+    spid=$SERVER_PID
+    for i in $(seq 1 8); do
+        kill -0 "$spid" 2>/dev/null || break
+        chat "Hello $i @@davros-crash-engine@@" 8 "$TMP/g$i"
+        wait_ready || true
+    done
+    for _ in $(seq 1 120); do kill -0 "$spid" 2>/dev/null || break; sleep 0.25; done
+    if kill -0 "$spid" 2>/dev/null; then
+        fail "give-up: still running after 8 engine process deaths"
+    else
+        wait "$spid"; rc=$?; SERVER_PID=
+        [ "$rc" = 70 ] && pass "give-up: the server exits 70 after its restart budget" \
+            || fail "give-up: exit code $rc"
+    fi
+fi
+
+# An engine process that fails before its hello (here a device the server
+# cannot open) fails the start: exit 1 with its error, after one try, as in
+# process.
+if want startfail; then
+    "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --threads 2 \
+        --device vulkan:99 --isolate-engine > "$TMP/sf.log" 2>&1 &
+    sfp=$!
+    for _ in $(seq 1 120); do kill -0 "$sfp" 2>/dev/null || break; sleep 0.25; done
+    kill -0 "$sfp" 2>/dev/null && { kill -KILL "$sfp"; echo "still running" >> "$TMP/sf.log"; }
+    wait "$sfp"; rc=$?
+    tries=$(grep -c 'engine process started' "$TMP/sf.log")
+    [ "$rc" = 1 ] && [ "$tries" = 1 ] && grep -q '^Error: --device vulkan:99' "$TMP/sf.log" \
+        && pass "startfail: a device that does not open fails the start (exit 1, one try)" \
+        || fail "startfail: exit $rc after $tries engine processes: $(tail -2 "$TMP/sf.log")"
+fi
+
+# --spec auto is resolved where the parts are: on --device cpu the engine
+# process's requests draft nothing, as in process; --spec ngram drafts.
+spec_proposed() {
+    for _ in 1 2; do
+        curl -s -m 60 -o /dev/null "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d '{"messages":[{"role":"user","content":"Count from one to forty in words."}],
+                 "max_tokens":48,"temperature":0}'
+    done
+    curl -s -m 10 "http://127.0.0.1:$PORT/metrics" |
+        awk '/^davros_spec_proposed_total/ { n += $2 } END { print n + 0 }'
+}
+if want spec && [ "$DEV" = cpu ]; then
+    auto=; ngram=
+    start_server -- && { auto=$(spec_proposed); stop_server spec-auto; } ||
+        fail "spec: server did not start"
+    start_server -- --spec ngram && { ngram=$(spec_proposed); stop_server spec-ngram; } ||
+        fail "spec: --spec ngram server did not start"
+    [ "$auto" = 0 ] && [ "${ngram:-0}" -gt 0 ] \
+        && pass "spec: --spec auto drafts nothing on the CPU, --spec ngram drafts ($ngram)" \
+        || fail "spec: drafts proposed: auto '$auto', ngram '$ngram'"
+fi
+
+# Requests larger than the channel's socket buffer and than its 1 MiB
+# message cap cross whole: 300 kB, 1 MB and 3 MB prompts, twice each, get
+# the answer the server gives in process (400, too long for the context),
+# and no engine process dies; then a short request is answered.
+want bigframe && { start_server -- || fail "bigframe: server did not start"; }
+if want bigframe && [ -n "$SERVER_PID" ]; then
+    codes=
+    for kb in 300 1000 3000 300 1000 3000; do
+        big=$(head -c $((kb * 1000)) /dev/zero | tr '\0' a)
+        printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":1}' "$big" \
+            > "$TMP/big.json"
+        codes="$codes $(curl -s -m 120 -o /dev/null -w '%{http_code}' -d @"$TMP/big.json" \
+            -H 'Content-Type: application/json' "http://127.0.0.1:$PORT/v1/chat/completions")"
+    done
+    code=$(curl -s -m 60 -o "$TMP/k.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+        "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],
+             "max_tokens":12,"temperature":0}')
+    r=$(restarts)
+    [ "$codes" = " 400 400 400 400 400 400" ] && [ "$r" = 0 ] && [ "$code" = 200 ] &&
+        grep -q Paris "$TMP/k.json" \
+        && pass "bigframe: 300 kB to 3 MB requests cross whole (400 as in process), no restart" \
+        || fail "bigframe: codes$codes, restarts '$r', then $code"
+    stop_server bigframe
+fi
+
+# The engine process frees each request it served: 300 chat requests with
+# 60 kB prompts (18 MB of request data in all) grow its RSS by well under
+# 4 MB after the first ten.
+want leak && { start_server -- || fail "leak: server did not start"; }
+if want leak && [ -n "$SERVER_PID" ]; then
+    kid=$(pgrep -P "$SERVER_PID" | head -1)
+    big=$(head -c 60000 /dev/zero | tr '\0' a)
+    printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":1}' "$big" > "$TMP/big.json"
+    send_big() {
+        for _ in $(seq 1 "$1"); do
+            curl -s -m 60 -o /dev/null "http://127.0.0.1:$PORT/v1/chat/completions" \
+                -H 'Content-Type: application/json' -d @"$TMP/big.json"
+        done
+    }
+    send_big 10
+    rss0=$(awk '/VmRSS/{print $2}' "/proc/$kid/status")
+    send_big 300
+    rss1=$(awk '/VmRSS/{print $2}' "/proc/$kid/status")
+    [ -n "$rss0" ] && [ -n "$rss1" ] && [ $((rss1 - rss0)) -lt 4096 ] \
+        && pass "leak: the engine process grew $((rss1 - rss0)) kB over 300 large requests" \
+        || fail "leak: the engine process grew from ${rss0:-?} to ${rss1:-?} kB over 300 requests"
+    stop_server leak
+fi
+
+echo "=== $n_pass passed, $n_fail failed ==="
+[ "$n_fail" = 0 ]

@@ -18,7 +18,8 @@ uint64_t req_trace_key(const char *id) {
 }
 
 static const char *const g_kind[DV_TAIL_KINDS] = {
-    NULL, "step", "request", "admit", "queued", "started", "pieces", "done", "rejected", "end"
+    NULL, "step", "request", "admit", "queued", "started", "pieces", "done", "rejected", "end",
+    "steps"
 };
 
 const char *req_trace_kind_name(unsigned kind) {
@@ -108,6 +109,15 @@ static int walk_cb(const xtc_tail_rec_t *r, void *user) {
     if (r->source != XTC_TAIL_APP || r->kind == 0 || r->kind >= DV_TAIL_KINDS) return 0;
     if (r->kind == DV_TAIL_STEP) {
         add_step(w, r);
+        return 0;
+    }
+    if (r->kind == DV_TAIL_STEPS) {   /* steps the engine process counted for a choice */
+        for (int i = 0; i < w->n; i++) {
+            ReqTrace *t = &w->t[i];
+            if (!t->open || !xtc_pid_eq(r->pid, t->pid)) continue;
+            t->n_steps += (int)DV_TAIL_STEP_CORE(r->detail);
+            t->step_rows += (long long)DV_TAIL_STEP_ROWS(r->detail);
+        }
         return 0;
     }
     /* A request's own DV_TAIL_REQUEST first closes the proc's previous
