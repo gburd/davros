@@ -208,7 +208,8 @@ int main(int argc, char **argv) {
     states[0] = m.state;
     for (int k = 1; k < batch; k++) {
         states[k] = (RunState *)calloc(1, sizeof(RunState));
-        if (!states[k] || run_state_alloc(states[k], &m.config, n_pp + n_tg + 1) != TN_OK) {
+        if (!states[k] ||
+            run_state_alloc_model(states[k], &m.config, &m.moe_config, n_pp + n_tg + 1) != TN_OK) {
             fprintf(stderr, "out of memory\n");
             return 1;
         }
@@ -284,7 +285,7 @@ int main(int argc, char **argv) {
     if (n_tg > 0) report("tg", n_tg, ttg, reps);
     spec_batch_scratch_free(&sb);
     for (int k = 1; k < batch; k++) {
-        run_state_free(states[k]);
+        run_state_free_model(states[k], &m.config, &m.moe_config);
         free(states[k]);
     }
     free(blogits);
