@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: rng_float() below 1, planted bug 16 at 50 seeds (wip/w9-tests4, rows 1-58, 1-60)
+
+- What: rng_float() returns the largest float below 1 for the 64 states whose 31-bit draw rounds
+  to 2^31 as a float; test_sampling checks one such state. tests/dst/kvstore.c pins seed
+  0xe6d5c63add66b1da, on which planted bug 16 frees a write's record under the writer.
+- Why: rng_float() returned exactly 1.0 there (the sampling loops' fallback; a byte cast of
+  256.0 in nine test fillers). The default sweep caught bug 16 on 11 of its 200 seeds and none
+  of the first 50, so check-dst-bugs at DST_SEEDS=50 (the matrix's count) failed on master.
+- Affected: src/sampling/rng.c, tests/test_sampling.c, tests/test_moe_experts.c,
+  tests/dst/kvstore.c.
+
 ### 2026-12-22: no software prefetch in the MoE expert kernels (wip/w9-cpumoe3, row 5-254)
 
 - What: moe_experts.c's prefetch_row (a prefetcht1 per 64-byte line of the gate and up, or down,

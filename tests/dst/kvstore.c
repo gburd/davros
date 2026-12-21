@@ -959,10 +959,15 @@ int main(int argc, char **argv) {
      * had the coordinator skip the drain wait and read a put still in hand
      * as bytes in flight (row 3-105). 0x344b9addb2edba00: a server killed
      * inside its init's directory scan lost the index it was building,
-     * which LSan reports at exit (row 3-116). */
+     * which LSan reports at exit (row 3-116). 0xe6d5c63add66b1da: the
+     * chaos proc's forged 'D' names the write the writer is in, and
+     * planted bug 16 takes it and frees the record under the writer
+     * (ASan); 11 of the default 200 seeds do that, none of the first 50
+     * (row 1-60). */
     static const uint64_t pinned[] = { 0x93517228625d4d47ULL, 0xea33f0ddc54b2ca4ULL,
                                        0x99c0099aa6d6fdc8ULL, 0xbd04c34881f8320cULL,
-                                       0xadd5d62b210ee7ULL, 0x344b9addb2edba00ULL };
+                                       0xadd5d62b210ee7ULL, 0x344b9addb2edba00ULL,
+                                       0xe6d5c63add66b1daULL };
     for (size_t i = 0; argc <= 2 && i < sizeof(pinned) / sizeof(pinned[0]); i++) {
         const int was = g_buggify;
         g_buggify = 1;
