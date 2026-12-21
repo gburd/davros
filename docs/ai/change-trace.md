@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: Qwen3-MoE prompt steps keep their scratch between calls (wip/w9-cpumoe3, row 5-255)
+
+- What: qwen3moe_attention_forward_rows keeps its N-wide Q, K, V and attention-output buffers in
+  one grow-only per-thread buffer (s_q3_rows_buf), and parallel_matmul_q4k_tokens and
+  parallel_matmul_q6k_tokens keep their Q8K activations in per-thread buffers, instead of a
+  malloc and free per call.
+- Why: at 512 rows a step each buffer is 1-8 MB, which glibc maps and unmaps per call, so every
+  layer of every prompt pass faulted its pages in again: 2.3 M minor faults a pass on thor at 48
+  threads, 35% of the cycles in the kernel's page-table spin lock under the pool's tasks.
+  Qwen3-Coder-30B-A3B pp512 in one step 152 -> 223 tok/s (6/6 rounds, A/A 0.985-1.016, same
+  bits); 128-row steps, decode and Qwen4 (whose paths already used thread buffers) unchanged.
+- Tests: test_q4k_batch_tokens and test_q6k_matmul (a third 512-token call takes under 32
+  minor faults), test_forward_batch's test_qwen3moe_rows_scratch_kept (a third 2560-row step
+  likewise). On master each fails (337-374 and 160 faults, debug and release); with the change
+  0-13.
+- Affected: src/transformer/qwen3moe_attention.c, src/math/matmul_q4k.c, src/math/matmul_q6k.c,
+  the three tests, CHANGELOG.md.
+
 ### 2026-12-21: DFlash block drafts on the CPU (wip/w9-dflash, row 3-113)
 
 - What: arch `dflash` loads as a draft only (generic dense path, wide heads, no embedding or

@@ -13,6 +13,9 @@
 #include "threading/thread_pool.h"
 #include "sampling/rng.h"
 #include <stdint.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 #define Q4K_BYTES 144
 
@@ -70,6 +73,39 @@ static void check(int n_blocks, int d, int n_tokens, ThreadPool *tp) {
     }
     free(w); free(x); free(seq); free(bat);
 }
+
+#if defined(__linux__)
+/* Minor page faults this process has taken so far. */
+static long minor_faults(void) {
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+    return ru.ru_minflt;
+}
+
+/* A prompt step's Q8K activations (here 512 tokens x 8 blocks, 1.2 MB) stay
+ * in a per-thread buffer between calls: freed and allocated again, a large
+ * buffer is a fresh mapping each time (under make test's ASan always, under
+ * glibc when the frees trim the heap), and every call faulted it in again
+ * (2.3 M minor faults a 512-row Qwen3-Coder pass on 48 threads). The third
+ * call of one shape must take almost no new pages. */
+static void test_tokens_scratch_kept(void) {
+    const int n_blocks = 8, n = n_blocks * 256, d = 8, n_tokens = 512;
+    unsigned long long r; rng_seed(&r, 4242);
+    uint8_t *w = (uint8_t *)malloc((size_t)d * n_blocks * Q4K_BYTES);
+    for (int i = 0; i < d * n_blocks; i++) make_block(w + (size_t)i * Q4K_BYTES, &r);
+    float *x = (float *)malloc((size_t)n_tokens * n * sizeof(float));
+    for (int i = 0; i < n_tokens * n; i++) x[i] = rng_float(&r) * 2.0f - 1.0f;
+    float *out = (float *)malloc((size_t)n_tokens * d * sizeof(float));
+    parallel_matmul_q4k_tokens(out, x, w, n, d, n_tokens, NULL);
+    parallel_matmul_q4k_tokens(out, x, w, n, d, n_tokens, NULL);
+    const long f0 = minor_faults();
+    parallel_matmul_q4k_tokens(out, x, w, n, d, n_tokens, NULL);
+    const long took = minor_faults() - f0;
+    printf("    third call: %ld minor faults\n", took);
+    TEST_ASSERT(took < 32, "Q4_K token GEMM: a repeat call faults in no new scratch");
+    free(w); free(x); free(out);
+}
+#endif
 
 static void test_f32_batch(void) {
     ThreadPool *tp = threadpool_create(3);
@@ -134,5 +170,8 @@ int main(void) {
     printf("=== Q4_K batched-over-tokens (Phase 18-B) Tests ===\n");
     RUN_TEST(test_shapes);
     RUN_TEST(test_f32_batch);
+#if defined(__linux__)
+    RUN_TEST(test_tokens_scratch_kept);
+#endif
     TEST_SUMMARY();
 }

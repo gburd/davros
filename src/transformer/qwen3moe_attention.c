@@ -250,6 +250,7 @@ static inline void q3_add_bias(float *y, const float *b, int n) {
 
 /* Packed copies of the rotated dims of every head, for partial rotary. */
 static TN_THREAD_LOCAL TnThreadBuf s_q3_rot_buf;
+static TN_THREAD_LOCAL TnThreadBuf s_q3_rows_buf;   /* forward_rows' Q, K, V, output */
 
 /* Partial rotary (Phi-3, Config.rope_dim < head_dim): the first rot dims of
  * each Q and K head rotate, NEOX pairs (i, i + rot/2), the rest pass
@@ -512,8 +513,10 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
  * This arch's q_width/kv_width are independent of dim/hidden_dim (they may
  * exceed both, see this file's top-of-file comment), so it cannot reuse
  * SpecBatchScratch's dim/hidden_dim-wide buffers the way the dense path
- * does. It allocates its own N-wide Q/K/V/attention-output scratch here,
- * sized by the layer's q_width/kv_width, and frees it at the end of the call. */
+ * does. It keeps its own N-wide Q/K/V/attention-output scratch, sized by the
+ * layer's q_width/kv_width, in a grow-only per-thread buffer: a prompt
+ * step's is tens of MB, which malloc would map and unmap on every call, so
+ * every layer of every pass faulted it in again. */
 
 TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int *pos_arr,
                                               SpecBatchScratch *sb,
@@ -529,14 +532,14 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     int kv_width = layer_kv * head_dim;
     const int own_kv = config_kv_source(cfg, layer) == layer;   /* as the one-row path */
 
-    float *q_buf_all = (float *)malloc((size_t)n_tokens * q_width * sizeof(float));
-    float *k_buf_all = (float *)malloc((size_t)n_tokens * kv_width * sizeof(float));
-    float *v_buf_all = (float *)malloc((size_t)n_tokens * kv_width * sizeof(float));
-    float *attn_concat_all = (float *)malloc((size_t)n_tokens * q_width * sizeof(float));
-    if (!q_buf_all || !k_buf_all || !v_buf_all || !attn_concat_all) {
-        free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);
-        return TN_ERR_OOM;
-    }
+    /* Each part starts on a 64-byte boundary. */
+    const size_t q_n = ((size_t)n_tokens * (size_t)q_width + 15) & ~(size_t)15;
+    const size_t kv_n = ((size_t)n_tokens * (size_t)kv_width + 15) & ~(size_t)15;
+    float *q_buf_all = (float *)tn_thread_buf(&s_q3_rows_buf, (2 * q_n + 2 * kv_n) * sizeof(float));
+    if (!q_buf_all) return TN_ERR_OOM;
+    float *k_buf_all = q_buf_all + q_n;
+    float *v_buf_all = k_buf_all + kv_n;
+    float *attn_concat_all = v_buf_all + kv_n;
 
     /* Whole-batch-call step-timing granularity (Stage 5.5); same 4/5/9/10/11/12
      * mapping as attention_forward_rows() -- see that function's comment. */
@@ -642,10 +645,7 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
                               head_dim, kv_mul, q_width, 0.0f, 0.0f, NULL,
                               0, 0, 0, 0, 0, NULL, 0, sb->attn_end };
         q3_layer_args(&ra, cfg, w, layer, head_dim);
-        if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
-            free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);
-            return TN_ERR_OOM;
-        }
+        if (q3_read_phase(&ra, n_heads, tp) != TN_OK) return TN_ERR_OOM;
     }
     if (t_step) {
         tn_step_timing_add(TN_STEP_11_ATTN_SCORE,
@@ -678,9 +678,5 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
                            tn_step_timing_now_ns() - t_step);
     }
 
-    free(q_buf_all);
-    free(k_buf_all);
-    free(v_buf_all);
-    free(attn_concat_all);
     return TN_OK;
 }

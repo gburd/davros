@@ -1241,7 +1241,10 @@ void parallel_matmul_q4k_tokens(float *out, const float *x, const uint8_t *w_q4k
                                 int n, int d, int n_tokens, ThreadPool *tp) {
     int n_blocks = n / Q4K_SUPER;
     if (n_tokens <= 0 || n_blocks <= 0) return;
-    TnQ8KActBlock *acts = (TnQ8KActBlock *)malloc((size_t)n_tokens * n_blocks * sizeof(TnQ8KActBlock));
+    /* Not s_q8k: the per-token fallback below uses that one. */
+    static TN_THREAD_LOCAL TnThreadBuf s_q8k_tokens;
+    TnQ8KActBlock *acts = (TnQ8KActBlock *)tn_thread_buf(
+        &s_q8k_tokens, (size_t)n_tokens * (size_t)n_blocks * sizeof(TnQ8KActBlock));
     if (!acts) {   /* OOM: fall back to per-token calls (same results) */
         for (int t = 0; t < n_tokens; t++)
             parallel_matmul_q4k(out + (size_t)t * d, x + (size_t)t * n, w_q4k, n, d, tp);
@@ -1255,11 +1258,9 @@ void parallel_matmul_q4k_tokens(float *out, const float *x, const uint8_t *w_q4k
         const int units = (d + Q4KL_R - 1) / Q4KL_R;
         if (!tp) matmul_q4k_lane_task(&args, 0, 0, units);
         else threadpool_dispatch_chunked(tp, matmul_q4k_lane_task, &args, units, 0);
-        free(acts);
         return;
     }
 #endif
     if (!tp) matmul_q4k_tokens_task(&args, 0, 0, d);
     else threadpool_dispatch(tp, matmul_q4k_tokens_task, &args, d);
-    free(acts);
 }

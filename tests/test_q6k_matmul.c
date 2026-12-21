@@ -11,6 +11,9 @@
 #include "threading/thread_pool.h"
 #include "sampling/rng.h"
 #include <stdint.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 static uint16_t f32_to_fp16(float f) {
     uint32_t u; memcpy(&u, &f, 4);
@@ -75,6 +78,31 @@ static void check_batched(int nb, int d, int nt, unsigned long long seed) {
     free(w); free(x); free(seq); free(bat);
 }
 
+#if defined(__linux__)
+/* Like test_q4k_batch_tokens.c's test_tokens_scratch_kept(): the Q8K
+ * activations of a 512-token call stay in a per-thread buffer, so the third
+ * call of one shape faults in no new scratch. */
+static void test_tokens_scratch_kept(void) {
+    const int nb = 8, n = nb * 256, d = 8, nt = 512;
+    unsigned long long r; rng_seed(&r, 4343);
+    uint8_t *w = (uint8_t *)malloc((size_t)d * nb * TN_Q6K_BYTES);
+    for (int i = 0; i < d * nb; i++) make_block(w + (size_t)i * TN_Q6K_BYTES, &r);
+    float *x = (float *)malloc((size_t)nt * n * sizeof(float));
+    for (int i = 0; i < nt * n; i++) x[i] = rng_float(&r) - 0.5f;
+    float *out = (float *)malloc((size_t)nt * d * sizeof(float));
+    struct rusage r0, r1;
+    parallel_matmul_q6k_tokens(out, x, w, n, d, nt, NULL);
+    parallel_matmul_q6k_tokens(out, x, w, n, d, nt, NULL);
+    getrusage(RUSAGE_SELF, &r0);
+    parallel_matmul_q6k_tokens(out, x, w, n, d, nt, NULL);
+    getrusage(RUSAGE_SELF, &r1);
+    const long took = r1.ru_minflt - r0.ru_minflt;
+    printf("    third call: %ld minor faults\n", took);
+    TEST_ASSERT(took < 32, "Q6_K token GEMM: a repeat call faults in no new scratch");
+    free(w); free(x); free(out);
+}
+#endif
+
 static void test_batched_tokens(void) {
     check_batched(3, 11, 4, 707);
     check_batched(18, 10, 9, 808);
@@ -99,5 +127,8 @@ int main(void) {
     printf("=== Fused Q6_K matmul Tests ===\n");
     RUN_TEST(test_row_dot);
     RUN_TEST(test_batched_tokens);
+#if defined(__linux__)
+    RUN_TEST(test_tokens_scratch_kept);
+#endif
     TEST_SUMMARY();
 }

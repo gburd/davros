@@ -34,6 +34,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 #define TOL 1e-3f
 
@@ -1194,6 +1197,52 @@ static void test_qwen3moe_batch_matches_sequential(void) {
     free_qwen3moe_ternary_model(&w);
 }
 
+#if defined(__linux__)
+/* The wide-head attention's N-wide Q, K, V and output buffers stay in a
+ * per-thread buffer between steps: allocated and freed per call, a long
+ * prompt step's (tens of MB on Qwen3-30B-A3B) is a fresh mapping each time
+ * (under make test's ASan always, under glibc when the free trims the
+ * heap), and every layer of every pass faulted it in again. Here 2560 rows
+ * make each buffer 80-160 KB; the third identical step (the same positions,
+ * so the KV pages are the first step's) must take almost no new pages. */
+static void test_qwen3moe_rows_scratch_kept(void) {
+    tn_simd_init();
+    Config cfg;
+    TransformerWeights w;
+    MoEConfig mc;
+    build_qwen3moe_ternary_model(&cfg, &w, &mc);
+    enum { N = 2560 };
+    cfg.seq_len = N;
+    RunState s;
+    TEST_ASSERT(run_state_alloc_ex(&s, &cfg, N, /*skip_kv_cache=*/true) == TN_OK &&
+                qwen3moe_run_state_alloc(&s, &cfg, &mc, N) == TN_OK, "Q3MoE run state");
+    sw_init(&s.sw, N, 0);
+    SpecBatchScratch sb;
+    TEST_ASSERT(spec_batch_scratch_alloc(&sb, &cfg, N) == TN_OK, "Q3MoE scratch");
+    int *tokens = (int *)malloc(N * sizeof(int));
+    float *logits = (float *)malloc((size_t)N * Q3_VOCAB * sizeof(float));
+    for (int k = 0; k < N; k++) tokens[k] = k % Q3_VOCAB;
+    struct rusage r0, r1;
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) getrusage(RUSAGE_SELF, &r0);
+        ok &= transformer_forward_batch(tokens, 0, N, &cfg, &w, &s, &sb, &mc, NULL,
+                                        logits) == TN_OK;
+    }
+    getrusage(RUSAGE_SELF, &r1);
+    const long took = r1.ru_minflt - r0.ru_minflt;
+    printf("    third step: %ld minor faults\n", took);
+    TEST_ASSERT(ok, "Q3MoE 2560-row steps run");
+    TEST_ASSERT(took < 32, "Qwen3-MoE attention rows: a repeat step faults in no new scratch");
+    free(tokens);
+    free(logits);
+    spec_batch_scratch_free(&sb);
+    qwen3moe_run_state_free(&s, &cfg);
+    run_state_free(&s);
+    free_qwen3moe_ternary_model(&w);
+}
+#endif
+
 /* Qwen3 QK-norm rows from several sequences in one step equal each
  * sequence's own sequential forward (2026-11-16, ROADMAP 3.1): A and B decode
  * one row each on their own histories while C prefills two tokens in the
@@ -1732,6 +1781,9 @@ int main(void) {
     RUN_TEST(test_qwen3moe_batch_matches_sequential);
     RUN_TEST(test_qwen3moe_multi_matches_sequential);
     RUN_TEST(test_qwen3moe_paged_matches_contiguous);
+#if defined(__linux__)
+    RUN_TEST(test_qwen3moe_rows_scratch_kept);
+#endif
     RUN_TEST(test_qwen35_multi_matches_sequential);
     RUN_TEST(test_qwen35_rollback_matches_kept_rows);
     RUN_TEST(test_qwen35_paged_matches_contiguous);

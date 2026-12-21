@@ -567,29 +567,26 @@ void parallel_matmul_q6k_tokens(float *out, const float *x, const uint8_t *w_q6k
     if (n_blocks <= 0 || n_tokens <= 0) return;
     TnQ8KActBlock stack_acts[16];
     size_t need = (size_t)n_tokens * n_blocks;
+    static TN_THREAD_LOCAL TnThreadBuf s_q8k_tokens;
     TnQ8KActBlock *acts = need <= 16 ? stack_acts
-                        : (TnQ8KActBlock *)malloc(need * sizeof(TnQ8KActBlock));
+                        : (TnQ8KActBlock *)tn_thread_buf(&s_q8k_tokens,
+                                                         need * sizeof(TnQ8KActBlock));
     if (!acts) return;   /* OOM: leave out untouched (caller-visible zeros/garbage) */
     tn_quantize_q8k_rows(acts, x, n, n_tokens, tp);
     MatmulQ6KArgs args = { out, w_q6k, acts, n_blocks, d, n_tokens, NULL };
 #if TN_HAS_AVX2
-    if (q6k_amx_run(&args, tp)) {
-        if (acts != stack_acts) free(acts);
-        return;
-    }
+    if (q6k_amx_run(&args, tp)) return;
 #endif
 #if Q6K_LANE
     if ((args.lane = q6k_lane_pack_tokens(acts, n_blocks, n_tokens)) != NULL) {
         const int units = (d + Q6KL_R - 1) / Q6KL_R;
         if (!tp) matmul_q6k_lane_task(&args, 0, 0, units);
         else threadpool_dispatch_chunked(tp, matmul_q6k_lane_task, &args, units, 0);
-        if (acts != stack_acts) free(acts);
         return;
     }
 #endif
     if (!tp) matmul_q6k_task(&args, 0, 0, d);
     else threadpool_dispatch(tp, matmul_q6k_task, &args, d);
-    if (acts != stack_acts) free(acts);
 }
 
 void parallel_matmul_q6k(float *out, const float *x, const uint8_t *w_q6k,
