@@ -211,6 +211,40 @@ static float shared_expert_weight(const TransformerWeights *w, int layer, const 
     return (float)(1.0 / (1.0 + exp(-d)));
 }
 
+/* Rows from which a prompt step's routing (top-k and the shared expert's
+ * gate, per row) is spread over the pool: a row costs a few microseconds
+ * (Qwen4's 256 experts: 5 ms a layer for 512 rows on one thread). */
+#define MOE_ROUTE_DISPATCH_ROWS 16
+
+/* route_rows_task's arguments: forward_rows_impl's router logits, picks
+ * and weights ([rows][n_pick]), and the normed rows the shared gate reads. */
+typedef struct {
+    float *logits;
+    int *pick;
+    float *wgt;
+    const float *xb;
+    const TransformerWeights *w;
+    const MoERouterOpts *ropts;
+    int layer, ne, top_k, n_pick, dim, shared;
+} RouteRowsArgs;
+
+/* Rows [start, end)'s top-k and weights, then the shared expert last with
+ * its gate's weight (as in moe_fused_try). Each row reads and writes only
+ * its own slots, so the rows may run on any threads. */
+static void route_rows_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const RouteRowsArgs *a = (const RouteRowsArgs *)arg;
+    for (int k = start; k < end; k++) {
+        int *pk = a->pick + (size_t)k * a->n_pick;
+        float *wk = a->wgt + (size_t)k * a->n_pick;
+        moe_router_select(a->logits + (size_t)k * a->ne, pk, wk, a->ne, a->top_k, a->ropts);
+        pk[a->top_k] = a->shared ? a->ne : -1;
+        wk[a->top_k] = a->shared ? shared_expert_weight(a->w, a->layer,
+                                                        a->xb + (size_t)k * a->dim, a->dim)
+                                 : 1.0f;
+    }
+}
+
 static MoERouterOpts layer_router_opts(const TransformerWeights *w, const MoEConfig *mc,
                                        int layer) {
     MoERouterOpts o = { mc->expert_gating_func, mc->expert_weights_norm,
@@ -468,13 +502,17 @@ static int forward_rows_impl(SpecBatchScratch *sb, int n_rows, const Transformer
     tn_matmul_f32_batch(logits, sb->xb, (const float *)w->moe_gate_w[layer], dim, ne, n_rows, tp);
     const MoERouterOpts ropts = layer_router_opts(w, mc, layer);
     moe_route_fix_layer(layer);   /* --fit-measure's fixed routing; no-op otherwise */
+    RouteRowsArgs ra = { logits, pick, wgt, sb->xb, w, &ropts, layer, ne, top_k, n_pick, dim,
+                         shared };
+    /* A fixed-routing context counts rows on this thread: route in order here. */
+    if (tp && n_rows >= MOE_ROUTE_DISPATCH_ROWS && !moe_route_fix_get())
+        threadpool_dispatch(tp, route_rows_task, &ra, n_rows);
+    else
+        route_rows_task(&ra, 0, 0, n_rows);
     memset(used, 0, (size_t)ne);
     for (int k = 0; k < n_rows; k++) {
         int *pk = pick + (size_t)k * n_pick;
         float *wk = wgt + (size_t)k * n_pick;
-        moe_router_select(logits + (size_t)k * ne, pk, wk, ne, top_k, &ropts);
-        pk[top_k] = shared ? ne : -1;   /* the shared expert, last as in moe_fused_try */
-        wk[top_k] = shared ? shared_expert_weight(w, layer, sb->xb + (size_t)k * dim, dim) : 1.0f;
         for (int i = 0; i < top_k; i++) {
             if (picks) {
                 picks[(size_t)k * top_k + i] = pk[i];

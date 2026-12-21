@@ -337,6 +337,8 @@ typedef struct {
     TransformerWeights w;
     uint8_t *g, *u, *dn, *sg, *su, *sd;
     float *router, *norm;
+    float *sh_gate;           /* the shared expert's sigmoid gate (Qwen2-MoE) */
+    float *sh_gate_layers[1];
     int sh_type[3];
 } RowsModel;
 
@@ -411,6 +413,10 @@ static void rows_model_build(RowsModel *m, int with_shared, int kind, unsigned l
     w->moe_shared_w3[0] = (tn_i8 *)m->su;
     w->moe_shared_w2[0] = (tn_i8 *)m->sd;
     for (int i = 0; i < 3; i++) m->sh_type[i] = GGUF_TYPE_Q4_K;
+    m->sh_gate = (float *)malloc(sizeof(float) * DIM);
+    for (int i = 0; i < DIM; i++) m->sh_gate[i] = rng_float(r) - 0.5f;
+    m->sh_gate_layers[0] = m->sh_gate;
+    w->moe_shared_gate = m->sh_gate_layers;
     w->shared_w1_type_per_layer = &m->sh_type[0];
     w->shared_w2_type_per_layer = &m->sh_type[1];
     w->shared_w3_type_per_layer = &m->sh_type[2];
@@ -421,6 +427,8 @@ static void rows_model_free(RowsModel *m) {
     free(w->moe_w1[0]); free(w->moe_w2[0]); free(w->moe_w3[0]);
     free(w->moe_gate_w); free(w->moe_w1); free(w->moe_w2); free(w->moe_w3);
     free(w->moe_shared_w1); free(w->moe_shared_w2); free(w->moe_shared_w3);
+    free(m->sh_gate);
+    w->moe_shared_gate = NULL;
     w->shared_w1_type_per_layer = w->shared_w2_type_per_layer = w->shared_w3_type_per_layer = NULL;
     weights_free_pointers(w);
     free(m->g); free(m->u); free(m->dn); free(m->sg); free(m->su); free(m->sd);
@@ -770,7 +778,8 @@ static void test_ffn_rows_match_single(void) {
         const int with_shared = c & 1, kind = c >> 1;
         RowsModel m;
         rows_model_build(&m, with_shared, kind, &r);
-        static const int ns[] = { 1, 2, 5, 16 };
+        /* 40 rows: a prompt step's routing runs on the pool from 16. */
+        static const int ns[] = { 1, 2, 5, 16, 40 };
         int ok = 1, distinct = 0;
         for (size_t i = 0; i < sizeof ns / sizeof *ns; i++) {
             int same = 0;

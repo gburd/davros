@@ -1,8 +1,24 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-21. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-22: a prompt step's MoE routing runs on the pool (wip/w9-cpumoe3, row 5-255)
+
+- What: forward_rows_impl (moe_ffn.c) routes its rows with route_rows_task, dispatched on the
+  pool from MOE_ROUTE_DISPATCH_ROWS (16) rows: per row the router select (gating, top-k,
+  weights) and the shared expert's sigmoid gate. The used-expert marks stay on the calling
+  thread. A fixed-routing context (--fit-measure's record or replay, moe_route_fix_get) counts
+  rows on its thread, so with one set the rows route in order there as before.
+- Why: Qwen4's 256-expert routing took 5.1 ms a layer for 512 rows on one thread (top_k_select
+  and the softmax's expf on the dispatching thread while 47 threads spun). Qwen4 pp512 179.8 ->
+  191.0 tok/s, Qwen3-Coder 222.9 -> 231.1 (thor, 48 threads, 6/6 rounds, A/A within 0.7%, same
+  bits); decode unchanged.
+- Tests: test_moe_experts' rows-at-once cases gain a gated shared expert (Qwen2-MoE's sigmoid
+  gate) and a 40-row step; a plant that reads row 0's gate input for every row and one that
+  skips each pool task's first row each fail them.
+- Affected: src/transformer/moe_ffn.c, tests/test_moe_experts.c, CHANGELOG.md.
 
 ### 2026-12-21: libxtc v2026.12.21 (ABI 3.0.0) (wip/w9-xtc21)
 
