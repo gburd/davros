@@ -2744,6 +2744,35 @@ extern "C" int cu_gather_rows(void *st, const float *src, float *dst, const int 
     return LAUNCHED();
 }
 
+/* Block k of up to cap: when k < list[0], with e = list[1 + k], row e of src into row k of
+ * dst (mode 0, gather), row k of src into row e of dst (1, scatter), or row e of src into row
+ * e of dst (2); rows of width floats at src_stride and dst_stride apart (0: width). */
+__global__ void list_rows_kernel(const float *src, float *dst, const int *list, int width,
+                                 size_t src_stride, size_t dst_stride, int mode) {
+    const int k = blockIdx.x;
+    if (k >= list[0]) return;
+    const size_t e = (size_t)list[1 + k];
+    const size_t from = mode == 1 ? (size_t)k : e, to = mode == 0 ? (size_t)k : e;
+    const float *s = src + from * src_stride;
+    float *d = dst + to * dst_stride;
+    const size_t step = (size_t)gridDim.y * blockDim.x;
+    for (size_t i = (size_t)blockIdx.y * blockDim.x + threadIdx.x; i < (size_t)width; i += step)
+        d[i] = s[i];
+}
+
+extern "C" int cu_list_rows(void *st, const float *src, float *dst, const int *list, int cap,
+                            int width, size_t src_stride, size_t dst_stride, int mode) {
+    if (cap <= 0 || width <= 0) return 0;
+    if (!src_stride) src_stride = (size_t)width;
+    if (!dst_stride) dst_stride = (size_t)width;
+    /* Wide rows (a slot's whole recurrent state) take several blocks each. */
+    unsigned by = (unsigned)(((size_t)width + 256 * 16 - 1) / (256 * 16));
+    if (by > 256) by = 256;
+    list_rows_kernel<<<dim3((unsigned)cap, by), 256, 0, ST(st)>>>(src, dst, list, width,
+                                                                 src_stride, dst_stride, mode);
+    return LAUNCHED();
+}
+
 /* ── Qwen3.5's Gated DeltaNet (2026-12-15, row 5-231) ────────────────── */
 
 #define Q35_KMAX 8

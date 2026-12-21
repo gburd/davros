@@ -354,8 +354,8 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
      * device state, so the probe is safe before the first step). */
     if (!moe_is_recurrent(mc) || !opt || opt->n_parts == 0) return NULL;
     if (opt->n_parts > 1 || opt->routes > 1)
-        return "speculative decoding is off: a recurrent model (Qwen3.5/3.6) drafts on a GPU "
-               "only when one part holds every layer";
+        return "speculative decoding is off: a recurrent model (Qwen3.5/3.6, Qwen4) drafts on a "
+               "GPU only when one part holds every layer (row 5-266)";
     if (!opt->ops || !dv_op_has(opt->ops[0], seq_arm) || !dv_op_has(opt->ops[0], seq_settle) ||
         !opt->ops[0]->seq_arm || !opt->ops[0]->seq_settle)
         return "speculative decoding is off: this device (or --isolate-engine) cannot undo a "

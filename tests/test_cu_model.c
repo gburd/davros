@@ -109,7 +109,12 @@
  *      history, cu_q35_delta's state): four slots interleaved, slot 0 a
  *      prompt in 5-row chunks beside one-row steps of slots 1-3, then
  *      slot 2 a new sequence at position 0 on its old state: each slot's
- *      last logits within GEMM_MAX_REL of its tokens alone on the CPU.
+ *      last logits within GEMM_MAX_REL of its tokens alone on the CPU;
+ *  23. with a recurrent model, the draft undo (cu_model_seq_arm,
+ *      seq_settle; row 5-260): slot 0's decode row and drafts in one
+ *      step, settled to keep some; the next step's logits equal a slot
+ *      fed only the kept rows, with graphs on and off; a settle with no
+ *      snapshot fails, and a MoE split part refuses the undo.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -2160,6 +2165,11 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     const size_t f1 = free_now();
     TEST_ASSERT(p != NULL, "the MoE split's part is made");
     if (!p) printf("  %s\n", err);
+    /* A recurrent model's split part records nothing to undo drafts from: it refuses an arm,
+     * a disarm too (batch_core_spec_refusal's probe; row 5-266). */
+    if (p && mc->has_linear_attn)
+        TEST_ASSERT(cu_model_seq_arm(p, 0, 0, 0) == -1 && cu_model_seq_arm(p, 0, 4, 2) == -1,
+                    "the MoE split part refuses the draft undo (seq_arm)");
     float *gl = (float *)malloc((size_t)V * sizeof(float));
     if (p && gl) {
         want += (size_t)2 * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
@@ -2413,6 +2423,77 @@ static void recurrent_slots(CuDev *d, LoadedModel *M, ThreadPool *tp) {
                 "CPU");
     free(gl);
     free(last);
+    cu_model_free(g);
+}
+
+/* Part 23 (row 5-260): a recurrent model's draft undo (cu_model_seq_arm, seq_settle), as the
+ * Vulkan module's part 21. Slot 0 reads a P-token prompt, then one step runs its decode row
+ * and D draft rows, armed; settle keeps `keep` of them. The next step (one more token on slot
+ * 0) must give the logits slot 1 gives after the same prompt and then, in one step, the decode
+ * token and the kept drafts: the undo leaves the state of the rows kept, the conv history
+ * included. keep D settles nothing. Bit for bit where 1 to D + 1 rows run the same kernels.
+ * Qwen4 runs P 12 and D 8, so its n-gram conv ring (10 rows) and token ring (8), by position,
+ * take the rejected drafts' entries over the ones the next rows read. Each keep runs with
+ * graphs on and off (an armed step's graph lists its copies on the device). Last, a settle
+ * that must replay a step that took no snapshot fails (-1). */
+static void draft_undo(CuDev *d, LoadedModel *M) {
+    const int q4 = M->weights.q4 != NULL, P = q4 ? 12 : 6, D = q4 ? 8 : 3;
+    if (!M->moe_config.has_linear_attn) return;
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                 M->config.n_layers, 2, 64, 16, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (draft undo)");
+    if (g) cu_model_set_q8_activations(g, 0);
+    float *a = (float *)malloc((size_t)16 * V * sizeof(float));
+    float *b = (float *)malloc((size_t)16 * V * sizeof(float));
+    int ok = g && a && b, tok[12 + 8 + 2];
+    for (int i = 0; i < P + D + 2; i++) tok[i] = 3 + (57 * i + 11) % 7000;
+    double worst = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (g) cu_model_set_graphs(g, pass == 0);
+        for (int keep = 0; ok && keep <= D; keep = keep < 2 ? keep + 1 : keep < D ? D : D + 1) {
+            int ps[16], sl[16];
+            unsigned char wt[16];
+            /* Slot 0: the prompt, then its decode row and D drafts in one step, armed. */
+            for (int i = 0; i < P; i++) { ps[i] = i; sl[i] = 0; wt[i] = i == P - 1; }
+            ok = fwd(g, tok, ps, sl, wt, P, a) == 0;
+            ok = ok && cu_model_seq_arm(g, 0, P + 1, D) == 0;
+            for (int i = 0; i <= D; i++) { ps[i] = P + i; sl[i] = 0; wt[i] = 1; }
+            ok = ok && fwd(g, tok + P, ps, sl, wt, 1 + D, a) == 0;
+            ok = ok && cu_model_seq_settle(g, 0, keep) == 0;
+            /* The row after the kept ones, on slot 0 ... */
+            int t = tok[P + 1 + keep] ^ 1, p = P + 1 + keep, s0 = 0, s1 = 1;
+            unsigned char w1 = 1;
+            ok = ok && fwd(g, &t, &p, &s0, &w1, 1, a) == 0;
+            /* ... and on slot 1, in the same step shapes, without drafts armed. */
+            for (int i = 0; i < P; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == P - 1; }
+            ok = ok && fwd(g, tok, ps, sl, wt, P, b) == 0;
+            for (int i = 0; i <= keep; i++) { ps[i] = P + i; sl[i] = 1; wt[i] = 1; }
+            ok = ok && fwd(g, tok + P, ps, sl, wt, 1 + keep, b) == 0;
+            ok = ok && fwd(g, &t, &p, &s1, &w1, 1, b) == 0;
+            const double e = ok ? rel_l2(a, b, V) : 1.0;
+            if (e > worst) worst = e;
+            printf("  draft undo (graphs %s): %d drafts, %d kept: next step relative L2 %.2e vs "
+                   "a slot fed only the kept rows\n", pass == 0 ? "on" : "off", D, keep, e);
+        }
+    }
+    if (g) cu_model_set_graphs(g, 1);
+    const int same = g && cu_model_same_kernel_rows(g, 1) >= 1 + D;
+    TEST_ASSERT(ok && (same ? worst == 0.0 : worst < 1e-3),
+                "draft undo: the state after settle is the kept rows' (each keep, graphs on and "
+                "off)");
+    /* Slot 0 armed with drafts its next step does not hold (the step runs one row elsewhere):
+     * no snapshot, so a settle that keeps fewer must refuse rather than replay. */
+    int t0 = tok[0], p0 = 0, s0 = 0;
+    unsigned char w0 = 1;
+    int fail_ok = g && cu_model_seq_arm(g, 0, P + 1, D) == 0 &&
+                  fwd(g, &t0, &p0, &s0, &w0, 1, a) == 0 && cu_model_seq_settle(g, 0, 0) == -1;
+    TEST_ASSERT(fail_ok, "draft undo: settling a slot its step took no snapshot of fails");
+    TEST_ASSERT(g && cu_model_seq_arm(g, 2, 0, 0) == -1 && cu_model_seq_arm(g, 0, 1, 9) == -1,
+                "draft undo: a slot out of range or more than 8 drafts is refused");
+    free(a);
+    free(b);
     cu_model_free(g);
 }
 
@@ -3275,10 +3356,11 @@ int main(void) {
         moe_device(d, &M, tp);
         /* Part 9b on the experts (row 5-181), where they run on the device. */
         if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) mixed_invariance(d, &M);
-        /* Parts 21 and 22 on a recurrent MoE model (Qwen4). */
+        /* Parts 21, 22 and 23 on a recurrent MoE model (Qwen4). */
         if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) {
             recurrent_slots(d, &M, tp);
             qsa_sparse(d, &M, tp);
+            draft_undo(d, &M);
         }
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
@@ -3358,6 +3440,7 @@ int main(void) {
         if (room_for_copy(gm, "sliding window and sinks")) window_sinks(d, &M, tp, toks);
         if (room_for_copy(gm, "KV export")) kv_io_check(d, &M, tp, toks);
         if (room_for_copy(gm, "recurrent slots")) recurrent_slots(d, &M, tp);
+        if (room_for_copy(gm, "draft undo")) draft_undo(d, &M);
         if (room_for_copy(gm, "8-bit KV")) {
             tp_kv16_ref = gm;
             kv8(d, &M, tp, toks);

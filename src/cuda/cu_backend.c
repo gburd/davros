@@ -224,6 +224,14 @@ static int cb_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     return part(p)->tp ? -1 : cu_model_kv_write(part(p)->m, slot, p0, p1, src);
 }
 
+/* A recurrent state's draft undo (ABI DV_ABI_SEQ_ROLLBACK): a tensor-parallel part has none. */
+static int cb_seq_arm(DvPart *p, int slot, int p0, int n) {
+    return part(p)->tp ? -1 : cu_model_seq_arm(part(p)->m, slot, p0, n);
+}
+static int cb_seq_settle(DvPart *p, int slot, int keep) {
+    return part(p)->tp ? -1 : cu_model_seq_settle(part(p)->m, slot, keep);
+}
+
 static void cb_part_kernels(const DvPart *p, char *buf, size_t cap) {
     if (part(p)->tp) cu_tp_kernels(part(p)->tp, buf, cap);
     else cu_model_kernels(part(p)->m, buf, cap);
@@ -245,7 +253,7 @@ static const DvBackendOps g_ops = {
     cb_enc_scratch_bytes,
     cb_step_failed,
     cb_end_ids,
-    NULL, NULL,   /* seq_arm, seq_settle: a recurrent model drafts nothing on CUDA yet */
+    cb_seq_arm, cb_seq_settle,
     cb_part_kernels,
 };
 

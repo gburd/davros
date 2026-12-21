@@ -137,6 +137,17 @@ int cu_model_kv_shape(const CuModel *m, int *l0, int *l1, int *n_kv_heads, int *
 int cu_model_qsa_sel(const CuModel *m, int rows, int *sel, int *nsel, int *stride);
 int cu_model_kv_read(CuModel *m, int slot, int p0, int p1, void *dst);
 int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src);
+/* Draft rows' undo for a part with Qwen3.5's Gated DeltaNet layers (DvBackendOps.seq_arm and
+ * seq_settle; the Vulkan module's vk_model_seq_arm, the same contract and bits). seq_arm: the
+ * next step's rows of slot at positions [p0, p0 + n) are drafts (n 0: none, at most 8, after
+ * the slot's decode row), so that step keeps what an undo needs (the slot's state before it,
+ * its rows' inputs, Qwen4's n-gram rings). seq_settle, after that step: the slot's state as if
+ * only its rows before p0 and the first keep drafts had run (every draft kept: as it is).
+ * Both between steps, no step in flight. 0, or -1 (no such state: a part without Qwen3.5's
+ * layers, a MoE split or tensor-parallel part, even to disarm; a slot out of range, n too
+ * large, a device error; a settle that must replay a step that took no snapshot). */
+int cu_model_seq_arm(CuModel *m, int slot, int p0, int n);
+int cu_model_seq_settle(CuModel *m, int slot, int keep);
 /* The device memory cu_model_create(l0, l1, ..., max_seq, max_rows) takes
  * besides the KV and the F16 copies (DvBackendOps.part_fixed_bytes): one
  * allocation holding the weights as stored, norms, biases, RoPE table,

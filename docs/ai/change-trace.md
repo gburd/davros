@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: a recurrent state's draft undo on CUDA (wip/w9-cudaundo, row 5-260)
+
+- What: cu_model_seq_arm and cu_model_seq_settle (DvBackendOps seq_arm, seq_settle; ABI 25,
+  no bump), the Vulkan module's contract and bits. plan_rb (after stage_meta) lists each armed
+  slot's rows by device row in rb_list_h; an armed step copies the list in, snapshots the
+  listed slots' rs, cs and Qwen4 conv ring (cu_list_rows by the device's slot list), and
+  records each linear layer's qkv, beta and alpha rows and the n-gram layer's conv inputs by
+  the device's row list, so its CUDA graph serves any list (key bit 57). Settle restores and
+  replays the kept rows through cu_q35_conv and cu_q35_delta on the records in place, writes
+  the kept rows' ring entries back (and the host token ring), then waits on the stream.
+- Why: a CUDA part of a Gated DeltaNet model drafted nothing (5-215's refusal).
+- Caveats: one part holding every layer; the MoE split and tensor-parallel parts have no
+  undo (seq_arm -1, a disarm too: the spec_note names row 5-266); an MTP draft on any device
+  part drafts nothing (row 5-265: the part does not hand back the trunk's streams). The
+  snapshot doubles the recurrent state's memory (part_layout counts it, rb_bytes).
+- Affected: src/cuda/cu_model.c, cu_kernels.cu, cu_backend.c, include/cuda/, src/engine/
+  batch_core.c, tests/test_cu_model.c (part 23), tests/test_batch_core_preempt.c.
+
 ### 2026-12-20: streamed prompt steps take the cache's experts from its slots (wip/w9-kernels, row 5-257)
 
 - What: on CUDA, a streamed prompt step's cache layer (st_cached) fills and copies only the

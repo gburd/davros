@@ -296,6 +296,12 @@ int cu_tr_gemm(void *st, const uint32_t *codes, const float *scales, const int *
 
 /* dst[i] = src[idx[i]] for i < count, rows of width floats. */
 int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width);
+/* Rows by a device list (a draft undo's, read on the device, so a graph serves any list):
+ * for k < list[0] of at most cap, with e = list[1 + k], src row e into dst row k (mode 0),
+ * src row k into dst row e (1), or src row e into dst row e (2); width floats a row, rows
+ * src_stride and dst_stride floats apart (0: width). */
+int cu_list_rows(void *st, const float *src, float *dst, const int *list, int cap, int width,
+                 size_t src_stride, size_t dst_stride, int mode);
 
 /* Qwen3.5's Gated DeltaNet (qwen35_attention.c; the Vulkan module's
  * q35_conv, q35_delta and q35_gate shaders, the same state layout). The

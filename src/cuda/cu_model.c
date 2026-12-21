@@ -546,6 +546,37 @@ typedef struct {
  * Q4_TOKS by position (stage_meta), at least ngram - 1. */
 #define Q4_TOKS 8
 
+/* A slot's rows a draft undo covers: its decode row and up to 8 drafts (backend.h seq_arm),
+ * as the Vulkan module's VK_Q35_RB_ROWS. */
+#define CU_RB_ROWS 9
+
+/* The rows a step's armed slots list at most (CuModel.rb_cap). */
+static int rb_cap_rows(int n_slots, int max_rows) {
+    const long all = (long)n_slots * CU_RB_ROWS;
+    return all < max_rows ? (int)all : max_rows;
+}
+
+/* The ints of the undo's lists (rb_list_d): the step's (the listed rows' count and their device
+ * rows, then the armed slots' count and the slots: rb_step_ints, which an armed step copies
+ * in), then a settle's (its rows' positions, slots and order, CU_RB_ROWS each, then Qwen4's
+ * ring rows: a count and CU_RB_ROWS). */
+static size_t rb_step_ints(int n_slots, int cap) { return 2 + (size_t)cap + (size_t)n_slots; }
+static size_t rb_list_ints(int n_slots, int cap) {
+    return rb_step_ints(n_slots, cap) + 4 * (size_t)CU_RB_ROWS + 1;
+}
+
+/* The undo's arena pieces (alloc_buffers' order, part_layout's count): b[0] the snapshot (every
+ * slot's rs and cs), b[1] the qkv records, b[2] beta's records (alpha's the same), b[3] the
+ * lists. */
+static void rb_bytes(size_t b[4], int n_slots, int cap, int n_lin, int nv, int ss, int ck,
+                     int conv) {
+    const size_t lin = (size_t)n_lin, c = (size_t)cap;
+    b[0] = (size_t)n_slots * lin * ((size_t)nv * (size_t)ss * (size_t)ss +
+                                    (size_t)(ck - 1) * (size_t)conv) * 4;
+    b[1] = lin * c * (size_t)conv * 4;
+    b[2] = lin * c * (size_t)nv * 4;
+    b[3] = rb_list_ints(n_slots, cap) * 4;
+}
 /* A layer's projections, in CuLayer order (those it does not hold have no
  * weights: q and tr NULL). */
 #define CU_LAYER_WS 19
@@ -618,6 +649,24 @@ struct CuModel {
      * linear layers' scratch rows and the full layers' [Q | gate] rows. */
     int q35, n_lin, n_kvl, nkh, nv, ss, ck, conv, vd;
     float *rs, *cs, *sqkv, *sconv, *sz, *score, *sbeta, *salpha, *qg;
+    /* Draft rows' undo (cu_model_seq_arm, cu_model_seq_settle; the Vulkan module's rb_*,
+     * the same contract). rb_n[s] > 0: slot s's rows at positions [rb_p0[s], rb_p0[s] +
+     * rb_n[s]) in the next step are drafts. That step (plan_rb) lists the armed slots' rows,
+     * slot by slot in position order, in rb_list_h (count, then device rows; then the armed
+     * slots' count and the slots), which record_in copies to rb_list_d: rb_k0[s] is slot s's
+     * first entry, rb_pos[s] its first row's position, rb_rows[s] its rows. The step copies
+     * those slots' rs and cs into rb_snap ([slot][rs | cs]) before its first layer, and each
+     * linear layer's qkv, beta and alpha rows of the listed rows into rb_qkv [n_lin][rb_cap]
+     * [conv], rb_beta and rb_alpha [n_lin][rb_cap][nv] (entry order); rb_snapped[s]: that
+     * step took slot s's snapshot. Qwen4's n-gram conv ring and token ring, by position,
+     * which drafts overwrite: rb_ple holds the listed slots' ring copies ([slot][kr][hc *
+     * dim]) then the listed rows' conv inputs ([rb_cap][hc * dim]), rb_tok each slot's token
+     * ring before the step and its rows' tokens ([slot][Q4_TOKS + CU_RB_ROWS], host). The
+     * copies run from the device list, so an armed step keeps its CUDA graph (key bit 57). */
+    float *rb_snap, *rb_qkv, *rb_beta, *rb_alpha, *rb_ple;
+    int *rb_list_d, *rb_list_h;
+    int *rb_p0, *rb_n, *rb_k0, *rb_pos, *rb_rows, *rb_snapped, *rb_tok;
+    int rb_cap, rb_on;   /* rb_cap: listed rows at most; rb_on: this step has armed slots */
     /* Qwen4 (q4 set; transformer/qwen4.h): the hc residual streams of the
      * step's rows res [R][hc * dim] and the mixers' scratch (xn [R][hc *
      * dim], lo [R][lr + hc], lr [R][lr], gate [R][hc * dim], inj [R][hc]);
@@ -1896,6 +1945,9 @@ void cu_model_free(CuModel *m) {
     free(m->q4_mix_up);
     free(m->q4_norm);
     free(m->q4_tok);
+    free(m->rb_tok);
+    free(m->rb_p0);
+    cudaFreeHost(m->rb_list_h);
     cudaFreeHost(m->tp_err_h);
     cudaFreeHost(m->hx_h);
     cudaFreeHost(m->meta_h);
@@ -2273,6 +2325,26 @@ static int alloc_buffers(CuModel *m) {
         if (!m->rs || !m->cs || !m->sqkv || !m->sconv || !m->sz || !m->score || !m->sbeta ||
             !m->salpha || !m->qg)
             return -1;
+        /* The draft undo's snapshot, records and row list (part_layout counts them). A MoE
+         * split part takes none: it refuses the undo (cu_model_seq_arm). */
+        if (!m->host && m->tp_n == 1) {
+            const size_t S = (size_t)m->n_slots, li = rb_list_ints(m->n_slots, m->rb_cap) * 4;
+            size_t b[4];
+            rb_bytes(b, m->n_slots, m->rb_cap, m->n_lin, m->nv, m->ss, m->ck, m->conv);
+            m->rb_snap = (float *)dev_take(m, b[0]);
+            m->rb_qkv = (float *)dev_take(m, b[1]);
+            m->rb_beta = (float *)dev_take(m, b[2]);
+            m->rb_alpha = (float *)dev_take(m, b[2]);
+            m->rb_list_d = (int *)dev_take(m, b[3]);
+            m->rb_p0 = (int *)calloc(S * 6, sizeof(int));
+            if (cudaMallocHost((void **)&m->rb_list_h, li) != cudaSuccess) m->rb_list_h = NULL;
+            if (!m->rb_snap || !m->rb_qkv || !m->rb_beta || !m->rb_alpha || !m->rb_list_d ||
+                !m->rb_p0 || !m->rb_list_h)
+                return -1;
+            m->rb_n = m->rb_p0 + S; m->rb_k0 = m->rb_n + S; m->rb_pos = m->rb_k0 + S;
+            m->rb_rows = m->rb_pos + S; m->rb_snapped = m->rb_rows + S;
+            memset(m->rb_list_h, 0, li);
+        }
     }
     if (m->q4) {
         /* The step's streams and mixer scratch; the n-gram embedding's rows
@@ -2295,6 +2367,14 @@ static int alloc_buffers(CuModel *m) {
             m->q4_tok = (int *)calloc((size_t)m->n_slots * Q4_TOKS, sizeof(int));
             if (!m->pkey || !m->pval || !m->pgv || !m->pcn || !m->ple_hist || !m->q4_tok)
                 return -1;
+            /* The draft undo's ring copies and rows' conv inputs, and the token rings. */
+            if (m->rb_p0) {
+                m->rb_ple = (float *)dev_take(m, ((size_t)m->n_slots * kr + (size_t)m->rb_cap) *
+                                                     W * 4);
+                m->rb_tok = (int *)calloc((size_t)m->n_slots * (Q4_TOKS + CU_RB_ROWS),
+                                          sizeof(int));
+                if (!m->rb_ple || !m->rb_tok) return -1;
+            }
         }
         if (m->qsa_layers > 0) {
             /* The indexer's keys a slot and layer, and the step's rows' scratch. */
@@ -2577,6 +2657,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     }
     m->n_kvl = kv_layers(mc, l0, l1);
     m->n_lin = l1 - l0 - m->n_kvl;
+    m->rb_cap = rb_cap_rows(n_slots, max_rows);
     m->ple = -1;
     if (w->q4) {
         m->q4 = w->q4;
@@ -3007,6 +3088,16 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         PIECE(R * q35nv * 4);
         PIECE(R * q35nv * 4);
         PIECE(R * 2 * qd * 4);
+        if (!host && n == 1) {   /* alloc_buffers' draft undo: rb_bytes */
+            size_t b[4];
+            rb_bytes(b, n_slots, rb_cap_rows(n_slots, max_rows), l1 - l0 - kv_layers(mc, l0, l1),
+                     (int)q35nv, (int)ss, mc->ssm_conv_kernel, (int)q35conv);
+            PIECE(b[0]);
+            PIECE(b[1]);
+            PIECE(b[2]);
+            PIECE(b[2]);
+            PIECE(b[3]);
+        }
     }
     if (q4) {   /* alloc_buffers' streams, mixer scratch and n-gram rows and ring */
         const size_t q4w = (size_t)q4->hc * dim, hc = (size_t)q4->hc;
@@ -3023,6 +3114,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(R * q4w * 4);
             PIECE(R * q4w * 4);
             PIECE((size_t)n_slots * kr * q4w * 4);
+            if (q35 && !host && n == 1)   /* the draft undo's ring copies and rows */
+                PIECE(((size_t)n_slots * kr + (size_t)rb_cap_rows(n_slots, max_rows)) * q4w * 4);
         }
         if (qsa_layer_count(mc, l0, l1) > 0) {   /* alloc_buffers' indexer scratch */
             const size_t d = (size_t)mc->qsa_dim, nb = (size_t)max_seq / mc->qsa_ratio + 1;
@@ -3704,6 +3797,44 @@ static void record_g4_tail(CuModel *m, const CuLayer *y, int l, int n) {
     m->xh_of = m->xq_of = m->xr_of = NULL;
 }
 
+/* Qwen4's conv ring rows a slot (ple_hist's: the dilated conv's reach plus the row). */
+static size_t ple_ring_rows(const CuModel *m) {
+    return (size_t)(m->q4->conv_k - 1) * (size_t)m->q4->ngram + 1;
+}
+
+/* The draft undo's snapshot, at an armed step's start (after the list copy, before the first
+ * layer): each listed slot's rs and cs into rb_snap ([slot][rs | cs]) and Qwen4's conv ring
+ * into rb_ple, by the device's slot list (rb_list_d after the rows), so a graph serves any. */
+static void record_rb_snapshot(CuModel *m) {
+    void *st = (void *)m->dev->stream;
+    const size_t rsf = (size_t)m->n_lin * (size_t)m->nv * (size_t)m->ss * (size_t)m->ss;
+    const size_t csf = (size_t)m->n_lin * (size_t)(m->ck - 1) * (size_t)m->conv;
+    const int *slots = m->rb_list_d + m->rb_cap + 1;
+    if (cudaMemcpyAsync(m->rb_list_d, m->rb_list_h, rb_step_ints(m->n_slots, m->rb_cap) * 4,
+                        cudaMemcpyHostToDevice, m->dev->stream) != cudaSuccess)
+        m->failed = 1;
+    CHK(cu_list_rows(st, m->rs, m->rb_snap, slots, m->n_slots, (int)rsf, rsf, rsf + csf, 2));
+    CHK(cu_list_rows(st, m->cs, m->rb_snap + rsf, slots, m->n_slots, (int)csf, csf, rsf + csf,
+                     2));
+    if (m->rb_ple) {
+        const size_t hf = ple_ring_rows(m) * (size_t)m->wide;
+        CHK(cu_list_rows(st, m->ple_hist, m->rb_ple, slots, m->n_slots, (int)hf, hf, hf, 2));
+    }
+}
+
+/* Linear layer li's qkv, beta and alpha rows of the armed slots' listed rows into their
+ * records (entry k of the list: rb_qkv [li][k][conv], rb_beta and rb_alpha [li][k][nv]). */
+static void record_rb_rows(CuModel *m, int li) {
+    void *st = (void *)m->dev->stream;
+    const size_t cap = (size_t)m->rb_cap, cw = (size_t)m->conv, nv = (size_t)m->nv;
+    CHK(cu_list_rows(st, m->sqkv, m->rb_qkv + (size_t)li * cap * cw, m->rb_list_d, m->rb_cap,
+                     m->conv, 0, 0, 0));
+    CHK(cu_list_rows(st, m->sbeta, m->rb_beta + (size_t)li * cap * nv, m->rb_list_d, m->rb_cap,
+                     m->nv, 0, 0, 0));
+    CHK(cu_list_rows(st, m->salpha, m->rb_alpha + (size_t)li * cap * nv, m->rb_list_d,
+                     m->rb_cap, m->nv, 0, 0, 0));
+}
+
 /* A step's pieces, queued on m's stream: the meta copy in (record_in),
  * layer l (record_layer), the head or the hidden rows out (record_out).
  * record_step queues them in order; a tensor-parallel group without
@@ -3725,6 +3856,7 @@ static void record_in(CuModel *m, int n) {
     /* Qwen4: every stream starts as the row's embedding. */
     if (m->q4) CHK(cu_hc_combine((void *)s, m->res, m->x, NULL, n, m->q4_hc, m->dim));
     if (m->g4_pw > 0) record_g4_ple(m, n);
+    if (m->rb_on) record_rb_snapshot(m);
 }
 
 /* Layer l's attention, its residual add included (record_attn), and its
@@ -3746,6 +3878,7 @@ static void record_linear(CuModel *m, int l, int n) {
     mm(m, &y->lz, m->xb, m->sz, n, 0);
     mm(m, &y->lb, m->xb, m->sbeta, n, 0);
     mm(m, &y->la, m->xb, m->salpha, n, 0);
+    if (m->rb_on) record_rb_rows(m, y->li);
     /* Step 2: the causal conv + SiLU, then the recurrence and gated norm. */
     CHK(cu_q35_conv(st, m->sqkv, m->sconv, m->cs, y->lconv, pos, slot, ord, n, m->conv, m->ck,
                     y->li, m->n_lin));
@@ -4084,6 +4217,10 @@ static void record_q4_ple(CuModel *m, int n) {
     CHK(cu_hc_norm(st, m->pgv, m->ple_nc, m->pcn, n, m->q4_hc, m->dim, eps));
     CHK(cu_ple_conv(st, m->res, m->pgv, m->pcn, m->ple_hist, m->ple_conv, pos, slot, ord, n, W,
                     m->q4->conv_k, m->q4->ngram));
+    /* The draft undo's records of the listed rows' conv inputs (after the rings' copies). */
+    if (m->rb_on && m->rb_ple)
+        CHK(cu_list_rows(st, m->pcn, m->rb_ple + (size_t)m->n_slots * ple_ring_rows(m) * W,
+                         m->rb_list_d, m->rb_cap, W, 0, 0, 0));
 }
 
 /* Qwen4's layer l (qwen4.c qwen4_forward_rows step 3) up to its FFN's
@@ -4921,13 +5058,14 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
      * at most CU_GRAPH_MAX_ROWS, and on whether the ids, the logits or
      * both come back (bits 61 and 62; row 5-193), and on whether the
      * greedy rows have EOS masks (bit 63: the mask kernel, its count read
-     * on the device). */
+     * on the device), and on whether the draft undo records (bit 57: its
+     * copies, their lists read on the device). */
     const uint64_t ids = m->n_greedy > 0, all = m->n_greedy > 0 && m->n_greedy == nw;
-    const uint64_t masked = m->n_mask > 0;
+    const uint64_t masked = m->n_mask > 0, armed = m->rb_on != 0;
     uint64_t key = ((uint64_t)n << 50) | ((uint64_t)(unsigned)m->n_gr << 40) |
                    ((uint64_t)(unsigned)m->n_dec << 30) | ((uint64_t)(unsigned)m->n_blocks << 20) |
                    ((uint64_t)(unsigned)m->n_rest << 10) | (uint64_t)(unsigned)m->n_split |
-                   (ids << 61) | (all << 62) | (masked << 63);
+                   (armed << 57) | (ids << 61) | (all << 62) | (masked << 63);
     int lru = 0;
     for (int i = 0; i < CU_GRAPH_CACHE; i++) {
         CuGraph *c = &m->graph[i];
@@ -5356,6 +5494,44 @@ static int stage_meta(CuModel *m, const DvStep *st) {
     return nw;
 }
 
+/* The draft undo's step half (cu_model_seq_arm): for the step about to run, each armed slot's
+ * rows (rb_k0, rb_pos, rb_rows) listed by device row in rb_list_h, and the armed slots after
+ * them; rb_on when any. A slot armed with drafts its step does not hold (rows past p0 + n,
+ * none of them, or more than CU_RB_ROWS) is left out: its settle then fails, unless every
+ * draft is kept. Qwen4's armed rows' tokens go into rb_tok after the ring copy seq_arm made. A
+ * slot's rows come together and in position order in the step (cu_q35_conv's rule). */
+static void plan_rb(CuModel *m, const DvStep *st) {
+    m->rb_on = 0;
+    if (!m->rb_p0) return;   /* no undo on this part (not Qwen3.5, the MoE split, TP) */
+    const int R = m->max_rows;
+    const int *ord = (const int *)(void *)(m->meta_h + (size_t)R * m->dim * 4) + 6 * R;
+    int *rows = m->rb_list_h + 1, *slots = rows + m->rb_cap + 1, nr = 0, ns = 0;
+    for (int r = 0; r < st->n;) {
+        const int sl = st->slot[r];
+        int k = r + 1;
+        while (k < st->n && st->slot[k] == sl) k++;
+        const int cnt = k - r;
+        if (m->rb_n[sl] > 0 && cnt <= CU_RB_ROWS && nr + cnt <= m->rb_cap &&
+            st->pos[r] + cnt == m->rb_p0[sl] + m->rb_n[sl] && m->rb_p0[sl] > st->pos[r]) {
+            m->rb_k0[sl] = nr;
+            m->rb_pos[sl] = st->pos[r];
+            m->rb_rows[sl] = cnt;
+            m->rb_snapped[sl] = 1;
+            for (int j = 0; j < cnt; j++) {
+                rows[nr++] = ord[r + j];
+                if (m->rb_tok && st->tokens)
+                    m->rb_tok[(size_t)sl * (Q4_TOKS + CU_RB_ROWS) + Q4_TOKS + j] =
+                        st->tokens[r + j];
+            }
+            slots[ns++] = sl;
+        }
+        r = k;
+    }
+    m->rb_list_h[0] = nr;
+    slots[-1] = ns;
+    m->rb_on = ns > 0;
+}
+
 /* The device side of a whole-model step: its events around the graph or
  * the recording, on m's stream. */
 static void queue_step(CuModel *m, int n, int nw) {
@@ -5420,6 +5596,7 @@ int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     if (m->pending || m->tp_n > 1) return -1;
     int n = st->n, nw = stage_meta(m, st);
     if (nw < 0) return -1;
+    plan_rb(m, st);
     queue_step(m, n, nw);
     if (m->failed) {
         cudaStreamSynchronize(m->dev->stream);
@@ -6099,4 +6276,107 @@ int cu_model_kv_read(CuModel *m, int slot, int p0, int p1, void *dst) {
 int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src) {
     if (!m || m->q35) return -1;
     return kv_io(m, slot, p0, p1, NULL, (const unsigned char *)src);
+}
+
+/* ── Draft rows' undo for a recurrent state (row 5-260; the Vulkan module's, row 5-215) ──── */
+
+int cu_model_seq_arm(CuModel *m, int slot, int p0, int n) {
+    if (!m || !m->rb_p0 || slot < 0 || slot >= m->n_slots || n < 0 || n >= CU_RB_ROWS)
+        return -1;
+    m->rb_p0[slot] = p0;
+    m->rb_n[slot] = n;
+    m->rb_snapped[slot] = 0;
+    /* Qwen4's token ring before the step: stage_ngram overwrites it at each row's position. */
+    if (n > 0 && m->rb_tok)
+        memcpy(m->rb_tok + (size_t)slot * (Q4_TOKS + CU_RB_ROWS),
+               m->q4_tok + (size_t)slot * Q4_TOKS, Q4_TOKS * sizeof(int));
+    return 0;
+}
+
+/* Rows [0, rows) of slot's armed step again, from its snapshot: the state and conv history put
+ * back, then each linear layer's recorded qkv, beta and alpha rows through cu_q35_conv and
+ * cu_q35_delta (the step's kernels, the same order: the same bits), writing rs and cs; the
+ * outputs land in scratch nobody reads. Qwen4's conv ring goes back to its copy with the
+ * replayed rows' conv inputs written at their positions, and its token ring likewise (host).
+ * On the stream, then a wait. 0, or -1. */
+static int rb_replay(CuModel *m, int slot, int rows) {
+    CuDev *d = m->dev;
+    cudaStream_t s = d->stream;
+    void *st = (void *)s;
+    const size_t rsf = (size_t)m->n_lin * (size_t)m->nv * (size_t)m->ss * (size_t)m->ss;
+    const size_t csf = (size_t)m->n_lin * (size_t)(m->ck - 1) * (size_t)m->conv;
+    const size_t cap = (size_t)m->rb_cap, cw = (size_t)m->conv, nv = (size_t)m->nv;
+    const int k0 = m->rb_k0[slot];
+    /* The replay's rows: positions, slots, step order, then Qwen4's ring rows (in the list's
+     * replay area, copied in with the rest). */
+    int *h = m->rb_list_h + rb_step_ints(m->n_slots, m->rb_cap);
+    int *dl = m->rb_list_d + rb_step_ints(m->n_slots, m->rb_cap);
+    const int *pos = dl, *slt = dl + CU_RB_ROWS, *ord = dl + 2 * CU_RB_ROWS;
+    for (int r = 0; r < rows; r++) {
+        h[r] = m->rb_pos[slot] + r;
+        h[CU_RB_ROWS + r] = slot;
+        h[2 * CU_RB_ROWS + r] = r;
+    }
+    /* The ring rows the replayed rows wrote: the last kr of them at most, whose ring rows
+     * differ (the scatter runs them at once). */
+    const size_t kr = m->rb_ple ? ple_ring_rows(m) : 1;
+    const int r0 = (size_t)rows > kr ? rows - (int)kr : 0;
+    h[3 * CU_RB_ROWS] = rows - r0;
+    for (int r = r0; r < rows; r++) {
+        const size_t p = (size_t)(m->rb_pos[slot] + r);
+        h[3 * CU_RB_ROWS + 1 + r - r0] = (int)((size_t)slot * kr + p % kr);
+    }
+    cudaSetDevice(d->index);
+    m->failed = 0;
+    if (cudaMemcpyAsync(dl, h, (4 * CU_RB_ROWS + 1) * 4, cudaMemcpyHostToDevice, s) !=
+            cudaSuccess ||
+        cudaMemcpyAsync(m->rs + (size_t)slot * rsf, m->rb_snap + (size_t)slot * (rsf + csf),
+                        rsf * 4, cudaMemcpyDeviceToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(m->cs + (size_t)slot * csf, m->rb_snap + (size_t)slot * (rsf + csf) + rsf,
+                        csf * 4, cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+        m->failed = 1;
+    if (m->rb_ple) {
+        const size_t W = (size_t)m->wide, hf = kr * W;
+        if (cudaMemcpyAsync(m->ple_hist + (size_t)slot * hf, m->rb_ple + (size_t)slot * hf, hf * 4,
+                            cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+            m->failed = 1;
+        /* The replayed rows' conv inputs (records k0 + r0 ..) at their ring rows. */
+        CHK(cu_list_rows(st, m->rb_ple + (size_t)m->n_slots * hf + (size_t)(k0 + r0) * W,
+                         m->ple_hist, dl + 3 * CU_RB_ROWS, CU_RB_ROWS, (int)W, 0, 0, 1));
+        int *tok = m->q4_tok + (size_t)slot * Q4_TOKS;
+        const int *rec = m->rb_tok + (size_t)slot * (Q4_TOKS + CU_RB_ROWS);
+        memcpy(tok, rec, Q4_TOKS * sizeof(int));
+        for (int r = 0; r < rows; r++) {
+            const int t = rec[Q4_TOKS + r], p = m->rb_pos[slot] + r;
+            if (t >= 0 && t < m->vocab) tok[p % Q4_TOKS] = t;   /* as stage_ngram */
+        }
+    }
+    for (int l = 0; l < m->n_layers; l++) {
+        const CuLayer *y = &m->L[l];
+        if (!y->lin) continue;
+        const size_t li = (size_t)y->li;
+        CHK(cu_q35_conv(st, m->rb_qkv + (li * cap + (size_t)k0) * cw, m->sconv, m->cs, y->lconv,
+                        pos, slt, ord, rows, m->conv, m->ck, y->li, m->n_lin));
+        CHK(cu_q35_delta(st, m->sconv, m->sz, m->rb_beta + (li * cap + (size_t)k0) * nv,
+                         m->rb_alpha + (li * cap + (size_t)k0) * nv, m->rs, m->score, y->lssm_a,
+                         y->ldtb, y->lnorm, pos, slt, ord, rows, m->nkh, m->nv, y->li, m->n_lin,
+                         m->q35 == 2, m->q4 != NULL, m->cfg->rms_norm_eps));
+    }
+    const int failed = m->failed || cudaStreamSynchronize(s) != cudaSuccess;
+    m->failed = 0;
+    return failed ? -1 : 0;
+}
+
+int cu_model_seq_settle(CuModel *m, int slot, int keep) {
+    if (!m || !m->rb_p0 || slot < 0 || slot >= m->n_slots) return -1;
+    const int n = m->rb_n[slot];
+    m->rb_n[slot] = 0;
+    if (n <= 0 || keep >= n) return 0;   /* nothing armed, or every draft kept */
+    /* A step that took no snapshot of the slot (plan_rb found its drafts elsewhere) has
+     * nothing to replay from. */
+    if (!m->rb_snapped[slot]) return -1;
+    m->rb_snapped[slot] = 0;
+    if (keep < 0) keep = 0;
+    /* The slot's rows before its drafts (its decode row) and the kept drafts. */
+    return rb_replay(m, slot, m->rb_p0[slot] - m->rb_pos[slot] + keep);
 }
