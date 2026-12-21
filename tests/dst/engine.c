@@ -651,7 +651,8 @@ static xtc_pid_t link_start(void *ud) {
     inc->sup_arg.opts = &inc->sup_opts;
     inc->sup_arg.children = inc->sup_kids;
     inc->sup_arg.n_children = g_n_eng;
-    if (xtc_proc_spawn(xtc_proc_loop(), xtc_sup_child_main, &inc->sup_arg, NULL, &inc->sup) != XTC_OK)
+    if (xtc_proc_spawn(xtc_proc_loop(), xtc_sup_child_main, &inc->sup_arg, NULL, &inc->sup) !=
+        XTC_OK)
         return XTC_PID_NONE;
     for (int k = 0; k < g_n_eng; k++) {
         xtc_pid_t p = XTC_PID_NONE;
@@ -699,7 +700,9 @@ static void link_refs(void *ud, const EngineJob *job, JobSpecRefs *refs) {
     (void)ud; (void)job; (void)refs;
 }
 
-static const engine_link_ops_t LINK_OPS = { link_send, link_start, link_stop, link_refs, NULL, NULL };
+static const engine_link_ops_t LINK_OPS = {
+    link_send, link_start, link_stop, link_refs, NULL, NULL
+};
 
 /* Reads the link's snapshot as the server's /ready and /metrics do: while
  * no child serves (child_up 0) there must be none (L4), else a dead
@@ -794,7 +797,8 @@ static void link_teardown(int *busy) {
 /* The link runs' own checks; NULL when they hold. */
 static const char *link_invariants(int link_restarts, char *why, size_t cap) {
     if (atomic_load(&g_double_start)) {
-        snprintf(why, cap, "L1: %d requests got ENGINE_STARTED twice", atomic_load(&g_double_start));
+        snprintf(why, cap, "L1: %d requests got ENGINE_STARTED twice",
+                 atomic_load(&g_double_start));
         return why;
     }
     if (atomic_load(&g_stale_snap)) {
@@ -1393,7 +1397,8 @@ int main(int argc, char **argv) {
     printf("  --engines 2: %d of %d runs\n", g_two_engine_runs, n);
     if (g_link_runs)
         printf("  engine link (DST_LINK=1): %d runs, %lld child processes killed, %lld engine "
-               "restarts inside a child\n", g_link_runs, g_link_child_kills, g_link_engine_restarts);
+               "restarts inside a child\n",
+               g_link_runs, g_link_child_kills, g_link_engine_restarts);
     printf("  pipeline shapes (parts x groups):");
     for (int p = 2; p <= MAX_DEV; p++)
         for (int g = 2; g <= p; g++) printf(" %dx%d %d", p, g, g_shape_runs[p][g]);

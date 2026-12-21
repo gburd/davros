@@ -250,7 +250,8 @@ static void test_round_trip(void) {
         msgs = str_eq(b->roles[i], ROLES[i]) && str_eq(b->contents[i], CONTENTS[i]) &&
                in_arena(&rd, len, b->contents[i]);
     TEST_ASSERT(msgs, "messages");
-    TEST_ASSERT(str_eq(b->messages_json, a->messages_json) && str_eq(b->tools_json, a->tools_json) &&
+    TEST_ASSERT(str_eq(b->messages_json, a->messages_json) &&
+                str_eq(b->tools_json, a->tools_json) &&
                 str_eq(b->template_kwargs, a->template_kwargs) && b->template_now == 1700000000 &&
                 b->reasoning_budget == 64, "structured template input");
     TEST_ASSERT(str_eq(b->system_prompt, a->system_prompt) &&
@@ -287,7 +288,8 @@ static void test_round_trip(void) {
                                  j.mcts.step_delim, rd.lora_name, rd.steer_name, rd.model_id };
     int all_in = in_arena(&rd, len, b->stop_token_ids) && in_arena(&rd, len, b->prompt_ids) &&
                  in_arena(&rd, len, b->bias_vals) && in_arena(&rd, len, rd.payload);
-    for (size_t i = 0; i < sizeof(strs) / sizeof(strs[0]); i++) all_in &= in_arena(&rd, len, strs[i]);
+    for (size_t i = 0; i < sizeof(strs) / sizeof(strs[0]); i++)
+        all_in &= in_arena(&rd, len, strs[i]);
     TEST_ASSERT(all_in, "every string and array points into the reader's copy");
     job_spec_release(&rd);
     TEST_ASSERT(rd.arena == NULL && rd.grammar == NULL, "release");
@@ -350,9 +352,18 @@ static void m_sys(Fixture *f) { f->job.gp.system_prompt = "Be kind."; }
 static void m_tmpl(Fixture *f) { f->job.gp.chat_template = "{{ x }}"; }
 static void m_pre(Fixture *f) { f->job.gp.assistant_prefix = "Step 2:"; }
 static void m_stop(Fixture *f) { f->job.gp.stop[1] = "STOP"; }
-static void m_bias(Fixture *f) { static const float v[2] = { -1.5f, 3.0f }; f->job.gp.bias_vals = v; }
-static void m_stopid(Fixture *f) { static const int s[3] = { 2, 7, 10 }; f->job.gp.stop_token_ids = s; }
-static void m_pids(Fixture *f) { static const int p[4] = { 1, 100, 200, 301 }; f->job.gp.prompt_ids = p; }
+static void m_bias(Fixture *f) {
+    static const float v[2] = { -1.5f, 3.0f };
+    f->job.gp.bias_vals = v;
+}
+static void m_stopid(Fixture *f) {
+    static const int s[3] = { 2, 7, 10 };
+    f->job.gp.stop_token_ids = s;
+}
+static void m_pids(Fixture *f) {
+    static const int p[4] = { 1, 100, 200, 301 };
+    f->job.gp.prompt_ids = p;
+}
 static void m_sess(Fixture *f) { f->job.gp.session_id = "sess-8"; }
 static void m_steer(Fixture *f) { snprintf(f->steer.name, sizeof(f->steer.name), "sad"); }
 static void m_grammar(Fixture *f) { f->refs.grammar_text = "root ::= \"maybe\""; }
@@ -483,7 +494,10 @@ static void test_generation(void) {
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path || !*path) path = "models/smollm2-q8_0.gguf";
     FILE *fp = fopen(path, "rb");
-    if (!fp) { printf("  (no model at %s; set DAVROS_TEST_MODEL) generation skipped\n", path); return; }
+    if (!fp) {
+        printf("  (no model at %s; set DAVROS_TEST_MODEL) generation skipped\n", path);
+        return;
+    }
     fclose(fp);
     tn_simd_init();
     ThreadPool *tp = threadpool_create(4);
