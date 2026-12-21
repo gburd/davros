@@ -605,6 +605,8 @@ set(API_SOURCES
     src/api/config_writer.c
     src/api/update_endpoint.c
     src/engine/engine.c
+    src/engine/engine_link.c
+    src/engine/job_spec.c
     src/engine/batch_core.c
     src/engine/host_ffn.c
     src/engine/lora_registry.c
