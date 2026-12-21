@@ -32,6 +32,9 @@ static void test_rng_seed_and_range(void) {
     TEST_ASSERT(v >= 0.0f, "rng_float >= 0");
     TEST_ASSERT(v < 1.0f, "rng_float < 1");
   }
+  /* This state's next draw has all 31 bits set, which a float rounds to 1. */
+  state = 0xbfc500a80ccc7f38ULL;
+  TEST_ASSERT(rng_float(&state) < 1.0f, "rng_float < 1 at the top of its range");
 }
 
 static void test_rng_reproducibility(void) {

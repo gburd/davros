@@ -44,6 +44,9 @@ float rng_float(unsigned long long *state) {
   s ^= s << 25;
   s ^= s >> 27;
   *state = s;
-  /* Map to [0, 1) by taking upper bits and dividing */
-  return (float)((s * 0x2545F4914F6CDD1DULL) >> 33) / (float)(1u << 31);
+  /* Map to [0, 1) by taking upper bits and dividing. A float holds 24
+   * bits, so the 64 values nearest 2^31 round up to 1.0: those take the
+   * largest float below 1, which keeps every other value as it was. */
+  float f = (float)((s * 0x2545F4914F6CDD1DULL) >> 33) / (float)(1u << 31);
+  return f < 1.0f ? f : 0x1.fffffep-1f;
 }

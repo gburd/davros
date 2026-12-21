@@ -74,8 +74,7 @@ static float fp16_to_f32(uint16_t h) {
 /* random block of `bytes` with an fp16 scale (and optional fp16 min) */
 static void fill_legacy(uint8_t *blk, int type, unsigned long long *r) {
     int bytes = type == GGUF_TYPE_Q5_0 ? 22 : type == GGUF_TYPE_Q5_1 ? 24 : 34;
-    /* rng_float can return 1.0f (its 31-bit integer rounds up as a float). */
-    for (int i = 0; i < bytes; i++) blk[i] = (uint8_t)((unsigned)(rng_float(r) * 256.0f) & 255u);
+    for (int i = 0; i < bytes; i++) blk[i] = (uint8_t)(rng_float(r) * 256.0f);
     uint16_t d = f32_to_fp16(0.002f + rng_float(r) * 0.02f);
     memcpy(blk, &d, 2);
     if (type == GGUF_TYPE_Q5_1) { uint16_t m = f32_to_fp16(-0.05f + rng_float(r) * 0.1f); memcpy(blk + 2, &m, 2); }
