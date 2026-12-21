@@ -155,17 +155,20 @@ static void host_ffn_expert_put(void *ud, int slot) {
 }
 
 /* DAVROS_MOE_STREAM_ROWS (a tuning variable): 0 never streams, N >= 1
- * streams prompt steps of N rows or more; unset, or a value that is not a
- * row count (warned), leaves it to the device's measurement (-1). */
+ * streams prompt steps of N rows or more, "probe" has the device measure
+ * where streaming pays (-1: a count that depends on timing, so for tuning
+ * only); unset, or a value that is none of these (warned), the device's
+ * fixed count (DV_STREAM_FIXED). */
 static int stream_rows_env(void) {
     const char *sr = getenv("DAVROS_MOE_STREAM_ROWS");
-    if (!sr || !*sr) return -1;
+    if (!sr || !*sr) return DV_STREAM_FIXED;
+    if (strcmp(sr, "probe") == 0) return -1;
     char *end = NULL;
     long v = strtol(sr, &end, 10);
     if (end == sr || *end != '\0' || v < 0 || v > 1000000) {
-        DLOG_WARN("[moe-split] DAVROS_MOE_STREAM_ROWS={} is not a row count (0 or more); the "
-                  "device measures where streaming pays", sr);
-        return -1;
+        DLOG_WARN("[moe-split] DAVROS_MOE_STREAM_ROWS={} is not a row count (0 or more) or "
+                  "\"probe\"; the device's fixed count", sr);
+        return DV_STREAM_FIXED;
     }
     return (int)v;
 }

@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: a fixed stream threshold for the MoE split (wip/w9-kernels, row 5-259)
+
+- What: DvHostFfn.stream_rows' default is DV_STREAM_FIXED (-2); the part takes
+  dv_stream_rows_fixed (backend.h): 16 rows for each expert a row's picks leave unread
+  (ne / top_k; 8 for MXFP4), at least 8, 0 on a device with host memory. The startup probe
+  (st_probe, stream_probe) runs only for DAVROS_MOE_STREAM_ROWS=probe. A module of ABI 26 or
+  older reads -2 as -1 and measures, as before.
+- Why: row 5-259. A streamed step's experts run on the GPU's kernels, so a measured threshold
+  (16 rows one start, 8 the next) made a prompt's bits depend on a timing; a kernel choice may
+  depend only on the device, the weight type, the rows and the step's role. The constants come
+  from 60 probe runs on floki (Qwen3-30B-A3B 256, GPT-OSS-20B 64, Qwen3-0.9B 8 to 64) and the
+  host's rates per weight (MXFP4 about half of Q4_K's).
+- Tests: test_cu_model part 20 (two parts made with the default stream from
+  dv_stream_rows_fixed); e2e_moe_split (two starts, one at --threads 1, stream from the same
+  count with no probe line and give the same log-probabilities on a 300-token prompt; with the
+  old default planted: 8 rows probed at 1 thread, 32 at the default).
+- Affected: include/backend/backend.h, include/engine/host_ffn.h, src/engine/host_ffn.c,
+  src/cuda/cu_model.c, src/gpu/vk_model.c, tests/test_cu_model.c, tests/e2e_moe_split.sh.
+
 ### 2026-12-20: a run says which GPU kernels each part uses (wip/w9-kernels, row 3-131)
 
 - What: DvBackendOps.part_kernels (backend ABI 27, DV_ABI_PART_KERNELS) writes a part's

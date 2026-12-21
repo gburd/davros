@@ -4688,8 +4688,9 @@ static int submit_last(VkModel *m, int nw, int *fence_fd) {
  * the GPU runs the layer's FFN there as it would a layer whose experts it
  * holds (record_moe_set); x never leaves the device. Two staging buffers
  * let the fill of layer l + 1 overlap the GPU's work on layer l. The bytes
- * cross PCIe every step, so it pays only from some row count on: the part
- * measures it at create (stream_setup) unless the host fixed it. */
+ * cross PCIe every step, so it pays only from some row count on: the
+ * device's fixed count for the model (dv_stream_rows_fixed), the host's, or
+ * one measured at create (stream_setup). */
 
 /* Where layer l's set sits in a staging buffer (bytes from its start). */
 typedef struct StLay { size_t router, e1, e3, e2, s13, s2, bytes; int te13, te2; } StLay;
@@ -4909,7 +4910,7 @@ static void probe_layer(VkModel *m, int i, const float *x, float *xc, int n, int
     }
 }
 
-/* Where streaming starts to pay (the host's *stream_rows was -1): the
+/* Where streaming starts to pay (the host's *stream_rows was -1: tuning): the
  * first host layer's FFN at 8, 16, 32, ... rows up to max_rows, on the
  * host against streamed. In a streamed step the host fills one layer's
  * set while the GPU works, so once the steps are under way a streamed
@@ -4977,7 +4978,8 @@ static int stream_probe(VkModel *m) {
  * stream (*stream_rows != 0): the two staging buffers in host RAM and the
  * device buffer, each the size of the largest host layer's set. Returns
  * what *stream_rows becomes: 0 when the part cannot stream (no buffers),
- * else the host's value (it may measure, then set the row count). */
+ * else the host's count, the device's fixed one (DV_STREAM_FIXED), or the
+ * probe's (-1). */
 static int stream_setup(VkModel *m) {
     if (!m->st_ok) return 0;
     m->st_lay = (StLay *)calloc((size_t)m->n_layers, sizeof(StLay));
@@ -5007,7 +5009,14 @@ static int stream_setup(VkModel *m) {
     if (vk_has_xfer(m->vk)) m->st_dev[1] = vk_buf_new_xfer(m->vk, big, 0);
     m->st_xfer = m->st_dev[1] != NULL;
     if (m->st_xfer) m->device_bytes += big;
-    return *m->host->stream_rows < 0 ? stream_probe(m) : *m->host->stream_rows;
+    const int asked = *m->host->stream_rows;
+    if (asked == DV_STREAM_FIXED) {
+        int i = 0;
+        while (i < m->n_layers && !host_layer(m->host->layers, m->l0 + i)) i++;
+        const int mx = i < m->n_layers && m->st_lay[i].te13 == WT_MXFP4;
+        return dv_stream_rows_fixed(m->ne, m->top_k, mx, vk_device_is_host_memory(m->vk));
+    }
+    return asked < 0 ? stream_probe(m) : asked;
 }
 
 /* The row count from which a step streams now (0: never). */

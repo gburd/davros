@@ -2316,6 +2316,28 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     free(ls); free(la);
     cu_model_free(s);
     cu_model_free(a);
+    /* Row 5-259: by default (DV_STREAM_FIXED) the part streams from the
+     * device's fixed count for the model, which no timing at create can
+     * move: the count, the same on a second part, and not the probe's -1. */
+    int got[2] = { -1, -1 };
+    unsigned long long probed = 0;   /* the probe times the host's FFN: host_ffn_run calls */
+    for (int k = 0; k < 2; k++) {
+        h.stream_rows = DV_STREAM_FIXED;
+        const unsigned long long c0 = h.calls;
+        CuModel *f = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 320, 32, &h.ffn, err,
+                                           sizeof(err));
+        got[k] = f ? h.stream_rows : -1;
+        probed += h.calls - c0;
+        cu_model_free(f);
+    }
+    const int want_rows = dv_stream_rows_fixed(mc->num_experts, mc->num_experts_per_tok,
+                                               M->weights.expert_w13_quant_per_layer[0] ==
+                                                   GGUF_TYPE_MXFP4,
+                                               cu_dev_integrated(d));
+    printf("  MoE split's fixed stream rows: %d and %d (dv_stream_rows_fixed %d), %llu host "
+           "FFN runs at create\n", got[0], got[1], want_rows, probed);
+    TEST_ASSERT(got[0] == want_rows && got[1] == want_rows && probed == 0,
+                "the split streams from the device's fixed count, start after start, unmeasured");
     host_ffn_free(&h);
 }
 

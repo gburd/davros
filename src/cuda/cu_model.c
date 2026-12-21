@@ -4743,7 +4743,7 @@ static void record_streamed(CuModel *m, int n, int nw) {
 /* Seconds of wall time, monotonic. */
 static double st_now(void) { return (double)mono_ns() / 1e9; }
 
-/* Where streaming starts to pay (the host's *stream_rows was -1), as
+/* Where streaming starts to pay (the host's *stream_rows was -1: tuning), as
  * vk_model.c's stream_probe: the first host layer's FFN at 8, 16, 32, ...
  * rows up to max_rows on the host (tc) against its set's fill (tf) and
  * its copy and FFN on the device (tg). A streamed step fills a layer
@@ -4822,8 +4822,8 @@ static int st_probe(CuModel *m) {
  * layers' layouts, two pinned staging buffers and the device buffer, each
  * the largest host layer's set, and the experts' scratch (alloc_buffers,
  * with m->ne set). Returns what *stream_rows becomes: 0 when the buffers
- * do not fit (said), else the host's row count, or the probe's where it
- * asked for one (-1). */
+ * do not fit (said), else the host's row count, the device's fixed one
+ * (DV_STREAM_FIXED), or the probe's where it asked for one (-1). */
 static int st_setup(CuModel *m, const MoEConfig *mc) {
     m->st_lay = (CuStLay *)calloc((size_t)m->n_layers, sizeof(CuStLay));
     if (!m->st_lay) return 0;
@@ -4845,7 +4845,11 @@ static int st_setup(CuModel *m, const MoEConfig *mc) {
         return 0;
     }
     const int asked = *m->host->stream_rows;
-    m->st_rows = asked < 0 ? st_probe(m) : asked;
+    const int i0 = st_next(m, 0);
+    const int mx = i0 >= 0 && m->st_lay[i0].t13 == CU_WT_MXFP4;
+    m->st_rows = asked == DV_STREAM_FIXED
+                     ? dv_stream_rows_fixed(m->ne, m->top_k, mx, cu_dev_integrated(m->dev))
+                 : asked < 0 ? st_probe(m) : asked;
     return m->st_rows;
 }
 

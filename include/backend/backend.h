@@ -265,8 +265,12 @@ typedef struct {
     void  *ud;
     void (*par)(void *ud, void (*fn)(void *arg, int i0, int i1), void *arg, int n);
     /* NULL: never stream. In: 0 never, N >= 1 from N rows, -1 the device
-     * measures where streaming starts to pay; part_create writes what the
-     * part uses (0: never, also for a device that cannot). */
+     * measures where streaming starts to pay (tuning), DV_STREAM_FIXED
+     * the device's fixed count for the model (dv_stream_rows_fixed);
+     * part_create writes what the part uses (0: never, also for a device
+     * that cannot). A measured count makes a prompt step's kernels, and so
+     * its bits, depend on a timing at start: the default is the fixed
+     * count, which depends only on the device's kind and the model. */
     int   *stream_rows;
     /* The GPU's cache of hot experts (ABI 15): cache_bytes is the device
      * memory the part may give to copies of host layers' experts (0: no
@@ -667,6 +671,29 @@ typedef struct DvBackendOps {
      * ABI DV_ABI_PART_KERNELS; NULL: unknown (dv_part_kernels). */
     void (*part_kernels)(const DvPart *p, char *buf, size_t cap);
 } DvBackendOps;
+
+/* DvHostFfn.stream_rows' "the device's fixed count" (row 5-259). A module
+ * of an older ABI reads it as a measurement request, as -1. */
+#define DV_STREAM_FIXED (-2)
+
+/* Where a MoE split's prompt steps stream their host layers' experts to a
+ * GPU of its own memory (row 5-259): k rows for each expert a row's picks
+ * leave unread, k x ne / top_k, at least 8; k is 16, or 8 for MXFP4
+ * experts (mxfp4), whose multiply-adds the host runs at about half the
+ * rate of Q4_K's (the probe's host times at 64 rows on floki: GPT-OSS-20B
+ * 83-128 GMAC/s, Qwen3-30B-A3B Q4_K_M 147-218). A streamed layer copies all ne experts once
+ * a step, where the host runs rows x top_k picks, so the copy pays from a
+ * row count that grows with ne / top_k and with the host's rate. Crossovers the probe measured on
+ * an RTX 3070 Ti Laptop beside an i7-12800H (60 starts, the probe being
+ * the count before): Qwen3-30B-A3B Q4_K_M (128 experts, top 8) 256 (128
+ * once), GPT-OSS-20B (32, top 4) 64 (32 twice), Qwen3-0.9B-A0.6B (2, top
+ * 2) 8 to 64. A device whose memory is the host's RAM gets 0: streaming
+ * there never won (arnold's UHD 630). */
+static inline int dv_stream_rows_fixed(int ne, int top_k, int mxfp4, int host_memory) {
+    if (host_memory || ne <= 0 || top_k <= 0) return 0;
+    const int r = (mxfp4 ? 8 : 16) * ne / top_k;
+    return r < 8 ? 8 : r;
+}
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)
  * holds a non-NULL op `field`. */

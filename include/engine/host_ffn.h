@@ -48,8 +48,9 @@ typedef struct {
     SpecBatchScratch          sb;       /* max_rows rows of scratch */
     RunState                  rs;       /* one-row scratch for a layer without fused kernels */
     int                       max_rows;
-    /* ffn.stream_rows points here: -1 (measure) unless DAVROS_MOE_STREAM_ROWS
-     * says otherwise (0: never); the device part writes what it uses. */
+    /* ffn.stream_rows points here: DV_STREAM_FIXED (the device's fixed
+     * count) unless DAVROS_MOE_STREAM_ROWS says otherwise (0: never, N, or
+     * -1 measure); the device part writes what it uses. */
     int                       stream_rows;
     /* ffn.groups_rows points here: -1 (the device measures) unless the
      * caller set a cached decision; the device writes what it uses. */
@@ -66,7 +67,7 @@ typedef struct {
  * first n_first layers (llama.cpp's --n-cpu-moe N; n_first >= n_layers:
  * every MoE layer, --cpu-moe). max_rows: the most rows a step holds.
  * Prompt steps may stream the experts to the device (DvHostFfn): from the
- * row count the device measures, or DAVROS_MOE_STREAM_ROWS (0: never).
+ * device's fixed row count, or DAVROS_MOE_STREAM_ROWS (0: never).
  * Returns 0, or -1 on bad arguments or out of memory (h is then empty and
  * host_ffn_free is safe). The model and tp must outlive h. */
 int  host_ffn_init(HostFfn *h, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,

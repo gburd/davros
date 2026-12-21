@@ -18,6 +18,8 @@
 #   - without --parallel-batch the split picks its step rows from where its
 #     prompt steps stream (a [moe-split] line, /v1/config parallel_batch);
 #     --parallel-batch 48 keeps 48;
+#   - where prompt steps stream is fixed (row 5-259): the same count at
+#     1 thread and at the default, no probe, the same bits past it;
 #   - --cpu-moe without a GPU --device, and on a dense model (E2E_DENSE_MODEL,
 #     default models/smollm2-q8_0.gguf, when it exists), is refused at start.
 # Where the GPU runs the whole model (Vulkan), the split's next-token
@@ -355,12 +357,13 @@ print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
     else
         fail "DAVROS_MOE_FUSED=0 --moe-cache-mib server never became ready"
     fi
-    # The stream probe with the unfused host path (row 5-169): it stops
-    # doubling once the host's layer takes over 0.5 s and streaming has won
-    # there, so it measures a few row counts, not all eight (512 rows alone
-    # took 18 s of host time on arnold), and still streams.
+    # The stream probe (DAVROS_MOE_STREAM_ROWS=probe, tuning) with the
+    # unfused host path (row 5-169): it stops doubling once the host's
+    # layer takes over 0.5 s and streaming has won there, so it measures a
+    # few row counts, not all eight (512 rows alone took 18 s of host time
+    # on arnold), and still streams.
     t0=$(date +%s)
-    if DAVROS_MOE_FUSED=0 start_server --device "$DEV" --cpu-moe; then
+    if DAVROS_MOE_FUSED=0 DAVROS_MOE_STREAM_ROWS=probe start_server --device "$DEV" --cpu-moe; then
         took=$(($(date +%s) - t0))
         line=$(grep -m1 "^\[moe-split\] a prompt step's expert layer" "$TMP/server.log")
         counts=$(echo "$line" | grep -o '[0-9]* rows [0-9.]*/' | wc -l)
@@ -373,6 +376,49 @@ print(json.load(sys.stdin)["features"]["placement"]["moe_cache_mib"])')
         fi
     else
         fail "DAVROS_MOE_FUSED=0 --cpu-moe server never became ready (the stream probe)"
+    fi
+fi
+
+# Row 5-259: where prompt steps start to stream is fixed per model and
+# device kind, not measured at start (a streamed step's experts run on the
+# GPU's kernels, so a measured count made a prompt's bits depend on timing).
+# Two starts, one with the host's experts at 1 thread (a probe's host time
+# then grows several times over), stream from the same count without a
+# probe line, and a prompt of two steps past it (256 + 44 rows) gets the
+# same log-probabilities from both.
+if [ "$KIND" = vulkan ] || [ "$KIND" = cuda ]; then
+    long_lp() {   # out.json: the top-5 after a prompt of about 300 tokens (a streamed step)
+        python3 - "$PORT" "$1" <<'PY'
+import json, sys, urllib.request
+port, out = sys.argv[1], sys.argv[2]
+p = " ".join("the quick brown fox jumps over the lazy dog number %d." % i for i in range(30))
+body = json.dumps({"prompt": p, "max_tokens": 1, "temperature": 0, "logprobs": 5}).encode()
+req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/completions", body,
+                             {"Content-Type": "application/json"})
+json.dump(json.load(urllib.request.urlopen(req, timeout=300))["choices"][0]["logprobs"]
+          ["top_logprobs"][0], open(out, "w"))
+PY
+    }
+    fr=()
+    for t in 1 0; do
+        th=(); [ "$t" = 1 ] && th=(--threads 1)
+        if start_server --device "$DEV" --cpu-moe "${th[@]}"; then
+            long_lp "$TMP/fixed$t.json"
+            stop_server
+            re='s/^\[moe-split\] steps of up to [0-9]* rows (prompt steps '
+            re+='\(stream from [0-9]* rows\|never stream\).*/\1/p'
+            fr+=("$(sed -n "$re" "$TMP/server.log")")
+            grep -q "streaming from" "$TMP/server.log" && fr+=("probed")
+        else
+            fr+=("no server")
+        fi
+    done
+    if [ "${#fr[@]}" = 2 ] && [ "${fr[0]}" = "${fr[1]}" ] && [ -n "${fr[0]}" ] &&
+       [ "${fr[0]}" != "no server" ] && cmp -s "$TMP/fixed1.json" "$TMP/fixed0.json"; then
+        pass "the stream rows are fixed: '${fr[0]}' at 1 thread and at the default, same bits"
+    else
+        fail "stream rows at 1 thread / default: ${fr[*]}; log-probabilities\
+ $(cmp -s "$TMP/fixed1.json" "$TMP/fixed0.json" && echo same || echo differ)"
     fi
 fi
 
