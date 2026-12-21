@@ -773,7 +773,10 @@ dependency on `generation_mutex` (`http_server.c:610`).
   run-out with `xtc_err_is_timeout(rc)`, never against either code. The compiler finds none of
   these sites: the census in libxtc's `docs/upgrading-3.0.md` lists the timed calls, and each
   davros caller is read against it at a libxtc bump. A call made outside its `@context` tag is
-  `XTC_E_STATE` in 3.0; davros branches on no wrong-context code.
+  `XTC_E_STATE` in 3.0; davros branches on no wrong-context code. `make XTC_STRICT_CONTEXT=1`
+  builds libxtc with `--enable-strict-context`, which logs one WARN line per call site that
+  calls libxtc outside its tag (only in a process with a default logger: `davros_rt_init()`
+  installs one). It is a diagnostic build, never the default.
 - Considered and rejected:
   - pkg-config `xtc`: needs a system install that matches davros's variant flags, and the
     portable `make dist` needs a specific static build.

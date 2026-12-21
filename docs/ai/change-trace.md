@@ -15,7 +15,8 @@
   count through `size_t *out_n` (file_io.c, kv_disk.c); xtc_runtime_tuning_visit replaces
   xtc_runtime_tuning_check_ex (/debug/runtime); xtc_notify_create(NULL, &n) (10 calls);
   xtc_net_apply_tcp_opts(fd, &co, NULL) (2). CMakeLists.txt's MSVC library drops
-  src/xtc_deprecated.c, which 3.0 removed.
+  src/xtc_deprecated.c, which 3.0 removed. `make XTC_STRICT_CONTEXT=1` configures libxtc with
+  --enable-strict-context (a variant field, so a switch rebuilds).
 - Before it, in its own commit: the five timed waits whose run-out davros compared with
   XTC_E_AGAIN (device_worker.c's two, through last_done_settled(); http_server.c's models
   keeper and TLS key rotator; kvstore.c's writer) test xtc_err_is_timeout(), which 2.8 has, so
@@ -29,8 +30,8 @@
   davros flags (report 52 fixed).
 - Affected: third_party/libxtc, 27 files of the rename, src/runtime/file_io.c,
   src/kv_cache/kv_disk.c, src/api/debug_endpoints.c, src/engine/device_worker.c,
-  src/api/http_server.c, src/kv_cache/kvstore.c, tests/test_rt_stats.c, CMakeLists.txt,
-  docs/design/libxtc-architecture.md, CHANGELOG.md.
+  src/api/http_server.c, src/kv_cache/kvstore.c, tests/test_rt_stats.c, Makefile,
+  CMakeLists.txt, docs/design/libxtc-architecture.md, CHANGELOG.md.
 
 ### 2026-12-21: Qwen3-MoE prompt steps keep their scratch between calls (wip/w9-cpumoe3, row 5-255)
 

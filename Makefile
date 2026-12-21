@@ -390,6 +390,14 @@ XTC_SCHED_POLICY ?= 0
 ifeq ($(XTC_SCHED_POLICY),1)
 XTC_CONF  += --enable-sched-policy
 endif
+# make XTC_STRICT_CONTEXT=1: libxtc with --enable-strict-context, a debugging
+# build that logs a WARN line for each call site that calls libxtc outside
+# the call's @context tag (docs/upgrading-3.0.md at libxtc's tag). Only a
+# process with a default libxtc logger reports (davros_rt_init installs one).
+XTC_STRICT_CONTEXT ?= 0
+ifeq ($(XTC_STRICT_CONTEXT),1)
+XTC_CONF  += --enable-strict-context
+endif
 XTC_INC   := -isystem $(XTC_SRC)/src/inc -isystem $(XTC_BUILD) \
              $(if $(and $(filter uring,$(XTC_IO_BACKEND)),$(XTC_LIBURING)),-isystem $(XTC_LIBURING)/include)
 XTC_CFLAGS = $(filter-out -std=% -W% -I% -D% -MMD -MP -isystem $(XTC_SRC)/src/inc $(XTC_BUILD) $(XTC_LIBURING)/include,$(CFLAGS))
@@ -451,7 +459,7 @@ BUILD_STAMP := build/.variant
 HOST_ISA := $(shell $(CC) $(MARCH_NATIVE) -dM -E - </dev/null 2>/dev/null | \
 	grep -E '__(AVX|SSE|FMA|F16C|BMI|AMX|ARM_FEATURE)' | sort | cksum | cut -d' ' -f1)
 VARIANT_ID = $(1) cc=$(notdir $(CC)) cxx=$(notdir $(CXX)) isa=$(HOST_ISA) vnni=$(_HAS_AVX512VNNI)$(_HAS_AVXVNNI) vulkan=$(VULKAN) cuda=$(CUDA) hip=$(HIP) \
-	kcopies=$(if $(filter dist,$(1)),$(DIST_KERNEL_COPIES),$(KERNEL_COPIES)) sched=$(XTC_SCHED_POLICY) tls=$(TLS_ON) io=$(XTC_IO_BACKEND) accel=$(ACCEL_OS)
+	kcopies=$(if $(filter dist,$(1)),$(DIST_KERNEL_COPIES),$(KERNEL_COPIES)) sched=$(XTC_SCHED_POLICY) strict=$(XTC_STRICT_CONTEXT) tls=$(TLS_ON) io=$(XTC_IO_BACKEND) accel=$(ACCEL_OS)
 define ensure_variant
 	@mkdir -p build
 	@if [ -f $(BUILD_STAMP) ] && [ "$$(cat $(BUILD_STAMP))" != "$(call VARIANT_ID,$(1))" ]; then \
