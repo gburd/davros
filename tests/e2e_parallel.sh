@@ -368,13 +368,15 @@ if [ -n "${E2E_DFLASH_TARGET:-}" ] && [ -n "${E2E_DFLASH_DRAFT:-}" ]; then
     stop_server
     start_server "$E2E_DFLASH_TARGET" --parallel "$N" --queue-size 8 \
         --draft-model "$E2E_DFLASH_DRAFT" --spec-tokens 8 || exit 1
-    cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["spec"])')
+    cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["spec"])')
     res=$(run_all dfpar dfseq "$N" "$LONG")
     acc=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
     if [ "$cfg" = "dflash" ] && [ "$res" = "1 1" ] && [ "${acc:-0}" -gt 0 ]; then
         pass "DFlash draft with --parallel: $N requests, the sequential text ($acc drafts kept)"
     else
-        fail "DFlash draft: /v1/config spec '$cfg' (want dflash), all 200 and same text '$res', kept '${acc:-}'"
+        fail "DFlash draft: /v1/config spec '$cfg' (want dflash), all 200 and same text '$res',\
+ kept '${acc:-}'"
     fi
     stop_server
 fi
