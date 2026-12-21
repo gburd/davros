@@ -65,6 +65,11 @@ int    vk_has_coopmat_s8(const VkCtx *c);
  * driver reports 4x8-bit signed dots as accelerated (DAVROS_VK_IDOT=1: also
  * where they are not; =0: off). */
 int    vk_has_idot(const VkCtx *c);
+/* Why vk_has_coopmat, vk_has_coopmat_s8 or vk_has_idot (which: VK_WHY_*)
+ * is 0: "device" (the device or driver lacks it) or the environment
+ * variable that turned it off; NULL when it is 1. */
+enum { VK_WHY_COOPMAT, VK_WHY_COOPMAT_S8, VK_WHY_IDOT };
+const char *vk_kernel_why(const VkCtx *c, int which);
 /* The subgroup sizes a pipeline can require with vk_pipe_new_sg
  * (VK_EXT_subgroup_size_control with full compute subgroups, on a device
  * with subgroup shuffles in compute shaders, which the kernels that split
@@ -234,6 +239,8 @@ void vk_busy_reset(VkCtx *c);
  * Set once, before any device is opened (the module's entry). */
 void vk_set_step_gap_sink(void (*fn)(double seconds));
 void vk_pipe_set_name(VkPipe *p, const char *name);
+/* The name vk_pipe_set_name gave p ("" for none or NULL). */
+const char *vk_pipe_name(const VkPipe *p);
 void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f);
 
 #endif /* DAVROS_GPU_VK_H */

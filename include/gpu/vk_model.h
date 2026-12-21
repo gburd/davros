@@ -205,6 +205,8 @@ void vk_model_set_submit_budget(VkModel *m, double fmas);
  * row's context by that context alone, so only the matmuls' switches (by
  * weight type and row count) bound it. */
 int vk_model_same_kernel_rows(const VkModel *m, int rows);
+/* The kernels the part runs (DvBackendOps.part_kernels, backend/backend.h). */
+void vk_model_kernels(const VkModel *m, char *buf, size_t cap);
 
 /* Bytes of device memory the model holds (weights + KV + scratch). */
 size_t vk_model_device_bytes(const VkModel *m);

@@ -264,6 +264,20 @@ void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *m
     }
 }
 
+void device_note_kernels(ApiContext *ctx, const Config *cfg) {
+    for (int i = 0; i < ctx->n_parts; i++) {
+        const DvBackendOps *ops = ctx->part_ops[i];
+        char *k = ctx->part_kernels[i];
+        dv_part_kernels(ops, ctx->parts[i], k, sizeof(ctx->part_kernels[i]));
+        const int l0 = ctx->part_l0[i];
+        const int l1 = i + 1 < ctx->n_parts && ctx->part_l0[i + 1] > l0 ? ctx->part_l0[i + 1]
+                                                                       : cfg->n_layers;
+        printf("[kernels] %s (%s), layers %d-%d: %s\n", ops->name,
+               ops->device_name(ctx->part_dev[i]), l0, l1 - 1,
+               k[0] ? k : "unknown (the module does not say)");
+    }
+}
+
 void device_teardown(ApiContext *ctx) {
     if (ctx->enc_dev.enc) {
         ctx->gpu_ops->enc_free(ctx->enc_dev.enc);

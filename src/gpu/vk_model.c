@@ -3539,6 +3539,58 @@ int vk_model_same_kernel_rows(const VkModel *m, int rows) {
     return r;
 }
 
+/* part_kernels' name for mm_kernel's kernel k on weight type wt: the
+ * pipeline's own name less "matmul_" where several pipelines share k. */
+static const char *mm_kernel_name(const VkModel *m, int k, int wt) {
+    static const char *const names[] = { "q8_dot", NULL, "kq_dot", "matvec", "cm_small", "cm",
+                                         "tiled", "tr_mv" };
+    if (k != MM_Q8MM) return names[k];
+    /* Q6_K's wide pipeline takes the steps of KQ_WIDE_WGS workgroups or more (mm). */
+    if (wt == WT_Q6K && m->p_matmul_kq_cm[2]) return "kq_cm_q6k+kq_cm_q6w";
+    const VkPipe *pp = wt == WT_Q8_0 ? m->p_matmul_q8 : m->p_matmul_kq_cm[kq_pipe(wt)];
+    const char *n = vk_pipe_name(pp);
+    return strncmp(n, "matmul_", 7) == 0 ? n + 7 : n;
+}
+
+/* A switch's value ("on", "off:<why>") into v, which it returns. */
+static const char *vk_switch(const VkCtx *vk, int on, int which, char *v, size_t cap) {
+    if (on) return "on";
+    snprintf(v, cap, "off:%s", vk_kernel_why(vk, which));
+    return v;
+}
+
+void vk_model_kernels(const VkModel *m, char *buf, size_t cap) {
+    static const char *const wt_names[] = { "f32", "f16", "q8_0", "q4_k", "q6_k", "tr", "tern",
+                                            "q5_k" };
+    if (!cap) return;
+    buf[0] = '\0';
+    if (!m) return;
+    char v[40];
+    const VkCtx *vk = m->vk;
+    dv_kernels_add(buf, cap, "coopmat",
+                   vk_switch(vk, vk_has_coopmat(vk), VK_WHY_COOPMAT, v, sizeof(v)));
+    dv_kernels_add(buf, cap, "int8_coopmat",
+                   vk_switch(vk, vk_has_coopmat_s8(vk), VK_WHY_COOPMAT_S8, v, sizeof(v)));
+    dv_kernels_add(buf, cap, "idot", vk_switch(vk, vk_has_idot(vk), VK_WHY_IDOT, v, sizeof(v)));
+    /* What a prompt step of max_rows rows runs each weight type on. */
+    for (int wt = WT_F32; wt <= WT_Q5K; wt++) {
+        if (!(m->wt_mask >> wt & 1u)) continue;
+        char key[24];
+        snprintf(key, sizeof(key), "prompt_%s", wt_names[wt]);
+        dv_kernels_add(buf, cap, key, mm_kernel_name(m, mm_kernel(m, wt, m->max_rows), wt));
+    }
+    /* The routed experts on the GPU (its own layers', streamed ones'): moe_mv
+     * up to MOE_MV_ENTRIES entries a step, moe_mm past it. */
+    if (m->gpu_moe || stream_at(m) > 0) {
+        dv_kernels_add(buf, cap, "experts_prompt",
+                       m->moe_mv_on && m->max_rows * m->top_k <= MOE_MV_ENTRIES ? "moe_mv"
+                                                                               : "moe_mm");
+        if (m->gpu_moe)
+            dv_kernels_add(buf, cap, "experts_decode",
+                           m->moe_mv_on && m->top_k <= MOE_MV_ENTRIES ? "moe_mv" : "moe_mm");
+    }
+}
+
 /* Before the matmuls of one phase that read x (rows of n): rotates x for
  * each trellis projection of y among idx[0..cnt) into an xr region of its
  * own (one rotation for projections that share their signs), then a

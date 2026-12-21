@@ -88,6 +88,7 @@ struct CuDev {
     char             name[256];
     size_t           mem;
     int              sms;
+    int              cc;             /* compute capability, 10 major + minor */
     unsigned         attn_rows;      /* head widths cu_attention_rows fits (cu_attn_rows_setup) */
     int              q8_mma;         /* runs the int8 tensor-core GEMV (cu_gemv_q8_mma_usable) */
     int              kq_gemm;        /* runs cu_kq_gemm (cu_kq_gemm_usable) */
@@ -286,6 +287,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     snprintf(d->name, sizeof(d->name), "%s", p.name);
     d->mem = p.totalGlobalMem;
     d->sms = p.multiProcessorCount;
+    d->cc = p.major * 10 + p.minor;
     /* DAVROS_CU_SMEM_LIMIT=bytes (tests) lowers the limit, as on a GPU
      * with less shared memory per block, to exercise the fallback. */
     int optin = (int)p.sharedMemPerBlockOptin;
@@ -3373,6 +3375,26 @@ static const float *tr_input(CuModel *m, const CuW *wt, const float *x, int rows
     return m->xr;
 }
 
+/* The kernels mm_by_rows runs a weight on, which mm_kind picks. */
+enum { MK_TR_GEMV, MK_Q8, MK_Q4_0, MK_KQ8, MK_GEMV, MK_TR_GEMM, MK_KQ_GEMM, MK_BLAS, MK_N };
+
+/* The kernel mm_by_rows runs weight wt on for a step of rows rows: below
+ * gemm_from's rows a GEMV (trellis codes, the integer dots on 8-bit
+ * activations for Q8_0, Q4_0, Q5_0, Q4_K and Q6_K, else the plain one),
+ * then cu_kq_gemm (cu_tr_gemm) through kq_rows, then cuBLAS. */
+static int mm_kind(const CuModel *m, const CuW *wt, int rows) {
+    const int t = wt->wt;
+    if (rows < gemm_from(m, wt)) {
+        if (t == CU_WT_TR) return MK_TR_GEMV;
+        if (m->q8_act && t == CU_WT_Q8_0) return MK_Q8;
+        if (m->q8_act && (t == CU_WT_Q4_0 || t == CU_WT_Q5_0)) return MK_Q4_0;
+        if (m->q8_act && (t == CU_WT_Q4K || t == CU_WT_Q6K)) return MK_KQ8;
+        return MK_GEMV;
+    }
+    if (rows <= kq_rows(m, wt)) return t == CU_WT_TR ? MK_TR_GEMM : MK_KQ_GEMM;
+    return MK_BLAS;
+}
+
 /* out (+)= W . x for rows rows, the kernel picked by that count: cuBLAS
  * over the F16 weights (converting x to F16 once per input buffer:
  * m->xh_of) from gemm_from's rows on, cu_kq_gemm through kq_rows, else
@@ -3382,10 +3404,10 @@ static const float *tr_input(CuModel *m, const CuW *wt, const float *x, int rows
  * xq_rows, xq_k), as the CPU's paths for those types. */
 static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
     void *st = (void *)m->dev->stream;
-    int gemm = rows >= gemm_from(m, wt);
+    const int k = mm_kind(m, wt, rows);
     if (wt->wt == CU_WT_TR) {
         x = tr_input(m, wt, x, rows);
-        if (!gemm) {
+        if (k == MK_TR_GEMV) {
             const CuTr *t = wt->tr;
             const char *b = (const char *)wt->q;
             for (int g = 0; g < t->n_groups; g++)
@@ -3397,7 +3419,7 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
             return;
         }
     }
-    if (!gemm && wt->wt == CU_WT_Q8_0 && m->q8_act) {
+    if (k == MK_Q8) {
         if (m->xq_of != x || m->xq_rows != rows || m->xq_k) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
@@ -3407,7 +3429,7 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
         CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc, m->dev->q8_mma));
         return;
     }
-    if (!gemm && (wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0) && m->q8_act) {
+    if (k == MK_Q4_0) {
         if (m->xq_of != x || m->xq_rows != rows || m->xq_k) {
             CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
@@ -3417,7 +3439,7 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
         CHK(cu_gemv_q4_0(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
         return;
     }
-    if (!gemm && (wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K) && m->q8_act) {
+    if (k == MK_KQ8) {
         if (m->xq_of != x || m->xq_rows != rows || !m->xq_k) {
             CHK(cu_quant_q8k(st, x, m->xq, wt->n, rows));
             m->xq_of = x;
@@ -3427,7 +3449,7 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
         CHK(cu_gemv_kq8(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
         return;
     }
-    if (!gemm) {
+    if (k == MK_GEMV) {
         CHK(cu_gemv(st, wt->q, wt->wt, x, out, wt->n, wt->d, rows, acc));
         return;
     }
@@ -3435,7 +3457,7 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
         CHK(cu_f32_to_f16(st, x, m->xh, (size_t)rows * wt->n));
         m->xh_of = x;
     }
-    if (rows <= kq_rows(m, wt) && wt->wt == CU_WT_TR) {   /* x: the rotated input (tr_input) */
+    if (k == MK_TR_GEMM) {   /* x: the rotated input (tr_input) */
         const CuTr *t = wt->tr;
         const char *b = (const char *)wt->q;
         for (int g = 0; g < t->n_groups; g++)
@@ -3446,7 +3468,7 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
                            wt->d, t->g[g].k, t->g[g].rows, rows, acc));
         return;
     }
-    if (rows <= kq_rows(m, wt)) {
+    if (k == MK_KQ_GEMM) {
         CHK(cu_kq_gemm(st, wt->q, wt->wt, m->xh, out, wt->n, wt->d, rows, acc));
         return;
     }
@@ -4972,6 +4994,126 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
     return lim > rows ? lim : rows;
 }
 
+/* part_kernels' names for mm_kind's kernels and for the weight types. */
+static const char *const MK_NAME[MK_N] = { "tr_gemv", "q8_dot", "q4_dot", "kq8", "gemv",
+                                            "tr_gemm", "kq_gemm", "cublas" };
+
+static const char *cu_wt_name(int t) {
+    switch (t) {
+    case CU_WT_F16: return "f16";
+    case CU_WT_Q8_0: return "q8_0";
+    case CU_WT_Q4K: return "q4_k";
+    case CU_WT_Q6K: return "q6_k";
+    case CU_WT_F32: return "f32";
+    case CU_WT_Q4_0: return "q4_0";
+    case CU_WT_Q5_0: return "q5_0";
+    case CU_WT_MXFP4: return "mxfp4";
+    case CU_WT_Q5_1: return "q5_1";
+    case CU_WT_TR: return "tr";
+    default: return "other";
+    }
+}
+
+/* The routed experts' kernel (moe_rows) for a step's prompt rows (prompt), or for a
+ * one-row decode step: record_moe gives prompt rows cu_moe_gemm wherever a step of the
+ * part reaches it, a decode row the GEMV, on 8-bit activations for K-quant gates. */
+static const char *cu_expert_kind(const CuModel *m, int t13, int prompt) {
+    if (prompt && m->dev->kq_gemm && !m->kq_off && m->max_rows >= CU_MOE_GEMM_ROWS)
+        return "gemm";
+    if (m->q8_act && (t13 == CU_WT_Q4K || t13 == CU_WT_Q6K)) return "kq8";
+    return "gemv";
+}
+
+/* Adds kind to a '+'-joined list in buf (cap bytes) unless it is in it. */
+static void kinds_add(char *buf, size_t cap, const char *kind) {
+    size_t n = strlen(kind), have = strlen(buf);
+    for (const char *p = buf; *p; ) {
+        const char *e = strchr(p, '+');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len == n && strncmp(p, kind, n) == 0) return;
+        p += len + (e ? 1 : 0);
+    }
+    if (have + n + 2 <= cap) snprintf(buf + have, cap - have, "%s%s", have ? "+" : "", kind);
+}
+
+void cu_model_kernels(const CuModel *m, char *buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = '\0';
+    if (!m) return;
+    const CuDev *d = m->dev;
+    char v[64];
+    /* The switches: the module's code for this device, then the part's weights. */
+    /* cu_gemv_q8_mma_usable wants compute 8.0, cu_kq_gemm_usable 7.5 (AR_MMA_ARCH). */
+    const char *no_q8 = CU_TENSOR_CORES && d->cc < 80 ? "off:device" : "off:build";
+    const char *no_kq = CU_TENSOR_CORES && d->cc < 75 ? "off:device" : "off:build";
+    int lt_on = 0, lt_off = 0, q8 = 0, kinds_n = 0, blas = 0;
+    char kinds[16][48];
+    int kinds_t[16];
+    for (int l = 0; l <= m->n_layers; l++) {
+        CuW *ws[CU_PART_WS];
+        const int nw = part_ws((CuModel *)m, l, ws);
+        for (int j = 0; j < nw; j++) {
+            const CuW *wt = ws[j];
+            if (!wt->q && !wt->tr) continue;   /* the host's FFN (MoE split) */
+            q8 |= wt->wt == CU_WT_Q8_0;
+            /* As mm(): a step's prompt rows take cuBLAS wherever a step of the part
+             * reaches it for the weight, else the kernel of the step's count. */
+            const int k = gemm_from(m, wt) <= m->max_rows ? MK_BLAS : mm_kind(m, wt, m->max_rows);
+            if (k == MK_BLAS) {
+                blas = 1;
+                if (wt->lt) lt_on++;
+                else lt_off++;
+            }
+            int t = 0;
+            while (t < kinds_n && kinds_t[t] != wt->wt) t++;
+            if (t == kinds_n && kinds_n < 16) {
+                kinds_t[kinds_n] = wt->wt;
+                kinds[kinds_n++][0] = '\0';
+            }
+            if (t < kinds_n) kinds_add(kinds[t], sizeof(kinds[t]), MK_NAME[k]);
+        }
+    }
+#if defined(DAVROS_HIP)
+    (void)lt_on;
+    dv_kernels_add(buf, cap, "cublaslt", blas ? "off:build" : "off:weights");
+#else
+    dv_kernels_add(buf, cap, "cublaslt", !blas ? "off:weights" : !lt_on ? "off:device"
+                                         : lt_off ? "partial" : "on");
+#endif
+    const int mma_from = d->q8_mma ? cu_gemv_q8_mma_from() : 0;
+    dv_kernels_add(buf, cap, "int8_mma", !d->q8_mma ? no_q8 : !q8 ? "off:weights"
+                                         : !m->q8_act ? "off:DAVROS_CU_Q8_F32"
+                                         : mma_from <= 0 ? "off:DAVROS_CU_Q8_MMA" : "on");
+    dv_kernels_add(buf, cap, "kq_gemm", !d->kq_gemm ? no_kq : m->kq_off ? "off:DAVROS_CU_KQ"
+                                        : !d->kq_max ? "off:DAVROS_CU_KQ_ROWS" : "on");
+    /* plan_attn_rows' test, with the first reason it fails. */
+    const int hd_ok = (m->hd == 64 || m->hd == 128) && !m->mixed;
+    dv_kernels_add(buf, cap, "mma_attention", !CU_TENSOR_CORES ? "off:build"
+                   : m->attn_rows_min <= 0 ? "off:DAVROS_CU_ATTN_ROWS" : !hd_ok ? "off:shape"
+                   : !cu_attn_rows_ok(m->hd, d->attn_rows) ? "off:device" : "on");
+    /* What a prompt step of max_rows rows runs each weight type on. */
+    for (int t = 0; t < kinds_n; t++) {
+        snprintf(v, sizeof(v), "prompt_%s", cu_wt_name(kinds_t[t]));
+        dv_kernels_add(buf, cap, v, kinds[t]);
+    }
+    /* The routed experts the part runs: its own layers', or the split's streamed ones. */
+    char ep[32] = "", ed[32] = "";
+    for (int l = 0; l < m->n_layers; l++) {
+        int t13 = -1;
+        if (m->L[l].ex.router) t13 = m->L[l].ex.t13;
+        else if (m->st_rows > 0 && m->st_lay && m->st_lay[l].bytes) t13 = m->st_lay[l].t13;
+        if (t13 < 0) continue;
+        kinds_add(ep, sizeof(ep), cu_expert_kind(m, t13, 1));
+        if (m->L[l].ex.router) kinds_add(ed, sizeof(ed), cu_expert_kind(m, t13, 0));
+    }
+    if (ep[0]) dv_kernels_add(buf, cap, "experts_prompt", ep);
+    if (ed[0]) dv_kernels_add(buf, cap, "experts_decode", ed);
+    /* The MoE split's expert cache (hc_setup) runs its picks with the host's arithmetic. */
+    int cached = 0;
+    for (int l = 0; m->hc && l < m->n_layers; l++) cached |= m->hc[l].n > 0;
+    if (cached) dv_kernels_add(buf, cap, "experts_cached", "hx");
+}
+
 /* Row r's class in stage_meta's device order: 2, a row that wants no
  * logits (a prompt row); 1, a prompt chunk's last row (wanting logits,
  * right after a row of its slot's previous position that wants none);
@@ -5721,6 +5863,12 @@ size_t cu_tp_device_bytes(const CuTp *g, int rank) {
 }
 
 int cu_tp_ranks(const CuTp *g) { return g ? g->n : 0; }
+
+/* Every rank of a group runs one shape of the model on one kind of device. */
+void cu_tp_kernels(const CuTp *g, char *buf, size_t cap) {
+    if (g) cu_model_kernels(g->rank[0], buf, cap);
+    else if (cap) buf[0] = '\0';
+}
 
 int cu_tp_nccl(const CuTp *g) { return g && g->nccl ? cu_nccl_version(g->nccl) : 0; }
 

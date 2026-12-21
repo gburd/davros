@@ -37,6 +37,7 @@ static unsigned long long old_parts_key(const ApiContext *ctx) {
 }
 
 static const char *fake_name(const DvDevice *d) { (void)d; return "Fake GPU"; }
+static DvAttention fake_attention(const DvPart *p) { (void)p; return DV_ATTN_HEAD; }
 
 /* A CPU part's KvKey.dev changed with its kv_read order (2026-12-10), so a
  * --kv-disk-dir checkpoint it wrote before is never matched; a GPU part's,
@@ -114,7 +115,8 @@ static void test_config_reflects_defaults_and_limits(void) {
     TEST_ASSERT(strstr(j, "\"parallel\":{\"slots\":1,\"requested\":1,\"batch_tokens\":128") != NULL,
                 "parallel: sequential by default, batch size published");
     TEST_ASSERT(strstr(j, "\"device\":{\"kind\":\"cpu\",\"name\":null,\"attention\":null,"
-                          "\"gpu_layers\":0,\"kv_type\":null,\"prefill\":null}") != NULL,
+                          "\"gpu_layers\":0,\"kernels\":null,\"kv_type\":null,"
+                          "\"prefill\":null}") != NULL,
                 "device: cpu by default");
     TEST_ASSERT(strstr(j, "\"placement\":{\"mode\":\"single\",\"gpu_layers\":0,"
                           "\"moe_cpu_layers\":0,\"moe_cache_mib\":0,\"moe_cache\":null,"
@@ -231,6 +233,55 @@ static void test_watermark_endpoint_errors(void) {
     server_config_free(&ctx.server_config);
 }
 
+/* Row 3-131: /v1/config says which kernels each part runs, as the module's
+ * part_kernels line made a JSON object (device.kernels for the GPU part,
+ * parts[i].kernels in a list), and "unknown" for a module without the op. */
+static void fake_kernels(const DvPart *p, char *buf, size_t cap) {
+    (void)p;
+    snprintf(buf, cap, "coopmat=off:DAVROS_VK_NO_COOPMAT prompt_q8_0=q8_cm+q8mm");
+}
+
+static void test_config_part_kernels(void) {
+    ApiContext ctx; Config cfg;
+    make_ctx(&ctx, &cfg);
+    static DvBackendOps gpu, old;
+    gpu.size = sizeof(gpu);
+    gpu.abi = DV_BACKEND_ABI;
+    gpu.name = "vulkan";
+    gpu.device_name = fake_name;
+    gpu.attention = fake_attention;
+    gpu.part_kernels = fake_kernels;
+    old = gpu;
+    old.size = (uint32_t)offsetof(DvBackendOps, part_kernels);   /* a module of ABI 26 */
+    old.abi = DV_ABI_HOST_FFN_ROUTE;
+    static int part_a, part_b;
+    ctx.n_parts = 2;
+    ctx.multi_device = 1;
+    ctx.part_ops[0] = &old; ctx.parts[0] = (DvPart *)(void *)&part_a; ctx.part_l0[0] = 0;
+    ctx.part_ops[1] = &gpu; ctx.parts[1] = (DvPart *)(void *)&part_b; ctx.part_l0[1] = 2;
+    ctx.part_tp[0] = ctx.part_tp[1] = 1;
+    ctx.gpu_ops = &gpu;
+    ctx.gpu_part = ctx.parts[1];
+    for (int i = 0; i < 2; i++)
+        dv_part_kernels(ctx.part_ops[i], ctx.parts[i], ctx.part_kernels[i],
+                        sizeof(ctx.part_kernels[i]));
+    TEST_ASSERT(ctx.part_kernels[0][0] == '\0', "a module of ABI 26 has no part_kernels: empty");
+    char *j = api_config_json(&ctx);
+    TEST_ASSERT(j != NULL, "json built");
+    const char *obj = "\"kernels\":{\"coopmat\":\"off:DAVROS_VK_NO_COOPMAT\","
+                      "\"prompt_q8_0\":\"q8_cm+q8mm\"}";
+    const char *dev = j ? strstr(j, "\"device\":{\"kind\":\"vulkan\"") : NULL;
+    const char *dk = dev ? strstr(dev, obj) : NULL;
+    TEST_ASSERT(dk && dk < strstr(dev, "\"placement\""),
+                "device.kernels is the GPU part's line as an object");
+    const char *parts = j ? strstr(j, "\"parts\":[") : NULL;
+    const char *unk = parts ? strstr(parts, "\"kernels\":\"unknown\"") : NULL;
+    TEST_ASSERT(unk != NULL, "parts[0].kernels: unknown for the older module");
+    TEST_ASSERT(unk && strstr(unk, obj) != NULL, "parts[1].kernels: its line as an object");
+    free(j);
+    server_config_free(&ctx.server_config);
+}
+
 int main(void) {
     printf("=== API Info Tests ===\n");
     RUN_TEST(test_models_reports_metadata);
@@ -240,5 +291,6 @@ int main(void) {
     RUN_TEST(test_config_chat_template);
     RUN_TEST(test_config_mcts);
     RUN_TEST(test_parts_kv_key);
+    RUN_TEST(test_config_part_kernels);
     TEST_SUMMARY();
 }

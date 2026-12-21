@@ -781,6 +781,7 @@ static void gemv_q8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8
  * caller); DAVROS_CU_Q8_MMA overrides (tuning). */
 #define Q8_MMA_ROWS_DEFAULT 9   /* L4 sweep 2026-11-24: dp4a wins through 8 rows, mma from 12 */
 static std::atomic<int> g_q8_mma_rows{ -1 };
+static std::once_flag g_q8_once;   /* q8_once: two devices' threads may get here at once */
 
 /* The architecture the loaded code was compiled for, which is what the
  * __CUDA_ARCH__ guards of the mma helpers test. After a PTX JIT,
@@ -815,10 +816,14 @@ static void q8_once(void) {
     g_q8_mma_rows.compare_exchange_strong(expect, v > 0 ? v : 0);
 }
 
+extern "C" int cu_gemv_q8_mma_from(void) {
+    std::call_once(g_q8_once, q8_once);
+    return g_q8_mma_rows.load();
+}
+
 static int gemv_q8_any(void *st, const void *w, const void *xq, float *out, int n, int d, int rows,
                        int acc, int mma, int q4) {
-    static std::once_flag once;   /* two devices' threads may get here at once */
-    std::call_once(once, q8_once);
+    std::call_once(g_q8_once, q8_once);
     const uint8_t *wb = (const uint8_t *)w;
     const int8_t *x = (const int8_t *)xq;
     int mma_from = mma && !q4 ? g_q8_mma_rows.load() : 0;

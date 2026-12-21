@@ -175,6 +175,8 @@ int cu_model_device_lost(CuModel *m);
 /* How far a step of `rows` decode rows may grow and run the same kernels
  * (DvBackendOps.same_kernel_rows, backend/backend.h). */
 int cu_model_same_kernel_rows(const CuModel *m, int rows);
+/* The kernels the part runs (DvBackendOps.part_kernels, backend/backend.h). */
+void cu_model_kernels(const CuModel *m, char *buf, size_t cap);
 /* begin and end, copying the result into out (NULL: discard). Returns 0 or
  * -1. For tests. */
 int cu_model_forward(CuModel *m, const DvStep *s, float *out);
@@ -218,6 +220,8 @@ float *cu_tp_end(CuTp *g);
 int cu_tp_step_failed(const CuTp *g);
 int cu_tp_forward(CuTp *g, const DvStep *s, float *out);
 int cu_tp_ranks(const CuTp *g);
+/* cu_model_kernels for a group (its first rank's, as every rank's are alike). */
+void cu_tp_kernels(const CuTp *g, char *buf, size_t cap);
 /* Rank r's model (tests, the memory line), and its device bytes. */
 CuModel *cu_tp_rank(CuTp *g, int rank);
 size_t cu_tp_device_bytes(const CuTp *g, int rank);

@@ -127,6 +127,8 @@ struct VkCtx {
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
     int              coopmat_s8;    /* also 16x16x32 s8 x s8 -> s32 (matmul_q8_cm.comp) */
     int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
+    /* Why coopmat, coopmat_s8 and idot are off (vk_kernel_why); NULL: on. */
+    const char      *cm_why, *cm8_why, *idot_why;
     int              q5k_env;       /* DAVROS_VK_Q5K at vk_open: 1 native, 0 q8, -1 unset */
     int              rte16;         /* pipelines ask for round-to-nearest-even f16 (spirv_rte16) */
     /* VK_EXT_subgroup_size_control with full compute subgroups (and
@@ -446,9 +448,15 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
             free(cm);
         }
     }
+    const int s8_dev = c->coopmat && c->coopmat_s8 && f12.shaderInt8;
+    c->cm_why = c->coopmat ? NULL : "device";
     const char *nocm = getenv("DAVROS_VK_NO_COOPMAT");
-    if (nocm && nocm[0] == '1') c->coopmat = 0;
+    if (nocm && nocm[0] == '1' && c->coopmat) {
+        c->coopmat = 0;
+        c->cm_why = "DAVROS_VK_NO_COOPMAT";
+    }
     if (!c->coopmat || !f12.shaderInt8) c->coopmat_s8 = 0;
+    c->cm8_why = c->coopmat_s8 ? NULL : s8_dev ? c->cm_why : "device";
     /* Integer dot products: used where the driver says signed 4x8-bit packed
      * dots are accelerated (NVIDIA since Pascal, Intel Xe, AMD RDNA).
      * DAVROS_VK_IDOT=1 also uses them where they are only emulated
@@ -462,6 +470,9 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         const char *ie = getenv("DAVROS_VK_IDOT");
         c->idot = ie && ie[0] == '0' ? 0 : ie && ie[0] == '1' ? 1
                 : pid.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
+        if (!c->idot) c->idot_why = ie && ie[0] == '0' ? "DAVROS_VK_IDOT" : "device";
+    } else {
+        c->idot_why = "device";
     }
     /* Read once here, so every vk_q5k_native() on this context (each upload
      * and each count of a part) gives the same answer. */
@@ -697,6 +708,11 @@ uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
 int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }
 int vk_has_coopmat_s8(const VkCtx *c) { return c && c->coopmat_s8; }
 int vk_has_idot(const VkCtx *c) { return c && c->idot; }
+const char *vk_kernel_why(const VkCtx *c, int which) {
+    if (!c) return "device";
+    return which == VK_WHY_COOPMAT ? c->cm_why : which == VK_WHY_COOPMAT_S8 ? c->cm8_why
+                                                                            : c->idot_why;
+}
 void vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max) {
     *min = c ? c->sg_min : 0;
     *max = c ? c->sg_max : 0;
@@ -1424,6 +1440,8 @@ void vk_busy_reset(VkCtx *c) {
 void vk_pipe_set_name(VkPipe *p, const char *name) {
     if (p) snprintf(p->name, sizeof(p->name), "%s", name);
 }
+
+const char *vk_pipe_name(const VkPipe *p) { return p ? p->name : ""; }
 
 void vk_profile_report(VkCtx *c, VkPipe *const *pipes, int n, FILE *f) {
     if (!c || !c->qp || c->prof_submits == 0) return;

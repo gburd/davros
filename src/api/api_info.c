@@ -110,6 +110,35 @@ char *api_models_json(const ApiContext *ctx) {
     return jb_finish(&jb);
 }
 
+/* A part_kernels line ("k=v k=v", backend.h) as a JSON object of its pairs,
+ * or the string "unknown" when the line is empty (a module that cannot say).
+ * A word without '=' is skipped. */
+static void kernels_json(JsonBuf *jb, const char *line) {
+    if (!line || !line[0]) {
+        jb_str(jb, "unknown");
+        return;
+    }
+    jb_raw(jb, "{");
+    int first = 1;
+    for (const char *p = line; *p;) {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        const char *eq = memchr(p, '=', (size_t)(e - p));
+        if (eq && eq > p) {
+            char key[64], val[128];
+            snprintf(key, sizeof(key), "%.*s", (int)(eq - p), p);
+            snprintf(val, sizeof(val), "%.*s", (int)(e - eq - 1), eq + 1);
+            if (!first) jb_raw(jb, ",");
+            first = 0;
+            jb_key(jb, key);
+            jb_str(jb, val);
+        }
+        p = e;
+    }
+    jb_raw(jb, "}");
+}
+
 static void range(JsonBuf *jb, const char *key, double lo, double hi, double step) {
     jb_key(jb, key);
     jb_raw(jb, "{\"min\":"); jb_num(jb, lo);
@@ -447,6 +476,13 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "attention");
     jb_str(&jb, !gpu || enc_gpu ? NULL : ctx->gpu_ops->attention(ctx->gpu_part) == DV_ATTN_GQA ? "gqa" : "head");
     jb_raw(&jb, ","); jb_key(&jb, "gpu_layers"); jb_int(&jb, gpu ? ctx->gpu_layers : 0);
+    /* The kernels gpu_part runs (a --device list's parts[] has each part's). */
+    int gi = -1;
+    for (int i = 0; ctx && ctx->gpu_part && i < ctx->n_parts; i++)
+        if (ctx->parts[i] == ctx->gpu_part) gi = i;
+    jb_raw(&jb, ","); jb_key(&jb, "kernels");
+    if (gi >= 0) kernels_json(&jb, ctx->part_kernels[gi]);
+    else jb_raw(&jb, "null");
     /* The KV cache the GPU part holds (runtime.kv_type is the CPU's). */
     jb_raw(&jb, ","); jb_key(&jb, "kv_type");
     jb_str(&jb, ctx && ctx->gpu_part && ctx->n_parts > 0 ? ctx->part_kv[ctx->n_parts - 1] : NULL);
@@ -557,6 +593,7 @@ char *api_config_json(const ApiContext *ctx) {
             jb_raw(&jb, ","); jb_key(&jb, "tensor_parallel");
             jb_int(&jb, ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1);
             jb_raw(&jb, ","); jb_key(&jb, "kv_type"); jb_str(&jb, ctx->part_kv[i]);
+            jb_raw(&jb, ","); jb_key(&jb, "kernels"); kernels_json(&jb, ctx->part_kernels[i]);
             /* Every GPU of the part, the first being "name". */
             jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
             for (int r = 0; r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1); r++) {

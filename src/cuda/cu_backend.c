@@ -224,6 +224,11 @@ static int cb_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     return part(p)->tp ? -1 : cu_model_kv_write(part(p)->m, slot, p0, p1, src);
 }
 
+static void cb_part_kernels(const DvPart *p, char *buf, size_t cap) {
+    if (part(p)->tp) cu_tp_kernels(part(p)->tp, buf, cap);
+    else cu_model_kernels(part(p)->m, buf, cap);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, CU_BACKEND_NAME,
     cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
@@ -241,6 +246,7 @@ static const DvBackendOps g_ops = {
     cb_step_failed,
     cb_end_ids,
     NULL, NULL,   /* seq_arm, seq_settle: a recurrent model drafts nothing on CUDA yet */
+    cb_part_kernels,
 };
 
 #if defined(_WIN32)

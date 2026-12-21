@@ -165,6 +165,10 @@ static int vb_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     return vk_model_kv_write(model(p), slot, p0, p1, src);
 }
 
+static void vb_part_kernels(const DvPart *p, char *buf, size_t cap) {
+    vk_model_kernels(model(p), buf, cap);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
@@ -182,6 +186,7 @@ static const DvBackendOps g_ops = {
     vb_step_failed,
     NULL,   /* end_ids: not on Vulkan yet (row 5-193 is CUDA first) */
     vb_seq_arm, vb_seq_settle,
+    vb_part_kernels,
 };
 
 #if defined(_WIN32)

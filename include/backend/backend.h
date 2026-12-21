@@ -98,7 +98,10 @@
  * overlapped with the host's experts): a module of an older ABI never
  * reads them. */
 #define DV_ABI_HOST_FFN_ROUTE 26
-#define DV_BACKEND_ABI DV_ABI_HOST_FFN_ROUTE
+/* The ABI that added part_kernels (row 3-131): for a module of an older
+ * ABI the host reports a part's kernels as unknown. */
+#define DV_ABI_PART_KERNELS 27
+#define DV_BACKEND_ABI DV_ABI_PART_KERNELS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -631,6 +634,38 @@ typedef struct DvBackendOps {
      * ABI DV_ABI_SEQ_ROLLBACK. */
     int (*seq_arm)(DvPart *p, int slot, int p0, int n);
     int (*seq_settle)(DvPart *p, int slot, int keep);
+    /* The kernels the part runs, as one line into buf: space-separated
+     * key=value pairs, a key of [a-z0-9_] and a value of [a-z0-9_.:+-]
+     * (no spaces, no '='), the same keys for the same part every time.
+     * A switch is "on" or "off:<why>", the why being "device" (the
+     * device or driver lacks it), "build" (the module holds no code for
+     * this device), "weights" (no weight of the part reaches it), "shape"
+     * (the model's shape: a head width or layers the kernel does not
+     * take), or the environment variable that turned it off. The keys:
+     *   cpu_copy (the CPU): runtime.model_kernels, lower case;
+     *   coopmat, int8_coopmat, idot (Vulkan): f16 and int8 cooperative
+     *     matrices, integer dot products;
+     *   cublaslt (CUDA): "on" when every weight the prompt rows run on
+     *     cuBLAS has its shape's fixed cuBLASLt algorithm, "partial" when
+     *     some do (cublasGemmEx picks the others' per step); int8_mma:
+     *     the int8 tensor-core GEMV of Q8_0 weights; kq_gemm: the F16
+     *     tensor-core GEMM that decodes K-quant and 8-bit blocks itself
+     *     (steps up to 32 rows); mma_attention: runs of prompt rows'
+     *     attention on the tensor cores;
+     *   prompt_<type> (both): for each weight type on the part's device
+     *     (f32, f16, q8_0, q4_0, q5_0, q5_1, q4_k, q5_k, q6_k, mxfp4,
+     *     tr, tern), the kernel the prompt rows of a step of max_rows
+     *     rows run it on, several joined by '+' where weights of one type
+     *     differ;
+     *   experts_prompt, experts_decode (a part that runs routed experts,
+     *     its own or the MoE split's streamed ones; decode only for its
+     *     own): what a step's prompt rows and a one-row decode step run
+     *     them on: CUDA's gemm (F16 tensor cores), kq8 (K-quants on 8-bit
+     *     activations) or gemv, joined by '+' where layers differ;
+     *     Vulkan's moe_mv or moe_mm; experts_cached=hx (CUDA): the MoE
+     *     split's expert cache, which runs the host's arithmetic.
+     * ABI DV_ABI_PART_KERNELS; NULL: unknown (dv_part_kernels). */
+    void (*part_kernels)(const DvPart *p, char *buf, size_t cap);
 } DvBackendOps;
 
 /* 1 when ops' table (a module of an older ABI may have a shorter one)
@@ -652,6 +687,21 @@ static inline int dv_device_host_memory(const DvBackendOps *ops, const DvDevice 
  * module predates the op. */
 static inline size_t dv_device_free(const DvBackendOps *ops, const DvDevice *d) {
     return dv_op_has(ops, device_free) ? ops->device_free(d) : 0;
+}
+
+/* Part p's kernels (DvBackendOps.part_kernels) into buf; "" (unknown)
+ * when ops' module has no such op. */
+static inline void dv_part_kernels(const DvBackendOps *ops, const DvPart *p, char *buf,
+                                   size_t cap) {
+    if (cap) buf[0] = '\0';
+    if (dv_op_has(ops, part_kernels) && cap) ops->part_kernels(p, buf, cap);
+}
+
+/* Appends "key=value" to a part_kernels line in buf (a space before it
+ * unless buf is empty), cut at cap. */
+static inline void dv_kernels_add(char *buf, size_t cap, const char *key, const char *value) {
+    size_t n = strlen(buf);
+    if (n + 1 < cap) snprintf(buf + n, cap - n, "%s%s=%s", n ? " " : "", key, value);
 }
 
 /* The DvPartSpec.attention to give a part of ops's module for `want` (the

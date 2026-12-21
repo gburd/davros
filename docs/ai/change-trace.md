@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-20: a run says which GPU kernels each part uses (wip/w9-kernels, row 3-131)
+
+- What: DvBackendOps.part_kernels (backend ABI 27, DV_ABI_PART_KERNELS) writes a part's
+  kernels as one line of key=value pairs; backend.h's comment on the op lists the keys and the
+  "off:<why>" reasons. vk.c records why cooperative matrices, int8 cooperative matrices or
+  integer dots are off (vk_kernel_why); vk_model_kernels names each weight type's prompt
+  kernel from mm_kernel and the pipeline names. cu_model.c's mm_by_rows picks its kernel
+  through mm_kind, which cu_model_kernels also reads, so the report and the step cannot
+  disagree. device_note_kernels prints a `[kernels]` line a part and keeps the line in
+  ApiContext.part_kernels; api_info.c parses it once into `features.device.kernels` and
+  `parts[i].kernels`. A module of ABI 26 or older, and an `--isolate-engine` part (the proxy
+  leaves the op NULL), report "unknown".
+- Why: row 3-131. The A10G Gemma 4 26B KL could not say whether the cooperative matrices ran.
+- Tests: test_api_info test_config_part_kernels (an ABI 26 module's part is "unknown", an ABI
+  27 one's line is an object in device and parts[]; each fails on its own plant: a
+  dv_part_kernels that ignores the table's size, a raw string in device.kernels);
+  e2e_gpu_split checks the `[kernels]` line and device.kernels' keys on each module.
+- Affected: include/backend/backend.h, src/gpu/vk.c, src/gpu/vk_model.c, src/gpu/vk_backend.c,
+  src/cuda/cu_model.c, src/cuda/cu_kernels.cu, src/cuda/cu_backend.c, src/backend/cpu_backend.c,
+  src/backend/isolate.c, src/ov/ov_backend.c, src/cli/device_setup.c, src/cli/main.c,
+  src/api/api_info.c, tests/test_api_info.c, tests/e2e_gpu_split.sh, docs/WEBUI_GUIDE.md.
+
 ### 2026-12-20: Vulkan draft undo refuses the MoE split, keeps Qwen4's rings (wip/w9-cudaundo, row 5-260)
 
 - What: vk_model_seq_arm returns -1 on a MoE split part (host set), a disarm too;

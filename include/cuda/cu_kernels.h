@@ -103,6 +103,10 @@ int cu_gemv_q8_mma_usable(void);
  * leaves it) and returns the previous setting (-1: not set yet). It applies
  * only where cu_gemv_q8 gets mma set. */
 int cu_gemv_q8_mma_rows(int min_rows);
+/* The fewest rows of a chunk that take the tensor cores where cu_gemv_q8
+ * gets mma set (0: never): a test's setting, else DAVROS_CU_Q8_MMA's or
+ * the default. */
+int cu_gemv_q8_mma_from(void);
 /* Most rows cu_kq_gemm takes. */
 #define CU_KQ_MAX_ROWS 32
 /* out[r][j] (+)= sum_i w[j][i] xh[r][i] for rows r < rows (at most

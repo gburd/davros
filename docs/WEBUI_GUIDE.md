@@ -666,6 +666,22 @@ answers `409`. The load answer and `GET /v1/models` give `context_length` and
 `trained_context_length`. On a device the placement sizes the context to the device, as for
 `--model`.
 
+With `--device`, the server prints one `[kernels]` line a part at start, and `GET /v1/config` gives
+the same as `features.device.kernels` (the GPU part's) and `features.device.parts[i].kernels` (each
+part of a `--device` list): an object of `key: value` strings, so a run's evidence records which
+kernels ran. A switch reads `on` or `off:<why>`: `device` (the GPU or its driver lacks it), `build`
+(the module holds no code for this GPU), `weights` (no weight of the part reaches it), `shape` (the
+model's head width or layers), or the environment variable that turned it off
+(`DAVROS_VK_NO_COOPMAT`, `DAVROS_CU_KQ`, ...). Vulkan names `coopmat` (f16 cooperative matrices),
+`int8_coopmat` and `idot` (integer dot products); CUDA and HIP name `cublaslt` (`on`, or `partial`
+when some weight shapes have no fixed cuBLASLt algorithm), `int8_mma` (the int8 tensor-core GEMV
+of Q8_0 weights), `kq_gemm` (the tensor-core GEMM over K-quant blocks) and `mma_attention`. Both
+name `prompt_<type>` for each weight type the part holds (`prompt_q4_k`, `prompt_q6_k`, ...): the
+kernel a full prompt step runs it on, for example `kq_cm_q4k` (int8 cooperative matrices) or
+`cublas`; and, for a part that runs routed experts, `experts_prompt` and `experts_decode`
+(`experts_cached: hx` when the MoE split's expert cache is on). A module built before this field
+reports `"unknown"`; a part running in an `--isolate-engine` device process does too.
+
 `--isolate-engine` (with `--server` and a GPU `--device`: vulkan, cuda or hip, or a list of GPUs
 of one backend such as `vulkan:0,vulkan:1`, which all run in the one child; Linux, macOS
 and the BSDs) runs the device module in a child process, so a driver crash in a step (an abort, a

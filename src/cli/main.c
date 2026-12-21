@@ -640,6 +640,7 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
                                a->moe_cache_mib, a->ctx_size > 0 };
     if (device_setup(c, mm->p, mm->w, mm->mc, mm->tp, mm->s->max_seq_len, &dso) != 0) return 1;
     device_note_kv_types(c, mm->p, mm->mc);
+    device_note_kernels(c, mm->p);
     /* The layers left on the CPU get the Q8_0 16-row form now. The parts
      * share the model's weight arrays (weights_layer_view), so the
      * repacked slots are what their steps read; a device part copied its

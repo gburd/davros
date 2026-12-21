@@ -161,6 +161,10 @@ const DvBackendOps *device_isolate_load(const char *name, const DeviceSetupOptio
  * device's count is a call to its process. */
 void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *mc);
 
+/* Records in ctx->part_kernels the kernels each part runs, for /v1/config,
+ * and prints a "[kernels]" line for each. Once, after device_setup. */
+void device_note_kernels(ApiContext *ctx, const Config *cfg);
+
 /* Frees the parts and closes the devices. After the engine stopped. */
 void device_teardown(ApiContext *ctx);
 

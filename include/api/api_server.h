@@ -183,6 +183,9 @@ typedef struct {
      * NULL when its bytes match none of them). A GPU part may differ from
      * --kv-type: QK-norm models keep F32 on the CPU but 8 bits on a GPU. */
     const char      *part_kv[API_MAX_PARTS];
+    /* The kernels each part runs (DvBackendOps.part_kernels' line;
+     * device_note_kernels): "" when its module cannot say. */
+    char             part_kernels[API_MAX_PARTS][384];
     int              n_parts;
     /* A --device list (ROADMAP 5.6): the parts are on several devices in
      * list order, part_l0 their layer ranges; one device thread each. */

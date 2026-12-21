@@ -7,7 +7,9 @@
 #     model must be F16: the CPU runs Q8_0 projections on 8-bit activations,
 #     a GPU without fast integer dots on f32 ones, and SmolLM2-135M Q8_0's
 #     golden reply then flips a near tie at token 11, 2026-12-02);
-#   - /v1/config features.device says vulkan with gpu_layers N;
+#   - /v1/config features.device says vulkan with gpu_layers N, and its
+#     kernels object holds the module's keys (row 3-131), which the
+#     server's [kernels] line prints;
 #   - /metrics reports GPU busy time, and each part's busy time
 #     (davros_part_busy_seconds_total, device cpu0 and gpu0);
 #   - --gpu-layers 0 serves on the CPU (features.device.kind cpu);
@@ -155,6 +157,17 @@ else
 fi
 if [ "$(device)" = "$KIND $GL" ]; then pass "/v1/config device: $KIND, gpu_layers $GL"
 else fail "/v1/config device: $(device)"; fi
+# Row 3-131: the kernels the GPU part runs, as an object of the module's keys.
+kern=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+k = json.load(sys.stdin)["features"]["device"]["kernels"]
+want = {"vulkan": "coopmat", "cuda": "kq_gemm", "hip": "kq_gemm"}[sys.argv[1]]
+ok = isinstance(k, dict) and want in k and any(x.startswith("prompt_") for x in k)
+print(("ok " if ok else "bad ") + json.dumps(k, sort_keys=True))' "$KIND" 2>&1)
+case "$kern" in
+    ok*) pass "/v1/config device.kernels: ${kern#ok }" ;;
+    *) fail "/v1/config device.kernels: $kern" ;;
+esac
 curl -s "http://127.0.0.1:$PORT/metrics" > "$TMP/metrics.txt"
 if grep -q '^davros_gpu_busy_seconds_total{' "$TMP/metrics.txt"; then
     pass "/metrics davros_gpu_busy_seconds_total present"
@@ -169,6 +182,12 @@ else
     fail "/metrics part busy: $(grep davros_part_busy "$TMP/metrics.txt")"
 fi
 stop_server   # stdout reaches the log file when the server exits
+if grep -q "^\[kernels\] $KIND (.*), layers [0-9]*-[0-9]*: .*prompt_" "$TMP/server.log"; then
+    kl=$(grep "^\[kernels\] $KIND " "$TMP/server.log" | head -1 | cut -c1-160)
+    pass "the kernels are logged: $kl"
+else
+    fail "no [kernels] line for the $KIND part in the log"
+fi
 if grep -q "\[GPU\].*layers" "$TMP/server.log"; then
     pass "the split is announced: $(grep '\[GPU\]' "$TMP/server.log" | head -1)"
 else

@@ -7,10 +7,12 @@
 #include "core/run_state.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
+#include "math/kernel_copies.h"
 #include "memory/aligned_alloc.h"
 #include "speculative/spec_scratch.h"
 #include "transformer/forward.h"
 
+#include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -429,6 +431,16 @@ static int cpu_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     return 0;
 }
 
+/* The CPU's parts run the kernel copy every CPU forward pass runs. */
+static void cpu_part_kernels(const DvPart *p, char *buf, size_t cap) {
+    (void)p;
+    char v[24];
+    snprintf(v, sizeof(v), "%s", tn_kernel_copy_name());
+    for (char *c = v; *c; c++) *c = (char)tolower((unsigned char)*c);
+    if (cap) buf[0] = '\0';
+    dv_kernels_add(buf, cap, "cpu_copy", v);
+}
+
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
@@ -446,6 +458,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL,         /* step_failed: a failed CPU step fails its begin */
     NULL,         /* end_ids: the host samples the CPU's logits */
     NULL, NULL,   /* seq_arm, seq_settle: the parts refuse recurrent models */
+    cpu_part_kernels,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

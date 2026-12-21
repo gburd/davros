@@ -1804,6 +1804,7 @@ static const DvBackendOps g_px_ops = {
     px_step_failed,
     NULL,   /* end_ids: the wire carries logits only (greedy rows sample on the host) */
     NULL, NULL,   /* seq_arm, seq_settle: not on the wire (a recurrent model drafts nothing) */
+    NULL,   /* part_kernels: not on the wire (unknown) */
 };
 
 const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, char *err,
