@@ -2352,6 +2352,48 @@ static void moe_same_rows(CuDev *d, const LoadedModel *M) {
     cu_model_free(p);
 }
 
+/* Part 20 (row 5-262): a streamed step copies only the experts its rows
+ * pick. With the part streaming from 1 row, a 1-row step copies at least
+ * one and at most top_k experts a host layer, and its logits have the bits
+ * of the same step on the all-device part (the same kernels; an expert the
+ * kernels read but the step did not copy would hold another layer's). */
+static void moe_streamed_picks(CuDev *d, LoadedModel *M, HostFfn *h) {
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    const int L = c->n_layers, V = c->vocab_size, nh = host_ffn_count(h);
+    char err[256] = "";
+    h->stream_rows = 1;
+    CuModel *s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 320, 32, &h->ffn, err,
+                                       sizeof(err));
+    CuModel *a = cu_model_create(d, c, &M->weights, mc, 0, L, 2, 320, 32, err, sizeof(err));
+    float *lg = (float *)malloc((size_t)V * sizeof(float));
+    float *la = (float *)malloc((size_t)V * sizeof(float));
+    TEST_ASSERT(s && a && lg && la && h->stream_rows == 1, "a split part streaming from 1 row");
+    if (s && a && lg && la) {
+        int t = 1 + 53 % 1000, p = 0, sl = 0;
+        unsigned char w = 1;
+        const unsigned long long c0 = h->calls;
+        TEST_ASSERT(fwd(s, &t, &p, &sl, &w, 1, lg) == 0, "a streamed 1-row step");
+        const unsigned long long copied = cu_model_st_copied(s);
+        TEST_ASSERT(fwd(a, &t, &p, &sl, &w, 1, la) == 0, "the all-device 1-row step");
+        const int same = memcmp(lg, la, (size_t)V * sizeof(float)) == 0;
+        printf("  MoE split streamed from 1 row: a 1-row step copied %llu experts over %d host "
+               "layers (top %d of %d), host calls %llu, logits %s the all-device part's\n",
+               copied, nh, mc->num_experts_per_tok, mc->num_experts, h->calls - c0,
+               same ? "the bits of" : "differ from");
+        TEST_ASSERT(h->calls == c0, "a streamed 1-row step runs every host layer on the device");
+        const unsigned long long most = (unsigned long long)nh * mc->num_experts_per_tok;
+        TEST_ASSERT(copied >= (unsigned long long)nh && copied <= most,
+                    "a streamed step copies only the experts its rows pick");
+        TEST_ASSERT(same, "a streamed 1-row step: the all-device part's bits");
+    } else {
+        printf("  %s\n", err);
+    }
+    free(lg); free(la);
+    cu_model_free(s);
+    cu_model_free(a);
+}
+
 /* Part 20 (row 5-223): the MoE split's streamed prompt steps against the
  * all-device part (part 18's), 24-row prompt steps of one slot. */
 static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
@@ -2412,6 +2454,7 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     free(ls); free(la);
     cu_model_free(s);
     cu_model_free(a);
+    moe_streamed_picks(d, M, &h);
     /* Row 5-259: by default (DV_STREAM_FIXED) the part streams from the
      * device's fixed count for the model, which no timing at create can
      * move: the count, the same on a second part, and not the probe's -1. */

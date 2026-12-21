@@ -756,6 +756,13 @@ struct CuModel {
     unsigned char *st_host[2];
     cudaEvent_t st_ev[2];
     size_t st_bytes;
+    /* A streamed layer's picks come back (st_pick_h, pinned; st_pev after
+     * the copy) before its experts are copied, so only the picked ones are
+     * (st_used [ne]); st_copied counts the experts copied from the host. */
+    int *st_pick_h;
+    cudaEvent_t st_pev;
+    unsigned char *st_used;
+    unsigned long long st_copied;
     /* The MoE split's cache of hot experts with the host's bits (row
      * 5-245, DvHostFfn.run_cached): part layer i keeps hc[i].n of its
      * experts in hc[i].w (gate, up, down at strides s13, s13, s2, GGUF's
@@ -1942,6 +1949,9 @@ void cu_model_free(CuModel *m) {
         cudaFreeHost(m->st_host[b]);
         if (m->st_ev[b]) cudaEventDestroy(m->st_ev[b]);
     }
+    cudaFreeHost(m->st_pick_h);
+    if (m->st_pev) cudaEventDestroy(m->st_pev);
+    free(m->st_used);
     free(m->st_lay);
     hc_free(m);
     free(m->q4_mix_down);
@@ -2789,6 +2799,7 @@ size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0;
 
 unsigned long long cu_model_hc_device_picks(const CuModel *m) { return m ? m->hc_dev : 0; }
 unsigned long long cu_model_st_gathered(const CuModel *m) { return m ? m->st_gathered : 0; }
+unsigned long long cu_model_st_copied(const CuModel *m) { return m ? m->st_copied : 0; }
 size_t cu_model_arena_unused(const CuModel *m) { return m ? m->arena_cap - m->arena_used : 0; }
 int cu_model_small_allocs(const CuModel *m) { return m ? m->small_allocs : 0; }
 
@@ -4098,8 +4109,9 @@ static void record_shared(CuModel *m, const CuExperts *ex, int n) {
  * kernel of their own count, cu_moe_gemm from CU_MOE_GEMM_ROWS, and the
  * prompt rows cu_moe_gemm wherever the device runs it. So a decode row's
  * bits do not depend on the step's prompt rows, and a prompt row's not on
- * how its prompt is chunked. */
-static void record_moe(CuModel *m, const CuExperts *ex, int n) {
+ * how its prompt is chunked. A streamed step reads the picks between the
+ * two halves (st_ffn). */
+static void record_moe_route(CuModel *m, const CuExperts *ex, int n) {
     void *st = (void *)m->dev->stream;
     if (ex->sh1.q) record_shared(m, ex, n);
     /* Gemma 4: the router reads rms(x) * router_scale / sqrt(dim) (g4a, record_g4_moe). */
@@ -4107,6 +4119,10 @@ static void record_moe(CuModel *m, const CuExperts *ex, int n) {
                      n, 0));
     CHK(cu_moe_route(st, m->rlog, ex->rb, ex->esc, m->pick, m->wgt, n, m->ne, m->top_k,
                      m->moe_gating, m->moe_norm, m->moe_scale));
+}
+
+static void record_moe_experts(CuModel *m, const CuExperts *ex, int n) {
+    void *st = (void *)m->dev->stream;
     const int gemm = m->dev->kq_gemm && !m->kq_off, nd = m->n_gr < n ? m->n_gr : n;
     /* By count where every row is a decode row, or where no step of the
      * part reaches cu_moe_gemm by count (as mm(): then a prompt's last row
@@ -4123,6 +4139,11 @@ static void record_moe(CuModel *m, const CuExperts *ex, int n) {
     CHK(cu_moe_combine(st, ex->rsc ? m->g4a : m->x, m->ey, m->wgt, ex->sh1.q ? m->shy : NULL,
                        ex->sh1.q && ex->shg ? m->shl : NULL, n, m->dim, m->top_k,
                        ex->rsc != NULL));
+}
+
+static void record_moe(CuModel *m, const CuExperts *ex, int n) {
+    record_moe_route(m, ex, n);
+    record_moe_experts(m, ex, n);
 }
 
 /* A dense FFN's first half for n rows of x: hb = act(w1 . norm(x)) * (w3 . norm(x)), its
@@ -4831,38 +4852,23 @@ static int st_fill(CuModel *m, int i, int b) {
     return atomic_load(&f.bad) ? -1 : 0;
 }
 
-/* st_copy for a layer with cache slots (row 5-257): the router, each run
- * of uncached experts of gate, up and down, and the biases from st_host[b];
- * the slots' experts from the device's own copies: Q4_K as they are (the
- * GEMV's layout is GGUF's), Q6_K down through cu_q6k_plain. So st_dev holds
- * the bytes st_fill would have given every expert. The slots change only
+/* st_copy's part for a layer with cache slots (row 5-257): each picked
+ * expert the slots hold, from the device's own copies: Q4_K as they are
+ * (the GEMV's layout is GGUF's), Q6_K down through cu_q6k_plain, so st_dev
+ * holds the bytes st_fill would have given it. The slots change only
  * between steps (hc_refill), so ex_of is the slots' content here. */
-static void st_copy_uncached(CuModel *m, int i, int b) {
+static void st_copy_uncached(CuModel *m, int i) {
     cudaStream_t s = m->dev->stream;
     const CuStLay *y = &m->st_lay[i];
     const CuHotLayer *c = &m->hc[i];
-    const unsigned char *src = m->st_host[b];
     unsigned char *dst = (unsigned char *)m->st_dev;
     const size_t off[3] = { y->e1, y->e3, y->e2 }, per[3] = { y->s13, y->s13, y->s2 };
-    const size_t tail = y->e2 + (size_t)m->ne * y->s2;
-    int ok = cudaMemcpyAsync(dst, src, y->e1, cudaMemcpyHostToDevice, s) == cudaSuccess &&
-             cudaMemcpyAsync(dst + tail, src + tail, y->bytes - tail, cudaMemcpyHostToDevice, s) ==
-                 cudaSuccess;
-    for (int z = 0; ok && z < 3; z++)
-        for (int e = 0; ok && e < m->ne;) {
-            if (c->on_dev[e]) { e++; continue; }
-            int e1 = e + 1;
-            while (e1 < m->ne && !c->on_dev[e1]) e1++;
-            const size_t o = off[z] + (size_t)e * per[z];
-            ok = cudaMemcpyAsync(dst + o, src + o, (size_t)(e1 - e) * per[z],
-                                 cudaMemcpyHostToDevice, s) == cudaSuccess;
-            e = e1;
-        }
+    int ok = 1;
     const unsigned char *w[3] = { c->w1, c->w3, c->w2 };
     const size_t cs[3] = { c->s13, c->s13, c->s2 };
     for (int k = 0; ok && k < c->n; k++) {
         const int e = c->ex_of[k];
-        if (e < 0) continue;
+        if (e < 0 || !m->st_used[e]) continue;
         for (int z = 0; ok && z < 3; z++) {
             unsigned char *to = dst + off[z] + (size_t)e * per[z];
             const unsigned char *from = w[z] + (size_t)k * cs[z];
@@ -4875,21 +4881,74 @@ static void st_copy_uncached(CuModel *m, int i, int b) {
 }
 
 /* Queues the copy of part layer i's set from st_host[b] into st_dev, and
- * st_ev[b] after it: the host may fill st_host[b] again once it passed. */
+ * st_ev[b] after it: the host may fill st_host[b] again once it passed.
+ * The router and the biases went ahead (st_route); of the experts, only
+ * those a row picks (st_used) are copied, the cache's slots' from the
+ * slots (st_copy_uncached), the rest from st_host[b] in runs. The expert
+ * kernels read no expert without entries, so st_dev's others may hold
+ * another layer's. */
 static void st_copy(CuModel *m, int i, int b) {
     cudaStream_t s = m->dev->stream;
-    if (st_cached(m, i)) {
-        st_copy_uncached(m, i, b);
-    } else if (cudaMemcpyAsync(m->st_dev, m->st_host[b], m->st_lay[i].bytes,
-                               cudaMemcpyHostToDevice, s) != cudaSuccess) {
-        m->failed = 1;
+    const CuStLay *y = &m->st_lay[i];
+    const unsigned char *on_dev = st_cached(m, i) ? m->hc[i].on_dev : NULL;
+    const unsigned char *src = m->st_host[b];
+    unsigned char *dst = (unsigned char *)m->st_dev;
+    const size_t off[3] = { y->e1, y->e3, y->e2 }, per[3] = { y->s13, y->s13, y->s2 };
+    int ok = 1;
+    for (int e = 0; ok && e < m->ne;) {
+        if (!m->st_used[e] || (on_dev && on_dev[e])) { e++; continue; }
+        int e1 = e + 1;
+        while (e1 < m->ne && m->st_used[e1] && !(on_dev && on_dev[e1])) e1++;
+        for (int z = 0; ok && z < 3; z++) {
+            const size_t o = off[z] + (size_t)e * per[z];
+            ok = cudaMemcpyAsync(dst + o, src + o, (size_t)(e1 - e) * per[z],
+                                 cudaMemcpyHostToDevice, s) == cudaSuccess;
+        }
+        m->st_copied += (unsigned long long)(e1 - e);
+        e = e1;
     }
+    if (!ok) m->failed = 1;
+    if (on_dev) st_copy_uncached(m, i);
     if (cudaEventRecord(m->st_ev[b], s) != cudaSuccess) m->failed = 1;
 }
 
-/* Part layer i's FFN for n rows of m->x from the set in st_dev: its norm
- * and the device's routed experts on it (record_ffn's MoE path). */
-static void record_st_ffn(CuModel *m, int i, int n) {
+/* Part layer i's router and biases from st_host[b] into st_dev, its norm,
+ * router and picks (record_moe_route) for n rows of m->x, and the picks
+ * back to st_pick_h; then, once they are there, st_used. Waits for the
+ * device to reach the picks. */
+static void st_route(CuModel *m, int i, int b, int n, CuExperts *ex) {
+    cudaStream_t s = m->dev->stream;
+    const CuStLay *y = &m->st_lay[i];
+    const unsigned char *src = m->st_host[b];
+    unsigned char *dst = (unsigned char *)m->st_dev;
+    const size_t tail = y->e2 + (size_t)m->ne * y->s2;
+    const size_t picks = (size_t)n * m->top_k;
+    if (cudaMemcpyAsync(dst, src, y->e1, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        cudaMemcpyAsync(dst + tail, src + tail, y->bytes - tail, cudaMemcpyHostToDevice, s) !=
+            cudaSuccess) {
+        m->failed = 1;
+        return;
+    }
+    CHK(cu_rmsnorm((void *)s, m->x, m->L[i].rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    record_moe_route(m, ex, n);
+    if (m->failed ||
+        cudaMemcpyAsync(m->st_pick_h, m->pick, picks * 4, cudaMemcpyDeviceToHost, s) !=
+            cudaSuccess ||
+        cudaEventRecord(m->st_pev, s) != cudaSuccess ||
+        cudaEventSynchronize(m->st_pev) != cudaSuccess) {
+        m->failed = 1;
+        return;
+    }
+    memset(m->st_used, 0, (size_t)m->ne);
+    for (size_t k = 0; k < picks; k++) {
+        const int e = m->st_pick_h[k];
+        if (e >= 0 && e < m->ne) m->st_used[e] = 1;
+    }
+}
+
+/* The CuExperts of part layer i's set in st_dev. */
+static CuExperts st_experts(const CuModel *m, int i) {
     const CuStLay *y = &m->st_lay[i];
     char *b = (char *)m->st_dev;
     CuExperts ex;
@@ -4906,16 +4965,25 @@ static void record_st_ffn(CuModel *m, int i, int n) {
     if (y->b1 != NO_PIECE) ex.b1 = (float *)(void *)(b + y->b1);
     if (y->b3 != NO_PIECE) ex.b3 = (float *)(void *)(b + y->b3);
     if (y->b2 != NO_PIECE) ex.b2 = (float *)(void *)(b + y->b2);
-    CHK(cu_rmsnorm((void *)m->dev->stream, m->x, m->L[i].rms_ffn, m->xb, m->dim, n,
-                   m->cfg->rms_norm_eps));
-    m->xh_of = m->xq_of = m->xr_of = NULL;
-    record_moe(m, &ex, n);
+    return ex;
+}
+
+/* Part layer i's FFN for n rows of m->x from its set in st_host[b]
+ * (record_ffn's MoE path on st_dev): the router first, then the picked
+ * experts' copy (st_route, st_copy) and the experts. */
+static void st_ffn(CuModel *m, int i, int b, int n) {
+    CuExperts ex = st_experts(m, i);
+    st_route(m, i, b, n, &ex);
+    if (m->failed) return;
+    st_copy(m, i, b);
+    record_moe_experts(m, &ex, n);
 }
 
 /* A streamed step (n >= st_rows): every layer on the device, each host
- * layer's FFN from its set copied in for the step. The first host layer's
- * set is filled once the layers before it are queued; each later one
- * while the GPU runs the copy and the FFN of the one before (and the
+ * layer's FFN from its set copied in for the step: its router, then the
+ * experts its rows pick (st_ffn, which waits for the picks). The first host
+ * layer's set is filled once the layers before it are queued; each later
+ * one while the GPU runs the copy and the FFN of the one before (and the
  * layers up to its own attention), into the staging buffer whose copy two
  * host layers back has passed (st_ev). The copies run on the step's
  * stream, in turn with its kernels, so a copy into st_dev follows the FFN
@@ -4929,9 +4997,8 @@ static void record_streamed(CuModel *m, int n, int nw) {
         if (st_fill(m, h, 0) != 0) m->failed = 1;
     }
     while (h >= 0 && !m->failed) {
-        st_copy(m, h, b);
         used[b] = 1;
-        record_st_ffn(m, h, n);
+        st_ffn(m, h, b, n);
         from = h + 1;
         const int nx = st_next(m, h + 1);
         if (nx < 0) break;
@@ -4991,10 +5058,7 @@ static int st_probe(CuModel *m) {
         m->failed = 0;
         ok = ok && cudaMemcpyAsync(m->x, x, (size_t)r * dim * 4, cudaMemcpyHostToDevice, s) ==
                        cudaSuccess && cudaEventRecord(e0, s) == cudaSuccess;
-        if (ok) {
-            st_copy(m, i, 0);
-            record_st_ffn(m, i, r);
-        }
+        if (ok) st_ffn(m, i, 0, r);
         ok = ok && !m->failed && cudaEventRecord(e1, s) == cudaSuccess &&
              cudaEventSynchronize(e1) == cudaSuccess &&
              cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess;
@@ -5044,6 +5108,11 @@ static int st_setup(CuModel *m, const MoEConfig *mc) {
     for (int b = 0; ok && b < 2; b++)
         ok = cudaMallocHost((void **)&m->st_host[b], m->st_bytes) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->st_ev[b], cudaEventDisableTiming) == cudaSuccess;
+    ok = ok &&
+         cudaMallocHost((void **)&m->st_pick_h, (size_t)m->max_rows * m->top_k * 4) ==
+             cudaSuccess &&
+         cudaEventCreateWithFlags(&m->st_pev, cudaEventDisableTiming) == cudaSuccess &&
+         (m->st_used = (unsigned char *)malloc((size_t)m->ne)) != NULL;
     if (ok) m->st_dev = dev_alloc(m, m->st_bytes);
     if (!ok || !m->st_dev) {
         (void)cudaGetLastError();

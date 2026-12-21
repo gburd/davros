@@ -103,6 +103,9 @@ unsigned long long cu_model_hc_device_picks(const CuModel *m);
 /* Tests: the experts streamed prompt steps took from the cache's slots
  * rather than from the host (row 5-257). */
 unsigned long long cu_model_st_gathered(const CuModel *m);
+/* Tests: the experts streamed prompt steps copied from the host (only the
+ * ones a row picks). */
+unsigned long long cu_model_st_copied(const CuModel *m);
 /* Tests: arena bytes no piece took (0 when the count that sized it is
  * exact). */
 size_t cu_model_arena_unused(const CuModel *m);
