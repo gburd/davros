@@ -5072,7 +5072,7 @@ static void models_keeper_main(void *arg) {
         int rc = xtc_recv(&msg, &sz, period);
         int stop = rc == XTC_OK && xtc_app_is_shutdown_msg(msg, sz);
         if (rc == XTC_OK) xtc_free(msg);
-        if (stop || (rc != XTC_OK && rc != XTC_E_AGAIN)) return;
+        if (stop || (rc != XTC_OK && !xtc_err_is_timeout(rc))) return;
         if (atomic_load(&ctx->running)) (void)run_on_pool(pool_models_sweep, ctx);
     }
 }
@@ -5253,8 +5253,8 @@ static void tls_keys_main(void *arg) {
         int rc = xtc_recv(&msg, &sz, period);
         int stop = rc == XTC_OK && xtc_app_is_shutdown_msg(msg, sz);
         if (rc == XTC_OK) xtc_free(msg);
-        if (stop || (rc != XTC_OK && rc != XTC_E_AGAIN)) return;
-        if (rc != XTC_E_AGAIN) continue;
+        if (stop || (rc != XTC_OK && !xtc_err_is_timeout(rc))) return;
+        if (!xtc_err_is_timeout(rc)) continue;
         rc = tls_ticket_key_new(ctx, 1);
         if (rc == XTC_OK)
             DLOG_DEBUG("[TLS] ticket key rotated");

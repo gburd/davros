@@ -92,6 +92,17 @@ static int report_done(void *arg) {
     return 0;
 }
 
+/* Waits up to timeout_ns for the last completion fiber (dw->last_done)
+ * and consumes its future. Returns 1 when no fiber is left, or 0 when the
+ * wait ran out and the fiber still runs: dw->last_done then stays, for the
+ * next fiber or stop_join to consume. */
+static int last_done_settled(DeviceWorker *dw, int64_t timeout_ns) {
+    if (dw->last_done && xtc_err_is_timeout(xtc_future_wait(dw->last_done, NULL, timeout_ns)))
+        return 0;
+    dw->last_done = NULL;
+    return 1;
+}
+
 /* The job's completion: hands report_done to the loop as a fiber
  * (xtc_dispatch), so neither the device thread nor the simulator's waits
  * on a full mailbox or on the previous fiber; with no loop (the worker was
@@ -118,11 +129,9 @@ static void deliver_done(void *arg) {
                xtc_dispatch(loop, report_done, j, &fut, NULL) == XTC_OK;
     atomic_store(&dw->dispatching, 0);
     if (sent) { dw->last_done = fut; return; }
-    if (dw->last_done && !atomic_load(&dw->stopping)) {
-        if (xtc_future_wait(dw->last_done, NULL, DEVICE_DONE_WAIT_NS) != XTC_E_AGAIN) dw->last_done = NULL;
-        else DLOG_WARN("[device {}] the previous completion is still being delivered; "
-                       "sending this one first", dw->name);
-    }
+    if (dw->last_done && !atomic_load(&dw->stopping) && !last_done_settled(dw, DEVICE_DONE_WAIT_NS))
+        DLOG_WARN("[device {}] the previous completion is still being delivered; "
+                  "sending this one first", dw->name);
     DeviceDone done = { DEVICE_MSG_DONE, j->tag };
     free(j);
     atomic_store(&dw->busy, 0);
@@ -248,9 +257,7 @@ void device_worker_stop_join(DeviceWorker *dw) {
      * resolves when it returns, or when the loop is finalized with it
      * unrun (the dispatch's finalizer drops the promise). A bounded wait:
      * a loop that is stopped but not finalized would never run it. */
-    if (dw->last_done && xtc_future_wait(dw->last_done, NULL, 5LL * 1000 * 1000 * 1000) != XTC_E_AGAIN)
-        dw->last_done = NULL;
-    if (dw->last_done) {
+    if (!last_done_settled(dw, 5LL * 1000 * 1000 * 1000)) {
         DLOG_ERROR("[device {}] completion fiber did not finish; leaking the worker", dw->name);
         return;
     }

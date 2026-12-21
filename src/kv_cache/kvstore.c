@@ -444,7 +444,7 @@ void kvstore_writer_main(void *arg) {
         void *msg = NULL;
         size_t sz = 0;
         const int rc = xtc_recv(&msg, &sz, k->stage_idle_ns);
-        if (rc == XTC_E_AGAIN) {
+        if (xtc_err_is_timeout(rc)) {
             if (atomic_load(&k->inflight) == 0) (void)stage_drop(k);
             continue;
         }
