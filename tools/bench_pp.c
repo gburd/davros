@@ -38,6 +38,7 @@
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 #include "transformer/forward.h"
+#include "transformer/nemotron_h.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -209,7 +210,9 @@ int main(int argc, char **argv) {
     for (int k = 1; k < batch; k++) {
         states[k] = (RunState *)calloc(1, sizeof(RunState));
         if (!states[k] ||
-            run_state_alloc_model(states[k], &m.config, &m.moe_config, n_pp + n_tg + 1) != TN_OK) {
+            run_state_alloc_model(states[k], &m.config, &m.moe_config, n_pp + n_tg + 1) != TN_OK ||
+            (m.weights.nemo && nemotron_h_state_alloc(&states[k]->nemo, m.weights.nemo, &m.config,
+                                                      n_pp + n_tg + 1, 1) != TN_OK)) {
             fprintf(stderr, "out of memory\n");
             return 1;
         }
@@ -257,7 +260,10 @@ int main(int argc, char **argv) {
             for (int k = 1; k < batch; k++) {
                 m.state = states[k];
                 int lk;
-                if (run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &lk) < 0) return 1;
+                if (run_pp(ids, n_pp, chunk, &m, &sb, tp, logits, &lk) < 0) {
+                    fprintf(stderr, "forward failed\n");
+                    return 1;
+                }
             }
             m.state = states[0];
             bh = 0;

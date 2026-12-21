@@ -4,6 +4,14 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: bench_pp --batch on hybrid-stack models (wip/w9-tests4, row 1-56)
+
+- What: bench_pp gives each extra --batch sequence a NemotronHState (one row), as the batch
+  core's slot_nemo() does.
+- Why: the extra states had RunState.nemo NULL, so Nemotron-H, LFM2, Granite-4.0-H,
+  Falcon-H1 and Inkling 2 failed the first batched prefill and bench_pp exited 1 silently.
+- Affected: tools/bench_pp.c.
+
 ### 2026-12-21: rng_float() below 1, planted bug 16 at 50 seeds (wip/w9-tests4, rows 1-58, 1-60)
 
 - What: rng_float() returns the largest float below 1 for the 64 states whose 31-bit draw rounds
