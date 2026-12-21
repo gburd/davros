@@ -45,6 +45,15 @@ static TernaryError load_model(LoadedModel *out, const char *model_path, bool is
         printf("[draft-model] %s: Qwen4's MTP block, a one-layer model\n", model_path);
     else if (!is_primary && gguf_nextn_view(&out->gguf_hdr))
         printf("[draft-model] %s: its nextn (MTP) layer, a one-layer model\n", model_path);
+    /* A DFlash draft borrows its model's embedding and head: it cannot run alone. */
+    if (is_primary && strcmp(out->gguf_hdr.arch, "dflash") == 0) {
+        fprintf(stderr, "%s is a DFlash draft: load it with --draft-model beside its model\n",
+                model_path);
+        gguf_header_free(&out->gguf_hdr);
+        src_model_close(out->src);
+        out->src = NULL;
+        return TN_ERR_UNSUPPORTED;
+    }
     out->src_kind = src_model_kind(out->src);
     out->src_bytes = src_model_bytes(out->src);
     if (is_primary) printf("Model format: %s\n", out->src_kind == SRC_KIND_GGUF ? "GGUF"

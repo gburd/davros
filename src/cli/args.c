@@ -489,6 +489,8 @@ void print_usage(const char *prog_name) {
     printf("                      draft and verify in the server (--parallel 2 or more)\n");
     printf("                      only; Mamba, Nemotron-H and RWKV-7 are refused. For\n");
     printf("                      Qwen4, the model's MTP block file (mtp-*.gguf) drafts too.\n");
+    printf("                      So does a DFlash draft (a llama.cpp 'dflash' GGUF made for\n");
+    printf("                      the model), in the server, on the CPU.\n");
     printf("  --draft-threads <N> With --draft-model beside a --gpu-layers split or\n");
     printf("                      --placement data: a pool of N threads of its own for the\n");
     printf("                      draft, since the CPU part holds the main one; only when N\n");

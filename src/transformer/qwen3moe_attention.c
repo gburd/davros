@@ -60,6 +60,7 @@ typedef struct {
     int att_stride;      /* floats per head in att (>= every row's valid context) */
     float *att;          /* [threads][group][att_stride] */
     int kv_layer;        /* the layer whose cache is read (Config.kv_layers: Gemma 4) */
+    const int *attn_end; /* [n_tokens] or NULL: SpecBatchScratch.attn_end (a DFlash block) */
 } Q3RowsHeadArgs;
 
 /* K and V of (layer, KV head kh, physical position pos) in s's wide-head
@@ -124,7 +125,7 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
     const float *q0 = a->q_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
     float *out0 = a->out_all + (size_t)k * a->q_width + (size_t)h0 * head_dim;
     float *att = a->att + (size_t)thread_id * (size_t)g * (size_t)a->att_stride;
-    const int valid_ctx = sw_valid_count(&s->sw, tok_pos);
+    int valid_ctx = sw_valid_count(&s->sw, tok_pos);
     /* A sliding-window layer reads only the last a->window of them; a
      * chunked one (Llama 4) the positions of its own chunk. */
     int t0 = a->window > 0 && valid_ctx > a->window ? valid_ctx - a->window : 0;
@@ -132,10 +133,17 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
         const int c0 = valid_ctx - 1 - tok_pos % a->chunk;
         if (c0 > t0) t0 = c0;
     }
+    /* A DFlash block row reads the rows of its block after it too, its
+     * window still counted back from its own position. */
+    int last = tok_pos;
+    if (a->attn_end && a->attn_end[k] > tok_pos + 1) {
+        last = a->attn_end[k] - 1;
+        valid_ctx = sw_valid_count(&s->sw, last);
+    }
     /* Without a sliding-window wrap the t-th attended position is t, and
      * rows follow one another to the end of t's block (paged) or of the
      * context: one row lookup per run, as attention.c's head_rows. */
-    const int linear = tok_pos < s->sw.window_size;
+    const int linear = last < s->sw.window_size;
 
     /* Step 1: scores of every head in the group, one K row at a time. */
     for (int t = t0; t < valid_ctx; ) {
@@ -146,7 +154,7 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
             n = run < valid_ctx - t ? run : valid_ctx - t;
             krow = q3_k(s, layer, kh, t, (size_t)head_dim);
         } else {
-            krow = q3_k(s, layer, kh, sw_map_position(&s->sw, tok_pos - valid_ctx + 1 + t),
+            krow = q3_k(s, layer, kh, sw_map_position(&s->sw, last - valid_ctx + 1 + t),
                         (size_t)head_dim);
         }
         for (int r = 0; r < n; r++, t++, krow += head_dim)
@@ -178,7 +186,7 @@ static void q3_rows_one_item(const Q3RowsHeadArgs *a, int thread_id, int item) {
             n = run < valid_ctx - t ? run : valid_ctx - t;
             vrow = q3_v(s, layer, kh, t, (size_t)head_dim);
         } else {
-            vrow = q3_v(s, layer, kh, sw_map_position(&s->sw, tok_pos - valid_ctx + 1 + t),
+            vrow = q3_v(s, layer, kh, sw_map_position(&s->sw, last - valid_ctx + 1 + t),
                         (size_t)head_dim);
         }
         for (int r = 0; r < n; r++, t++, vrow += head_dim)
@@ -201,7 +209,9 @@ static void q3_rows_items_task(void *arg, int thread_id, int start, int end) {
 static TernaryError q3_read_phase(Q3RowsHeadArgs *ra, int n_heads, ThreadPool *tp) {
     int work = 0, max_valid = 1;
     for (int k = 0; k < ra->n_tokens; k++) {
-        int v = sw_valid_count(&ra->states[k]->sw, ra->pos_arr[k]);
+        const int last = ra->attn_end && ra->attn_end[k] > ra->pos_arr[k] + 1
+                       ? ra->attn_end[k] - 1 : ra->pos_arr[k];
+        int v = sw_valid_count(&ra->states[k]->sw, last);
         work += v;
         if (v > max_valid) max_valid = v;
     }
@@ -449,7 +459,7 @@ void qwen3moe_attention_forward(RunState *s, const TransformerWeights *w,
     {
         RunState *const one[1] = { s };
         Q3RowsHeadArgs ra = { one, &pos, q_buf, attn_concat, layer, 1, head_dim, kv_mul,
-                              q_width, 0.0f, 0.0f, NULL, 0, 0, 0, 0, 0, NULL, 0 };
+                              q_width, 0.0f, 0.0f, NULL, 0, 0, 0, 0, 0, NULL, 0, NULL };
         q3_layer_args(&ra, cfg, w, layer, head_dim);
         /* shortcut: an OOM for the score scratch leaves this layer's attention
          * output stale (this function returns void; the row path reports
@@ -630,7 +640,7 @@ TernaryError qwen3moe_attention_forward_rows(RunState *const *states, const int 
     {
         Q3RowsHeadArgs ra = { states, pos_arr, q_buf_all, attn_concat_all, layer, n_tokens,
                               head_dim, kv_mul, q_width, 0.0f, 0.0f, NULL,
-                              0, 0, 0, 0, 0, NULL, 0 };
+                              0, 0, 0, 0, 0, NULL, 0, sb->attn_end };
         q3_layer_args(&ra, cfg, w, layer, head_dim);
         if (q3_read_phase(&ra, n_heads, tp) != TN_OK) {
             free(q_buf_all); free(k_buf_all); free(v_buf_all); free(attn_concat_all);

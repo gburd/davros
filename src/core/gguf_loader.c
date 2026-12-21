@@ -597,7 +597,7 @@ static const char *const k_supported_archs[] = {
     "nemotron_h_moe", "gemma", "gemma2", "gemma3", "gemma3n", "gemma4", "phi2", "phi3", "phimoe",
     "gpt-oss",
     "smollm3", "starcoder2", "granite", "granitemoe", "olmo2", "olmoe", "minimax-m2", "falcon",
-    "command-r", "cohere2", "inkling2_loop",
+    "command-r", "cohere2", "inkling2_loop", "dflash",
     "bert", "nomic-bert", "modern-bert", "neo-bert", "eurobert", "bitnet*", NULL
 };
 
@@ -668,7 +668,7 @@ static int arch_wide_attention(const char *arch) {
            strcmp(arch, "llama4") == 0 || strcmp(arch, "smollm3") == 0 ||
            strcmp(arch, "granite") == 0 || strcmp(arch, "olmo2") == 0 ||
            strcmp(arch, "olmoe") == 0 || strcmp(arch, "granitemoe") == 0 ||
-           strcmp(arch, "minimax-m2") == 0 ||
+           strcmp(arch, "minimax-m2") == 0 || strcmp(arch, "dflash") == 0 ||
            strcmp(arch, "falcon") == 0 || arch_is_cohere(arch);
 }
 
@@ -1149,6 +1149,28 @@ static TernaryError cohere_config(Config *cfg, const GGUFHeader *hdr) {
     return TN_OK;
 }
 
+/* A DFlash draft (transformer/dflash.h), as llama.cpp's dflash.cpp loads
+ * one: NEOX pairs, and sliding-window layers from a per-layer pattern whose
+ * layers all slide or follow a period (sliding layers, then one global). */
+static TernaryError dflash_config(Config *cfg, const GGUFHeader *hdr) {
+    cfg->rope_layout = ROPE_LAYOUT_NEOX;
+    cfg->swa_window = (int)gguf_meta_u32(hdr, "dflash.attention.sliding_window", 0);
+    if (cfg->swa_window <= 0) return TN_OK;
+    const char *key = "dflash.attention.sliding_window_pattern";
+    GGUFValType et;
+    const uint8_t *b = (const uint8_t *)gguf_meta_array_data(hdr, key, &et);
+    int all = b && et == GGUF_VAL_BOOL &&
+              gguf_meta_array_count(hdr, key) == (uint64_t)cfg->n_layers;
+    for (int l = 0; all && l < cfg->n_layers; l++) all = b[l] != 0;
+    cfg->swa_pattern = all ? 0 : gemma4_swa_period(hdr, key, cfg->n_layers);
+    if (!all && cfg->swa_pattern <= 1) {
+        fprintf(stderr, "[gguf_loader] dflash: %s must be per layer, all sliding or sliding "
+                        "layers then one global in a period\n", key);
+        return TN_ERR_UNSUPPORTED;
+    }
+    return TN_OK;
+}
+
 /* Granite 3.x and Granite-MoE (2026-12-02), as llama.cpp's granite.cpp:
  * the embedding times embedding_scale, attention.scale instead of
  * 1/sqrt(head width), each block's output times residual_scale before its
@@ -1378,6 +1400,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
         if (embd && embd->n_dims >= 2)
             cfg->vocab_size = (int)embd->dims[1];
     }
+    /* A DFlash draft has no embedding: its vocabulary is its tokenizer's
+     * (the target's, which the converter copies). */
+    if (cfg->vocab_size <= 0 && strcmp(arch, "dflash") == 0)
+        cfg->vocab_size = (int)gguf_meta_array_count(hdr, "tokenizer.ggml.tokens");
     if (cfg->vocab_size <= 0) {
         fprintf(stderr, "[gguf_loader] cannot determine vocab_size\n");
         return TN_ERR_INVALID_CONFIG;
@@ -1478,6 +1504,10 @@ TernaryError config_from_gguf(Config *cfg, const GGUFHeader *hdr) {
     /* SmolLM3 (llama.cpp smollm3.cpp): every fourth layer, from layer 3,
      * has no RoPE; with attn_temp_scale 0 its queries keep their scale. */
     if (strcmp(hdr->arch, "smollm3") == 0) cfg->nope_step = 4;
+    if (strcmp(hdr->arch, "dflash") == 0) {
+        TernaryError de = dflash_config(cfg, hdr);
+        if (de != TN_OK) return de;
+    }
     if (strcmp(hdr->arch, "granite") == 0 || strcmp(hdr->arch, "granitemoe") == 0 ||
         strcmp(hdr->arch, "granitehybrid") == 0) {
         TernaryError ge = granite_config(cfg, hdr);
@@ -5683,6 +5713,79 @@ static TernaryError gemma3n_layer_tensors(TransformerWeights *w, const Config *c
     return TN_OK;
 }
 
+/* A DFlash draft's own tensors and keys (TransformerWeights.dflash): the
+ * projection of the target's taps (fc, [n_taps * target dim] -> dim, the
+ * target's width read from fc's shape), its norm, the taps (llama.cpp's
+ * dflash.target_layers: target layer-input indices), the block size, the
+ * mask token and whether the block attends causally. The file's layers
+ * load as the generic path's. */
+static TernaryError dflash_weights_load(TransformerWeights *w, const Config *cfg,
+                                        const GGUFHeader *hdr, GGUFWeightStore *store) {
+    struct DflashWeights *d = (struct DflashWeights *)calloc(1, sizeof(*d));
+    if (!d) return TN_ERR_OOM;
+    w->dflash = d;
+    GGUFValType et;
+    const void *taps = gguf_meta_array_data(hdr, "dflash.target_layers", &et);
+    const uint64_t nt = gguf_meta_array_count(hdr, "dflash.target_layers");
+    if (!taps || (et != GGUF_VAL_INT32 && et != GGUF_VAL_UINT32) || nt == 0 ||
+        nt > DFLASH_MAX_TAPS) {
+        fprintf(stderr, "[gguf_loader] dflash: dflash.target_layers must hold 1..%d layer "
+                        "indices (a llama.cpp v1.1 conversion)\n", DFLASH_MAX_TAPS);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    d->n_taps = (int)nt;
+    for (int j = 0; j < d->n_taps; j++) {
+        d->tap_layer[j] = ((const int32_t *)taps)[j];
+        if (d->tap_layer[j] < 0) return TN_ERR_INVALID_CONFIG;
+    }
+    d->block_size = (int)gguf_meta_u32(hdr, "dflash.block_size", 16);
+    d->mask_token = (int)gguf_meta_u32(hdr, "tokenizer.ggml.mask_token_id", UINT32_MAX);
+    const GGUFMeta *cm = gguf_meta_find(hdr, "dflash.attention.causal");
+    d->causal = cm && cm->val_type == GGUF_VAL_BOOL && cm->val.boolean;
+    if (d->block_size < 2 || d->mask_token < 0 || d->mask_token >= cfg->vocab_size) {
+        fprintf(stderr, "[gguf_loader] dflash: block_size %d or mask_token_id %d out of range\n",
+                d->block_size, d->mask_token);
+        return TN_ERR_INVALID_CONFIG;
+    }
+    /* DFlash 2's convolutions and selector, DSpark's Markov head, the
+     * per-layer context K/V of Inkling's drafts and a draft vocabulary of
+     * its own are other heads on the block: not implemented yet. */
+    static const char *const other[] = { "blk.0.attn_conv_proj.weight", "markov_w1.weight",
+                                         "blk.0.ctx_mix.weight", "d2t", "token_embd.weight",
+                                         "token_embd_norm.weight", /* gitleaks:allow */
+                                         "blk.0.attn_sinks.weight",
+                                         "blk.0.post_attention_norm.weight",
+                                         "blk.0.post_ffw_norm.weight",
+                                         "blk.0.layer_output_scale.weight" };
+    for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++)
+        if (gguf_find_tensor(hdr, other[i])) {
+            fprintf(stderr, "[gguf_loader] dflash: '%s': DFlash 2, DSpark and the other heads "
+                            "and norms are not implemented yet, only plain DFlash drafts\n",
+                    other[i]);
+            return TN_ERR_UNSUPPORTED;
+        }
+    static const char *const keys[] = { "dflash.attention.value_scale", "dflash.embedding_scale",
+                                        "dflash.attention.scale", "dflash.logit_scale",
+                                        "dflash.final_logit_softcapping",
+                                        "dflash.rope.dimension_sections" };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        if (gguf_meta_find(hdr, keys[i])) {
+            fprintf(stderr, "[gguf_loader] dflash: %s is not implemented yet\n", keys[i]);
+            return TN_ERR_UNSUPPORTED;
+        }
+    const GGUFTensor *fc = gguf_find_tensor(hdr, "fc.weight");
+    if (!fc || fc->n_dims != 2 || fc->dims[1] != (uint64_t)cfg->dim ||
+        fc->dims[0] % (uint64_t)d->n_taps != 0) {
+        fprintf(stderr, "[gguf_loader] dflash: fc.weight must be [n_taps * target dim, dim]\n");
+        return TN_ERR_INVALID_WEIGHTS;
+    }
+    d->target_dim = (int)(fc->dims[0] / (uint64_t)d->n_taps);
+    TernaryError e = tensor_typed(fc, cfg->dim, (int)fc->dims[0], store, &d->fc, &d->fc_type);
+    if (e != TN_OK) return e;
+    d->fc_norm = norm_to_f32(hdr, "enc.output_norm.weight", (size_t)cfg->dim, store);
+    return d->fc_norm ? TN_OK : TN_ERR_INVALID_WEIGHTS;
+}
+
 static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *cfg,
                                            const GGUFHeader *hdr, GGUFWeightStore **store_out) {
     GGUFWeightStore *store = store_alloc();
@@ -5797,8 +5900,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
      * embed_token does a direct memcpy — exactly llama.cpp's ggml_get_rows path
      * (Q4_K → F32, no BF16 intermediate, no precision loss from truncation).
      * A separate BF16 copy is still built and kept in token_embedding_table for
-     * the classifier (wcls weight-tied path). */
-    {
+     * the classifier (wcls weight-tied path). A DFlash draft has neither
+     * (dflash_bind lends it the target's). */
+    const int dflash = strcmp(hdr->arch, "dflash") == 0;
+    if (!dflash) {
         const GGUFTensor *t = gguf_find_tensor(hdr, "token_embd.weight");
         if (!t) {
             fprintf(stderr, "[gguf_loader] missing 'token_embd.weight'\n");
@@ -6308,7 +6413,10 @@ static TernaryError weights_from_gguf_impl(TransformerWeights *w, const Config *
     }
 
     /* 4. Output classifier — use output.weight if present; else weight-tie. */
-    {
+    if (dflash) {
+        TernaryError de = dflash_weights_load(w, cfg, hdr, store);
+        if (de != TN_OK) return de;
+    } else {
         const GGUFTensor *t = gguf_find_tensor(hdr, "output.weight");
         if (t && !tensor_table_ok(t, (uint64_t)dim, (uint64_t)cfg->vocab_size))
             return TN_ERR_INVALID_WEIGHTS;

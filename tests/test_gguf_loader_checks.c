@@ -22,6 +22,7 @@
 #include "transformer/inkling2.h"
 #include "transformer/qwen4_qsa.h"
 #include "transformer/nextn.h"
+#include "transformer/dflash.h"
 #include "transformer/moe_router.h"
 #include "transformer/nemotron_h.h"
 #include "transformer/rwkv7.h"
@@ -1516,6 +1517,296 @@ static void test_deepseek_nextn_view(void) {
         run_state_free_model(&s, &L.cfg, &L.mc);
         spec_batch_scratch_free(&sb);
     }
+    unload(&L, h);
+}
+
+/* A DFlash draft (arch "dflash", transformer/dflash.h): DFD wide, 2 layers,
+ * 2 heads of DFH and one KV head, block DFB, taps of target layers 1 and 2
+ * (dflash.target_layers) of a DFT-wide target. No embedding or head: the
+ * test lends it a table of its own (dflash_bind's job). */
+enum { DFD = 8, DFH = 4, DFFF = 16, DFB = 4, DFT = 8, DFV = 6, DFL = 2, DFMASK = 5 };
+
+static void meta_arch_i32_array(GGUFHeader *h, const char *suffix, const int32_t *v, int n);
+static void ref_rope_neox(float *v, int hd, int pos, float theta);
+
+static GGUFHeader *build_dflash(void) {
+    GGUFHeader *h = (GGUFHeader *)calloc(1, sizeof(GGUFHeader));
+    h->version = 3;
+    snprintf(h->arch, sizeof(h->arch), "dflash");
+    meta_arch_u32(h, "embedding_length", DFD);
+    meta_arch_u32(h, "block_count", DFL);
+    meta_arch_u32(h, "attention.head_count", 2);
+    meta_arch_u32(h, "attention.head_count_kv", 1);
+    meta_arch_u32(h, "attention.key_length", DFH);
+    meta_arch_u32(h, "attention.value_length", DFH);
+    meta_arch_u32(h, "feed_forward_length", DFFF);
+    meta_arch_u32(h, "vocab_size", DFV);
+    meta_arch_u32(h, "block_size", DFB);
+    meta_u32(h, "tokenizer.ggml.mask_token_id", DFMASK);
+    static const int32_t taps[2] = { 1, 2 };
+    meta_arch_i32_array(h, "target_layers", taps, 2);
+    tensor_f32(h, "fc.weight", 2 * DFT, DFD);
+    tensor_f32(h, "enc.output_norm.weight", DFD, 0);
+    tensor_f32(h, "output_norm.weight", DFD, 0);
+    for (int l = 0; l < DFL; l++) {
+        static const struct { const char *n; int a, b; } ts[] = {
+            { "attn_norm.weight", DFD, 0 }, { "ffn_norm.weight", DFD, 0 },
+            { "attn_q.weight", DFD, 2 * DFH }, { "attn_k.weight", DFD, DFH },
+            { "attn_v.weight", DFD, DFH }, { "attn_output.weight", 2 * DFH, DFD },
+            { "attn_q_norm.weight", DFH, 0 }, { "attn_k_norm.weight", DFH, 0 },
+            { "ffn_gate.weight", DFD, DFFF }, { "ffn_up.weight", DFD, DFFF },
+            { "ffn_down.weight", DFFF, DFD } };
+        for (size_t i = 0; i < sizeof(ts) / sizeof(ts[0]); i++) {
+            char n[64];
+            snprintf(n, sizeof(n), "blk.%d.%s", l, ts[i].n);
+            tensor_f32(h, n, (uint64_t)ts[i].a, (uint64_t)ts[i].b);
+        }
+    }
+    /* Distinct values per tensor, so a swapped one shows. */
+    for (uint64_t i = 0; i < h->n_tensors; i++) {
+        float *d = (float *)h->tensors[i].data;
+        const uint64_t n = h->tensors[i].size_bytes / sizeof(float);
+        for (uint64_t j = 0; j < n; j++)
+            d[j] = 0.05f * (float)(((j + 3 * i) * 13 + i) % 17) - 0.35f +
+                   (h->tensors[i].n_dims == 1 ? 1.0f : 0.0f);
+    }
+    return h;
+}
+
+static const float *df_t(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    return t ? (const float *)t->data : NULL;
+}
+
+/* Per-head RMS norm (eps 1e-5) of n heads of DFH, with weight w. */
+static void df_head_norm(float *v, int n, const float *w) {
+    for (int k = 0; k < n; k++) ref_rmsnorm(v + k * DFH, v + k * DFH, w, DFH);
+}
+
+/* The scalar reference of a DFlash draft, from z-lab's modeling_dflash.py:
+ * the context rows ctx (np rows of taps [2 * DFT], positions 0 .. np - 1)
+ * through fc and its norm, then a block [anchor, mask x (DFB - 1)] at
+ * positions np .. np + DFB - 1: each layer's K and V are the context rows'
+ * (k_proj/v_proj of the context vector) then the block rows', every block
+ * row attends to all of them (no causal mask), and the logits are those of
+ * the final norm through the lent table emb. causal 1 masks within the
+ * block (a plant). Returns logits [DFB - 1][DFV] of rows 1 .. DFB - 1. */
+static void ref_dflash(GGUFHeader *h, const float *taps, int np, int anchor, const float *emb,
+                       int causal, float *logits) {
+    enum { MAXP = 16 };
+    float c[MAXP][DFD], x[DFB][DFD], kc[DFL][MAXP + DFB][DFH], vc[DFL][MAXP + DFB][DFH];
+    for (int p = 0; p < np; p++) {
+        ref_matvec(c[p], taps + p * 2 * DFT, df_t(h, "fc.weight"), 2 * DFT, DFD);
+        ref_rmsnorm(c[p], c[p], df_t(h, "enc.output_norm.weight"), DFD);
+    }
+    for (int j = 0; j < DFB; j++)
+        memcpy(x[j], emb + (size_t)(j == 0 ? anchor : DFMASK) * DFD, sizeof(x[j]));
+    char n[64];
+#define DFN(s) (snprintf(n, sizeof(n), "blk.%d." s, l), df_t(h, n))
+    for (int l = 0; l < DFL; l++) {
+        for (int p = 0; p < np; p++) {
+            ref_matvec(kc[l][p], c[p], DFN("attn_k.weight"), DFD, DFH);
+            ref_matvec(vc[l][p], c[p], DFN("attn_v.weight"), DFD, DFH);
+            df_head_norm(kc[l][p], 1, DFN("attn_k_norm.weight"));
+            ref_rope_neox(kc[l][p], DFH, p, 10000.0f);
+        }
+        float xn[DFB][DFD], q[DFB][2 * DFH];
+        for (int j = 0; j < DFB; j++) {
+            const int p = np + j;
+            ref_rmsnorm(xn[j], x[j], DFN("attn_norm.weight"), DFD);
+            ref_matvec(q[j], xn[j], DFN("attn_q.weight"), DFD, 2 * DFH);
+            ref_matvec(kc[l][p], xn[j], DFN("attn_k.weight"), DFD, DFH);
+            ref_matvec(vc[l][p], xn[j], DFN("attn_v.weight"), DFD, DFH);
+            df_head_norm(q[j], 2, DFN("attn_q_norm.weight"));
+            df_head_norm(kc[l][p], 1, DFN("attn_k_norm.weight"));
+            ref_rope_neox(q[j], DFH, p, 10000.0f);
+            ref_rope_neox(q[j] + DFH, DFH, p, 10000.0f);
+            ref_rope_neox(kc[l][p], DFH, p, 10000.0f);
+        }
+        for (int j = 0; j < DFB; j++) {
+            const int nk = causal ? np + j + 1 : np + DFB;
+            float att[2 * DFH] = { 0 }, o[DFD];
+            for (int hh = 0; hh < 2; hh++) {
+                float sc[MAXP + DFB], mx = -1e30f, sum = 0.0f;
+                for (int t = 0; t < nk; t++) {
+                    sc[t] = 0.0f;
+                    for (int i = 0; i < DFH; i++) sc[t] += q[j][hh * DFH + i] * kc[l][t][i];
+                    sc[t] /= sqrtf((float)DFH);
+                    if (sc[t] > mx) mx = sc[t];
+                }
+                for (int t = 0; t < nk; t++) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+                for (int t = 0; t < nk; t++)
+                    for (int i = 0; i < DFH; i++) att[hh * DFH + i] += sc[t] / sum * vc[l][t][i];
+            }
+            ref_matvec(o, att, DFN("attn_output.weight"), 2 * DFH, DFD);
+            for (int i = 0; i < DFD; i++) xn[j][i] = x[j][i] + o[i];   /* xn: the residual now */
+        }
+        for (int j = 0; j < DFB; j++) {
+            float f[DFD], g[DFFF], u[DFFF], d[DFD];
+            ref_rmsnorm(f, xn[j], DFN("ffn_norm.weight"), DFD);
+            ref_matvec(g, f, DFN("ffn_gate.weight"), DFD, DFFF);
+            ref_matvec(u, f, DFN("ffn_up.weight"), DFD, DFFF);
+            for (int i = 0; i < DFFF; i++) g[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
+            ref_matvec(d, g, DFN("ffn_down.weight"), DFFF, DFD);
+            for (int i = 0; i < DFD; i++) x[j][i] = xn[j][i] + d[i];
+        }
+    }
+#undef DFN
+    for (int j = 1; j < DFB; j++) {
+        float y[DFD];
+        ref_rmsnorm(y, x[j], df_t(h, "output_norm.weight"), DFD);
+        for (int v = 0; v < DFV; v++) {
+            float acc = 0.0f;
+            for (int i = 0; i < DFD; i++) acc += bf16_round(emb[(size_t)v * DFD + i]) * y[i];
+            logits[(j - 1) * DFV + v] = acc;
+        }
+    }
+}
+
+/* A DFlash draft loads (its taps, block, mask token and fc), injects the
+ * context rows of a sequence and drafts a block whose logits are the
+ * reference's (non-causal block, injected context at positions before the
+ * block); two sequences' blocks in one call are each alone's; a file with
+ * DFlash 2's convolution is refused. Plants this catches: a causal mask in
+ * the block, a tap or fc norm dropped, the block's K/V left out. */
+static void test_dflash_draft_matches_reference(void) {
+    GGUFHeader *h = build_dflash();
+    Loaded L;
+    const TernaryError le = load(h, &L);
+    const struct DflashWeights *d = L.w.dflash;
+    TEST_ASSERT(le == TN_OK && d && d->n_taps == 2 && d->tap_layer[0] == 1 &&
+                    d->tap_layer[1] == 2 && d->block_size == DFB && d->mask_token == DFMASK &&
+                    !d->causal && d->target_dim == DFT && L.mc.attn_head_dim == DFH &&
+                    L.cfg.vocab_size == DFV,
+                "a DFlash draft loads its taps, block size, mask token and fc");
+    if (le != TN_OK || !d) { unload(&L, h); return; }
+    /* The embedding and head a target would lend (dflash_bind). */
+    static float emb[DFV * DFD];
+    static tn_u16 emb16[DFV * DFD];
+    for (int i = 0; i < DFV * DFD; i++) {
+        emb[i] = 0.03f * (float)((i * 5) % 13) - 0.2f;
+        uint32_t u; memcpy(&u, &emb[i], 4);
+        emb16[i] = (tn_u16)((u + ((u >> 16) & 1u) + 0x7FFFu) >> 16);
+    }
+    TransformerWeights tw;
+    memset(&tw, 0, sizeof(tw));
+    tw.embd_f32 = emb;
+    tw.wcls = emb16;
+    tw.wcls_scale = 1.0f;
+    TransformerWeights bw;
+    dflash_bind(&bw, &L.w, &tw);
+    Config tc = L.cfg;
+    tc.dim = DFT;
+    tc.n_layers = 3;
+    TEST_ASSERT(dflash_check(&L.cfg, &bw, &tc) == NULL, "dflash_check takes its target");
+    tc.n_layers = 2;
+    TEST_ASSERT(dflash_check(&L.cfg, &bw, &tc) != NULL, "a tap past the target's layers is refused");
+
+    enum { NP = 5, NB = 2 };
+    static float taps[NB][NP][2 * DFT];
+    for (int b = 0; b < NB; b++)
+        for (int p = 0; p < NP; p++)
+            for (int i = 0; i < 2 * DFT; i++)
+                taps[b][p][i] = 0.1f * (float)(((p + 2 * b) * 7 + i * 3) % 11) - 0.4f;
+    RunState s[NB];
+    SpecBatchScratch sb, sbb;
+    memset(s, 0, sizeof(s));
+    memset(&sb, 0, sizeof(sb));
+    memset(&sbb, 0, sizeof(sbb));
+    L.cfg.seq_len = 32;
+    int ok = spec_batch_scratch_alloc(&sb, &L.cfg, NB * NP) == TN_OK &&
+             spec_batch_scratch_alloc(&sbb, &L.cfg, NB * DFB) == TN_OK;
+    for (int b = 0; ok && b < NB; b++) {
+        ok = run_state_alloc_model(&s[b], &L.cfg, &L.mc, 32) == TN_OK;
+        if (ok) sw_init(&s[b].sw, 32, 0);
+    }
+    static float lg[NB * (DFB - 1)][DFV], ref[NB][(DFB - 1) * DFV];
+    int drafts[NB * (DFB - 1)], one[DFB - 1];
+    if (ok) {
+        /* Both sequences' context rows in one call. */
+        int pos[NB * NP];
+        RunState *st[NB * NP];
+        for (int b = 0; b < NB; b++)
+            for (int p = 0; p < NP; p++) { pos[b * NP + p] = p; st[b * NP + p] = &s[b]; }
+        ok = dflash_inject(&taps[0][0][0], DFT, pos, st, NB * NP, &sb, &L.cfg, &bw, &L.mc,
+                           NULL) == TN_OK;
+    }
+    const int anchor[NB] = { 2, 4 }, pos0[NB] = { NP, NP }, want[NB] = { DFB - 1, DFB - 1 };
+    RunState *bst[NB] = { &s[0], &s[1] };
+    if (ok)
+        ok = dflash_propose(anchor, pos0, want, bst, NB, &sbb, &L.cfg, &bw, &L.mc, NULL,
+                            &lg[0][0], drafts) == TN_OK;
+    TEST_ASSERT(ok, "two sequences' context rows inject and their blocks draft");
+    float err = 0.0f, mag = 0.0f;
+    for (int b = 0; ok && b < NB; b++) {
+        ref_dflash(h, &taps[b][0][0], NP, anchor[b], emb, 0, ref[b]);
+        for (int i = 0; i < (DFB - 1) * DFV; i++) {
+            err = fmaxf(err, fabsf((&lg[0][0])[(size_t)b * (DFB - 1) * DFV + i] - ref[b][i]));
+            mag = fmaxf(mag, fabsf(ref[b][i]));
+        }
+    }
+    TEST_ASSERT(ok && mag > 0.01f && err <= 1e-4f * (1.0f + mag),
+                "the block's logits are the reference's (non-causal block over injected context)");
+    if (ok) {
+        float cref[(DFB - 1) * DFV], cdiff = 0.0f;
+        ref_dflash(h, &taps[0][0][0], NP, anchor[0], emb, 1, cref);
+        for (int i = 0; i < (DFB - 1) * DFV; i++) cdiff = fmaxf(cdiff, fabsf(cref[i] - ref[0][i]));
+        TEST_ASSERT(cdiff > 10.0f * (err + 1e-6f), "a causal block would differ (the check bites)");
+        /* Sequence 1 alone gives its drafts in the two-sequence call. */
+        ok = dflash_propose(&anchor[1], &pos0[1], &want[1], &bst[1], 1, &sbb, &L.cfg, &bw, &L.mc,
+                            NULL, &lg[0][0], one) == TN_OK;
+        TEST_ASSERT(ok && memcmp(one, drafts + (DFB - 1), sizeof(one)) == 0,
+                    "a sequence alone drafts what it drafts beside another");
+    }
+    for (int b = 0; b < NB; b++) run_state_free_model(&s[b], &L.cfg, &L.mc);
+    spec_batch_scratch_free(&sb);
+    spec_batch_scratch_free(&sbb);
+    unload(&L, h);
+
+    /* The target's taps: the batched forward's tap_out holds each row's input
+     * of the tapped layer, the rows' x after the layers before it. */
+    {
+        GGUFHeader *th = build_dflash();
+        Loaded T;
+        int tok = load(th, &T) == TN_OK;
+        RunState ts;
+        SpecBatchScratch tsb;
+        memset(&ts, 0, sizeof(ts));
+        memset(&tsb, 0, sizeof(tsb));
+        T.cfg.seq_len = 8;
+        TransformerWeights tbw;
+        dflash_bind(&tbw, &T.w, &tw);
+        tok = tok && run_state_alloc_model(&ts, &T.cfg, &T.mc, 8) == TN_OK &&
+              spec_batch_scratch_alloc(&tsb, &T.cfg, 3) == TN_OK;
+        static float tap[3][DFD], want_x[3][DFD], tl[3][DFV];
+        const int tt[3] = { 1, 3, 2 }, tp3[3] = { 0, 1, 2 }, layer1 = 1;
+        RunState *tst[3] = { &ts, &ts, &ts };
+        if (tok) {
+            sw_init(&ts.sw, 8, 0);
+            tok = transformer_forward_layers(tt, NULL, tp3, tst, 3, 0, 1, 0, NULL, &T.cfg, &tbw,
+                                             &tsb, &T.mc, NULL, NULL) == TN_OK;
+            memcpy(want_x, tsb.x, sizeof(want_x));
+            tsb.tap_layer = &layer1;
+            tsb.n_taps = 1;
+            tsb.tap_out = &tap[0][0];
+            tok = tok && transformer_forward_layers(tt, NULL, tp3, tst, 3, 0, DFL, 1, NULL,
+                                                    &T.cfg, &tbw, &tsb, &T.mc, NULL,
+                                                    &tl[0][0]) == TN_OK;
+            tsb.tap_out = NULL;
+        }
+        TEST_ASSERT(tok && memcmp(tap, want_x, sizeof(tap)) == 0,
+                    "a tap of layer 1 is each row's x after layer 0");
+        run_state_free_model(&ts, &T.cfg, &T.mc);
+        spec_batch_scratch_free(&tsb);
+        unload(&T, th);
+    }
+
+    /* DFlash 2's convolutions are another head: refused, not misread. */
+    h = build_dflash();
+    tensor_f32(h, "blk.0.attn_conv_proj.weight", DFD, 24);
+    char msg[512];
+    TEST_ASSERT(load_capture(h, &L, msg, sizeof(msg)) == TN_ERR_UNSUPPORTED,
+                "a DFlash 2 draft is refused (not implemented yet)");
     unload(&L, h);
 }
 
@@ -9449,6 +9740,7 @@ int main(void) {
     RUN_TEST(test_qwen4_sparse_attention_pick);
     RUN_TEST(test_qwen4_sparse_matches_dense_below_budget);
     RUN_TEST(test_deepseek_nextn_view);
+    RUN_TEST(test_dflash_draft_matches_reference);
     RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);

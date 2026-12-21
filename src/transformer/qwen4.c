@@ -296,6 +296,25 @@ static TernaryError ple_apply(float *res, const int *tokens, RunState *const *st
     return TN_OK;
 }
 
+/* A DFlash draft's taps of layer l (forward_taps): each row's hc streams
+ * res [n][hc * dim] at the layer's input, averaged, as llama.cpp's
+ * qwen4exp.cpp hc_stream_mean (the incoai drafts' hc_mixed feature). sb->x
+ * holds them meanwhile: the layer's mixer writes it next. */
+static void taps_hc_mean(SpecBatchScratch *sb, const float *res, int l, int n, int hc, int dim) {
+    int tapped = 0;
+    for (int j = 0; j < sb->n_taps; j++) tapped |= sb->tap_layer[j] == l;
+    if (!tapped) return;
+    const float inv = 1.0f / (float)hc;
+    for (int k = 0; k < n; k++) {
+        float *x = sb->x + (size_t)k * dim;
+        const float *r = res + (size_t)k * hc * dim;
+        memcpy(x, r, (size_t)dim * sizeof(float));
+        for (int s = 1; s < hc; s++) tn_vec_add(x, x, r + (size_t)s * dim, dim);
+        tn_vec_scale(x, inv, dim);
+    }
+    forward_taps(sb, l, n, dim);
+}
+
 TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, const int *pos_arr,
                                 int n, SpecBatchScratch *sb, const Config *cfg,
                                 const TransformerWeights *w, const MoEConfig *mc,
@@ -332,6 +351,7 @@ TernaryError qwen4_forward_rows(const int *tokens, RunState *const *states, cons
      * or a residual. */
     for (int l = 0; l < cfg->n_layers; l++) {
         if (sb->abort && atomic_load(sb->abort)) return TN_ERR_INVALID_ARGS;
+        if (sb->tap_out) taps_hc_mean(sb, res, l, n, hc, dim);
         if (l == q->ple_layer) {
             TernaryError e = ple_apply(res, tokens, states, pos_arr, n, q, cfg, ple_buf, tp);
             if (e != TN_OK) return e;

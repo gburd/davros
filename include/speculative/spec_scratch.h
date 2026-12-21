@@ -51,6 +51,20 @@ typedef struct {
      * hc streams before the head's mixer, [n_tokens][hc * dim], the MTP
      * block's trunk input. The caller sets it for one call and clears it. */
     float               *hc_res_out;
+    /* A DFlash draft's taps of the target (transformer/dflash.h): when
+     * tap_out is set, the batched forward copies every row's input of layer
+     * tap_layer[j] (Qwen4: the mean of its hc streams) to tap_out's row k at column
+     * j * dim, rows [n_tokens][n_taps * dim]. The caller sets them for one
+     * call and clears tap_out. */
+    const int           *tap_layer;
+    int                  n_taps;
+    float               *tap_out;
+    /* A DFlash draft's block (transformer/dflash.h): when set, row k's
+     * attention reads positions [0, attn_end[k]) of its cache instead of
+     * [0, pos + 1), so the rows of one block see each other both ways (its
+     * sliding window still ends at the row's own position). The caller
+     * sets it for one call and clears it. */
+    const int           *attn_end;
     /* A caller's stop flag (NULL: never), checked by the batched forward
      * before each layer: once it is non-zero the pass returns
      * TN_ERR_INVALID_ARGS, with the rows' KV written for the layers before

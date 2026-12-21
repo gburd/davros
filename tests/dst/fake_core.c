@@ -634,6 +634,7 @@ long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - 
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 int batch_core_drafts(const BatchCore *bc) { (void)bc; return 0; }   /* never drafts */
 int batch_core_drafts_mtp(const BatchCore *bc) { (void)bc; return 0; }
+int batch_core_drafts_dflash(const BatchCore *bc) { (void)bc; return 0; }
 const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
     (void)mc; (void)opt;
     return NULL;   /* the fake core never drafts (batch_core_drafts) */

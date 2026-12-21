@@ -173,5 +173,10 @@ TernaryError transformer_layer_forward(RunState *s, const TransformerWeights *w,
                                        const Config *cfg, const MoEConfig *mc, int layer,
                                        int pos, ThreadPool *tp);
 
+/* SpecBatchScratch.tap_out's columns of layer l from the rows' x
+ * [n_tokens][dim] as layer l is about to read it; a no-op without tap_out. The batched forward passes
+ * call it; Qwen4's passes the hc streams' mean in x. */
+void forward_taps(SpecBatchScratch *sb, int l, int n_tokens, int dim);
+
 #endif /* TN_FORWARD_H */
 

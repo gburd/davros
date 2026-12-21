@@ -97,6 +97,11 @@ void speculative_generate_with_callback(const Config *cfg, const TransformerWeig
                 "(--server --parallel 2 or more) drafts for Qwen3.5/3.6 -- refusing.\n");
         return;
     }
+    if (draft && draft->weights.dflash) {
+        fprintf(stderr, "[spec] A DFlash draft drafts in the server only (--server --parallel); "
+                "use plain generation here -- refusing.\n");
+        return;
+    }
     if (s->current_pos != 0) {
         fprintf(stderr, "[spec] Speculative decoding does not support resuming from a "
                 "nonzero position (e.g. vision prefill) -- the draft model has no matching "

@@ -7,6 +7,9 @@
 #include "core/platform.h"
 #include <stdbool.h>
 
+/* The most target layers a DFlash draft reads (DflashWeights.tap_layer). */
+#define DFLASH_MAX_TAPS 16
+
 /* Per-projection weight storage type constants (wq_type / wk_type / ... below).
  * Dispatch is purely data-driven — no model-name checks anywhere. */
 #define WEIGHT_TYPE_F32  0   /* F32 heap or mmap — existing fallback path */
@@ -391,6 +394,19 @@ typedef struct {
         int eh_type;
         float *enorm, *hnorm;
     } *nextn;
+    /* A DFlash draft's model (arch "dflash", transformer/dflash.h): the
+     * projection of the target's tapped hidden states, [dim][n_taps *
+     * target dim], its norm [dim], the taps (target layer-input indices),
+     * the trained block and the mask token. The draft has no embedding or
+     * head of its own: dflash_bind() lends it the target's. NULL
+     * otherwise; freed by weights_free_pointers(). */
+    struct DflashWeights {
+        tn_i8 *fc;
+        int fc_type;
+        float *fc_norm;
+        int n_taps, tap_layer[DFLASH_MAX_TAPS], target_dim;
+        int block_size, mask_token, causal;
+    } *dflash;
     /* The gaussian top-k activation sparsity's multiplier per layer
      * ([n_layers]; Gemma 3n's activation_sparsity_scale): the FFN gate
      * keeps max(0, g - (mean + k * std)) before its activation where k is

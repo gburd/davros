@@ -11,6 +11,7 @@
 #include "engine/spec_ngram.h"
 #include "engine/spec_policy.h"
 #include "math/simd_dispatch.h"
+#include "transformer/dflash.h"
 #include "transformer/encoder.h"
 #include "transformer/forward.h"
 #include "transformer/nemotron_h.h"
@@ -300,11 +301,20 @@ struct BatchCore {
      * (transformer/nextn.h), paired with its final-normed hidden. mtp_res
      * [max_batch_rows][mtp_wide] holds the step's rows of it, mtp_hin and
      * mtp_hout a pass's input and output. */
-    int        mtp;                /* MTP_NONE, MTP_QWEN4 or MTP_NEXTN */
+    int        mtp;                /* MTP_NONE, MTP_QWEN4, MTP_NEXTN or MTP_DFLASH */
     int        mtp_wide;           /* floats of one row's pairing: hc * dim or dim */
     float     *mtp_res, *mtp_hin, *mtp_hout;
     unsigned char *mtp_all;        /* [max_batch_rows] ones (MTP_NEXTN's row_hidden) */
     float     *mtp_logits;         /* [max_batch_rows][vocab] MTP_NEXTN's passes */
+    /* A DFlash draft (MTP_DFLASH, transformer/dflash.h): its weights with the
+     * target's embedding and head (dflash_bind), the step's taps
+     * [max_batch_rows][n_taps * dim] (sb.tap_out), and a block pass's
+     * logits [n_slots * (block - 1)][vocab] and drafts. df_dsb's rows hold
+     * n_slots blocks. */
+    TransformerWeights df_w;
+    float     *df_taps, *df_logits;
+    int       *df_drafts, *df_anchor, *df_pos0, *df_want;
+    SpecBatchScratch df_dsb;
     /* The prefill device (opt.prefill_ops): rows it ran and rows it
      * declined, and the logits row of the chunk it ran this step. */
     atomic_llong prefill_rows, prefill_declined;
@@ -359,6 +369,9 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
     if (dw && (dw->nextn || (dw->q4 && dw->q4->mtp_eh)))
         return "speculative decoding is off: an MTP draft reads the model's hidden streams, "
                "which a GPU part does not hand back yet (row 5-265)";
+    if (dw && dw->dflash)
+        return "speculative decoding is off: a DFlash draft reads the model's hidden states at "
+               "its layers, which a GPU part does not hand back yet (row 3-113)";
     if (!moe_is_recurrent(mc)) return NULL;
     if (opt->n_parts > 1 || opt->routes > 1)
         return "speculative decoding is off: a recurrent model (Qwen3.5/3.6, Qwen4) drafts on a "
@@ -1651,8 +1664,9 @@ static struct {
     long   steps, sampled;
 } g_st;
 
-/* The kinds of MTP draft (BatchCore.mtp). */
-enum { MTP_NONE, MTP_QWEN4, MTP_NEXTN };
+/* The kinds of hidden-state draft (BatchCore.mtp): an MTP layer, or a
+ * DFlash block draft (transformer/dflash.h). */
+enum { MTP_NONE, MTP_QWEN4, MTP_NEXTN, MTP_DFLASH };
 
 /* One session's rows of a step: gr->order[o]'s rows from row r, its wanted
  * rows' logits from the out-th packed row. */
@@ -2064,6 +2078,95 @@ static void mtp_propose(BatchCore *bc, int gi) {
     }
 }
 
+/* Whether slot sl's draft context (the tokens of its rows, sl->dpc) holds
+ * the first `pos` tokens of its job's sequence: so a job whose prompt
+ * rows a prefix-cache hit skipped keeps drafting where the slot's last job
+ * left the context of the same tokens. */
+static int df_context_holds(const Slot *sl, int pos) {
+    int nk;
+    const int *known = gen_session_known_tokens(&sl->job->g, &nk);
+    return pos <= nk && pos <= sl->dpc.n && prefix_cache_match(&sl->dpc, known, pos) == pos;
+}
+
+/* After a step with a DFlash draft: the draft's KV gets the context rows of
+ * every row each session kept (its prompt rows, its decode row and the
+ * drafts it accepted), from the step's taps (df_taps). A session whose
+ * context does not reach its first row (rows a prefix-cache hit took from
+ * another slot's blocks, or a preempted job) starts over only at position
+ * 0: until then it drafts nothing (mtp_n -1). */
+static void df_process(BatchCore *bc, const Group *gr) {
+    const int wide = bc->df_w.dflash->n_taps * bc->cfg->dim;
+    int n = 0;
+    for (int o = 0, r = 0; o < gr->n_order; r += gr->count[gr->order[o]], o++) {
+        Slot *sl = &bc->slots[gr->order[o]];
+        int kept = 0;
+        while (kept < gr->count[gr->order[o]] && !gr->row_spec[r + kept]) kept++;
+        kept += sl->sp_kept;
+        if (!sl->job || sl->job->g.done || kept == 0) continue;
+        if (gr->row_pos[r] != sl->mtp_n && !df_context_holds(sl, gr->row_pos[r])) {
+            sl->mtp_n = -1;
+            prefix_cache_truncate(&sl->dpc, 0);
+            continue;
+        }
+        prefix_cache_truncate(&sl->dpc, gr->row_pos[r]);
+        for (int k = 0; k < kept; k++, n++) {
+            bc->d_pos[n] = gr->row_pos[r + k];
+            bc->d_state[n] = sl->ds;
+            prefix_cache_set(&sl->dpc, gr->row_pos[r + k], gr->row_tok[r + k]);
+            if (n != r + k)
+                memcpy(bc->df_taps + (size_t)n * wide, bc->df_taps + (size_t)(r + k) * wide,
+                       (size_t)wide * sizeof(float));
+        }
+        sl->mtp_n = gr->row_pos[r + kept - 1] + 1;
+    }
+    ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
+    if (n > 0 && dflash_inject(bc->df_taps, bc->cfg->dim, bc->d_pos, bc->d_state, n, &bc->dsb,
+                               bc->opt.draft_cfg, &bc->df_w, bc->opt.draft_mc, tp) != TN_OK)
+        for (int i = 0; i < bc->opt.n_slots; i++) {
+            bc->slots[i].mtp_n = -1;
+            prefix_cache_truncate(&bc->slots[i].dpc, 0);
+        }
+}
+
+/* A DFlash draft's proposals for group gi's drafting slots: one block pass
+ * over every slot whose draft context holds each position before its next
+ * input, its block that input and masks; the first d_want drafts become
+ * its proposals. */
+static void df_propose(BatchCore *bc, int gi) {
+    const Group *gr = &bc->grp[gi];
+    const int bs = bc->df_w.dflash->block_size;
+    int n = 0;
+    for (int i = gr->s0; i < gr->s1; i++) {
+        Slot *sl = &bc->slots[i];
+        sl->n_dprop = 0;
+        if (!sl->job || atomic_load(&sl->job->group) != gi || sl->job->g.done ||
+            !gen_session_needs_logits(&sl->job->g)) continue;
+        int tok, pos;
+        (void)gen_session_input(&sl->job->g, &tok, &pos);
+        sl->d_want = spec_room(bc, gr, sl, pos, bs - 1);
+        if (sl->mtp_n != pos && df_context_holds(sl, pos)) sl->mtp_n = pos;
+        if (sl->d_want <= 0 || sl->mtp_n != pos || pos + bs > sl->ds->max_seq_len) continue;
+        run_state_kv_reserve(sl->ds, bc->opt.draft_cfg, pos + bs);
+        bc->df_anchor[n] = tok;
+        bc->df_pos0[n] = pos;
+        bc->df_want[n] = sl->d_want;
+        bc->d_state[n] = sl->ds;
+        bc->d_slot[n] = i;
+        n++;
+    }
+    ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
+    if (n == 0 || dflash_propose(bc->df_anchor, bc->df_pos0, bc->df_want, bc->d_state, n,
+                                 &bc->df_dsb, bc->opt.draft_cfg, &bc->df_w, bc->opt.draft_mc,
+                                 tp, bc->df_logits, bc->df_drafts) != TN_OK)
+        return;
+    for (int b = 0; b < n; b++) {
+        Slot *sl = &bc->slots[bc->d_slot[b]];
+        memcpy(sl->dprop, bc->df_drafts + (size_t)b * (bs - 1),
+               (size_t)bc->df_want[b] * sizeof(int));
+        sl->n_dprop = bc->df_want[b];
+    }
+}
+
 /* A recurrent draft (Qwen3.5 linear attention): slot sl's draft state ran
  * its dpc's tokens, the last of them the previous step's proposals, which
  * its rollback record armed. Returns how many of the dpc's tokens the
@@ -2249,7 +2352,8 @@ static int plan(BatchCore *bc, int gi) {
     gr->spec_n = drafters;
     gr->spec_depth = drafters ? spec_policy_depth(&gr->spec, drafters, bc->opt.spec_tokens) : 0;
     if (gr->spec_depth > 0 && bc->opt.draft_cfg) {
-        if (bc->mtp) mtp_propose(bc, gi);
+        if (bc->mtp == MTP_DFLASH) df_propose(bc, gi);
+        else if (bc->mtp) mtp_propose(bc, gi);
         else draft_propose(bc, gi);
     }
 
@@ -2617,6 +2721,11 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
         bc->sb.row_hidden = gr->row_pool;
         bc->sb.hidden_out = gr->pool_x;
         bc->sb.hc_res_out = bc->mtp == MTP_QWEN4 ? bc->mtp_res : NULL;
+        if (bc->mtp == MTP_DFLASH) {
+            bc->sb.tap_layer = bc->df_w.dflash->tap_layer;
+            bc->sb.n_taps = bc->df_w.dflash->n_taps;
+            bc->sb.tap_out = bc->df_taps;
+        }
         /* A nextn draft pairs with every row's final-normed hidden, which
          * is also what a pooled (embedding) row wants: copied below. */
         if (bc->mtp == MTP_NEXTN) {
@@ -2640,13 +2749,15 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
                        dim * sizeof(float));
         bc->sb.row_hidden = NULL;
         bc->sb.hidden_out = NULL;
+        bc->sb.tap_out = NULL;
     }
     if (err != TN_OK)
         DLOG_ERROR("[parallel] batched forward failed: {}", tn_error_str(err));
     /* The CPU's rows first: the device chunk's head reuses the scratch. */
     if (gr->rows) consume(bc, gr, err, single, bc->logits);
     bc->sb.hc_res_out = NULL;
-    if (bc->mtp && err == TN_OK && gr->rows) mtp_process(bc, gr);
+    if (bc->mtp == MTP_DFLASH && err == TN_OK && gr->rows) df_process(bc, gr);
+    else if (bc->mtp && err == TN_OK && gr->rows) mtp_process(bc, gr);
     for (int o = 0; bc->paged && err == TN_OK && o < gr->n_order; o++) {
         slot_register_blocks(bc, &bc->slots[gr->order[o]]);
         spec_trim(bc, &bc->slots[gr->order[o]]);
@@ -3064,7 +3175,12 @@ long long batch_core_started(const BatchCore *bc, int g) {
 int batch_core_gpu(const BatchCore *bc) { return bc && bc->opt.n_parts > 0; }
 
 int batch_core_drafts(const BatchCore *bc) { return bc && bc->opt.draft_cfg != NULL; }
-int batch_core_drafts_mtp(const BatchCore *bc) { return batch_core_drafts(bc) && bc->mtp; }
+int batch_core_drafts_mtp(const BatchCore *bc) {
+    return batch_core_drafts(bc) && bc->mtp && bc->mtp != MTP_DFLASH;
+}
+int batch_core_drafts_dflash(const BatchCore *bc) {
+    return batch_core_drafts(bc) && bc->mtp == MTP_DFLASH;
+}
 
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
     job->prepared = 0;
@@ -3536,6 +3652,8 @@ static void free_all(BatchCore *bc) {
     free(bc->d_want); free(bc->d_logits);
     free(bc->mtp_res); free(bc->mtp_hin); free(bc->mtp_hout); free(bc->mtp_all);
     free(bc->mtp_logits);
+    free(bc->df_taps); free(bc->df_logits); free(bc->df_drafts); free(bc->df_anchor);
+    spec_batch_scratch_free(&bc->df_dsb);
     free(bc->pf_logits); free(bc->pf_tok); free(bc->pf_pos);
     for (int g = 0; g < BATCH_CORE_MAX_GROUPS; g++) {
         Group *gr = &bc->grp[g];
@@ -3623,6 +3741,53 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
            (gr->p1 - gr->p0 <= 1 || gr->x);
 }
 
+/* A DFlash draft (MTP_DFLASH): its weights bound to the model's embedding
+ * and head, the step's taps, the block pass's rows and buffers, and each
+ * slot's draft state (its KV of context rows) and proposals. Frees nothing
+ * on failure (free_all). */
+static TernaryError df_alloc(BatchCore *bc, int max_seq) {
+    const Config *dc = bc->opt.draft_cfg;
+    const char *why = dflash_check(dc, bc->opt.draft_w, bc->cfg);
+    if (why || dc->dim != bc->cfg->dim) {
+        DLOG_ERROR("[parallel] the DFlash draft cannot draft for this model: {}",
+                   why ? why : "its width is not the model's");
+        return TN_ERR_UNSUPPORTED;
+    }
+    dflash_bind(&bc->df_w, bc->opt.draft_w, bc->w);
+    const struct DflashWeights *d = bc->df_w.dflash;
+    const int n = bc->opt.n_slots, rows = bc->opt.max_batch_rows, bs = d->block_size;
+    const size_t vocab = (size_t)dc->vocab_size;
+    bc->df_taps = (float *)malloc((size_t)rows * (size_t)d->n_taps * (size_t)dc->dim * sizeof(float));
+    bc->df_logits = (float *)malloc((size_t)n * (size_t)(bs - 1) * vocab * sizeof(float));
+    bc->df_drafts = (int *)malloc((size_t)n * (size_t)(bs - 1) * sizeof(int));
+    bc->df_anchor = (int *)malloc((size_t)n * 3 * sizeof(int));
+    bc->d_pos = (int *)malloc((size_t)rows * sizeof(int));
+    bc->d_slot = (int *)malloc((size_t)rows * sizeof(int));
+    bc->d_state = (RunState **)malloc((size_t)(rows > n ? rows : n) * sizeof(RunState *));
+    if (!bc->df_taps || !bc->df_logits || !bc->df_drafts || !bc->df_anchor || !bc->d_pos ||
+        !bc->d_slot || !bc->d_state || spec_batch_scratch_alloc(&bc->dsb, dc, rows) != TN_OK ||
+        spec_batch_scratch_alloc(&bc->df_dsb, dc, n * bs) != TN_OK)
+        return TN_ERR_OOM;
+    bc->df_pos0 = bc->df_anchor + n;
+    bc->df_want = bc->df_pos0 + n;
+    if (max_seq > dc->seq_len) max_seq = dc->seq_len;
+    for (int i = 0; i < n; i++) {
+        Slot *sl = &bc->slots[i];
+        sl->dprop = (int *)malloc((size_t)bs * sizeof(int));
+        sl->ds = (RunState *)calloc(1, sizeof(RunState));
+        sl->mtp_n = -1;
+        if (!sl->dprop || !sl->ds) return TN_ERR_OOM;
+        if (run_state_alloc_model(sl->ds, dc, bc->opt.draft_mc, max_seq) != TN_OK) {
+            free(sl->ds);
+            sl->ds = NULL;
+            return TN_ERR_OOM;
+        }
+        sw_init(&sl->ds->sw, sl->ds->max_seq_len, 0);
+        if (prefix_cache_init(&sl->dpc, sl->ds->max_seq_len) != 0) return TN_ERR_OOM;
+    }
+    return TN_OK;
+}
+
 /* Draft model: each slot's draft state and proposal buffer, and the
  * passes' rows, scratch and logits. Frees nothing on failure (free_all). */
 static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
@@ -3635,7 +3800,9 @@ static TernaryError draft_alloc(BatchCore *bc, int max_seq) {
     /* An MTP layer drafts for its own trunk only: the same width, and for
      * Qwen4 the same streams. */
     const Qwen4Weights *mq = bc->opt.draft_w->q4;
-    bc->mtp = mq && mq->mtp_eh ? MTP_QWEN4 : bc->opt.draft_w->nextn ? MTP_NEXTN : MTP_NONE;
+    bc->mtp = mq && mq->mtp_eh ? MTP_QWEN4 : bc->opt.draft_w->nextn ? MTP_NEXTN
+            : bc->opt.draft_w->dflash ? MTP_DFLASH : MTP_NONE;
+    if (bc->mtp == MTP_DFLASH) return df_alloc(bc, max_seq);
     if (bc->mtp && (bc->cfg->dim != dc->dim ||
                     (bc->mtp == MTP_QWEN4 && (!bc->w->q4 || bc->w->q4->hc != mq->hc))))
         return TN_ERR_UNSUPPORTED;

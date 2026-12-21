@@ -1,8 +1,38 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-20. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-21. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-21: DFlash block drafts on the CPU (wip/w9-dflash, row 3-113)
+
+- What: arch `dflash` loads as a draft only (generic dense path, wide heads, no embedding or
+  head: dflash_bind lends the target's; TransformerWeights.dflash holds fc, its norm, the taps,
+  block size, mask token and causal flag). transformer/dflash.c: dflash_inject writes each kept
+  target row's context (its tapped hidden states through fc and the norm, then every layer's K
+  and V) into the draft's KV; dflash_propose runs one block [input token, MASK x (B - 1)] per
+  drafting session, the block's rows attending to each other both ways
+  (SpecBatchScratch.attn_end in qwen3moe_attention_forward_rows). The target's taps come from
+  the batched forward (SpecBatchScratch.tap_out, forward_taps; Qwen4: the hc streams' mean).
+  batch_core: MTP_DFLASH beside the MTP kinds (df_alloc, df_process after a CPU step,
+  df_propose in plan), the slot's dpc tracking the draft context's tokens so a job that
+  reuses the slot's prefix keeps drafting; /v1/config spec "dflash"; device parts refused with
+  a note until the hidden-rows ABI op.
+- Why: row 3-113 (every GPU engine and llama.cpp ship DFlash/DSpark); the device path and the
+  MTP-on-a-part op (5-265) follow on this.
+- Tests: test_gguf_loader_checks test_dflash_draft_matches_reference: a scalar reference of
+  z-lab's modeling_dflash.py (injected context, non-causal block) vs dflash_inject +
+  dflash_propose, two sequences in one call vs one alone, a DFlash 2 file refused. Plants:
+  causal block, fc norm dropped, K norm dropped, tap one layer off. e2e: arnold, Qwen3-4B Q8_0 +
+  z-lab's DFlash, greedy text equal to --spec off on 4 prompts, 243 of 404 drafts kept.
+- Limits: a job whose prompt KV the prompt store restored drafts nothing (no draft context for
+  the restored rows); the server's drafts per step stay at most 8 of a 16-token block.
+- Affected: src/core/gguf_loader.c, src/core/weights.c, include/core/weights.h,
+  src/transformer/{dflash.c,forward.c,qwen3moe_attention.c,qwen4.c}, include/transformer/{dflash.h,
+  forward.h}, include/speculative/spec_scratch.h, src/engine/batch_core.c,
+  include/engine/batch_core.h, src/api/api_info.c, src/cli/{args.c,model_load.c},
+  src/speculative/spec_decode.c, tests/dst/fake_core.c, tests/test_gguf_loader_checks.c,
+  docs/WEBUI_GUIDE.md, CHANGELOG.md.
 
 ### 2026-12-20: A request's constraint waits for the reasoning block the prompt opened (wip/w9-p0ev, row 5-263)
 

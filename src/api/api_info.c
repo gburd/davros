@@ -425,7 +425,8 @@ char *api_config_json(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "spec");
     jb_str(&jb, spec_no ? "off"
                 : ctx && ctx->spec_draft
-                    ? (batch_core_drafts_mtp(ctx->engine.core) ? "mtp" : "draft")
+                    ? (batch_core_drafts_mtp(ctx->engine.core) ? "mtp"
+                       : batch_core_drafts_dflash(ctx->engine.core) ? "dflash" : "draft")
                     : ctx && ctx->server_config.spec_ngram ? "ngram" : "off");
     jb_raw(&jb, ","); jb_key(&jb, "spec_note"); jb_str(&jb, spec_no);
     jb_raw(&jb, ","); jb_key(&jb, "draft_model"); jb_str(&jb, ctx && ctx->spec_draft ? ctx->draft_name : NULL);

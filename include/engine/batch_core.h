@@ -390,8 +390,11 @@ int  batch_core_drafts(const BatchCore *bc);
 const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions *opt);
 /* batch_core_spec_refusal for bc's own model and options (NULL bc: NULL). */
 const char *batch_core_spec_note(const BatchCore *bc);
-/* 1 when that draft is Qwen4's MTP block (transformer/qwen4.h). */
+/* 1 when that draft is an MTP layer (Qwen4's block, transformer/qwen4.h, or a
+ * nextn layer). */
 int  batch_core_drafts_mtp(const BatchCore *bc);
+/* 1 when that draft is a DFlash block draft (transformer/dflash.h). */
+int  batch_core_drafts_dflash(const BatchCore *bc);
 
 /* 1 while any job is queued, staged or running. */
 int batch_core_busy(const BatchCore *bc);

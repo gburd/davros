@@ -30,6 +30,10 @@
 # text alone (logprobs within 1e-3): each slot's state is its own, and the device
 # undoes the drafts the verifier rejects, or (a device without the undo) spec is
 # off with its reason in /v1/config and nothing drafts.
+# E2E_DFLASH_TARGET and E2E_DFLASH_DRAFT: a model and the DFlash draft made for
+# it (e.g. Qwen3-4B and z-lab's Qwen3-4B-DFlash-b16 converted by llama.cpp): N
+# requests at once with the draft give the sequential server's text and keep
+# some drafts.
 set -u
 
 MODEL="${1:?usage: e2e_parallel.sh <dense-model.gguf> [contiguous-slot-model.gguf]}"
@@ -351,6 +355,29 @@ else
     fail "--draft-model: /v1/config '$cfg' (want 'draft True'), all 200 and same text '$res', kept '${acc:-}'"
 fi
 stop_server
+
+# A DFlash draft (row 3-113) drafts a block per pass from its model's hidden
+# states: the text is the sequential server's, drafts are kept, and
+# /v1/config says "dflash". The reference runs here, on its own model.
+if [ -n "${E2E_DFLASH_TARGET:-}" ] && [ -n "${E2E_DFLASH_DRAFT:-}" ]; then
+    start_server "$E2E_DFLASH_TARGET" || exit 1
+    for i in $(seq 1 "$N"); do
+        curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+            -H "Content-Type: application/json" -d "$(body "$i" "$LONG")" > "$TMP/dfseq$i.json"
+    done
+    stop_server
+    start_server "$E2E_DFLASH_TARGET" --parallel "$N" --queue-size 8 \
+        --draft-model "$E2E_DFLASH_DRAFT" --spec-tokens 8 || exit 1
+    cfg=$(curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys; print(json.load(sys.stdin)["features"]["parallel"]["spec"])')
+    res=$(run_all dfpar dfseq "$N" "$LONG")
+    acc=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
+    if [ "$cfg" = "dflash" ] && [ "$res" = "1 1" ] && [ "${acc:-0}" -gt 0 ]; then
+        pass "DFlash draft with --parallel: $N requests, the sequential text ($acc drafts kept)"
+    else
+        fail "DFlash draft: /v1/config spec '$cfg' (want dflash), all 200 and same text '$res', kept '${acc:-}'"
+    fi
+    stop_server
+fi
 
 # --- --kv-offload: the KV pool on disk (2026-11-17); the blocks and the
 # sequential text as without it.

@@ -602,6 +602,18 @@ static TernaryError nemotron_rows(float *x, RunState *const *states, const int *
   return nemotron_h_forward_multi(x, st, pos_arr, n, w->nemo, cfg, tp);
 }
 
+/* A DFlash draft's taps (SpecBatchScratch.tap_out): every row's input of
+ * layer l, x as it enters the layer, into the columns of each tap of l. */
+void forward_taps(SpecBatchScratch *sb, int l, int n_tokens, int dim) {
+  for (int j = 0; sb->tap_out && j < sb->n_taps; j++) {
+    if (sb->tap_layer[j] != l) continue;
+    const size_t wide = (size_t)sb->n_taps * dim;
+    for (int k = 0; k < n_tokens; k++)
+      memcpy(sb->tap_out + (size_t)k * wide + (size_t)j * dim, sb->x + (size_t)k * dim,
+             (size_t)dim * sizeof(float));
+  }
+}
+
 TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
                                         const int *pos_arr, RunState *const *states,
                                         int n_tokens, int l0, int l1, int head,
@@ -671,6 +683,7 @@ TernaryError transformer_forward_layers(const int *tokens, const float *x_in,
   }
   for (int l = l0; l < l1; l++) {
     if (sb->abort && atomic_load(sb->abort)) return TN_ERR_INVALID_ARGS;
+    forward_taps(sb, l, n_tokens, dim);
     TernaryError err = TN_OK;
     if (mc && mc->is_ssm) {
       err = mamba_block_forward_rows(sb, states, pos_arr, n_tokens, w->mamba, cfg, l, tp);

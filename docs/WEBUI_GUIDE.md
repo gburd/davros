@@ -566,6 +566,12 @@ request's `"speculative": false` turns it off. Qwen3.5/3.6 and Qwen4 models take
 and RWKV-7 run without them. For Qwen4, `--draft-model` also takes the model's MTP block, the
 `mtp-*.gguf` file ggml-org ships beside the model: the block drafts from the model's own last
 hidden state, and `/v1/config` reports `"spec": "mtp"`.
+`--draft-model` also takes a DFlash draft (a `dflash` GGUF, converted by llama.cpp's
+`convert_hf_to_gguf.py <draft> --target-model-dir <model>`, e.g. z-lab's Qwen3-4B-DFlash-b16 for
+Qwen3-4B): it reads the model's hidden states at a few of its layers and drafts a block of tokens
+in one pass, on the CPU only for now (`/v1/config` reports `"spec": "dflash"`; on a GPU part
+speculative decoding is off with the reason in `spec_note`). A request whose prompt the prompt
+store restored drafts nothing; DFlash 2 and DSpark drafts are refused.
 Settings → Server defaults shows how many requests the server answers at once (and why fewer, for
 models that cannot batch) and saves these values for the next start. Requests that need the whole engine (an image,
 `best_of`, tree search) wait for the others and run alone. When every slot is busy a request gets

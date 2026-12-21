@@ -460,6 +460,7 @@ set(TRANSFORMER_SOURCES
     src/transformer/qwen4.c
     src/transformer/qwen4_qsa.c
     src/transformer/nextn.c
+    src/transformer/dflash.c
     src/transformer/steering.c
     src/transformer/generate.c
     src/transformer/gen_session.c
