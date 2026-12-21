@@ -407,6 +407,15 @@ static void test_preempted_ahead_of_staged(void) {
 }
 
 /* seq_arm and seq_settle that do nothing: what batch_core_spec_refusal looks for. */
+/* set_taps of a fake part: records the taps asked for. */
+static int g_taps[8], g_taps_n;
+static int fake_set_taps(DvPart *p, const int *tap, int n) {
+    (void)p;
+    g_taps_n = n;
+    for (int j = 0; j < n && j < 8; j++) g_taps[j] = tap[j];
+    return 0;
+}
+
 static int fake_seq_arm(DvPart *p, int slot, int p0, int n) {
     (void)p; (void)slot; (void)p0; (void)n;
     return 0;
@@ -553,8 +562,11 @@ int main(void) {
                                                     "nothing, with the reason");
         TEST_ASSERT(batch_core_spec_refusal(&M.moe_config, &o) == NULL,
                     "a dense model on device parts drafts");
-        /* Row 5-265: an MTP draft reads the trunk's streams, which no device part hands
-         * back, so on device parts it drafts nothing, with the reason. */
+        /* Rows 5-265, 3-113: an MTP or DFlash draft reads the model's hidden rows,
+         * which a part hands back through set_taps and end_taps: one part with them
+         * drafts (with the taps the draft names: a nextn layer's normed hidden), a
+         * module without them or a model over two parts drafts nothing, with the
+         * reason. */
         TransformerWeights mtp_w;
         struct NextnWeights nx;
         memset(&mtp_w, 0, sizeof(mtp_w));
@@ -562,9 +574,20 @@ int main(void) {
         mtp_w.nextn = &nx;
         o.draft_cfg = &M.config;
         o.draft_w = &mtp_w;
+        undo.set_taps = NULL;
         why = batch_core_spec_refusal(&M.moe_config, &o);
-        TEST_ASSERT(why && strstr(why, "5-265"), "an MTP draft on device parts drafts "
-                                                 "nothing, with the reason");
+        TEST_ASSERT(why && strstr(why, "does not hand back"),
+                    "an MTP draft on a part without set_taps drafts nothing, with the reason");
+        undo.set_taps = fake_set_taps;
+        g_taps_n = -1;
+        o.n_parts = 1;
+        TEST_ASSERT(batch_core_spec_refusal(&M.moe_config, &o) == NULL && g_taps_n == 1 &&
+                        g_taps[0] == DV_TAP_NORM_OUT,
+                    "an MTP draft on a part with set_taps drafts, its taps set");
+        o.n_parts = 2;
+        why = batch_core_spec_refusal(&M.moe_config, &o);
+        TEST_ASSERT(why && strstr(why, "layer split"),
+                    "an MTP draft over two parts drafts nothing, with the reason");
         o.draft_cfg = NULL;
         o.draft_w = NULL;
     }

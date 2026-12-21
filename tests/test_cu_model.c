@@ -116,7 +116,10 @@
  *      fed only the kept rows, with graphs on and off; a settle with no
  *      snapshot fails, and a MoE split part refuses the undo.
  *  24. with a Qwen4 or Gemma 4 model, parts of 5 and 6 rows (row 5-272):
- *      their steps run, and give a part of 8 rows' logits bit for bit.
+ *      their steps run, and give a part of 8 rows' logits bit for bit;
+ *  25. a draft's hidden rows (cu_model_set_taps, end_taps; rows 3-113,
+ *      5-265): a step's taps are the CPU forward's of the same rows,
+ *      graphs on and off; none set, none kept.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -131,6 +134,8 @@
 #include "core/gguf_reader.h"
 #include "core/lora.h"
 #include "core/run_state.h"
+#include "kv_cache/sliding_window.h"
+#include "speculative/spec_scratch.h"
 #include "engine/host_ffn.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
@@ -2557,6 +2562,100 @@ static void recurrent_slots(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     cu_model_free(g);
 }
 
+/* Part 25 (rows 3-113, 5-265): a draft's hidden rows (cu_model_set_taps, end_taps), as the
+ * Vulkan module's part 23, with graphs on and off (a graph records the taps' copies). One
+ * step of R rows of a prompt with taps of the inputs of layers 1 and n_layers - 1 and the
+ * final-normed hidden (DV_TAP_NORM_OUT; Qwen4: its hc streams, DV_TAP_HC_OUT) gives, row by
+ * row, the CPU batched forward's taps of the same rows (forward_taps; the normed hidden
+ * through row_hidden), within the GPU's tolerance; with the taps set again to none a step
+ * keeps none; a tap outside the part is refused. */
+static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
+    enum { R = 6 };
+    const Config *c = &M->config;
+    const int q4 = M->weights.q4 != NULL, nl = c->n_layers, dim = c->dim;
+    if (nl < 3) return;
+    const int wide = q4 ? M->weights.q4->hc * dim : dim;
+    char err[256] = "";
+    CuModel *g = cu_model_create(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 1, 64, R, err,
+                                 sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (taps)");
+    if (!g) return;
+    cu_model_set_q8_activations(g, 0);   /* the CPU reference's F32 activations */
+    const int bad = nl;
+    TEST_ASSERT(cu_model_set_taps(g, &bad, 1) == -1, "taps: a layer past the part is refused");
+    const int tap[3] = { 1, nl - 1, q4 ? DV_TAP_HC_OUT : DV_TAP_NORM_OUT };
+    TEST_ASSERT(cu_model_set_taps(g, tap, 3) == 0, "taps: two layer inputs and the head's");
+    int tok[R], ps[R], sl[R];
+    unsigned char wt[R];
+    for (int i = 0; i < R; i++) { tok[i] = 5 + (31 * i + 7) % 900; ps[i] = i; sl[i] = 0; wt[i] = 1; }
+    float *gl = (float *)malloc((size_t)R * c->vocab_size * sizeof(float));
+    const size_t tw = (size_t)2 * dim + (size_t)wide;
+    float *gt = (float *)malloc((size_t)R * tw * sizeof(float));
+    float *ct = (float *)malloc((size_t)R * tw * sizeof(float));
+    float *cl = (float *)malloc((size_t)R * c->vocab_size * sizeof(float));
+    int ok = gl && gt && ct && cl;
+    for (int pass = 0; ok && pass < 2; pass++) {
+        cu_model_set_graphs(g, pass == 0);
+        ok = fwd(g, tok, ps, sl, wt, R, gl) == 0;
+        const float *t = ok ? cu_model_end_taps(g) : NULL;
+        ok = ok && t != NULL;
+        /* The graphed and the eager steps keep the same taps. */
+        if (ok && pass == 0) memcpy(gt, t, (size_t)R * tw * sizeof(float));
+        if (ok && pass == 1) ok = memcmp(gt, t, (size_t)R * tw * sizeof(float)) == 0;
+    }
+    /* The CPU: the same rows through the batched forward, its taps and normed hidden
+     * (Qwen4: its streams, hc_res_out). */
+    RunState s;
+    SpecBatchScratch sb;
+    memset(&s, 0, sizeof(s));
+    memset(&sb, 0, sizeof(sb));
+    ok = ok && run_state_alloc_model(&s, c, &M->moe_config, 64) == TN_OK &&
+         spec_batch_scratch_alloc(&sb, c, R) == TN_OK;
+    if (ok) {
+        sw_init(&s.sw, 64, 0);
+        RunState *st[R];
+        for (int i = 0; i < R; i++) st[i] = &s;
+        const int layers[2] = { 1, nl - 1 };
+        float *tl = (float *)malloc((size_t)R * 2 * dim * sizeof(float));
+        unsigned char all[R];
+        memset(all, 1, sizeof(all));
+        sb.tap_layer = layers;
+        sb.n_taps = 2;
+        sb.tap_out = tl;
+        float *ho = (float *)malloc((size_t)R * wide * sizeof(float));
+        if (q4) sb.hc_res_out = ho;
+        else { sb.row_hidden = all; sb.hidden_out = ho; }
+        ok = tl && ho && transformer_forward_multi_ex(tok, ps, st, R, wt, c, cpu_weights(M), &sb,
+                                                      &M->moe_config, tp, cl) == TN_OK;
+        sb.tap_out = NULL; sb.row_hidden = NULL; sb.hidden_out = NULL; sb.hc_res_out = NULL;
+        for (int i = 0; ok && i < R; i++) {
+            memcpy(ct + (size_t)i * tw, tl + (size_t)i * 2 * dim, (size_t)2 * dim * sizeof(float));
+            memcpy(ct + (size_t)i * tw + 2 * dim, ho + (size_t)i * wide, (size_t)wide * sizeof(float));
+        }
+        free(tl);
+        free(ho);
+    }
+    double worst = 0, per[3] = { 0, 0, 0 };
+    for (int i = 0; ok && i < R; i++) {
+        for (int j = 0; j < 3; j++) {
+            const size_t at = (size_t)i * tw + (size_t)j * dim, w = j < 2 ? (size_t)dim : (size_t)wide;
+            const double e = rel_l2(gt + at, ct + at, (int)w);
+            if (e > per[j]) per[j] = e;
+            if (e > worst) worst = e;
+        }
+    }
+    printf("  taps: per tap worst %.2e %.2e %.2e\n", per[0], per[1], per[2]);
+    printf("  taps: %d rows, layers 1 and %d and the %s: worst relative L2 %.2e vs the CPU\n", R,
+           nl - 1, q4 ? "hc streams" : "normed hidden", worst);
+    TEST_ASSERT(ok && worst < 2e-2, "taps: each row's hidden rows are the CPU's, graphed or not");
+    ok = cu_model_set_taps(g, NULL, 0) == 0 && fwd(g, tok, ps, sl, wt, 1, gl) == 0;
+    TEST_ASSERT(ok && cu_model_end_taps(g) == NULL, "taps: none set, none kept");
+    run_state_free_model(&s, c, &M->moe_config);
+    spec_batch_scratch_free(&sb);
+    free(gl); free(gt); free(ct); free(cl);
+    cu_model_free(g);
+}
+
 /* Part 23 (row 5-260): a recurrent model's draft undo (cu_model_seq_arm, seq_settle), as the
  * Vulkan module's part 21. Slot 0 reads a P-token prompt, then one step runs its decode row
  * and D draft rows, armed; settle keeps `keep` of them. The next step (one more token on slot
@@ -3778,6 +3877,7 @@ int main(void) {
             qsa_sparse(d, &M, tp);
             draft_undo(d, &M);
             odd_rows(d, &M);
+            taps_check(d, &M, tp);
         }
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
@@ -3871,6 +3971,7 @@ int main(void) {
         if (room_for_copy(gm, "recurrent slots")) recurrent_slots(d, &M, tp);
         if (room_for_copy(gm, "draft undo")) draft_undo(d, &M);
         if (room_for_copy(gm, "odd max_rows")) odd_rows(d, &M);
+        if (room_for_copy(gm, "taps")) taps_check(d, &M, tp);
         if (room_for_copy(gm, "8-bit KV")) {
             tp_kv16_ref = gm;
             kv8(d, &M, tp, toks);

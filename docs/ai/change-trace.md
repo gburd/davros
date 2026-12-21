@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: A device part's hidden rows for DFlash and MTP drafts (wip/w9-dflash, rows 3-113, 5-265)
+
+- What: DvBackendOps set_taps and end_taps (ABI DV_ABI_HIDDEN_ROWS): before the first step the host
+  names the hidden rows a draft reads (layer-input indices; DV_TAP_HC_OUT, Qwen4's streams after the
+  last layer; DV_TAP_NORM_OUT, the final-normed hidden), and after each step end_taps gives every row's
+  taps side by side in step order. CPU parts (forward_taps, row_hidden), CUDA (record_tap in
+  record_step, graph-captured: set_taps drops the graphs; cu_hc_mean for Qwen4's layer taps;
+  a gather to step order, one D2H copy) and Vulkan (record_tap's vk_copy regions into a host-visible
+  buffer, hc_elem's new mean mode; set_taps takes a new command-cache generation). batch_core's
+  part_taps asks the one part at create (refused over a layer split, routes, the MoE split);
+  stage_collect hands end_taps to df_process or mtp_process (part_hidden_rows).
+- Why: a DFlash draft (3-113) and an MTP layer (5-265) read the model's hidden states, which only a
+  CPU step handed back; on a GPU part they drafted nothing.
+- Tests: test_vk_model part 23 and test_cu_model taps_check: two layer taps and the head's tap on the
+  device vs the CPU batched forward's (llvmpipe 1.16e-06, RTX Vulkan 1.29e-03, CUDA 6.08e-04 at F32
+  activations; CUDA graphed == eager bit for bit), a tap outside the part refused, none set none kept.
+  test_batch_core_preempt: an MTP draft on a part with set_taps drafts (its taps the nextn pairing),
+  without it or over two parts is refused with the reason. e2e_gpu_spec's E2E_HIDDEN_DRAFT leg: on
+  floki's RTX, Qwen3-4B with z-lab's DFlash gives the --spec off text on cuda and vulkan, drafts kept.
+- Affected: include/backend/backend.h, src/backend/cpu_backend.c,
+  src/cuda/{cu_backend.c,cu_kernels.cu,cu_model.c}, include/cuda/{cu_kernels.h,cu_model.h},
+  src/gpu/{vk_backend.c,vk_model.c,shaders/hc_elem.comp}, include/gpu/vk_model.h,
+  src/engine/batch_core.c, tests/{test_batch_core_preempt.c,test_cu_model.c,test_vk_model.c,
+  e2e_gpu_spec.sh}, CHANGELOG.md, docs/WEBUI_GUIDE.md.
+
 ### 2026-12-22: LoRA adapters and steering on Vulkan and CUDA parts (wip/w9-gpufeat, row 5-93)
 
 - What: DvStep.extras ([n] DvRowExtras: each row's adapter and SteerUse, NULL when no row has

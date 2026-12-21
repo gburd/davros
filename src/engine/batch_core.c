@@ -357,6 +357,40 @@ const char *batch_core_spec_note(const BatchCore *bc) {
     return bc ? bc->spec_why : NULL;
 }
 
+/* The hidden rows a draft reads (an MTP layer's pairing, a DFlash draft's
+ * taps), asked of the parts at create: NULL when there is no such draft or
+ * the parts keep them (set_taps), else why speculative decoding is off.
+ * One part only, which holds every layer: the rows of a layer split would
+ * come back in pieces. Taps set here stay set for the parts' life. */
+static const char *part_taps(const BatchCoreOptions *opt) {
+    const TransformerWeights *dw = opt->draft_cfg ? opt->draft_w : NULL;
+    int tap[DFLASH_MAX_TAPS], n = 0;
+    if (dw && dw->dflash) {
+        for (n = 0; n < dw->dflash->n_taps; n++) tap[n] = dw->dflash->tap_layer[n];
+    } else if (dw && dw->nextn) {
+        tap[n++] = DV_TAP_NORM_OUT;
+    } else if (dw && dw->q4 && dw->q4->mtp_eh) {
+        tap[n++] = DV_TAP_HC_OUT;
+    } else {
+        return NULL;
+    }
+    const char *what = dw->dflash ? "a DFlash draft reads the model's hidden states at its layers"
+                                  : "an MTP draft reads the model's hidden streams";
+    static char why[192];
+    if (opt->n_parts > 1 || opt->routes > 1 || opt->groups > 1) {
+        snprintf(why, sizeof(why), "speculative decoding is off: %s, which a layer split does "
+                 "not hand back yet", what);
+        return why;
+    }
+    if (!opt->ops || !dv_op_has(opt->ops[0], set_taps) || !dv_op_has(opt->ops[0], end_taps) ||
+        opt->ops[0]->set_taps(opt->part[0], tap, n) != 0) {
+        snprintf(why, sizeof(why), "speculative decoding is off: %s, which this device (or "
+                 "the MoE split) does not hand back", what);
+        return why;
+    }
+    return NULL;
+}
+
 const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions *opt) {
     /* A recurrent state on a device part undoes rejected draft rows through
      * the part's seq_arm and seq_settle (part_rollbacks): one part holding
@@ -364,15 +398,10 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
      * (a part that cannot undo, the MoE split's, refuses one: it touches no
      * device state, so the probe is safe before the first step). */
     if (!opt || opt->n_parts == 0) return NULL;
-    /* An MTP draft (Qwen4's sidecar, a nextn layer) reads the trunk's streams of every row,
-     * which only a CPU step hands back: on device parts it would propose nothing. */
-    const TransformerWeights *dw = opt->draft_cfg ? opt->draft_w : NULL;
-    if (dw && (dw->nextn || (dw->q4 && dw->q4->mtp_eh)))
-        return "speculative decoding is off: an MTP draft reads the model's hidden streams, "
-               "which a GPU part does not hand back yet (row 5-265)";
-    if (dw && dw->dflash)
-        return "speculative decoding is off: a DFlash draft reads the model's hidden states at "
-               "its layers, which a GPU part does not hand back yet (row 3-113)";
+    /* An MTP or DFlash draft reads the model's hidden rows, which a part
+     * hands back through set_taps and end_taps (part_taps). */
+    const char *tw = part_taps(opt);
+    if (tw) return tw;
     if (!moe_is_recurrent(mc)) return NULL;
     if (opt->n_parts > 1 || opt->routes > 1)
         return "speculative decoding is off: a recurrent model (Qwen3.5/3.6, Qwen4) drafts on a "
@@ -2805,6 +2834,18 @@ static void stage_failed(BatchCore *bc, int gi, int p) {
  * signalled): the hidden states, copied into the group's own buffer (the
  * part's output is only valid until its next begin, which may be the other
  * group's), or, after the last part, the logits, sampled in place. */
+/* After a device step with a hidden-state draft: the part's rows (end_taps)
+ * where a CPU step's go, then the draft's processing, as step_cpu runs
+ * it. */
+static void part_hidden_rows(BatchCore *bc, Group *gr, const float *taps) {
+    const size_t wide = bc->mtp == MTP_DFLASH ? (size_t)bc->df_w.dflash->n_taps * bc->cfg->dim
+                                              : (size_t)bc->mtp_wide;
+    memcpy(bc->mtp == MTP_DFLASH ? bc->df_taps : bc->mtp_res, taps,
+           (size_t)gr->rows * wide * sizeof(float));
+    if (bc->mtp == MTP_DFLASH) df_process(bc, gr);
+    else mtp_process(bc, gr);
+}
+
 static void stage_collect(BatchCore *bc, int gi) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage - 1, last = p == gr->p1 - 1;
@@ -2830,9 +2871,12 @@ static void stage_collect(BatchCore *bc, int gi) {
         }
         double t1 = g_st.on ? now_s() : 0;
         gr->ids = out && dv_op_has(ops, end_ids) ? ops->end_ids(bc->opt.part[p]) : NULL;
+        const float *taps = err == TN_OK && bc->mtp && bc->spec_ok ? ops->end_taps(bc->opt.part[p])
+                                                                   : NULL;
         consume(bc, gr, err, NULL, out);
         gr->ids = NULL;
         if (bc->recurrent && bc->part_undo) part_settle_rollbacks(bc, gr, err);
+        if (taps && gr->rows) part_hidden_rows(bc, gr, taps);
         if (g_st.on) {
             g_st.consume += now_s() - t1;
             for (int r = 0; r < gr->rows; r++) g_st.sampled += gr->row_want[r] != 0;

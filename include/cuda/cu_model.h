@@ -199,6 +199,13 @@ int cu_model_step_failed(const CuModel *m);
  * each row's sample_argmax where its want was 2, else -1; NULL when the
  * step had no such row. */
 const int *cu_model_end_ids(const CuModel *m);
+
+/* DvBackendOps.set_taps and end_taps (backend/backend.h): the hidden rows a
+ * draft reads, kept by every step (graphs included) from the next one on.
+ * Refused (-1) on the MoE split, tensor parallel, a tap outside the part,
+ * DV_TAP_HC_OUT off Qwen4 or DV_TAP_NORM_OUT on it, or a step in flight. */
+int cu_model_set_taps(CuModel *m, const int *tap, int n);
+const float *cu_model_end_taps(const CuModel *m);
 /* After a failed step: 1 when m's device (any rank's, for a group) holds a
  * sticky error, which leaves its context unusable for the process
  * (cudaErrorIllegalAddress, cudaErrorLaunchFailure, ...): the error is

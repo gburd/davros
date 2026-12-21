@@ -3039,6 +3039,24 @@ extern "C" int cu_hc_act(void *st, const float *lo, float *lr_out, float *inject
     return LAUNCHED();
 }
 
+/* out[r][d] = (1 / hc) sum_s res[r][s][d], streams in order (qwen4.c
+ * taps_hc_mean, llama.cpp's hc_stream_mean): a DFlash draft's tap. */
+__global__ void hc_mean_kernel(const float *res, float *out, int rows, int hc, int dim) {
+    const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (size_t)rows * dim) return;
+    const size_t r = t / dim, d = t % dim, row = r * (size_t)hc * dim;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; s++) acc += res[row + (size_t)s * dim + d];
+    out[t] = acc * (1.0f / (float)hc);
+}
+
+extern "C" int cu_hc_mean(void *st, const float *res, float *out, int rows, int hc, int dim) {
+    const size_t n = (size_t)rows * dim;
+    if (n == 0) return 0;
+    hc_mean_kernel<<<(unsigned)((n + 255) / 256), 256, 0, ST(st)>>>(res, out, rows, hc, dim);
+    return LAUNCHED();
+}
+
 /* out[r][d] = (1 / hc) sum_s xn[r][s][d] sigmoid(gate[r][s][d]), streams in
  * order (qwen4.c hc_mix). */
 __global__ void hc_mix_kernel(const float *xn, const float *gate, float *out, int rows, int hc,

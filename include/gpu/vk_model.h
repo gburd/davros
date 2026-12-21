@@ -282,6 +282,13 @@ int vk_model_kv_write(VkModel *m, int slot, int p0, int p1, const void *src);
  * keep drafts had run (every draft kept: as it is). Both between steps, no step in flight. 0,
  * or -1 (no such state, a slot out of range, n too large, a device error, a MoE split part:
  * seq_arm, even to disarm; a settle that must replay a step that took no snapshot). */
+/* DvBackendOps.set_taps and end_taps (backend/backend.h): the hidden rows a
+ * draft reads, kept by every step from the next one on. Refused (-1) on the
+ * MoE split, a tap outside the part, DV_TAP_HC_OUT off Qwen4 or
+ * DV_TAP_NORM_OUT on it, or a step in flight. */
+int vk_model_set_taps(VkModel *m, const int *tap, int n);
+const float *vk_model_end_taps(const VkModel *m);
+
 int vk_model_seq_arm(VkModel *m, int slot, int p0, int n);
 int vk_model_seq_settle(VkModel *m, int slot, int keep);
 /* The context the model runs on (for vk_busy and the device name). */

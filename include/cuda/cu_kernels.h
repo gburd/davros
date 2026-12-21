@@ -391,6 +391,8 @@ int cu_hc_act(void *st, const float *lo, float *lr_out, float *inject, int rows,
 int cu_hc_mix(void *st, const float *xn, const float *gate, float *out, int rows, int hc, int dim);
 int cu_hc_combine(void *st, float *res, const float *y, const float *inject, int rows, int hc,
                   int dim);
+/* out [rows][dim] = (1 / hc) sum_s res_s, the streams' mean (a DFlash tap). */
+int cu_hc_mean(void *st, const float *res, float *out, int rows, int hc, int dim);
 /* The n-gram embedding's gate: per (row, stream), key [rows][hc][dim]
  * and res's streams normed (nk, nq; key in place), g = sigmoid(sign(d)
  * sqrt(|d|)) of their dot d over sqrt(dim), gv's stream = val [rows][dim]

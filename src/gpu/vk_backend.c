@@ -166,6 +166,12 @@ static int vb_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     return vk_model_kv_write(model(p), slot, p0, p1, src);
 }
 
+static int vb_set_taps(DvPart *p, const int *tap, int n) {
+    return vk_model_set_taps(model(p), tap, n);
+}
+
+static const float *vb_end_taps(DvPart *p) { return vk_model_end_taps(model(p)); }
+
 static void vb_part_kernels(const DvPart *p, char *buf, size_t cap) {
     vk_model_kernels(model(p), buf, cap);
 }
@@ -193,6 +199,7 @@ static const DvBackendOps g_ops = {
     vb_seq_arm, vb_seq_settle,
     vb_part_kernels,
     vb_step_extras,
+    vb_set_taps, vb_end_taps,
 };
 
 #if defined(_WIN32)

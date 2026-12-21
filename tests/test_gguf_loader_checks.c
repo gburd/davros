@@ -43,6 +43,7 @@
 #include "math/q8_0_r16.h"
 #include "math/matmul_q4k_x8.h"
 #include "backend/q8_0_r16.h"
+#include "backend/cpu_backend.h"
 #include "memory/mapped_file.h"
 #include "engine/placement.h"
 #include "transformer/gemma3n.h"
@@ -1809,6 +1810,206 @@ static void test_dflash_draft_matches_reference(void) {
     TEST_ASSERT(load_capture(h, &L, msg, sizeof(msg)) == TN_ERR_UNSUPPORTED,
                 "a DFlash 2 draft is refused (not implemented yet)");
     unload(&L, h);
+}
+
+/* Row 3-113's device path through the batch core: a DFlash draft beside a
+ * part that hands back its hidden rows (set_taps, end_taps), here the CPU
+ * module's part holding every layer of a 3-layer DFT-wide llama target.
+ * Each greedy request's tokens equal its tokens without drafts, the part's
+ * rows reach the draft (drafts proposed and some kept: a draft with no
+ * context would propose nothing), and a part without end_taps drafts
+ * nothing, with the reason. Plants this catches: part_taps not asking the
+ * part for taps, stage_collect not handing end_taps on (no drafts either way). */
+enum { DFCN = 2, DFCP = 6, DFCT = 24 };
+
+static int write_header(const GGUFHeader *h, const char *path);
+static char g_dfc_text[DFCN][DFCT * 4];
+
+static int dfc_piece(const char *piece, void *ud) {
+    char *t = (char *)ud;
+    size_t n = strlen(t);
+    if (piece && n + strlen(piece) < sizeof(g_dfc_text[0])) strcat(t, piece);
+    return 0;
+}
+
+/* Runs DFCN greedy requests of DFCT tokens on bc (spec_tokens spec), each
+ * a DFCP-token prompt of ids, to the end; their text into g_dfc_text. */
+static int dfc_run(BatchCore *bc, int spec) {
+    static GenerationParams gp[DFCN];
+    static BatchCoreJob jobs[DFCN];
+    static atomic_int ab[DFCN];
+    static int ids[DFCN][DFCP];
+    for (int i = 0; i < DFCN; i++) {
+        for (int p = 0; p < DFCP; p++) ids[i][p] = 1 + (3 * p + 2 * i) % (DFV - 1);
+        memset(&jobs[i], 0, sizeof(jobs[i]));
+        gen_params_default(&gp[i]);
+        gp[i].prompt_ids = ids[i];
+        gp[i].n_prompt_ids = DFCP;
+        gp[i].max_tokens = DFCT;
+        gp[i].ignore_eos = true;
+        gp[i].sampler.temperature = 0.0f;
+        gp[i].spec_tokens = spec;
+        atomic_store(&ab[i], 0);
+        jobs[i].prompt = "";
+        jobs[i].gp = &gp[i];
+        jobs[i].abort = &ab[i];
+        g_dfc_text[i][0] = '\0';
+        batch_core_add(bc, &jobs[i]);
+    }
+    int finished = 0;
+    for (int it = 0; finished < DFCN && it < 10000; it++) {
+        batch_core_iterate(bc);
+        for (int i = 0; i < DFCN; i++) {
+            for (size_t p = 0; p < jobs[i].out_len; p += strlen(jobs[i].out + p) + 1)
+                dfc_piece(jobs[i].out + p, g_dfc_text[i]);
+            jobs[i].out_len = jobs[i].out_pieces = 0;
+        }
+        while (batch_core_take_done(bc)) finished++;
+    }
+    for (int i = 0; i < DFCN; i++) free(jobs[i].out);
+    return finished;
+}
+
+static void test_dflash_beside_a_part(void) {
+    /* The target: build_llama's shape at DFT wide, 3 layers (the draft taps
+     * layers 1 and 2), an F32 file loaded as a server loads it. */
+    D = DFT;
+    GGUFHeader *th = build_llama("llama", 0);
+    ((GGUFMeta *)gguf_meta_find(th, "llama.block_count"))->val.u32 = 3;
+    static const char *const per[] = { "attn_norm.weight", "ffn_norm.weight", "attn_q.weight",
+                                       "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                                       "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight" };
+    const int dims[9][2] = { { DFT, 0 }, { DFT, 0 }, { DFT, DFT }, { DFT, DFT / H * KVH },
+                             { DFT, DFT / H * KVH }, { DFT, DFT }, { DFT, FF }, { DFT, FF },
+                             { FF, DFT } };
+    for (int l = 1; l < 3; l++)
+        for (int i = 0; i < 9; i++) {
+            char n[64];
+            snprintf(n, sizeof(n), "blk.%d.%s", l, per[i]);
+            tensor_f32(th, n, (uint64_t)dims[i][0], (uint64_t)dims[i][1]);
+        }
+    /* Distinct weights per layer, so the taps differ from layer to layer. */
+    for (uint64_t i = 0; i < th->n_tensors; i++) {
+        float *d = (float *)th->tensors[i].data;
+        const uint64_t n = th->tensors[i].size_bytes / sizeof(float);
+        for (uint64_t j = 0; j < n; j++)
+            d[j] = 0.06f * (float)(((j + 5 * i) * 11 + i) % 13) - 0.33f +
+                   (th->tensors[i].n_dims == 1 ? 1.0f : 0.0f);
+    }
+    GGUFHeader *dh = build_dflash();
+    const char *tpath = tn_test_tmp("dflash_target.gguf"), *dpath = tn_test_tmp("dflash_draft.gguf");
+    const int written = write_header(th, tpath) == 0 && write_header(dh, dpath) == 0;
+    free_bufs();
+    free(th);
+    free(dh);
+    D = 8;
+    static LoadedModel M, Dm;
+    memset(&M, 0, sizeof(M));
+    memset(&Dm, 0, sizeof(Dm));
+    ThreadPool *tp = threadpool_create(2);
+    const int loaded = written && load_gguf_model(&M, tpath, false, 64, tp, false) == TN_OK &&
+                       load_gguf_model(&Dm, dpath, false, 64, tp, false) == TN_OK;
+    TEST_ASSERT(loaded && Dm.weights.dflash, "a 3-layer target and its DFlash draft load");
+    const DvBackendOps *cpu = dv_backend_cpu();
+    cpu_backend_set_pool(tp);
+    char err[256] = "";
+    DvDevice *dev = loaded ? cpu->open(0, err, sizeof(err)) : NULL;
+    DvPartSpec spec = { 0, 3, DFCN, 64, 16, NULL, NULL, DV_ATTN_HEAD };
+    DvPart *part = dev ? cpu->part_create(dev, &M.config, &M.weights, &spec, err, sizeof(err))
+                       : NULL;
+    TEST_ASSERT(part != NULL, "the target as one CPU part");
+    /* The part's taps of a prompt step are the batched forward's (layer 1's
+     * and layer 2's inputs), in the order asked. */
+    if (part) {
+        const int tap[2] = { 2, 1 }, layer[2] = { 2, 1 };
+        int t[DFCP], ps[DFCP], sl[DFCP];
+        for (int i = 0; i < DFCP; i++) { t[i] = 1 + i % (DFV - 1); ps[i] = i; sl[i] = 0; }
+        DvStep st = { DFCP, t, NULL, ps, sl, NULL, NULL, NULL };
+        int fd = -1;
+        int tok_ok = cpu->set_taps(part, tap, 2) == 0 && cpu->begin(part, &st, &fd) == 0 &&
+                     cpu->end(part) != NULL;
+        const float *got = tok_ok ? cpu->end_taps(part) : NULL;
+        static float want[DFCP][2 * DFT];
+        RunState s;
+        SpecBatchScratch sb;
+        memset(&s, 0, sizeof(s));
+        memset(&sb, 0, sizeof(sb));
+        RunState *rs[DFCP];
+        for (int i = 0; i < DFCP; i++) rs[i] = &s;
+        tok_ok = got && run_state_alloc_model(&s, &M.config, &M.moe_config, 64) == TN_OK &&
+                 spec_batch_scratch_alloc(&sb, &M.config, DFCP) == TN_OK;
+        if (tok_ok) {
+            sw_init(&s.sw, 64, 0);
+            sb.tap_layer = layer;
+            sb.n_taps = 2;
+            sb.tap_out = &want[0][0];
+            tok_ok = transformer_forward_layers(t, NULL, ps, rs, DFCP, 0, 3, 0, NULL, &M.config,
+                                                &M.weights, &sb, &M.moe_config, tp,
+                                                NULL) == TN_OK;
+            sb.tap_out = NULL;
+        }
+        TEST_ASSERT(tok_ok && memcmp(got, want, sizeof(want)) == 0,
+                    "a CPU part's taps are the forward's inputs of the layers asked for");
+        run_state_free_model(&s, &M.config, &M.moe_config);
+        spec_batch_scratch_free(&sb);
+        (void)cpu->set_taps(part, NULL, 0);
+    }
+    static Tokenizer tok;   /* the prompts are ids; one letter a token, so the text shows them */
+    static char *letters[DFV] = { "a", "b", "c", "d", "e", "f" };
+    memset(&tok, 0, sizeof(tok));
+    tok.vocab = letters;
+    tok.vocab_size = DFV;
+    tok.bos_token_id = tok.eos_token_id = -1;
+    static char plain[DFCN][DFCT * 4];
+    DvBackendOps no_taps = *cpu;
+    no_taps.end_taps = NULL;
+    for (int run = 0; part && run < 3; run++) {
+        /* Run 0 without drafts, 1 with the draft, 2 with the draft on a part
+         * whose module lacks end_taps. */
+        static PrefixCache pc;
+        prefix_cache_init(&pc, M.state->max_seq_len);
+        const DvBackendOps *ops[1] = { run == 2 ? &no_taps : cpu };
+        DvPart *const parts[1] = { part };
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = DFCN; o.max_batch_rows = 16; o.groups = 1;
+        o.ops = ops; o.part = parts; o.n_parts = 1;
+        o.spec_tokens = run ? DFB - 1 : 0;
+        if (run) { o.draft_cfg = &Dm.config; o.draft_w = &Dm.weights; o.draft_mc = &Dm.moe_config; }
+        BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL,
+                                          &M.moe_config, &tok, tp, &o);
+        TEST_ASSERT(bc != NULL, "a batch core over the part");
+        if (!bc) { prefix_cache_free(&pc); continue; }
+        const int fin = dfc_run(bc, run ? DFB - 1 : 0);
+        const long long prop = batch_core_spec_proposed(bc), acc = batch_core_spec_accepted(bc);
+        const char *why = batch_core_spec_note(bc);
+        int same = 1;
+        for (int i = 0; i < DFCN; i++) {
+            if (run == 0) memcpy(plain[i], g_dfc_text[i], sizeof(plain[i]));
+            else same &= strcmp(plain[i], g_dfc_text[i]) == 0;
+        }
+        if (run) printf("    DFlash beside a CPU part%s: %lld drafts, %lld kept\n",
+                        run == 2 ? " without end_taps" : "", prop, acc);
+        TEST_ASSERT_EQ(fin, DFCN, "every request finishes");
+        if (run == 1) {
+            TEST_ASSERT(same, "DFlash beside a part: the text without drafts");
+            TEST_ASSERT(!why && acc > 0 && acc <= prop,
+                        "DFlash beside a part: the part's taps reach the draft (drafts kept)");
+        }
+        if (run == 2)
+            TEST_ASSERT(same && prop == 0 && why && strstr(why, "does not hand back"),
+                        "a part without end_taps: no drafts, the reason, the same text");
+        batch_core_destroy(bc);
+        prefix_cache_free(&pc);
+    }
+    if (part) cpu->part_free(part);
+    if (dev) cpu->close(dev);
+    cpu_backend_set_pool(NULL);
+    if (Dm.state) loaded_model_free(&Dm);
+    if (M.state) loaded_model_free(&M);
+    threadpool_destroy(tp);
+    unlink(tpath);
+    unlink(dpath);
 }
 
 static void test_deepseek3_split_mla_matches_reference(void) {
@@ -9742,6 +9943,7 @@ int main(void) {
     RUN_TEST(test_qwen4_sparse_matches_dense_below_budget);
     RUN_TEST(test_deepseek_nextn_view);
     RUN_TEST(test_dflash_draft_matches_reference);
+    RUN_TEST(test_dflash_beside_a_part);
     RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);

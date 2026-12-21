@@ -21,6 +21,8 @@
 # (cuBLAS), which 1 + 5 rows never reach.
 # Usage: tests/e2e_gpu_spec.sh <model.gguf> [device index, default: the
 # first discrete GPU]
+# E2E_HIDDEN_DRAFT: a draft that reads the part's hidden rows (a DFlash draft
+# made for the model, or its MTP sidecar), run as one more leg.
 set -u
 MODEL="${1:?usage: e2e_gpu_spec.sh <model.gguf> [device]}"
 DEV="${2:-}"
@@ -157,6 +159,27 @@ if [ "$dm" = draft ] && [ "${dkept:-0}" -gt 0 ] 2>/dev/null &&
 else
     fail "--draft-model beside the GPU: /v1/config spec '$dm', kept '${dkept:-}',\
  text $(cmp -s "$TMP/off.txt" "$TMP/draft.txt" && echo same || echo differs)"
+fi
+
+# A draft that reads the GPU part's hidden rows (rows 3-113, 5-265:
+# DvBackendOps set_taps and end_taps), E2E_HIDDEN_DRAFT: a DFlash draft made
+# for MODEL, or MODEL's MTP sidecar (Qwen4's mtp-*.gguf): /v1/config names its
+# kind, the text is --spec off's and drafts are kept.
+if [ -n "${E2E_HIDDEN_DRAFT:-}" ]; then
+    start_server --draft-model "$E2E_HIDDEN_DRAFT" --spec-tokens 8 || exit 1
+    hk=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+         python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p.get("spec_note"))')
+    run_cases "$TMP/hidden.txt"
+    hkept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
+    stop_server
+    case "$hk" in dflash\ None|mtp\ None) hk_ok=1;; *) hk_ok=0;; esac
+    if [ "$hk_ok" = 1 ] && [ "${hkept:-0}" -gt 0 ] 2>/dev/null &&
+       cmp -s "$TMP/off.txt" "$TMP/hidden.txt"; then
+        pass "$(basename "$E2E_HIDDEN_DRAFT") beside the GPU (${hk% *}): the --spec off text, $hkept kept"
+    else
+        fail "$(basename "$E2E_HIDDEN_DRAFT") beside the GPU: /v1/config '$hk', kept '${hkept:-}',\
+ text $(cmp -s "$TMP/off.txt" "$TMP/hidden.txt" && echo same || echo differs)"
+    fi
 fi
 
 echo ""

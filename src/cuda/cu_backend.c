@@ -234,6 +234,14 @@ static int cb_seq_settle(DvPart *p, int slot, int keep) {
     return part(p)->tp ? -1 : cu_model_seq_settle(part(p)->m, slot, keep);
 }
 
+static int cb_set_taps(DvPart *p, const int *tap, int n) {
+    return part(p)->tp ? -1 : cu_model_set_taps(part(p)->m, tap, n);
+}
+
+static const float *cb_end_taps(DvPart *p) {
+    return part(p)->tp ? NULL : cu_model_end_taps(part(p)->m);
+}
+
 static void cb_part_kernels(const DvPart *p, char *buf, size_t cap) {
     if (part(p)->tp) cu_tp_kernels(part(p)->tp, buf, cap);
     else cu_model_kernels(part(p)->m, buf, cap);
@@ -267,6 +275,7 @@ static const DvBackendOps g_ops = {
     cb_seq_arm, cb_seq_settle,
     cb_part_kernels,
     cb_step_extras,
+    cb_set_taps, cb_end_taps,
 };
 
 #if defined(_WIN32)

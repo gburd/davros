@@ -108,7 +108,12 @@
  * whose step_extras applies them, and refuses adapters and steering for a
  * model with any other part. */
 #define DV_ABI_STEP_EXTRAS 28
-#define DV_BACKEND_ABI DV_ABI_STEP_EXTRAS
+/* The ABI that added set_taps and end_taps (rows 3-113, 5-265: a DFlash or
+ * MTP draft beside a device part reads the part's hidden rows): for a
+ * module of an older ABI the host drafts nothing with such a draft. The
+ * lead renumbers ABIs in merge order: code names this constant only. */
+#define DV_ABI_HIDDEN_ROWS 30
+#define DV_BACKEND_ABI DV_ABI_HIDDEN_ROWS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -701,7 +706,27 @@ typedef struct DvBackendOps {
      * why is not NULL. ABI DV_ABI_STEP_EXTRAS; NULL: none
      * (dv_part_step_extras). */
     unsigned (*step_extras)(const DvPart *p, const char *why[2]);
+    /* A draft's hidden rows (ABI DV_ABI_HIDDEN_ROWS; NULL where the backend
+     * has none). set_taps, before the part's first step: from then on each
+     * step also keeps, for every row, the part's hidden state at each of
+     * tap[0..n): the input of layer tap[j] (l0 <= tap[j] < l1; Qwen4: the
+     * mean of its hc streams there), or DV_TAP_HC_OUT / DV_TAP_NORM_OUT on
+     * the last part. 0, or -1 when the part cannot (n 0: taps off).
+     * end_taps, after end (or after a step that wanted no logits): the
+     * step's rows in its order, each row its taps side by side
+     * ([n_rows][sum of widths]: dim a layer input or DV_TAP_NORM_OUT, hc *
+     * dim DV_TAP_HC_OUT), valid until the next begin; NULL when the step
+     * failed or no taps are set. */
+    int (*set_taps)(DvPart *p, const int *tap, int n);
+    const float *(*end_taps)(DvPart *p);
 } DvBackendOps;
+
+/* DvBackendOps.set_taps' ids beside a layer-input index: Qwen4's hc streams
+ * after the last layer, before the head's mixer ([hc * dim] a row, the
+ * stream of the MTP block's pairing), and the hidden after the final norm
+ * ([dim] a row, a nextn layer's pairing). Valid on the last part only. */
+#define DV_TAP_HC_OUT (-1)
+#define DV_TAP_NORM_OUT (-2)
 
 /* DvHostFfn.stream_rows' "the device's fixed count" (row 5-259). A module
  * of an older ABI reads it as a measurement request, as -1. */

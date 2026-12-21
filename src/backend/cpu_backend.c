@@ -51,6 +51,12 @@ struct DvPart {
     float                    *logits;     /* [max_rows][vocab], last part only */
     float                    *out;        /* the step's output for end() */
     size_t                    bytes;
+    /* set_taps: the layer inputs each step keeps (taps; DV_TAP_NORM_OUT
+     * goes to hidden), [max_rows][n_taps * dim] in tap_out, and whether
+     * the last step kept them (taps_ok). */
+    int                       taps[DFLASH_MAX_TAPS], n_taps, norm_out, taps_ok;
+    float                    *tap_out;
+    unsigned char            *all_rows;   /* [max_rows] ones: every row's hidden */
 };
 
 static ThreadPool *g_next_pool;
@@ -158,6 +164,8 @@ static void cpu_part_free(DvPart *p) {
     free(p->row_state);
     spec_batch_scratch_free(&p->sb);
     tn_aligned_free(p->logits);
+    free(p->tap_out);
+    free(p->all_rows);
     free(p);
 }
 
@@ -262,6 +270,19 @@ static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
         else memset(&rs->steer, 0, sizeof(rs->steer));
     }
     unsigned long long t0 = now_ns();
+    p->taps_ok = 0;
+    const size_t tw = (size_t)(p->n_taps + p->norm_out) * (size_t)p->cfg.dim;
+    if (p->n_taps) {
+        p->sb.tap_layer = p->taps;
+        p->sb.n_taps = p->n_taps + p->norm_out;   /* the norm's column after the layers' */
+        p->sb.tap_out = p->tap_out;
+    }
+    /* The final-normed hidden: the head's row_hidden, every row. */
+    if (p->norm_out) {
+        memset(p->all_rows, 1, (size_t)s->n);
+        p->sb.row_hidden = p->all_rows;
+        p->sb.hidden_out = p->tap_out + tw * (size_t)p->spec.max_rows;
+    }
     TernaryError e = p->abs
         ? transformer_forward_layers(s->tokens, s->x, s->pos, p->row_state, s->n, p->spec.l0,
                                      p->spec.l1, p->last, s->want, &p->cfg, &p->w, &p->sb,
@@ -269,9 +290,18 @@ static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
         : transformer_forward_multi_rows(s->tokens, s->x, s->pos, p->row_state, s->n, p->last,
                                          s->want, &p->cfg, &p->w, &p->sb, NULL, p->d->tp,
                                          p->logits);
+    p->sb.tap_out = NULL;
+    p->sb.row_hidden = NULL;
+    p->sb.hidden_out = NULL;
     atomic_fetch_add(&p->d->busy_ns, now_ns() - t0);
     atomic_fetch_add(&p->d->steps, 1);
     if (e != TN_OK) return -1;
+    /* The normed hidden into each row's last column. */
+    for (int r = 0; p->norm_out && r < s->n; r++)
+        memcpy(p->tap_out + (size_t)r * tw + tw - (size_t)p->cfg.dim,
+               p->tap_out + tw * (size_t)p->spec.max_rows + (size_t)r * p->cfg.dim,
+               (size_t)p->cfg.dim * sizeof(float));
+    p->taps_ok = p->n_taps + p->norm_out > 0;
     if (!p->last) {
         p->out = p->sb.x;
         return 0;
@@ -439,6 +469,39 @@ static int cpu_kv_write(DvPart *p, int slot, int p0, int p1, const void *src) {
     return 0;
 }
 
+/* set_taps (DvBackendOps): layer inputs of the part's range and, on the
+ * last part, the final-normed hidden; Qwen4's streams (DV_TAP_HC_OUT) are
+ * not offered (the CPU part refuses Qwen4). */
+static int cpu_set_taps(DvPart *p, const int *tap, int n) {
+    free(p->tap_out);
+    free(p->all_rows);
+    p->tap_out = NULL;
+    p->all_rows = NULL;
+    p->n_taps = p->norm_out = p->taps_ok = 0;
+    if (n == 0) return 0;
+    if (!tap || n < 0 || n > DFLASH_MAX_TAPS) return -1;
+    int layers = 0, norm = 0;
+    for (int j = 0; j < n; j++) {
+        if (tap[j] == DV_TAP_NORM_OUT && p->last && j == n - 1) norm = 1;
+        else if (tap[j] >= p->spec.l0 && tap[j] < p->spec.l1 && !norm) p->taps[layers++] = tap[j];
+        else return -1;
+    }
+    /* A dense part's layers count from l0 (weights_layer_view). */
+    for (int j = 0; !p->abs && j < layers; j++) p->taps[j] -= p->spec.l0;
+    const size_t rows = (size_t)p->spec.max_rows, dim = (size_t)p->cfg.dim;
+    p->tap_out = (float *)malloc(rows * dim * (size_t)(layers + norm) * sizeof(float) +
+                                 (norm ? rows * dim * sizeof(float) : 0));
+    p->all_rows = (unsigned char *)malloc(rows);
+    if (!p->tap_out || !p->all_rows) return -1;
+    p->n_taps = layers;
+    p->norm_out = norm;
+    return 0;
+}
+
+static const float *cpu_end_taps(DvPart *p) {
+    return p && p->taps_ok ? p->tap_out : NULL;
+}
+
 /* The CPU's parts run the kernel copy every CPU forward pass runs. */
 static void cpu_part_kernels(const DvPart *p, char *buf, size_t cap) {
     (void)p;
@@ -476,6 +539,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL, NULL,   /* seq_arm, seq_settle: the parts refuse recurrent models */
     cpu_part_kernels,
     cpu_step_extras,
+    cpu_set_taps, cpu_end_taps,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

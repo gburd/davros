@@ -8,6 +8,8 @@
 //   2 combine: res[r][s][d] += 2 sigmoid(inj[r][s]) y[r][d]. n = rows * hc * dim.
 //   3 fill:    res[r][s][d] = y[r][d] (the embedding into every stream).
 //   4 zero:    a[t] = 0 (a block's output rows, before its x += writes). n elements.
+//   5 mean:    out[r][d] = (1 / hc) sum_s res[r][s][d], streams in order (a DFlash draft's
+//              tap, qwen4.c taps_hc_mean). n = rows * dim.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(push_constant, scalar) uniform P {
@@ -35,6 +37,12 @@ void main() {
         O.v[t] = acc * (1.0 / float(p.hc));
     } else if (p.mode == 4u) {
         F32Buf(p.a).v[t] = 0.0;
+    } else if (p.mode == 5u) {   // a res, c out
+        F32Buf RS = F32Buf(p.a), O = F32Buf(p.c);
+        uint r = t / p.dim, dd = t % p.dim, row = r * p.hc * p.dim;
+        float acc = 0.0;
+        for (uint s = 0; s < p.hc; s++) acc += RS.v[row + s * p.dim + dd];
+        O.v[t] = acc * (1.0 / float(p.hc));
     } else {   // a res, b y, c inj
         F32Buf RS = F32Buf(p.a), Y = F32Buf(p.b), IN = F32Buf(p.c);
         uint r = t / (p.hc * p.dim), s = t / p.dim % p.hc, dd = t % p.dim;

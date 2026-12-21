@@ -220,7 +220,7 @@ typedef struct { uint64_t qg, q; uint32_t rows, nq, hd, mode; } PQ35Gate;
 /* Qwen4's shaders (hc_norm.comp, hc_elem.comp, ple_gate.comp, ple_conv.comp). */
 typedef struct { uint64_t x, g, out; uint32_t dim, hc, n; float eps; } PHcNorm;
 typedef struct { uint64_t a, b, c, d; uint32_t n, dim, hc, lr, ni, mode; } PHcElem;
-enum { HC_ACT, HC_MIX, HC_COMBINE, HC_FILL, HC_ZERO };
+enum { HC_ACT, HC_MIX, HC_COMBINE, HC_FILL, HC_ZERO, HC_MEAN };
 typedef struct {
     uint64_t key, res, val, nk, nq, gv;
     uint32_t dim, hc, n;
@@ -562,6 +562,14 @@ struct VkModel {
     int pending_nw;                       /* logits rows (last part) or hidden rows of the submitted step */
     int pending_fd;                       /* the step's completion went out (fd or host wait) */
     int end_failed;                       /* the last end's step failed (vk_model_step_failed) */
+    /* vk_model_set_taps (DvBackendOps.set_taps): the hidden rows a draft
+     * reads, tap[j] a layer-input index of the part or DV_TAP_*. tap_host
+     * (host-visible) gets them tap by tap, [n_tap][max_rows][its width]
+     * (record_tap), tap_rows [max_rows][tap_w] side by side at end;
+     * tap_n: the rows of the step submitted (0: none kept). */
+    int tap[DFLASH_MAX_TAPS], n_tap, tap_w, tap_n, taps_ok;
+    VkBuf *tap_host;
+    float *tap_rows;
     uint32_t cm_bm, cm_bn;                /* p_matmul_cm's tile: input rows x weight rows */
     uint32_t rpw;                         /* weight rows per matvec workgroup */
     uint32_t gen;                         /* this model's number: part of its command-cache keys */
@@ -1891,10 +1899,11 @@ void vk_model_free(VkModel *m) {
         for (int i = 0; i < 7; i++) free(y->tr[i]);   /* their buffers are wq .. w3 */
     }
     free(m->L);
+    free(m->tap_rows);
     VkBuf *bs[] = { m->rms_final, m->wcls, m->freq, m->freq_swa, m->kc, m->vc, m->x, m->xb, m->q,
                     m->k, m->v,
                     m->att, m->attn_part, m->rows_part, m->hb, m->hb2, m->logits, m->logits_host,
-                    m->hidden_host,
+                    m->hidden_host, m->tap_host,
                     m->meta, m->xq, m->rlog, m->pick, m->wgt, m->eid, m->exr, m->eer, m->eofs,
                     m->etl,
                     m->eh, m->eh2, m->ey, m->xr, m->trh, m->kcs, m->vcs, m->st_host[0],
@@ -2008,6 +2017,14 @@ static int gpu_experts(const VkModel *m, int l0, int l1) {
     for (int l = l0; m->ne > 0 && l < l1; l++)
         if (!host_layer(m->host ? m->host->layers : NULL, l)) return 1;
     return 0;
+}
+
+/* A model's number for its command-cache keys (VkModel.gen): a fresh one at
+ * create and whenever its recordings change (vk_model_set_taps), so a key of
+ * another model, or of this one before, never matches. */
+static uint32_t vk_model_gen_next(void) {
+    static atomic_uint gens;
+    return atomic_fetch_add(&gens, 1) + 1;
 }
 
 VkModel *vk_model_create(VkCtx *vk, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -2309,8 +2326,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->g4_pw = cfg->ple_dim > 0 ? cfg->n_layers * cfg->ple_dim : 0;   /* a first part's */
     /* Recordings name this model's buffers: a key from another model (or a
      * freed one at the same address) must never match. */
-    static atomic_uint gens;
-    m->gen = atomic_fetch_add(&gens, 1) + 1;
+    m->gen = vk_model_gen_next();
     m->L = (Layer *)calloc((size_t)m->n_layers, sizeof(Layer));
     if (!m->L) FAIL("out of memory");
 
@@ -4752,6 +4768,37 @@ static void record_g4_tail(VkModel *m, const Layer *y, int l, int n) {
  * records besides buffer contents is a function of (n, want, split, chunk,
  * attn_kind, from): step_key names that set for the command-buffer cache
  * when from is 0 and the part has no host layers. */
+/* The rows' hidden state at tap point l (a part layer index; n_layers: after
+ * the last layer) into tap_host's regions of each tap of it: x as the layer
+ * reads it, or Qwen4's streams' mean (into xb), or after the last layer
+ * DV_TAP_HC_OUT's streams and DV_TAP_NORM_OUT's x through the final norm
+ * (into xb). As the CUDA module's record_tap. */
+static void record_tap(VkModel *m, int l, int n) {
+    size_t at = 0;
+    const size_t R = (size_t)m->max_rows;
+    for (int j = 0; j < m->n_tap; j++) {
+        const int t = m->tap[j];
+        const size_t w = t == DV_TAP_HC_OUT ? (size_t)m->wide : (size_t)m->dim;
+        if (t >= 0 ? t - m->l0 == l : l == m->n_layers) {
+            const VkBuf *src = m->x;
+            if (t >= 0 && m->q4) {
+                hc_elem(m, HC_MEAN, m->res, NULL, m->xb, (uint32_t)(n * m->dim));
+                src = m->xb;
+            } else if (t == DV_TAP_HC_OUT) {
+                src = m->res;
+            } else if (t == DV_TAP_NORM_OUT) {
+                PRms pz = { vk_buf_addr(m->x), vk_buf_addr(m->rms_final), vk_buf_addr(m->xb),
+                            (uint32_t)m->dim, (uint32_t)n, m->cfg->rms_norm_eps };
+                vk_dispatch(m->vk, m->p_rms, &pz, (uint32_t)n, 1, 1);
+                vk_barrier(m->vk);
+                src = m->xb;
+            }
+            vk_copy(m->vk, src, 0, m->tap_host, at * 4, (size_t)n * w * 4);
+        }
+        at += R * w;
+    }
+}
+
 static int record_step(VkModel *m, int n, const unsigned char *want, int split, int chunk,
                        uint64_t pos_addr, uint64_t slot_addr, int from, int *stop) {
     const Config *cfg = m->cfg;
@@ -4788,6 +4835,9 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
     for (int l = from; l < m->n_layers; l++) {
         Layer *y = &m->L[l];
         if (submit_cut(m, attn_fmas(m, n))) return 0;
+        /* The copies read x as the layer's mixer or norm does: a barrier
+         * after the previous layer's writes is already there. */
+        if (m->n_tap) record_tap(m, l, n);
         if (m->q4) record_q4_pre(m, y, l, n, split, chunk, pos_addr, slot_addr);
         else if (y->lin) record_linear(m, y, n, pos_addr, slot_addr);
         else record_attn(m, y, l, n, split, chunk, pos_addr, slot_addr);
@@ -4854,6 +4904,10 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (y->pg) record_g4_tail(m, y, l, n);
         if (y->out_scale != 0.0f) scale_rows(m, m->x, n * dim, 0, y->out_scale);
         if (m->steer_on) record_steer(m, l, n);
+    }
+    if (m->n_tap) {
+        record_tap(m, m->n_layers, n);
+        vk_barrier(m->vk);
     }
     /* A part that does not end the model: its rows' hidden states out. */
     if (!m->last) {
@@ -5910,6 +5964,7 @@ static int forward_begin(VkModel *m, const int *tokens, const float *x, const in
     *fence_fd = -1;
     if (!m || n <= 0 || n > m->max_rows || (m->first ? !tokens : !x)) return -1;
     m->pending_nw = 0;
+    m->tap_n = m->n_tap ? n : 0;
     /* A step whose layers together pass the submit budget runs as several submits
      * (submit_cut); the estimate takes every layer whole, the head's pass included. */
     m->step_ctx = 0;
@@ -6088,11 +6143,65 @@ int vk_model_seq_settle(VkModel *m, int slot, int keep) {
     return q35_rb_replay(m, slot, m->rb_p0[slot] - m->rb_pos[slot] + keep);
 }
 
+/* After a step's end: tap_host's regions side by side in tap_rows. */
+static void taps_gather(VkModel *m) {
+    const float *src = (const float *)vk_buf_map(m->tap_host);
+    const size_t R = (size_t)m->max_rows;
+    size_t at = 0, col = 0;
+    for (int j = 0; j < m->n_tap; j++) {
+        const size_t w = m->tap[j] == DV_TAP_HC_OUT ? (size_t)m->wide : (size_t)m->dim;
+        for (int r = 0; r < m->tap_n; r++)
+            memcpy(m->tap_rows + (size_t)r * m->tap_w + col, src + at + (size_t)r * w, w * 4);
+        at += R * w;
+        col += w;
+    }
+}
+
+int vk_model_set_taps(VkModel *m, const int *tap, int n) {
+    if (!m || m->pending_fd || n < 0 || n > DFLASH_MAX_TAPS || (n && !tap)) return -1;
+    if (m->tap_host) vk_buf_free(m->vk, m->tap_host);
+    free(m->tap_rows);
+    m->tap_host = NULL;
+    m->tap_rows = NULL;
+    m->n_tap = m->tap_w = m->tap_n = m->taps_ok = 0;
+    if (n == 0) return 0;
+    if (m->host) return -1;   /* the MoE split's segments: not yet */
+    int w = 0;
+    for (int j = 0; j < n; j++) {
+        const int t = tap[j];
+        if (t >= 0 ? t < m->l0 || t >= m->l0 + m->n_layers
+                   : !m->last || (t == DV_TAP_HC_OUT ? !m->q4 : t != DV_TAP_NORM_OUT || m->q4))
+            return -1;
+        w += t == DV_TAP_HC_OUT ? m->wide : m->dim;
+    }
+    const size_t bytes = (size_t)m->max_rows * (size_t)w * 4;
+    m->tap_host = vk_buf_new(m->vk, bytes, VK_BUF_READBACK);
+    m->tap_rows = (float *)malloc(bytes);
+    if (!m->tap_host || !m->tap_rows) {
+        if (m->tap_host) vk_buf_free(m->vk, m->tap_host);
+        free(m->tap_rows);
+        m->tap_host = NULL;
+        m->tap_rows = NULL;
+        return -1;
+    }
+    memcpy(m->tap, tap, (size_t)n * sizeof(int));
+    m->n_tap = n;
+    m->tap_w = w;
+    m->gen = vk_model_gen_next();   /* recordings kept before the taps lack them (step_key) */
+    return 0;
+}
+
+const float *vk_model_end_taps(const VkModel *m) {
+    return m && m->taps_ok ? m->tap_rows : NULL;
+}
+
 float *vk_model_forward_end_view(VkModel *m) {
     if (!m) return NULL;
     int failed = m->pending_fd && vk_submit_collect(m->vk) != 0;
     m->pending_fd = 0;
     m->end_failed = failed;
+    m->taps_ok = !failed && m->n_tap > 0 && m->tap_n > 0;
+    if (m->taps_ok) taps_gather(m);
     float *l = m->pending_nw <= 0 || failed ? NULL
              : (float *)vk_buf_map(m->last ? m->logits_host : m->hidden_host);
     m->pending_nw = 0;
@@ -6111,6 +6220,8 @@ int vk_model_forward_end(VkModel *m, float *logits) {
     if (!m) return -1;
     int failed = m->pending_fd && vk_submit_collect(m->vk) != 0;
     m->pending_fd = 0;
+    m->taps_ok = !failed && m->n_tap > 0 && m->tap_n > 0;
+    if (m->taps_ok) taps_gather(m);
     if (failed) {
         m->pending_nw = 0;
         return -1;

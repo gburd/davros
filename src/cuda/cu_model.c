@@ -752,6 +752,13 @@ struct CuModel {
     unsigned long graph_tick;
     unsigned long long graph_replays, graph_captures;
     unsigned long long run_blocks;   /* run blocks sent to cu_attention_rows since create */
+    /* cu_model_set_taps (DvBackendOps.set_taps): the hidden rows a draft
+     * reads. tap[j] is a layer-input index of the part or DV_TAP_*;
+     * tap_d [2][max_rows][tap_w] gets them in device order (record_tap),
+     * then in step order in its second half and in tap_h (pinned). taps_ok:
+     * the last end's step kept them. */
+    int tap[DFLASH_MAX_TAPS], n_tap, tap_w, taps_ok;
+    float *tap_d, *tap_h;
     int pending, pending_n;   /* a step in flight; its output rows */
     int pending_ids;          /* its greedy rows (n_greedy at begin): end_ids has ids */
     int end_failed;           /* the last end's step failed (cu_model_step_failed) */
@@ -1975,7 +1982,8 @@ void cu_model_free(CuModel *m) {
     free(m->L);
     free(m->lt);
     void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v, m->st_dev,
-                   m->qsa_raw, m->qsa_pool };
+                   m->qsa_raw, m->qsa_pool, m->tap_d };
+    cudaFreeHost(m->tap_h);
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     for (int b = 0; b < 2; b++) {
         cudaFreeHost(m->st_host[b]);
@@ -4711,9 +4719,64 @@ static void record_out(CuModel *m, int n, int nw) {
 
 /* Queues one step of n rows (nw of them want logits) on the stream: the
  * meta copy in, every layer, the head or the hidden rows out. */
+/* The step's rows' hidden state at tap point l (a part layer index; n_layers
+ * and past: after the last layer) into tap_d's columns of each tap of it:
+ * x as the layer reads it, or Qwen4's streams' mean (cu_hc_combine of
+ * nothing into a zeroed row adds each stream once; the scale makes the
+ * mean); after the last layer DV_TAP_HC_OUT's streams as they are, and
+ * DV_TAP_NORM_OUT's x through the final norm. */
+static void record_tap(CuModel *m, int l, int n) {
+    cudaStream_t s = m->dev->stream;
+    void *st = (void *)s;
+    const size_t pitch = (size_t)m->tap_w * 4;
+    for (int j = 0, col = 0; j < m->n_tap; j++) {
+        const int t = m->tap[j];
+        const int w = t == DV_TAP_HC_OUT ? m->wide : m->dim;
+        const int here = t >= 0 ? t - m->l0 == l : l == m->n_layers;
+        if (here) {
+            float *dst = m->tap_d + col;
+            const float *src = m->x;
+            if (t >= 0 && m->q4) {
+                /* The streams' mean into xb, then copied like x. */
+                CHK(cu_hc_mean(st, m->res, m->xb, n, m->q4_hc, m->dim));
+                src = m->xb;
+            } else if (t == DV_TAP_HC_OUT) {
+                src = m->res;
+            } else if (t == DV_TAP_NORM_OUT) {
+                CHK(cu_rmsnorm(st, m->x, m->rms_final, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+                src = m->xb;
+            }
+            if (cudaMemcpy2DAsync(dst, pitch, src, (size_t)w * 4, (size_t)w * 4, (size_t)n,
+                                  cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+                m->failed = 1;
+        }
+        col += w;
+    }
+}
+
+/* tap_d's rows in step order into tap_h (stage_meta's ord: step row r is
+ * device row ord[r]). */
+static void record_taps_out(CuModel *m, int n) {
+    cudaStream_t s = m->dev->stream;
+    const int R = m->max_rows;
+    const int *ord = (const int *)(m->meta_d + (size_t)R * m->dim * 4) + 6 * R;
+    float *step = m->tap_d + (size_t)R * m->tap_w;   /* the gather's half */
+    CHK(cu_gather_rows((void *)s, m->tap_d, step, ord, n, m->tap_w));
+    if (cudaMemcpyAsync(m->tap_h, step, (size_t)n * m->tap_w * 4, cudaMemcpyDeviceToHost, s) !=
+        cudaSuccess)
+        m->failed = 1;
+}
+
 static void record_step(CuModel *m, int n, int nw) {
     record_in(m, n);
-    for (int l = 0; l < m->n_layers; l++) record_layer(m, l, n);
+    for (int l = 0; l < m->n_layers; l++) {
+        if (m->n_tap) record_tap(m, l, n);
+        record_layer(m, l, n);
+    }
+    if (m->n_tap) {
+        record_tap(m, m->n_layers, n);
+        record_taps_out(m, n);
+    }
     record_out(m, n, nw);
 }
 
@@ -5522,6 +5585,9 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
      * on the device; row 5-93). */
     const uint64_t ids = m->n_greedy > 0, all = m->n_greedy > 0 && m->n_greedy == nw;
     const uint64_t masked = m->n_mask > 0, armed = m->rb_on != 0;
+    /* Taps are set before the first step and never change after it (set_taps'
+     * contract), so they need no key bit: every graph of a part with taps
+     * records them. */
     const uint64_t lora = m->lora_on != 0, steer = m->steer_on != 0;
     uint64_t key = ((uint64_t)n << 50) | ((uint64_t)(unsigned)m->n_gr << 40) |
                    ((uint64_t)(unsigned)m->n_dec << 30) | ((uint64_t)(unsigned)m->n_blocks << 20) |
@@ -6099,11 +6165,59 @@ float *cu_model_end(CuModel *m) {
     if (!m || !m->pending) return NULL;
     m->pending = 0;
     m->end_failed = collect(m->dev) != 0;
+    m->taps_ok = !m->end_failed && m->n_tap > 0;
     if (m->end_failed) return NULL;
     return m->pending_n > 0 ? m->out_h : NULL;
 }
 
 int cu_model_step_failed(const CuModel *m) { return !m || m->end_failed; }
+
+int cu_model_set_taps(CuModel *m, const int *tap, int n) {
+    if (!m || m->pending || n < 0 || n > DFLASH_MAX_TAPS || (n && !tap)) return -1;
+    cudaSetDevice(m->dev->index);
+    cudaFree(m->tap_d);
+    cudaFreeHost(m->tap_h);
+    m->tap_d = NULL;
+    m->tap_h = NULL;
+    m->n_tap = m->tap_w = m->taps_ok = 0;
+    if (n == 0) return 0;
+    /* The MoE split's and tensor parallel's steps run in segments or
+     * across ranks: not here yet. */
+    if (m->host || m->tp_n > 1) return -1;
+    int w = 0;
+    for (int j = 0; j < n; j++) {
+        const int t = tap[j];
+        if (t >= 0 ? t < m->l0 || t >= m->l0 + m->n_layers
+                   : !m->last || (t == DV_TAP_HC_OUT ? !m->q4 : t != DV_TAP_NORM_OUT || m->q4))
+            return -1;
+        w += t == DV_TAP_HC_OUT ? m->wide : m->dim;
+    }
+    const size_t bytes = (size_t)m->max_rows * (size_t)w * 4;
+    if (cudaMalloc((void **)&m->tap_d, 2 * bytes) != cudaSuccess) {
+        m->tap_d = NULL;
+        return -1;
+    }
+    if (cudaMallocHost((void **)&m->tap_h, bytes) != cudaSuccess) {
+        cudaFree(m->tap_d);
+        m->tap_d = NULL;
+        m->tap_h = NULL;
+        return -1;
+    }
+    memcpy(m->tap, tap, (size_t)n * sizeof(int));
+    m->n_tap = n;
+    m->tap_w = w;
+    /* Graphs recorded before the taps lack them. */
+    for (int i = 0; i < CU_GRAPH_CACHE; i++) {
+        if (m->graph[i].exec) cudaGraphExecDestroy(m->graph[i].exec);
+        m->graph[i].exec = NULL;
+        m->graph[i].used = 0;
+    }
+    return 0;
+}
+
+const float *cu_model_end_taps(const CuModel *m) {
+    return m && m->n_tap && m->taps_ok && !m->end_failed ? m->tap_h : NULL;
+}
 
 /* The device's ids where the wanted row's want was 2, -1 elsewhere (the
  * argmax ran on every wanted row; only those rows' ids stand for them). */
