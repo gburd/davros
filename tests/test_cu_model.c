@@ -2886,10 +2886,10 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     free(gl); free(one);
     cu_model_free(p);
     moe_same_rows(d, M);
-    /* shortcut: a layer with a shared expert, or Gemma 4's dense branch beside its experts,
-     * does not stream (cu_model.c st_layout). */
-    if (mc->n_shared_experts > 0 || (M->weights.g4 && M->weights.g4->router_scale))
-        printf("  (shared experts and Gemma 4's experts do not stream yet) part 20 skipped\n");
+    /* shortcut: Gemma 4's dense branch beside its experts does not stream (cu_model.c
+     * st_layout). */
+    if (M->weights.g4 && M->weights.g4->router_scale)
+        printf("  (Gemma 4's experts do not stream yet) part 20 skipped\n");
     else
         moe_streamed(d, M, tp);
     moe_hot_cache(d, M, tp);

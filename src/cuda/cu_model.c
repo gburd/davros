@@ -751,6 +751,7 @@ struct CuModel {
      * copy out of it done. st_lay[i]: part layer i's set (bytes 0: not a
      * host layer). */
     int st_rows;
+    int st_ok;                /* the part streams (st_wanted): set before the upload */
     CuStLay *st_lay;
     void *st_dev;
     unsigned char *st_host[2];
@@ -2006,6 +2007,26 @@ static int upload_proj(CuModel *m, CuW *const *ws, int i, const void *src, int t
     return rc;
 }
 
+/* Layer l's shared expert into x: three dense projections, then its
+ * gate's row (F32; upload_moe's, and a streamed host layer's). */
+static int upload_shared(CuModel *m, CuExperts *x, const MoEConfig *mc, int l) {
+    const TransformerWeights *w = m->w;
+    const int sh = mc->shared_expert_hidden_dim;
+    if (upload_weight(m, &x->sh1, w->moe_shared_w1[l], shared_type(w->shared_w1_type_per_layer[l]),
+                      m->dim, sh) != 0 ||
+        upload_weight(m, &x->sh3, w->moe_shared_w3[l], shared_type(w->shared_w3_type_per_layer[l]),
+                      m->dim, sh) != 0 ||
+        upload_weight(m, &x->sh2, w->moe_shared_w2[l], shared_type(w->shared_w2_type_per_layer[l]),
+                      sh, m->dim) != 0)
+        return -1;
+    if (w->moe_shared_gate && w->moe_shared_gate[l]) {
+        x->shg = (float *)dev_upload(m, w->moe_shared_gate[l], (size_t)m->dim * 4);
+        if (!x->shg) return -1;
+    }
+    m->shid = sh;
+    return 0;
+}
+
 /* Layer l's router and experts (CuExperts) into m's arena, in
  * part_layout's order, then its shared expert where it has one. */
 static int upload_moe(CuModel *m, CuExperts *x, const MoEConfig *mc, int l) {
@@ -2027,22 +2048,7 @@ static int upload_moe(CuModel *m, CuExperts *x, const MoEConfig *mc, int l) {
         *dst[i] = (float *)dev_upload(m, src[i][l], bytes[i]);
         if (!*dst[i]) return -1;
     }
-    if (has_shared(w, mc, l)) {
-        /* The shared expert: three dense projections, then its gate's row (F32). */
-        const int sh = mc->shared_expert_hidden_dim;
-        if (upload_weight(m, &x->sh1, w->moe_shared_w1[l],
-                          shared_type(w->shared_w1_type_per_layer[l]), m->dim, sh) != 0 ||
-            upload_weight(m, &x->sh3, w->moe_shared_w3[l],
-                          shared_type(w->shared_w3_type_per_layer[l]), m->dim, sh) != 0 ||
-            upload_weight(m, &x->sh2, w->moe_shared_w2[l],
-                          shared_type(w->shared_w2_type_per_layer[l]), sh, m->dim) != 0)
-            return -1;
-        if (w->moe_shared_gate && w->moe_shared_gate[l]) {
-            x->shg = (float *)dev_upload(m, w->moe_shared_gate[l], (size_t)m->dim * 4);
-            if (!x->shg) return -1;
-        }
-        m->shid = sh;
-    }
+    if (has_shared(w, mc, l) && upload_shared(m, x, mc, l) != 0) return -1;
     if (g4_moe(w)) {
         /* Gemma 4: the router's input scale over sqrt(dim), the experts' output scales and
          * the three branch norms. */
@@ -2071,10 +2077,10 @@ static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const M
     memset(&y, 0, sizeof(y));
     y.t13 = expert_type(w->expert_w13_quant_per_layer[l]);
     y.t2 = expert_type(w->expert_w2_quant_per_layer[l]);
-    /* shortcut: a layer with a shared expert does not stream (its set holds no shared
-     * expert, which runs with the layer's experts); stream it when a split model needs it.
-     * Nor does Gemma 4's (its set holds no dense branch). */
-    if (y.t13 < 0 || y.t2 < 0 || has_shared(w, mc, l) || g4_moe(w)) return y;
+    /* A shared expert is not in the set: it stays on the device (upload_layer).
+     * shortcut: Gemma 4's layers do not stream (its set holds no dense branch); stream
+     * them when a split Gemma 4 needs it. */
+    if (y.t13 < 0 || y.t2 < 0 || g4_moe(w)) return y;
     const size_t ne = (size_t)mc->num_experts, eh = (size_t)mc->expert_hidden_dim;
     const size_t dim = (size_t)cfg->dim;
     y.s13 = plain_bytes(y.t13, (int)dim, (int)eh);
@@ -2102,10 +2108,8 @@ static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const M
  * layout. */
 static int st_wanted(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                      int l0, int l1, const DvHostFfn *host, int tp_n) {
-    /* shortcut: Qwen4's layers do not stream (record_streamed has no hc
-     * streams); its layers all have a shared expert, which does not stream either. */
     if (!host || !host->stream_rows || *host->stream_rows == 0 || !host->par || tp_n > 1 ||
-        !mc || !mc->is_moe || w->q4 || moe_unsupported(cfg, w, mc, NULL))
+        !mc || !mc->is_moe || moe_unsupported(cfg, w, mc, NULL))
         return 0;
     for (int l = l0; l < l1; l++)
         if (host->layers[l] && st_layout(cfg, w, mc, l).bytes == 0) return 0;
@@ -2252,6 +2256,10 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
         if (src[i] && upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
     }
     if (!host_l && device_moe(mc, NULL, l) && upload_moe(m, &y->ex, mc, l) != 0) return -1;
+    /* A streamed host layer's shared expert stays on the device: its set
+     * holds only the routed experts (st_layout). */
+    if (host_l && m->st_ok && has_shared(w, mc, l) && upload_shared(m, &y->ex, mc, l) != 0)
+        return -1;
     /* Qwen4: the hyper-connection mixers are the norms (upload_q4). */
     if (!m->q4) {
         y->rms_att = (float *)dev_upload(m, w->rms_att_weight[l], (size_t)dim * 4);
@@ -2642,6 +2650,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
      * host's stream_rows becomes); else they run on the host. */
     const int stream = st_wanted(cfg, w, mc, l0, l1, host, tp ? tp->n : 1);
     if (host && host->stream_rows && !stream) *host->stream_rows = 0;
+    m->st_ok = stream;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->vocab = cfg->vocab_size;
@@ -2885,6 +2894,27 @@ static size_t proj_bytes(int i, const void *src, int *t, int n, int d, const TpS
     return b;
 }
 
+/* upload_shared's pieces of layer l onto *off (rounded as dev_take
+ * rounds them), its widest dequant scratch into *tmp; 0 when a type has no
+ * device layout. */
+static int shared_pieces(const TransformerWeights *w, const MoEConfig *mc, int l, size_t dim,
+                         size_t *tmp, size_t *off) {
+    const int s = mc->shared_expert_hidden_dim;
+    const int st[3] = { shared_type(w->shared_w1_type_per_layer[l]),
+                        shared_type(w->shared_w3_type_per_layer[l]),
+                        shared_type(w->shared_w2_type_per_layer[l]) };
+    for (int i = 0; i < 3; i++) {
+        const int wt = map_type(st[i]);
+        const int pn = i == 2 ? s : (int)dim, pd = i == 2 ? (int)dim : s;
+        if (wt < 0) return 0;
+        *off += arena_round(plain_bytes(wt, pn, pd));
+        if (wt != CU_WT_F16 && (size_t)pn * (size_t)pd * 2 > *tmp)
+            *tmp = (size_t)pn * (size_t)pd * 2;
+    }
+    if (w->moe_shared_gate && w->moe_shared_gate[l]) *off += arena_round(dim * 4);
+    return 1;
+}
+
 /* The bytes of rank r of n's arena for layers [l0, l1) (n 1: a whole
  * part): every piece model_create takes from it, each rounded as
  * dev_take rounds it, in upload_layer's, the head's and alloc_buffers'
@@ -2976,27 +3006,17 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             if (w->moe_b1 && w->moe_b1[l]) PIECE(ne * eh * 4);
             if (w->moe_b3 && w->moe_b3[l]) PIECE(ne * eh * 4);
             if (w->moe_b2 && w->moe_b2[l]) PIECE(ne * dim * 4);
-            if (has_shared(w, mc, l)) {   /* upload_moe's shared expert, then its gate */
-                const int s = mc->shared_expert_hidden_dim;
-                const int st[3] = { shared_type(w->shared_w1_type_per_layer[l]),
-                                    shared_type(w->shared_w3_type_per_layer[l]),
-                                    shared_type(w->shared_w2_type_per_layer[l]) };
-                for (int i = 0; i < 3; i++) {
-                    const int wt = map_type(st[i]);
-                    const int pn = i == 2 ? s : (int)dim, pd = i == 2 ? (int)dim : s;
-                    if (wt < 0) return 0;
-                    PIECE(plain_bytes(wt, pn, pd));
-                    if (wt != CU_WT_F16 && (size_t)pn * (size_t)pd * 2 > *tmp)
-                        *tmp = (size_t)pn * (size_t)pd * 2;
-                }
-                if (w->moe_shared_gate && w->moe_shared_gate[l]) PIECE(dim * 4);
-            }
+            if (has_shared(w, mc, l) && !shared_pieces(w, mc, l, dim, tmp, &total)) return 0;
             if (g4_moe(w)) {   /* upload_moe's Gemma 4 scales and norms */
                 PIECE(dim * 4);
                 PIECE(ne * 4);
                 for (int k = 0; k < 3; k++) PIECE(dim * 4);
             }
         }
+        /* upload_layer's resident shared expert of a streamed host layer. */
+        if (host && host[l] && stream && has_shared(w, mc, l) &&
+            !shared_pieces(w, mc, l, dim, tmp, &total))
+            return 0;
         if (!w->q4) {
             PIECE(dim * 4);
             PIECE(dim * 4);
@@ -3173,7 +3193,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         PIECE(E * dim * 4);
         int shared = 0;
         for (int l = l0; l < l1; l++)
-            shared |= !(host && host[l]) && device_moe(mc, NULL, l) && has_shared(w, mc, l);
+            shared |= (stream || !(host && host[l])) && device_moe(mc, NULL, l) &&
+                      has_shared(w, mc, l);
         if (shared) {   /* alloc_buffers' shy, shl */
             PIECE(R * dim * 4);
             PIECE(R * 4);
@@ -4929,8 +4950,12 @@ static void st_route(CuModel *m, int i, int b, int n, CuExperts *ex) {
         m->failed = 1;
         return;
     }
-    CHK(cu_rmsnorm((void *)s, m->x, m->L[i].rms_ffn, m->xb, m->dim, n, m->cfg->rms_norm_eps));
-    m->xh_of = m->xq_of = m->xr_of = NULL;
+    /* As record_ffn: Qwen4's FFN reads its mixer's output in xb as it is. */
+    if (!m->q4) {
+        CHK(cu_rmsnorm((void *)s, m->x, m->L[i].rms_ffn, m->xb, m->dim, n,
+                       m->cfg->rms_norm_eps));
+        m->xh_of = m->xq_of = m->xr_of = NULL;
+    }
     record_moe_route(m, ex, n);
     if (m->failed ||
         cudaMemcpyAsync(m->st_pick_h, m->pick, picks * 4, cudaMemcpyDeviceToHost, s) !=
@@ -4965,6 +4990,12 @@ static CuExperts st_experts(const CuModel *m, int i) {
     if (y->b1 != NO_PIECE) ex.b1 = (float *)(void *)(b + y->b1);
     if (y->b3 != NO_PIECE) ex.b3 = (float *)(void *)(b + y->b3);
     if (y->b2 != NO_PIECE) ex.b2 = (float *)(void *)(b + y->b2);
+    /* The layer's shared expert, resident (upload_layer). */
+    const CuExperts *r = &m->L[i].ex;
+    ex.sh1 = r->sh1;
+    ex.sh3 = r->sh3;
+    ex.sh2 = r->sh2;
+    ex.shg = r->shg;
     return ex;
 }
 
@@ -4977,6 +5008,13 @@ static void st_ffn(CuModel *m, int i, int b, int n) {
     if (m->failed) return;
     st_copy(m, i, b);
     record_moe_experts(m, &ex, n);
+}
+
+/* A host layer's part before its FFN: the attention, and for Qwen4 its
+ * mixers around it (record_q4_layer's first half). */
+static void st_attn(CuModel *m, int l, int n) {
+    if (m->q4) record_q4_pre(m, l, n);
+    else record_attn(m, l, n);
 }
 
 /* A streamed step (n >= st_rows): every layer on the device, each host
@@ -4993,17 +5031,18 @@ static void record_streamed(CuModel *m, int n, int nw) {
     record_in(m, n);
     if (h >= 0) {
         for (int j = 0; j < h; j++) record_layer(m, j, n);
-        record_attn(m, h, n);
+        st_attn(m, h, n);
         if (st_fill(m, h, 0) != 0) m->failed = 1;
     }
     while (h >= 0 && !m->failed) {
         used[b] = 1;
         st_ffn(m, h, b, n);
+        if (m->q4) record_q4_post(m, n);
         from = h + 1;
         const int nx = st_next(m, h + 1);
         if (nx < 0) break;
         for (int j = h + 1; j < nx; j++) record_layer(m, j, n);
-        record_attn(m, nx, n);
+        st_attn(m, nx, n);
         if ((used[1 - b] && cudaEventSynchronize(m->st_ev[1 - b]) != cudaSuccess) ||
             st_fill(m, nx, 1 - b) != 0)
             m->failed = 1;
@@ -5056,7 +5095,9 @@ static int st_probe(CuModel *m) {
         tf[np] = st_now() - t0;
         float ms = 0;
         m->failed = 0;
-        ok = ok && cudaMemcpyAsync(m->x, x, (size_t)r * dim * 4, cudaMemcpyHostToDevice, s) ==
+        /* The FFN's input: x, or for Qwen4 its mixer's output xb (st_route). */
+        ok = ok && cudaMemcpyAsync(m->q4 ? m->xb : m->x, x, (size_t)r * dim * 4,
+                                   cudaMemcpyHostToDevice, s) ==
                        cudaSuccess && cudaEventRecord(e0, s) == cudaSuccess;
         if (ok) st_ffn(m, i, 0, r);
         ok = ok && !m->failed && cudaEventRecord(e1, s) == cudaSuccess &&
