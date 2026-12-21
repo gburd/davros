@@ -80,8 +80,18 @@ enum {
 };
 
 #define EP_TEXT_METRICS 1   /* the child's /metrics page (its registry and device mirrors) */
+#define EP_TEXT_SERVED  2   /* its served models' devices (served_models_child_text) */
+/* State calls (engine_link_state): the body is the key (a NUL-terminated
+ * name), then what the change needs. */
+#define EP_STATE_FIRST       16
+#define EP_STATE_LORA_LOAD   16   /* key the adapter's name, then model, path, replace */
+#define EP_STATE_LORA_UNLOAD 17   /* key the adapter's name, then model */
+#define EP_STATE_MODEL_LOAD  18   /* key the served model's name, then its load spec */
+#define EP_STATE_MODEL_UNLOAD 19  /* key the served model's name */
+#define EP_STATE_REPLAY      0x80 /* or'd in when a new child replays the call */
 
-#define EP_MAX_ENGINES 16     /* the engines one child runs (--engines N) */
+#define EP_MAX_ENGINES 32     /* the engines one child runs (--engines N, then served models) */
+#define EP_FIRST_SERVED 16    /* the link index of the first served model's engine */
 #define EP_MAX_GROUPS  BATCH_CORE_MAX_GROUPS   /* batch core groups a snapshot counts */
 #define EP_PROTOCOL    1
 
@@ -144,6 +154,8 @@ typedef struct {
 typedef struct {
     int64_t       sent_ns;   /* the child's xtc_clock_mono at the send */
     int32_t       n_engines, seq;
+    int32_t       restarts;  /* engine procs the child's supervisor restarted */
+    int32_t       pad;
     EpEngineSnap  eng[EP_MAX_ENGINES];
 } EpSnapshot;
 
@@ -226,9 +238,24 @@ char *engine_link_config(EngineLink *l);
  * it did not answer in time. From a proc (it parks), not the link's. */
 char *engine_link_text(EngineLink *l, uint8_t what, int64_t timeout_ns);
 
-/* The child: renders the answer to a text call (malloc'd, or NULL). Runs
- * on a proc of its own in the child. */
-extern char *(*engine_child_text)(uint8_t what);
+/* A state call: asks the current child to change what it serves (what,
+ * >= EP_STATE_FIRST: load or unload a LoRA adapter or a served model; body
+ * the request, n bytes) and waits up to timeout_ns for its answer, the
+ * malloc'd text engine_child_state wrote, or NULL when no child serves or
+ * it did not answer in time. One that succeeded (the answer starts with
+ * '+') is kept on the link's replay list with that body, and every later
+ * child runs the list, in order, before its first request (replay_drop
+ * names the earlier call a later one undoes, by its what and key, a
+ * NUL-terminated name that starts the body). From a proc, not the link's. */
+char *engine_link_state(EngineLink *l, uint8_t what, const void *body, size_t n,
+                        int64_t timeout_ns);
+
+/* The child: renders the answer to a text call, or makes a state call's
+ * change (malloc'd, or NULL), what with EP_STATE_REPLAY when the call is
+ * one a new child replays. Runs on a proc of its own in the child (a
+ * replayed call on the root, before any job); a state call may run on the
+ * blocking pool from there. */
+extern char *(*engine_child_text)(uint8_t what, const void *body, size_t n);
 
 /* The child: its /v1/config document, sent once after the hello (NULL:
  * none). Set before the root runs; the result is freed by the caller. */
@@ -241,6 +268,12 @@ void engine_link_main(void *arg);
 
 /* Frees the link's tables. After the app has stopped. */
 void engine_link_fini(EngineLink *l);
+
+/* A served model's engine joins the link at index k (>= EP_FIRST_SERVED),
+ * so request procs admit to sh as to any engine, or leaves it (sh NULL),
+ * after which jobs for it are refused. Any thread: the link proc makes the
+ * change on its next message. 0, or -1 when no link runs. */
+int engine_link_set_engine(EngineLink *l, int k, EngineShared *sh);
 
 /* ── The child's side ─────────────────────────────────────────────────── */
 
@@ -272,6 +305,9 @@ typedef struct EngineChild {
 /* The child fills the fixed part of its hello (EpHello beyond protocol,
  * n_engines and capacity); NULL: nothing more. Set before the root runs. */
 extern void (*engine_child_hello_fill)(EpHello *h);
+/* The child's count of engine-proc restarts within it (each snapshot's
+ * restarts); NULL: 0. Set before the root runs. */
+extern int (*engine_child_restarts)(void);
 
 /* The child's root: receives the parent's frames (as xtc_recv messages:
  * one frame each) and admits, cancels and calls. arg is the EngineChild;

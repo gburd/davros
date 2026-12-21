@@ -186,7 +186,14 @@ h=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
 r=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
 [ "$h" = "200" ] && [ "$r" = "200" ] && pass "/health and /ready are 200 after the restarts" || fail "health $h ready $r"
 
-restarts=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_engine_restarts_total/{print $2}')
+# Under --isolate-engine the count comes with the engine process's next
+# snapshot (at most 0.1 s later while it works, 1 s when idle).
+for _ in $(seq 1 12); do
+    restarts=$(curl -s "http://127.0.0.1:$PORT/metrics" |
+        awk '/^davros_engine_restarts_total/{print $2}')
+    [ "$restarts" = 2 ] && break
+    sleep 0.1
+done
 [ "$restarts" = "2" ] && pass "davros_engine_restarts_total is 2" || fail "restarts metric: '$restarts'"
 grep -q 'restarted (incarnation 2)' "$TMP/server.log" && pass "the server logged the restart" \
     || fail "no restart line in the server log"

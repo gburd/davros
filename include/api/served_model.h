@@ -53,9 +53,9 @@
  * requests to it run without images, and its draft model is the one
  * ,draft= or "draft" named (not --draft-model, the primary's), refused
  * beside a CPU part of its own. On a device: no LoRA adapters, no
- * --control-vector steering, no --isolate-engine, no openvino. best_of,
- * mcts and echo with logprobs run exclusive on its slot 0 (run_exclusive
- * reads the model from the job's engine); prompt-lookup drafts (--spec
+ * --control-vector steering, no openvino. best_of, mcts and echo with
+ * logprobs run exclusive on its slot 0 (run_exclusive reads the model
+ * from the job's engine); prompt-lookup drafts (--spec
  * ngram, "speculative") run on its core.
  */
 
@@ -108,6 +108,20 @@ LoraRegistry *served_model_loras(ApiContext *ctx, const char *name, ModelEntry *
  * directory), for the Ollama routes (api/ollama_api.h). Valid while e is
  * held. */
 const char *served_model_path(const ModelEntry *e);
+
+/* --isolate-engine. The link index of e's engine (0: none). The server's
+ * --serve-model shells joining the link before it runs; the engine
+ * process's run-time load (model k at path, its engine started and in the
+ * link: 0, or -1 with why) and unload (0 when done or replaced since, -1
+ * when not loaded). */
+int served_model_link_k(const ModelEntry *e);
+int served_models_link(ApiContext *ctx, struct EngineLink *l);
+int served_model_child_load(ApiContext *ctx, const char *name, int k, const char *path,
+                            const ModelLoadSpec *spec, long long *bytes, int *got_ctx,
+                            int *trained, char *why, size_t why_cap);
+int served_model_child_unload(ApiContext *ctx, const char *name, int k);
+/* The engine process's registry name of a run-time load (served_model_child_load). */
+void served_model_child_key(const char *name, int k, char *key, size_t cap);
 const GGUFHeader *served_model_header(const ModelEntry *e);
 
 /* Starts the model's engine under the app's supervisor. From a proc on
@@ -151,8 +165,16 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb);
 
 /* /v1/config's features.models.served: [{"id", "device", "parts"}] for
  * each loaded served model (its device as its load named it, "cpu"
- * without one; parts 0: the CPU path). [] without served models. */
+ * without one; parts 0: the CPU path). [] without served models, and
+ * always in the engine process: the server keeps the registry and splices
+ * its own list into the engine process's document (api_config_json). */
 void served_models_config(ApiContext *ctx, JsonBuf *jb);
+
+/* The engine process's answer to EP_TEXT_SERVED (malloc'd, or NULL): a
+ * line per served model, "<link index>\t<parts>\t", then its /v1/models
+ * device fields. The server's shells open no device, so the two lists
+ * above take these for the models whose engines run there. */
+char *served_models_child_text(ApiContext *ctx);
 
 /* Slots in use and requests waiting over every served model's engine
  * (GET /load). */

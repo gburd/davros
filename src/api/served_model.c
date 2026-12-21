@@ -2,6 +2,7 @@
  * api/served_model.c — see api/served_model.h.
  */
 #include "api/served_model.h"
+#include "api/engine_child.h"
 #include "api/json_fields.h"
 #include "cli/args.h"
 #include "cli/device_setup.h"
@@ -26,6 +27,7 @@
 #include <time.h>
 #include <xtc.h>
 #include <xtc_app.h>
+#include <xtc_blocking.h>
 #include <xtc_fs.h>
 #include <xtc_inject.h>
 #include <xtc_orc.h>
@@ -49,7 +51,7 @@ struct ServedModel {
     SteerSet      steer;        /* --control-vector files at its width (n 0: none fit) */
     DraftModel    draft;        /* its draft model (,draft= / "draft"); draft_on 0: none */
     int           draft_on;
-    char          draft_file[256];   /* the draft's file name, for /v1/models */
+    char          draft_file[256];   /* the draft's file name, for /v1/models ("": none) */
     ThreadPool   *tp;
     EngineShared  sh;
     /* Its device parts (,device= / "device"): device_setup's view of this
@@ -69,6 +71,10 @@ struct ServedModel {
     atomic_int    down;
     int           freeing;      /* claimed by a collector (under models_mu) */
     char          name[MODEL_NAME_MAX];   /* its served name (ModelLoadSpec.name) */
+    /* --isolate-engine: in the server, a shell (no core, threads or KV: its
+     * engine runs in the engine process) at this link index; in the engine
+     * process the index its engine has in the link. 0: none. */
+    int           link_k;
     char          path[4096];             /* its file or directory (/api/show, /api/tags) */
     struct ServedModel *next;
     struct ServedModel *next_done;   /* a collector's own list */
@@ -357,11 +363,6 @@ static int served_wait_devices(ApiContext *ctx, const char *dev, char *why, size
 static int served_place(ServedModel *m, const char *path, const ModelLoadSpec *spec, int slots,
                         int rows, char *why, size_t why_cap) {
     ApiContext *ctx = m->ctx;
-    if (ctx->server_config.isolate_engine) {
-        snprintf(why, why_cap, "device %s: --isolate-engine runs the primary model's device "
-                 "only", spec->device);
-        return -1;
-    }
     /* The parts, sized against what the device has free now: the primary
      * and the models placed before this one took theirs, and a model the
      * registry evicted for this load has given its back (make_room waits
@@ -606,9 +607,14 @@ static int served_ctx(const LoadedModel *lm, void *ud) {
  * (served_model_start), since this runs on the blocking pool. *bytes is the
  * weights' file bytes plus the KV the core may hold. NULL with why on failure.
  */
+static void *served_shell_load(ApiContext *ctx, const char *path, const ModelLoadSpec *spec,
+                               size_t *bytes, char *why, size_t why_cap);
+
 static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *spec,
                                size_t *bytes, char *why, size_t why_cap) {
     ApiContext *ctx = (ApiContext *)ud;
+    if (ctx->server_config.isolate_engine && !engine_child_is())
+        return served_shell_load(ctx, path, spec, bytes, why, why_cap);
     const char *draft = spec ? spec->draft : NULL;
     const char *device = spec && spec->device && strcmp(spec->device, "cpu") != 0 ? spec->device
                                                                                   : NULL;
@@ -760,6 +766,15 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     }
     int seq = atomic_fetch_add(&g_seq, 1);
     snprintf(m->dev, sizeof(m->dev), "model%d", seq);
+    /* --isolate-engine's engine process: the link index the server gave
+     * the model (served_model_child_load), or at startup the next one, as
+     * the server counts them (served_shell_load). */
+    if (engine_child_is()) {
+        pthread_mutex_lock(&ctx->models_mu);
+        m->link_k = ctx->models_load_k ? ctx->models_load_k
+                                       : EP_FIRST_SERVED + ctx->models_next_k++;
+        pthread_mutex_unlock(&ctx->models_mu);
+    }
     if (m->sh.core && served_devices_start(m) != 0) {
         snprintf(why, why_cap, "%s: could not start its device threads", path);
         served_free(m);
@@ -809,6 +824,313 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     return m;
 }
 
+/* ── --isolate-engine: the server's shell of a served model ──────────────
+ * The engine process loads the model whole (served_model_load, below as in
+ * process) and runs its engine; the server keeps a shell of it: its
+ * weights mapped for its Config and template, its tokenizer, its adapters'
+ * names and its steering, and the EngineShared request procs admit to,
+ * which the engine link serves at the model's link index. */
+
+/* A free link index for a run-time load (-1: none), taken under models_mu. */
+static int link_k_take(ApiContext *ctx) {
+    pthread_mutex_lock(&ctx->models_mu);
+    int k = -1;
+    for (int i = 0; i < EP_MAX_ENGINES - EP_FIRST_SERVED && k < 0; i++)
+        if (!(ctx->models_link_used & (1u << i))) {
+            ctx->models_link_used |= 1u << i;
+            k = EP_FIRST_SERVED + i;
+        }
+    pthread_mutex_unlock(&ctx->models_mu);
+    return k;
+}
+
+static void link_k_give(ApiContext *ctx, int k) {
+    if (k < EP_FIRST_SERVED) return;
+    pthread_mutex_lock(&ctx->models_mu);
+    ctx->models_link_used &= ~(1u << (k - EP_FIRST_SERVED));
+    pthread_mutex_unlock(&ctx->models_mu);
+}
+
+/* The engine process's load (EP_STATE_MODEL_LOAD): name, the link index,
+ * path, then the spec's strings ("" for NULL). */
+static size_t spec_put(char *b, size_t off, size_t cap, const char *v) {
+    size_t l = strlen(v ? v : "") + 1;
+    if (off + l > cap) return cap + 1;
+    memcpy(b + off, v ? v : "", l);
+    return off + l;
+}
+
+static size_t model_load_body(char *b, size_t cap, const char *name, int k, const char *path,
+                              const ModelLoadSpec *spec) {
+    char kb[16];
+    snprintf(kb, sizeof(kb), "%d", k);
+    const char *f[8] = { name, kb, path, spec ? spec->draft : NULL, spec ? spec->device : NULL,
+                         spec ? spec->gpu_layers : NULL, spec ? spec->placement : NULL,
+                         spec ? spec->ctx_size : NULL };
+    size_t n = 0;
+    for (int i = 0; i < 8 && n <= cap; i++) n = spec_put(b, n, cap, f[i]);
+    return n;
+}
+
+static void *served_shell_load(ApiContext *ctx, const char *path, const ModelLoadSpec *spec,
+                               size_t *bytes, char *why, size_t why_cap) {
+    const char *name = spec && spec->name ? spec->name : path;
+    /* A --serve-model model loads in both processes from the same
+     * arguments, before the engine process exists: it takes the next
+     * startup index there too. A run-time load asks the engine process. */
+    const int startup = !ctx->app;
+    int k;
+    if (startup) {
+        pthread_mutex_lock(&ctx->models_mu);
+        k = EP_FIRST_SERVED + ctx->models_next_k++;
+        if (k < EP_MAX_ENGINES) ctx->models_link_used |= 1u << (k - EP_FIRST_SERVED);
+        pthread_mutex_unlock(&ctx->models_mu);
+    } else {
+        k = link_k_take(ctx);
+    }
+    if (k < 0 || k >= EP_MAX_ENGINES) {
+        snprintf(why, why_cap, "the engine process serves at most %d models beside the primary",
+                 EP_MAX_ENGINES - EP_FIRST_SERVED);
+        return NULL;
+    }
+    long long child_bytes = 0;
+    int child_ctx = 0, trained = 0;
+    if (!startup) {
+        /* DAVROS_TEST_LOAD_ASK_MS=N: the server asks N ms later, as when a
+         * load first waits for room (tests/e2e_models.sh: a SIGTERM before
+         * the ask). */
+        const char *late = getenv("DAVROS_TEST_LOAD_ASK_MS");
+        if (late && atoi(late) > 0) {
+            struct timespec ts = { atoi(late) / 1000, (long)(atoi(late) % 1000) * 1000000L };
+            nanosleep(&ts, NULL);
+        }
+        char body[16384];
+        size_t n = model_load_body(body, sizeof(body), name, k, path, spec);
+        if (n > sizeof(body)) {
+            snprintf(why, why_cap, "the model's path is too long");
+            link_k_give(ctx, k);
+            return NULL;
+        }
+        char *a = api_engine_state_call(ctx, EP_STATE_MODEL_LOAD, body, n,
+                                        600LL * 1000 * 1000 * 1000);
+        if (!a || a[0] != '+' ||
+            sscanf(a + 1, "%lld %d %d", &child_bytes, &child_ctx, &trained) != 3) {
+            /* The engine process's reason; a retry status it gave rides
+             * in the text ("retry"). */
+            snprintf(why, why_cap, "%s",
+                     a && a[0] && a[0] != '+' ? a : "the engine process did not load it");
+            if (a && strstr(a, "retry")) *bytes = MODEL_LOAD_RETRY;
+            free(a);
+            link_k_give(ctx, k);
+            return NULL;
+        }
+        free(a);
+    }
+    ServedModel *m = (ServedModel *)calloc(1, sizeof(*m));
+    if (!m) { snprintf(why, why_cap, "out of memory"); link_k_give(ctx, k); return NULL; }
+    m->ctx = ctx;
+    m->link_k = k;
+    snprintf(m->name, sizeof(m->name), "%s", name);
+    snprintf(m->path, sizeof(m->path), "%s", path);
+    if (spec && spec->device) snprintf(m->device, sizeof(m->device), "%s", spec->device);
+    /* The context: the engine process's (a run-time load), else this
+     * process sizes it by the same rule from the same arguments. */
+    ServedSize z = { ctx, spec, path, spec && spec->device && strcmp(spec->device, "cpu") != 0,
+                     ctx->server_config.parallel, 0, 0, 0, why, why_cap };
+    char cbuf[16];
+    ModelLoadSpec s2 = spec ? *spec : (ModelLoadSpec){ 0 };
+    if (child_ctx > 0) { snprintf(cbuf, sizeof(cbuf), "%d", child_ctx); s2.ctx_size = cbuf; }
+    z.spec = &s2;
+    if (load_gguf_model_ctx(&m->lm, path, served_ctx, &z, ctx->tp) != TN_OK ||
+        !(m->tok_ok = tokenizer_load_from_gguf(&m->tok, &m->lm.gguf_hdr) == TN_OK)) {
+        snprintf(why, why_cap, "could not read %s in the server", path);
+        served_free(m);
+        return NULL;
+    }
+    m->trained_ctx = trained > 0 ? trained : z.trained;
+    const Config *cfg = &m->lm.config;
+    const MoEConfig *mc = &m->lm.moe_config;
+    int q_dim, kv_dim;
+    lora_registry_shape(cfg, mc, &q_dim, &kv_dim);
+    if (lora_registry_init(&m->loras, cfg->dim, q_dim, kv_dim, cfg->hidden_dim,
+                           cfg->n_layers) != 0) {
+        snprintf(why, why_cap, "%s: could not set up its LoRA adapters", path);
+        served_free(m);
+        return NULL;
+    }
+    m->loras.max = ctx->loras.max;
+    const ServerConfig *sc = &ctx->server_config;
+    if (sc->steer_n > 0 && !mc->is_nemotron_h && !mc->has_linear_attn && !mc->has_mla)
+        (void)steer_set_load(&m->steer, sc->steer_paths, sc->steer_scales, sc->steer_n,
+                             cfg->n_layers, cfg->dim, sc->steer_l0, sc->steer_l1);
+    /* The engine process holds the draft; the shell names it. */
+    if (spec && spec->draft) {
+        const char *base = strrchr(spec->draft, '/');
+        snprintf(m->draft_file, sizeof(m->draft_file), "%s", base ? base + 1 : spec->draft);
+    }
+    EngineShared *sh = &m->sh;
+    sh->cfg = cfg; sh->w = &m->lm.weights; sh->mc = mc; sh->tok = &m->tok;
+    sh->capacity = ctx->server_config.parallel;
+    sh->max_waiting = ctx->server_config.queue_size;
+    sh->max_queued_tokens = ctx->server_config.max_queued_tokens;
+    sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
+    sh->step_timeout_s = ctx->server_config.step_timeout_s;
+    snprintf(m->reg_name, sizeof(m->reg_name), "model.link%d.%s", k, m->name);
+    sh->reg_name = m->reg_name;
+    atomic_store(&m->started, 1);   /* its engine is the link's: nothing to start here */
+    /* A --serve-model model's cost, by served_model_load's rule (the
+     * engine process's own load counts the same). */
+    size_t cost = m->lm.src_bytes + (size_t)z.pool * (size_t)kv_strategy_bytes_per_token(cfg, mc);
+    SrcModel *dsrc = NULL;
+    if (child_bytes <= 0 && spec && spec->draft && src_model_open(&dsrc, spec->draft) == TN_OK) {
+        GGUFHeader dh;
+        Config dc;
+        MoEConfig dm;
+        moe_config_init_dense(&dm);
+        src_model_take_header(dsrc, &dh);
+        if (config_from_gguf(&dc, &dh) == TN_OK && moe_config_from_gguf(&dm, &dh) == TN_OK) {
+            const int dseq = dc.seq_len < m->lm.config.seq_len ? dc.seq_len : m->lm.config.seq_len;
+            cost += src_path_bytes(spec->draft) + (size_t)ctx->server_config.parallel *
+                                                      (size_t)dseq *
+                                                      (size_t)kv_strategy_bytes_per_token(&dc, &dm);
+        }
+        gguf_header_free(&dh);
+        src_model_close(dsrc);
+    }
+    m->bytes = *bytes = child_bytes > 0 ? (size_t)child_bytes : cost;
+    if (!startup && engine_link_set_engine(&ctx->elink, k, sh) != 0) {
+        snprintf(why, why_cap, "the engine link is not running");
+        served_free(m);
+        return NULL;
+    }
+    return m;
+}
+
+/* The engine process's side of a run-time load: the model whole, its engine
+ * started, at link index k (the server's shell of it has the same). A load
+ * waits for room (model_registry_load's eviction is the server's: here the
+ * budget is 0). On the blocking pool: the load reads gigabytes. */
+typedef struct {
+    ApiContext          *ctx;
+    const char          *name, *path;
+    const ModelLoadSpec *spec;
+    int                  rc;
+    char                *why;
+    size_t               why_cap;
+} ChildLoad;
+
+static int child_load_pool(void *arg) {
+    ChildLoad *cl = (ChildLoad *)arg;
+    /* Inside models_gate, as every load is: the teardown drains it before
+     * it frees the registry. */
+    if (xtc_gate_enter(cl->ctx->models_gate) != XTC_OK) {
+        snprintf(cl->why, cl->why_cap, "the engine process is stopping");
+        return 0;
+    }
+    /* DAVROS_TEST_LOAD_MS=N: the load takes N ms more, as a large model's
+     * would (tests/e2e_models.sh: the server's SIGTERM during it). */
+    const char *slow = getenv("DAVROS_TEST_LOAD_MS");
+    if (slow && atoi(slow) > 0) {
+        struct timespec ts = { atoi(slow) / 1000, (long)(atoi(slow) % 1000) * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    cl->rc = model_registry_load(&cl->ctx->models, cl->name, cl->path, cl->spec, 0, cl->why,
+                                 cl->why_cap);
+    (void)xtc_gate_leave(cl->ctx->models_gate);
+    return 0;
+}
+
+static int child_unload_in_gate(ApiContext *ctx, const char *name, int k);
+
+/* The engine process keys a run-time load by its name and link index
+ * ("name@k"): a swap is a second entry beside the first, which the server
+ * unloads once no request of its own holds the old one. */
+void served_model_child_key(const char *name, int k, char *key, size_t cap) {
+    snprintf(key, cap, "%s@%d", name, k);
+}
+
+int served_model_child_load(ApiContext *ctx, const char *name, int k, const char *path,
+                            const ModelLoadSpec *spec, long long *bytes, int *got_ctx,
+                            int *trained, char *why, size_t why_cap) {
+    char key[MODEL_NAME_MAX];
+    served_model_child_key(name, k, key, sizeof(key));
+    ChildLoad cl = { ctx, key, path, spec, MODEL_REG_E_NAME, why, why_cap };
+    pthread_mutex_lock(&ctx->models_mu);
+    ctx->models_load_k = k;   /* served_model_load reads it for the new model */
+    pthread_mutex_unlock(&ctx->models_mu);
+    int r = 0;
+    int ran = xtc_blocking_run(child_load_pool, &cl, &r) == XTC_OK;
+    pthread_mutex_lock(&ctx->models_mu);
+    ctx->models_load_k = 0;
+    pthread_mutex_unlock(&ctx->models_mu);
+    if (!ran) {
+        snprintf(why, why_cap, "the engine process is busy; retry");
+        return -1;
+    }
+    if (cl.rc != MODEL_REG_OK) {
+        if (cl.rc == MODEL_REG_E_RETRY && !strstr(why, "retry"))
+            snprintf(why + strlen(why), why_cap - strlen(why), " (retry)");
+        return -1;
+    }
+    ModelEntry *e = model_registry_acquire(&ctx->models, key);
+    if (!e) { snprintf(why, why_cap, "unloaded while it loaded"); return -1; }
+    ServedModel *m = (ServedModel *)model_registry_model(e);
+    *bytes = (long long)m->bytes;
+    *got_ctx = m->lm.state ? m->lm.state->max_seq_len : m->lm.config.seq_len;
+    *trained = m->trained_ctx;
+    int rc = served_model_start(ctx, e);
+    model_registry_release(e);
+    if (rc != 0) { snprintf(why, why_cap, "its engine could not start"); return -1; }
+    return engine_child_set_engine(k, &m->sh);
+}
+
+int served_model_child_unload(ApiContext *ctx, const char *name, int k) {
+    if (xtc_gate_enter(ctx->models_gate) != XTC_OK) return -1;   /* the teardown frees them */
+    int rc = child_unload_in_gate(ctx, name, k);
+    (void)xtc_gate_leave(ctx->models_gate);
+    return rc;
+}
+
+static int child_unload_in_gate(ApiContext *ctx, const char *name, int k) {
+    /* A run-time load's key, else a --serve-model model's own name. */
+    char key[MODEL_NAME_MAX];
+    served_model_child_key(name, k, key, sizeof(key));
+    ModelEntry *e = model_registry_acquire(&ctx->models, key);
+    if (!e) {
+        e = model_registry_acquire(&ctx->models, name);
+        snprintf(key, sizeof(key), "%s", name);
+    }
+    if (!e) return -1;
+    const int same = served_model_link_k(e) == k;
+    model_registry_release(e);
+    if (!same) return -1;
+    (void)engine_child_set_engine(k, NULL);
+    if (model_registry_unload(&ctx->models, key) != 0) return -1;
+    model_registry_reclaim(&ctx->models);
+    return 0;
+}
+
+/* The server's shells of the --serve-model models join the link before it
+ * runs (elink_prepare); their engines have the same indices there. */
+int served_models_link(ApiContext *ctx, EngineLink *l) {
+    if (!ctx->models_on) return 0;
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
+        if (!e) continue;
+        ServedModel *m = (ServedModel *)model_registry_model(e);
+        if (m->link_k >= EP_FIRST_SERVED && m->link_k < EP_MAX_ENGINES) {
+            while (l->n_eng <= m->link_k) l->eng[l->n_eng++] = NULL;
+            l->eng[m->link_k] = &m->sh;
+            m->sh.link = l;
+            m->sh.link_index = m->link_k;
+        }
+        model_registry_release(e);
+    }
+    return 0;
+}
+
 /*
  * Unload callback: no request holds the model any more (the registry's
  * grace period has passed). A model whose engine never started, or whose
@@ -833,6 +1155,19 @@ static void engine_stop(ServedModel *m) {
 static int served_model_unload(void *ud, void *model) {
     ApiContext *ctx = (ApiContext *)ud;
     ServedModel *m = (ServedModel *)model;
+    /* --isolate-engine's shell: its engine leaves the link and the engine
+     * process unloads the model; nothing here runs on the shell any more
+     * (the registry's grace period has passed). */
+    if (m->link_k && !engine_child_is()) {
+        (void)engine_link_set_engine(&ctx->elink, m->link_k, NULL);
+        char body[MODEL_NAME_MAX + 16];
+        size_t n = (size_t)snprintf(body, sizeof(body), "%s", m->name) + 1;
+        n += (size_t)snprintf(body + n, sizeof(body) - n, "%d", m->link_k) + 1;
+        api_engine_state_post(ctx, EP_STATE_MODEL_UNLOAD, body, n);
+        link_k_give(ctx, m->link_k);
+        served_free(m);
+        return MODEL_UNLOAD_DONE;
+    }
     if (atomic_load(&m->started) != 1 || !m->sh.reg || !ctx->app) {
         devices_set_loop(m, NULL);
         served_free(m);
@@ -945,6 +1280,10 @@ LoraRegistry *served_model_loras(ApiContext *ctx, const char *name, ModelEntry *
     return &((ServedModel *)model_registry_model(*ref))->loras;
 }
 
+int served_model_link_k(const ModelEntry *e) {
+    return ((const ServedModel *)model_registry_model(e))->link_k;
+}
+
 const char *served_model_path(const ModelEntry *e) {
     return ((const ServedModel *)model_registry_model(e))->path;
 }
@@ -956,6 +1295,7 @@ const GGUFHeader *served_model_header(const ModelEntry *e) {
 
 int served_model_start(ApiContext *ctx, const ModelEntry *e) {
     ServedModel *m = (ServedModel *)model_registry_model(e);
+    if (m->link_k && !engine_child_is()) return 0;   /* a shell: the link is its engine */
     int expect = 0;
     if (!atomic_compare_exchange_strong(&m->started, &expect, 1)) {
         /* Started by another request, or failed: wait for the name. */
@@ -1232,10 +1572,59 @@ static void served_device_json(const ServedModel *sm, JsonBuf *jb) {
     jb_raw(jb, "]");
 }
 
+/* --isolate-engine, in the server: the engine process's view of the
+ * devices of the served models it runs (served_models_child_text()), by
+ * link index. jb_str() escapes tabs and newlines, so a line splits
+ * cleanly. Empty without a live engine process or in process. */
+typedef struct {
+    char       *text;                  /* the answer, split in place */
+    const char *dev[EP_MAX_ENGINES];   /* each index's device fields, or NULL */
+    int         parts[EP_MAX_ENGINES];
+} ChildServed;
+
+static void child_served_get(ApiContext *ctx, ChildServed *cs) {
+    memset(cs, 0, sizeof(*cs));
+    if (!ctx->server_config.isolate_engine || engine_child_is()) return;
+    cs->text = engine_link_text(&ctx->elink, EP_TEXT_SERVED, 2000LL * 1000 * 1000);
+    for (char *l = cs->text; l && *l;) {
+        char *nl = strchr(l, '\n');
+        if (nl) *nl = '\0';
+        int k = 0, parts = 0, off = 0;
+        if (sscanf(l, "%d\t%d\t%n", &k, &parts, &off) == 2 && off > 0 &&
+            k >= EP_FIRST_SERVED && k < EP_MAX_ENGINES) {
+            cs->dev[k] = l + off;
+            cs->parts[k] = parts;
+        }
+        l = nl ? nl + 1 : l + strlen(l);
+    }
+}
+
+char *served_models_child_text(ApiContext *ctx) {
+    if (!ctx->models_on) return NULL;
+    JsonBuf jb;
+    jb_init(&jb);
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
+        if (!e) continue;   /* unloaded since */
+        const ServedModel *sm = (const ServedModel *)model_registry_model(e);
+        char head[32];
+        snprintf(head, sizeof(head), "%d\t%d\t", sm->link_k, sm->dctx ? sm->dctx->n_parts : 0);
+        jb_raw(&jb, head);
+        served_device_json(sm, &jb);
+        jb_raw(&jb, "\n");
+        model_registry_release(e);
+    }
+    return jb_finish(&jb);
+}
+
 void served_models_list(ApiContext *ctx, JsonBuf *jb) {
     if (!ctx->models_on) return;
     ModelInfo info[32];
     int n = model_registry_list(&ctx->models, info, 32);
+    ChildServed cs;
+    child_served_get(ctx, &cs);
     for (int i = 0; i < n; i++) {
         jb_raw(jb, ",{"); jb_key(jb, "id"); jb_str(jb, info[i].name);
         jb_raw(jb, ","); jb_key(jb, "object"); jb_str(jb, "model");
@@ -1252,8 +1641,9 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
             jb_raw(jb, ","); jb_key(jb, "trained_context_length"); jb_int(jb, sm->trained_ctx);
             jb_raw(jb, ","); jb_key(jb, "vocab_size"); jb_int(jb, v.cfg->vocab_size);
             jb_raw(jb, ","); jb_key(jb, "draft_model");
-            jb_str(jb, sm->draft_on ? sm->draft_file : NULL);
-            served_device_json(sm, jb);
+            jb_str(jb, sm->draft_file[0] ? sm->draft_file : NULL);
+            if (cs.dev[sm->link_k]) jb_raw(jb, cs.dev[sm->link_k]);
+            else served_device_json(sm, jb);
         }
         jb_raw(jb, "}");
         /* Its adapters, as "<model>:<adapter>" (a bare adapter name runs
@@ -1270,12 +1660,17 @@ void served_models_list(ApiContext *ctx, JsonBuf *jb) {
         }
         model_registry_release(e);
     }
+    free(cs.text);
 }
 
 void served_models_config(ApiContext *ctx, JsonBuf *jb) {
     jb_raw(jb, "[");
     ModelInfo info[32];
-    int n = ctx && ctx->models_on ? model_registry_list(&ctx->models, info, 32) : 0;
+    int n = ctx && ctx->models_on && !engine_child_is()
+            ? model_registry_list(&ctx->models, info, 32) : 0;
+    ChildServed cs;
+    if (n) child_served_get(ctx, &cs);
+    else memset(&cs, 0, sizeof(cs));
     for (int i = 0, k = 0; i < n; i++) {
         ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
         if (!e) continue;   /* unloaded since */
@@ -1283,12 +1678,14 @@ void served_models_config(ApiContext *ctx, JsonBuf *jb) {
         if (k++) jb_raw(jb, ",");
         jb_raw(jb, "{"); jb_key(jb, "id"); jb_str(jb, info[i].name);
         jb_raw(jb, ","); jb_key(jb, "device"); jb_str(jb, sm->device[0] ? sm->device : "cpu");
-        jb_raw(jb, ","); jb_key(jb, "parts"); jb_int(jb, sm->dctx ? sm->dctx->n_parts : 0);
+        jb_raw(jb, ","); jb_key(jb, "parts");
+        jb_int(jb, cs.dev[sm->link_k] ? cs.parts[sm->link_k] : sm->dctx ? sm->dctx->n_parts : 0);
         jb_raw(jb, ","); jb_key(jb, "context_length"); jb_int(jb, sm->lm.config.seq_len);
         jb_raw(jb, "}");
         model_registry_release(e);
     }
     jb_raw(jb, "]");
+    free(cs.text);
 }
 
 void served_models_load(ApiContext *ctx, int *running, int *waiting) {
@@ -1314,9 +1711,16 @@ void served_models_spec(ApiContext *ctx, long long *proposed, long long *accepte
     for (int i = 0; i < n; i++) {
         ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
         if (!e) continue;   /* unloaded since */
-        const BatchCore *core = served_model_view(e).engine->core;
-        *proposed += batch_core_spec_proposed(core);
-        *accepted += batch_core_spec_accepted(core);
+        const EngineShared *sh = served_model_view(e).engine;
+        if (sh->link) {   /* --isolate-engine's shell: the engine process's counts */
+            EpEngineSnap c;
+            engine_counters(sh, &c);
+            *proposed += c.spec_proposed;
+            *accepted += c.spec_accepted;
+        } else {
+            *proposed += batch_core_spec_proposed(sh->core);
+            *accepted += batch_core_spec_accepted(sh->core);
+        }
         model_registry_release(e);
     }
 }

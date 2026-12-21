@@ -64,4 +64,29 @@ char *api_engine_child_metrics(ApiContext *ctx);
 /* The ready() main() passes to api_engine_child_run(). */
 void engine_child_ready(ApiContext *ctx);
 
+/* The parent under --isolate-engine: has the engine process load (load 1:
+ * from path, replace as the endpoint's "replace") or unload (load 0) the
+ * adapter name of model ("" or the primary's id: the primary's). 0 when it
+ * did, and always when the server is not isolated; -1 with why. Kept for
+ * every later engine process (engine_link_state()'s replay). */
+int api_engine_lora_call(ApiContext *ctx, int load, const char *name, const char *model,
+                         const char *path, int replace, char *why, size_t why_cap);
+
+/* The engine process: a served model's engine joins (sh) or leaves (NULL)
+ * the child's side of the link at index k. On a proc of the child's loop
+ * (the root's, which reads the table). 0, or -1 for an index out of range. */
+int engine_child_set_engine(int k, EngineShared *sh);
+
+/* The parent: engine_link_state() from any context (from a thread, a proc
+ * on the app's loop makes it and the thread waits); and the same without
+ * a wait for the answer. */
+char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, size_t n,
+                            int64_t timeout_ns);
+void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n);
+
+/* The engine process: makes a state call's change (EP_STATE_*, what may
+ * carry EP_STATE_REPLAY) and answers it: "+" for done, else the reason;
+ * malloc'd. */
+char *api_engine_child_state(ApiContext *ctx, uint8_t what, const void *body, size_t n);
+
 #endif /* DAVROS_API_ENGINE_CHILD_H */

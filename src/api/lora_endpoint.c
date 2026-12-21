@@ -6,6 +6,7 @@
 #include "api/json_fields.h"
 #include "api/json_write.h"
 #include "api/served_model.h"
+#include "api/engine_child.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -174,4 +175,33 @@ char *api_lora_list(ApiContext *ctx) {
     }
     jb_raw(&jb, "]}");
     return jb_finish(&jb);
+}
+
+int api_lora_engine_follow(ApiContext *ctx, const char *body, int load, int status) {
+    if (status != 200) return status;
+    char *name = json_field_string(body, "name");
+    char *model = json_field_string(body, "model");
+    char *file = load ? json_field_string(body, "path") : NULL;
+    int replace = 0;
+    if (load) (void)json_field_bool(body, "replace", &replace);
+    char path[4096], why[200];
+    const char *dir = ctx->server_config.lora_dir ? ctx->server_config.lora_dir : "";
+    snprintf(path, sizeof(path), "%s/%s", dir, file ? file : "");
+    int rc = api_engine_lora_call(ctx, load, name ? name : "", model ? model : "",
+                                  load ? path : NULL, replace, why, sizeof(why));
+    /* The server's registry took the load; the engine process's refusal
+     * takes it back, so the two hold the same adapters. */
+    if (rc != 0 && load) {
+        ModelEntry *ref;
+        char *out = NULL;
+        int st = 0;
+        LoraRegistry *r = body_registry(ctx, body, &ref, &out, &st);
+        if (r && name) (void)lora_registry_unload(r, name);
+        model_registry_release(ref);
+        free(out);
+    }
+    free(name);
+    free(model);
+    free(file);
+    return rc == 0 ? 200 : 500;
 }

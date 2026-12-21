@@ -44,15 +44,27 @@ PY="${PYTHON:-python3}"
 
 n_pass=0
 n_fail=0
-pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
-fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+pass() { echo "  [PASS] $*"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $*"; n_fail=$((n_fail + 1)); }
 skip() { echo "  [SKIP] $1"; }
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)" >&2; exit 1; }
 TMP=$(mktemp -d)
 SERVER_PID=
-stop_server() {
-    [ -n "$SERVER_PID" ] && { kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID"; RC=$?; }
+stop_server() {   # SIGTERM; RC its exit code, or 124 when it was still up 60 s later (then killed)
+    if [ -n "$SERVER_PID" ]; then
+        kill -TERM "$SERVER_PID" 2>/dev/null
+        for _ in $(seq 1 240); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+        if kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "    the server was still up 60 s after SIGTERM; killed"
+            pkill -KILL -P "$SERVER_PID" 2>/dev/null
+            kill -KILL "$SERVER_PID" 2>/dev/null
+            wait "$SERVER_PID"
+            RC=124
+        else
+            wait "$SERVER_PID"; RC=$?
+        fi
+    fi
     SERVER_PID=
 }
 trap 'stop_server; find "$TMP" -mindepth 0 -delete' EXIT
@@ -66,8 +78,9 @@ start_server() {   # extra args...
         fail "port $PORT is taken by another process before the server starts"
         return 1
     fi
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
     $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --threads 4 \
-        --parallel 4 --queue-size 32 "$@" > "$TMP/server.log" 2>&1 &
+        --parallel 4 --queue-size 32 ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         if curl -s -o /dev/null "$URL/health" 2>/dev/null; then
@@ -953,6 +966,91 @@ for i in $(seq 1 "${E2E_MODELS_SIGTERM_RUNS:-1}"); do
 done
 [ "$bad" = 0 ] && pass "SIGTERM during swaps and unloads: ${E2E_MODELS_SIGTERM_RUNS:-1} runs exit 0, no sanitizer report" \
     || fail "SIGTERM during swaps: $bad of ${E2E_MODELS_SIGTERM_RUNS:-1} runs failed"
+
+# --isolate-engine: a run-time model and a --serve-model one outlive the
+# engine process. Load "third" from --models-dir, crash the engine process
+# (DAVROS_TEST_FAULT=abort), and both models answer with the text they
+# gave before; one unloaded before the next crash stays unloaded there
+# (a load by name loads it again, on demand).
+if [[ " ${E2E_SERVER_ARGS:-} " == *" --isolate-engine "* ]]; then
+    cp "$TMP/dir/second.gguf" "$TMP/dir/third.gguf"
+    export DAVROS_TEST_FAULT=abort
+    start_server --serve-model "second=$TMP/dir/second.gguf" --models-dir "$TMP/dir" || exit 1
+    unset DAVROS_TEST_FAULT
+    PID0=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["data"][0]["id"])')
+    isorestarts() {
+        curl -s "$URL/v1/config" | $PY -c 'import json,sys
+print(json.load(sys.stdin)["features"]["isolate_engine"]["restarts"])'
+    }
+    # The marker on the primary, named: with served models a request
+    # without a model is a 404.
+    crash() {
+        local body="{\"model\":\"$PID0\",\"max_tokens\":4,"
+        body+='"messages":[{"role":"user","content":"hi @@davros-crash-engine@@"}]}'
+        curl -s -o /dev/null --max-time 60 "$URL/v1/chat/completions" \
+            -H "Content-Type: application/json" -d "$body"
+        for _ in $(seq 1 240); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/ready")" = 200 ] && return
+            sleep 0.25
+        done
+    }
+    lc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/load" \
+         -d '{"name":"third"}')
+    # The server keeps the registry: /v1/config lists the run-time load too,
+    # though the engine process's own document predates it.
+    served=$(curl -s "$URL/v1/config" | $PY -c 'import json,sys
+print(" ".join(m["id"] for m in json.load(sys.stdin)["features"]["models"]["served"]))')
+    [ "$served" = "second third" ] \
+        && pass "--isolate-engine: /v1/config lists a run-time load ($served)" \
+        || fail "--isolate-engine: /v1/config served '$served', want 'second third'"
+    before=$(run 2 '[["second",1],["third",1]]')
+    crash
+    after=$(run 2 '[["second",1],["third",1]]')
+    restarts=$(isorestarts)
+    [ "$lc" = 200 ] && [ "$restarts" = 1 ] && [ "$after" = "$before" ] &&
+        [ "${before#*HTTP}" = "$before" ] \
+        && pass "--isolate-engine: after an engine-process crash both served models answer," \
+                "same text" \
+        || fail "--isolate-engine served models after a crash: load $lc, restarts $restarts," \
+                "before '${before:0:80}' after '${after:0:80}'"
+    u=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/unload" \
+        -d '{"name":"second"}')
+    crash
+    listed=$(curl -s "$URL/v1/models" | $PY -c 'import json,sys
+print(" ".join(m["id"] for m in json.load(sys.stdin)["data"][1:]))')
+    again=$(run 1 '[["second",1]]')
+    r2=$(isorestarts)
+    [ "$u" = 200 ] && [ "$r2" = 2 ] && [ "${listed/second/}" = "$listed" ] &&
+        [ "${again#*second::}" != "$again" ] \
+        && pass "--isolate-engine: an unloaded --serve-model model stays out after a crash;" \
+                "a load by name brings it back" \
+        || fail "--isolate-engine unload then crash: unload $u, restarts $r2, listed '$listed'," \
+                "again '${again:0:80}'"
+    stop_server
+    # SIGTERM during a run-time load, twice. The server's load asks the
+    # engine process only after 40 s (DAVROS_TEST_LOAD_ASK_MS), when the
+    # server's 30 s drain has stopped its loop: the ask is refused at once
+    # and the server exits 0 when the load's thread returns. Then the
+    # engine process's load takes 20 s (DAVROS_TEST_LOAD_MS) and ends
+    # during that process's teardown: no fault there, and exit 0.
+    for hook in DAVROS_TEST_LOAD_ASK_MS=40000 DAVROS_TEST_LOAD_MS=20000; do
+        export "${hook?}"
+        start_server --models-dir "$TMP/dir" || exit 1
+        unset "${hook%%=*}"
+        curl -s -o /dev/null --max-time 90 -X POST "$URL/v1/models/load" -d '{"name":"third"}' &
+        LDP=$!
+        sleep 0.3
+        t0=$(date +%s)
+        stop_server
+        wait "$LDP" 2>/dev/null
+        dt=$(( $(date +%s) - t0 ))
+        [ "$RC" = 0 ] && [ "$dt" -lt 55 ] && ! grep -q 'fatal signal' "$TMP/server.log" \
+            && pass "--isolate-engine: SIGTERM during a run-time load ($hook) exits 0 in $dt s" \
+            || fail "--isolate-engine: SIGTERM during a load ($hook): exit $RC after $dt s," \
+                    "faults $(grep -c 'fatal signal' "$TMP/server.log")"
+    done
+fi
 
 echo "e2e_models: $n_pass passed, $n_fail failed"
 [ "$n_fail" -eq 0 ]

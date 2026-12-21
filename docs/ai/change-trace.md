@@ -16,17 +16,23 @@
   from the child; traces count steps in the child (DV_TAIL_STEPS). Encoder jobs and pooled rows
   cross with their inputs and come back with their outputs after the EpDone (api/job_wire.c);
   frames past 512 KiB cross as EP_CHUNK pieces, sent from the blocking pool (libxtc report 57).
-  It runs --placement single for now (commit 6 lifts the refusals); the device proxy goes in
-  the next commit.
+  --engines N run in the one child; LoRA and served-model loads and unloads are state calls
+  (engine_link_state) the link replays to each new child before its first job; the server keeps
+  a shell of each served model (its tokenizer and config; the engine process loads it whole)
+  at a link index of its own. The device proxy
+  (backend/isolate.c, cpu-isolated, tests/dst/isolate_stub.c) is gone, and with it the
+  refusals of every placement, the MoE split, --tensor-parallel, -ot and --expert-stream.
 - Why: owner ruling 2026-12-18 (option B; the 2-19 rule that isolation implies --placement
   single is reversed). Today's proxy cost 9-16% on Qwen3.5-0.8B and could not run the split.
 - Tests: tests/dst/engine.c DST_LINK=1 (L1-L4, plants 24-28); test_job_spec;
   tests/e2e_engine_process.sh (replaces e2e_isolate_engine.sh); e2e_crash_dump.sh and
-  e2e_otlp.sh isolated cases; an isolated section in e2e_rows_beside_gen; E2E_SERVER_ARGS in
-  e2e_encoders.
-- Affected: src/engine/{engine_link,engine}.c, src/api/{engine_child,http_server,api_info,
-  req_trace,job_wire,embeddings,rerank,systemone}.c, src/cli/{main,device_setup}.c, Makefile,
-  CMakeLists.txt, tests/, docs/design/engine-process.md, CHANGELOG.md.
+  e2e_otlp.sh isolated cases; test_args' placement checks reversed; isolated sections in
+  e2e_rows_beside_gen, e2e_lora, e2e_models and e2e_remote_layers; E2E_SERVER_ARGS in
+  e2e_encoders, e2e_parallel, e2e_lora and e2e_models.
+- Affected: src/engine/{job_spec,engine_link,engine}.c, src/api/{engine_child,http_server,
+  api_info,req_trace,job_wire,embeddings,rerank,systemone,lora_endpoint,served_model}.c,
+  src/cli/{main,args,device_setup,device_multi}.c, Makefile, CMakeLists.txt, tests/,
+  docs/design/engine-process.md, CHANGELOG.md.
 
 ### 2026-12-22: GPU test bounds from each device's own error (wip/w9-tests4, rows 1-69, 1-71, 1-72, 1-52, 1-54, 5-267)
 

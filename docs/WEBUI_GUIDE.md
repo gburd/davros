@@ -686,23 +686,30 @@ name `prompt_<type>` for each weight type the part holds (`prompt_q4_k`, `prompt
 kernel a full prompt step runs it on, for example `kq_cm_q4k` (int8 cooperative matrices) or
 `cublas`; and, for a part that runs routed experts, `experts_prompt` and `experts_decode`
 (`experts_cached: hx` when the MoE split's expert cache is on). A module built before this field
-reports `"unknown"`; a part running in an `--isolate-engine` device process does too.
+reports `"unknown"`.
 
-`--isolate-engine` (with `--server` and a GPU `--device`: vulkan, cuda or hip, or a list of GPUs
-of one backend such as `vulkan:0,vulkan:1`, which all run in the one child; Linux, macOS
-and the BSDs) runs the device module in a child process, so a driver crash in a step (an abort, a
-segmentation fault) or a step past `--step-timeout` ends that process, not the server. The
+`--isolate-engine` (with `--server`; Linux, macOS and the BSDs) runs the whole engine in a child
+process, the engine process: the model and its devices, the batch core, sampling, the KV and
+prefix caches, the prompt and disk KV stores, adapters and served models. The server keeps HTTP
+and the connections. A driver crash in a step (an abort, a segmentation fault), a step past
+`--step-timeout`, or a GPU the driver loses ends the engine process, not the server. The
 requests that were generating get the same retryable `503` (`engine_restarted`) as after a
-scheduler restart, queued requests keep their place, and the server starts a new device process,
-which loads the model again. A step whose reply does not come within `--step-timeout` plus 5 s,
-or that returns the wrong number of rows, fails the same way. The device process is restarted up
-to five times a minute; a sixth failure in a minute makes the server exit with code 70, as does a
-device process still running 10 s after it was killed for a hung step (one stuck in a driver).
-Serving costs 2 to 5% of throughput against the in-process server (see the CHANGELOG).
-It implies `--placement single`: the isolated GPU runs every step, and any other `--placement`
-with it is refused.
-`GET /v1/config` shows `isolate_engine`: `on`, `restarts` (device processes restarted since start)
-and `device_down` (`true` once the server has given up on the device).
+scheduler restart; queued requests keep their place and run on the next engine process (one
+that was queued in it at two deaths in a row gets a `503` saying so). The server starts a new
+engine process, which loads the model again (and the served models and adapters loaded at run
+time) before it takes a request, and opens the GPU afresh. The engine process is restarted up to
+five times a minute; a sixth failure in a minute makes the server exit with code 70.
+`/health` answers once the engine process has loaded the model; `/ready` is `503` while it
+restarts. Every placement runs under it as without it (single, data, layers, auto, the MoE split,
+`--tensor-parallel`, `--expert-stream`), and CPU models too. With `--engines N` the N engines run
+in the one engine process: an engine's own fault restarts that engine, and a crash of the process
+restarts all of them together, within the one restart budget. On a floki RTX 3070 Ti it serves at
+the in-process server's tokens a second (within 1-3% at 1, 4 and 16 requests, the MoE split
+included); the server keeps its own copy of the primary model's weights mapped (for its tokenizer
+and template), about 400 MB of RAM more for SmolLM2-1.7B Q8_0.
+`GET /v1/config` is the engine process's, with `isolate_engine`: `on`, `restarts` (engine
+processes restarted since start) and `device_down`; `/metrics` adds the engine process's
+families.
 
 If the scheduler crashes, the server restarts it without dropping connections: requests that
 were generating get `503` with `Retry-After: 1` and an error of type `engine_restarted`
@@ -715,13 +722,13 @@ than `?max_waiting=N` requests wait, default the `--parallel` slots, or when the
 the scheduler restarts or the server shuts down; `GET /health` only says the process is up. A
 generation step that runs longer than `--step-timeout` seconds (default 300) means the device
 is hung: the server logs its process state and exits with code 70 for the service manager to
-restart it (with `--isolate-engine`, the device process is killed and restarted instead, as
+restart it (with `--isolate-engine`, the engine process ends and is restarted instead, as
 above). A GPU that the driver loses (a GPU reset, `VK_ERROR_DEVICE_LOST`, a CUDA error that
 leaves the device unusable for the process) cannot come back in the same process: the
 requests that were generating, the queued ones and any new one get a retryable `503`
 (`"retryable": true`, "The GPU device was lost; retry the request"), the log says to restart
 the server or run it with `--isolate-engine`, and the server drains and exits with code 70.
-With `--isolate-engine`, the device process ends instead and a new one starts on a fresh device,
+With `--isolate-engine`, the engine process ends instead and a new one opens the device afresh,
 as after a crash. A step that fails while its device still works ends only that step's
 requests, with `500`. A server started with `--remote-layers` (Phase 28) shows a
 `dist N nodes` tag in the header; hover it for each node's layer range. `/v1/config` lists
@@ -747,8 +754,8 @@ With one GPU `--device` the flag runs as the MoE split only (`--cpu-moe`, `--n-c
 `-ot`, or `--placement auto` picking it): the GPU holds attention and the rest, and the host's
 expert layers read through the cache; then only the host's FFN tensors and the token
 embedding are kept in RAM, prompt steps run the host's experts instead of streaming them to
-the GPU, and a start where the GPU would hold every expert is refused, as are a `--device`
-list and `--isolate-engine`.
+the GPU, and a start where the GPU would hold every expert is refused, as is a `--device`
+list.
 
 **Server log.** The server writes its diagnostics to stderr, one line each:
 `[<seconds since boot>] LEVEL [engine] ...`. `--log-level error|warn|info|debug` (default

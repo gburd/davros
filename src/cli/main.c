@@ -300,6 +300,9 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
         return -1;
     }
     size_t budget = a->models_memory_mb > 0 ? (size_t)a->models_memory_mb << 20 : (size_t)tn_get_free_ram();
+    /* --isolate-engine: the server's registry holds the budget and evicts;
+     * the engine process loads and unloads as the server says. */
+    if (engine_child_is()) budget = 0;
     ModelLoaderOps ops = served_model_ops(ctx);
     if (model_registry_init(&ctx->models, &ops, budget) != 0 ||
         xtc_gate_create(&ctx->models_gate) != XTC_OK ||
@@ -309,7 +312,7 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
     }
     pthread_mutex_init(&ctx->models_mu, NULL);
     ctx->models_on = 1;
-    ctx->keep_alive_ns = (long long)a->keep_alive_s * 1000000000LL;
+    ctx->keep_alive_ns = engine_child_is() ? 0 : (long long)a->keep_alive_s * 1000000000LL;
     if (a->models_dir) ctx->models_dir = strdup(a->models_dir);
     for (int i = 0; i < a->num_serve_models; i++) {
         char name[MODEL_NAME_MAX], path[4096], keys[4096], why[512];
@@ -750,11 +753,8 @@ static int davros_main(int argc, char **argv) {
         args.server_mode = 1;   /* the server's engines, without its listener */
     } else if (args.isolate_engine) {
         const char *why = NULL;
-        if (!engine_child_supported(&why) ||
-            (!args.server_mode && !batch ? (why = "--isolate-engine needs --server") : NULL) ||
-            (args.num_serve_models || args.models_dir
-                 ? (why = "--isolate-engine does not serve --serve-model or --models-dir yet")
-                 : NULL)) {
+        if (!engine_child_supported(&why) || (!args.server_mode && !batch
+                                              ? (why = "--isolate-engine needs --server") : NULL)) {
             fprintf(stderr, "Error: %s\n", why);
             return 1;
         }
@@ -1859,8 +1859,10 @@ static int davros_main(int argc, char **argv) {
             place_devices(&api_ctx, &args, &mm, batch_given) != 0)
             return 1;
         /* After the primary's parts: a served model on a device sizes its
-         * own against what the device has free once the primary has its. */
-        if (engines_here && server_models(&api_ctx, &args) != 0) return 1;
+         * own against what the device has free once the primary has its.
+         * --isolate-engine's server loads its shells of them (the engine
+         * process loads them whole). */
+        if (server_models(&api_ctx, &args) != 0) return 1;
 
         /* The app runs on this thread; SIGINT/SIGTERM (on Windows Ctrl-C,
          * Ctrl-Break and closing the console) drain it. In the engine

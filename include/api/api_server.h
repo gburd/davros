@@ -292,6 +292,13 @@ typedef struct {
     const char      *model_path;
     const GGUFHeader *gguf_hdr;
     long long        keep_alive_ns;   /* --keep-alive: idle run-time models unload after it; 0 never */
+    /* --isolate-engine: the link indices served models' engines hold
+     * (bit k - EP_FIRST_SERVED), in the server; models_next_k the next a
+     * --serve-model model takes (in argv order, the same in both
+     * processes). Under models_mu. */
+    unsigned         models_link_used;
+    int              models_next_k;
+    int              models_load_k;   /* engine process: a run-time load's index, 0 none */
     /* Entered by every model load, unload and sweep on the blocking pool:
      * the server's teardown shuts and drains it before it frees any
      * model, so none of them runs into the teardown. */
@@ -368,6 +375,11 @@ TernaryError api_engine_setup(ApiContext *ctx);
 void api_engine_set_loop(ApiContext *ctx, xtc_loop_t *loop);
 /* Stops what api_engine_setup started, after the engine stopped. */
 void api_engine_teardown(ApiContext *ctx);
+
+/* The engines serving requests (1 + --engines' extra ones) and engine k
+ * (0: ctx->engine). */
+int api_engines_count(const ApiContext *ctx);
+EngineShared *api_engine_at(ApiContext *ctx, int k);
 
 /* --isolate-engine (api/engine_child.h). The names a job's JobSpec carries
  * (its grammar's GBNF, its adapter's name) and the payload its exclusive

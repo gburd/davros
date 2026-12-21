@@ -62,7 +62,9 @@ trap 'stop_server; rm -rf "$TMP"' EXIT
 
 start_server() {   # model, extra args...
     local model="$1"; shift
-    $BIN --model "$model" --port "$PORT" --server --web-ui off --metrics "$@" > "$TMP/server.log" 2>&1 &
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+    $BIN --model "$model" --port "$PORT" --server --web-ui off --metrics ${E2E_SERVER_ARGS:-} "$@" \
+        > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 120); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0

@@ -555,9 +555,13 @@ static int isolated_parent(const ApiContext *ctx) {
 }
 
 /* The engine runs batched jobs: it has a batch core, here or (under
- * --isolate-engine) in the engine process, whose hello said so. */
+ * --isolate-engine) in the engine process, whose hello says so of engine
+ * 0. */
 static int engine_batched(const EngineShared *sh) {
-    return sh->core || (sh->link && atomic_load(&sh->link->have_hello) && sh->link->hello.has_core);
+    if (sh->core) return 1;
+    /* A served model's engine always has a core (served_model_load). */
+    if (sh->link && sh->link_index >= EP_FIRST_SERVED) return 1;
+    return sh->link && atomic_load(&sh->link->have_hello) && sh->link->hello.has_core;
 }
 
 /* Engines serving requests: 1 + the extra ones. */
@@ -569,6 +573,9 @@ static int engines_n(const ApiContext *ctx) {
 static EngineShared *engine_at(ApiContext *ctx, int k) {
     return k == 0 ? &ctx->engine : &ctx->xeng[k - 1].sh;
 }
+
+int api_engines_count(const ApiContext *ctx) { return engines_n(ctx); }
+EngineShared *api_engine_at(ApiContext *ctx, int k) { return engine_at(ctx, k); }
 
 /* The prefix key's length in bytes when there are no chat messages
  * (/v1/completions, a model without a chat template): a rendered prompt
@@ -656,13 +663,21 @@ static int engine_restarts(const ApiContext *ctx) {
     int n = 0, total = 0;
     if (!ctx->app) return 0;
     (void)xtc_sup_child_restarts(xtc_app_supervisor(ctx->app), KID_ENGINE, &total);
-    for (int k = 1; ctx->xeng && k < ctx->n_engines; k++) {
+    for (int k = 1; ctx->xeng && !isolated_parent(ctx) && k < ctx->n_engines; k++) {
         n = 0;
         (void)xtc_sup_child_restarts(xtc_app_supervisor(ctx->app), ctx->xeng[k - 1].kid, &n);
         total += n;
     }
+    /* --isolate-engine: the link's own restarts above, then each engine
+     * process's restarts of its engine procs, and the processes' deaths. */
+    if (isolated_parent(ctx)) {
+        EpSnapshot snap;
+        if (engine_link_snapshot((EngineLink *)&ctx->elink, &snap) == 0) total += snap.restarts;
+        total += atomic_load(&ctx->elink.child_deaths);
+    }
     return total;
 }
+
 
 /* POST /v1/prompt_cache/clear — drops every snapshot and the live prefix
  * record. The engine does it only when no generation holds or waits for it
@@ -729,6 +744,14 @@ static int handle_lora(Conn *c, const char *body_start, size_t body_len, ApiCont
     if (!body) { send_error_ex(c, 500, "OOM", extra_headers); return 500; }
     PoolCall pc = { ctx, body, 500, NULL, unload };
     int busy = unload ? (pool_lora(&pc), 0) : run_on_pool(pool_lora, &pc);
+    /* --isolate-engine: the engine process follows the server's registry. */
+    if (!busy && isolated_parent(ctx) &&
+        api_lora_engine_follow(ctx, body, !unload, pc.status) != pc.status) {
+        free(pc.json);
+        pc.status = 500;
+        pc.json = strdup("{\"error\":{\"message\":\"the engine process could not load the "
+                         "adapter (see the server log)\",\"type\":\"server_error\"}}");
+    }
     free_body(c);
     if (busy) return pool_busy(c, extra_headers);
     send_json_heap(c, pc.status, pc.json, extra_headers);
@@ -1184,11 +1207,14 @@ static int page_has_family(const char *page, const char *name, size_t len) {
 }
 
 /* 1 when (name, len) is a family the server records itself (or one of its
- * series), which it keeps from its own page: the blocking pool's waits and
- * the delivery delay of the engine process's frames. */
+ * series), which it keeps from its own page: the blocking pool's waits,
+ * the delivery delay of the engine process's frames, and --engines'
+ * routing (the server routes; each engine's gauges come from the engine
+ * process). */
 static int server_family(const char *name, size_t len) {
     static const char *const fam[] = { "davros_blocking_pool_wait_seconds",
-                                       "davros_engine_delivery_seconds" };
+                                       "davros_engine_delivery_seconds",
+                                       "davros_engine_routed_total", "davros_engine_moved_total" };
     for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++)
         if (len >= strlen(fam[i]) && strncmp(name, fam[i], strlen(fam[i])) == 0) return 1;
     return 0;
@@ -1828,14 +1854,28 @@ static EngineJob *encoder_from_spec(ApiContext *ctx, const EngineJob *spec, JobS
  * control vector looked up by name. An encoder job or a row is built by
  * encoder_from_spec(). */
 EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec, JobSpecRead *rd) {
-    (void)eng;
-    if (rd->model_id) return NULL;   /* served models: not under isolation yet */
     if (!rd->payload || rd->payload_len < 1) return NULL;
     if (((const unsigned char *)rd->payload)[0] != WIRE_CHAT)
         return encoder_from_spec(ctx, spec, rd);
     ChatJob *cj = chat_job_new(ctx, 0, NULL);
     if (!cj) return NULL;
     cj->mv = primary_view(ctx);
+    /* A served model's job: the model this process loaded under the name,
+     * whose engine holds the frame's link index (a swap since gives the
+     * name another index, and the job is refused: its request retries). */
+    if (rd->model_id) {
+        char key[MODEL_NAME_MAX];
+        served_model_child_key(rd->model_id, eng, key, sizeof(key));
+        cj->mref = ctx->models_on ? model_registry_acquire(&ctx->models, key) : NULL;
+        if (!cj->mref && ctx->models_on)   /* a --serve-model model: its own name */
+            cj->mref = model_registry_acquire(&ctx->models, rd->model_id);
+        if (!cj->mref || served_model_link_k(cj->mref) != eng ||
+            served_model_start(ctx, cj->mref) != 0) {
+            chat_job_free(&cj->job);
+            return NULL;
+        }
+        cj->mv = served_model_view(cj->mref);
+    }
     const char *p = (const char *)rd->payload + 1;
     const char *end = (const char *)rd->payload + rd->payload_len;
     while (p < end && cj->req.num_messages < CHAT_MAX_MESSAGES) {
@@ -1861,7 +1901,7 @@ EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec, Jo
     job->request = NULL;
     job->gp.stats = &job->stats;
     if (rd->lora_name) {
-        cj->lora = lora_registry_acquire(&ctx->loras, rd->lora_name);
+        cj->lora = lora_registry_acquire(cj->mv.loras, rd->lora_name);
         if (!cj->lora) { chat_job_free(job); return NULL; }
         job->gp.lora = cj->lora;
     }
@@ -5158,9 +5198,16 @@ static void listener_main(void *arg) {
         if (stop) { listener_stop(ctx); return; }
     }
     /* The slots the engine process runs (it may run fewer than asked),
-     * as the requests and /load count them. */
+     * as the requests and /load count them, and its engines (--engines N
+     * may fall back to one there, engines_plan()): requests go only to
+     * those. */
     if (isolated_parent(ctx) && ctx->elink.hello.slots > 0)
         ctx->parallel_slots = ctx->engine.capacity = ctx->elink.hello.slots;
+    if (isolated_parent(ctx) && ctx->xeng && ctx->elink.hello.n_engines < ctx->n_engines) {
+        DLOG_WARN("[API] the engine process runs {} engines of the {} asked for",
+                  ctx->elink.hello.n_engines, ctx->n_engines);
+        ctx->n_engines = ctx->elink.hello.n_engines > 0 ? ctx->elink.hello.n_engines : 1;
+    }
     /* Whether requests ask for drafts: --spec auto is resolved where the
      * parts are (api_engine_setup, in the engine process). */
     if (isolated_parent(ctx)) {
@@ -5661,6 +5708,7 @@ static void elink_prepare(ApiContext *ctx, xtc_reg_t *reg) {
     }
     l->ops = engine_child_link_ops(ctx);
     l->reg = reg;
+    (void)served_models_link(ctx, l);   /* the --serve-model shells, at their indices */
 }
 
 static int app_prepare(ApiContext *ctx) {
@@ -5717,7 +5765,7 @@ static int app_prepare(ApiContext *ctx) {
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
         set_devices_loop(ctx, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
-        if (ctx->models_on && !parent) {
+        if (ctx->models_on) {   /* keep-alive and reclaim: in the server, the shells' */
             xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
             k.name = k.reg_name = SERVED_MODELS_KEEPER;
             k.fn = models_keeper_main;
@@ -6325,9 +6373,25 @@ static TernaryError elink_engine_setup(ApiContext *ctx) {
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
     sh->capacity = ctx->server_config.parallel > 1 ? ctx->server_config.parallel : 1;
     ctx->parallel_slots = sh->capacity;
+    /* --engines N: the engine process plans them (engines_plan) and its
+     * hello says how many it runs; the server keeps a shell of each, the
+     * EngineShared request procs admit to and the link serves. */
     if (ctx->n_engines > 1) {
-        fprintf(stderr, "Error: --engines with --isolate-engine is not supported yet\n");
-        return TN_ERR_UNSUPPORTED;
+        if (ctx->n_engines > EP_MAX_ENGINES) ctx->n_engines = EP_MAX_ENGINES;
+        ctx->xeng = (ApiEngine *)calloc((size_t)(ctx->n_engines - 1), sizeof(ApiEngine));
+        if (!ctx->xeng) return TN_ERR_OOM;
+        for (int k = 1; k < ctx->n_engines; k++) {
+            ApiEngine *x = &ctx->xeng[k - 1];
+            snprintf(x->name, sizeof(x->name), "engine%d", k);
+            x->sh.cfg = sh->cfg; x->sh.w = sh->w; x->sh.mc = sh->mc; x->sh.tok = sh->tok;
+            x->sh.max_waiting = sh->max_waiting;
+            x->sh.max_queued_tokens = sh->max_queued_tokens;
+            x->sh.queue_timeout_s = sh->queue_timeout_s;
+            x->sh.step_timeout_s = sh->step_timeout_s;
+            x->sh.capacity = sh->capacity;
+            x->sh.reg_name = x->name;
+        }
+        engines_metrics_create(ctx);
     }
     return TN_OK;
 }
@@ -6538,6 +6602,9 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
 /* The running app, for api_engine_child_stop(); cleared (under the lock)
  * before the app is torn down, so a stop never reaches a freed app. */
 static xtc_app_t *g_child_app;
+static ApiContext *g_child_ctx;   /* the engine process's, for its snapshot's restarts */
+
+static int child_restarts(void) { return g_child_ctx ? engine_restarts(g_child_ctx) : 0; }
 static pthread_mutex_t g_child_app_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int api_engine_child_run(ApiContext *ctx, void (*ready)(ApiContext *ctx)) {
@@ -6554,6 +6621,8 @@ int api_engine_child_run(ApiContext *ctx, void (*ready)(ApiContext *ctx)) {
     pthread_mutex_lock(&g_child_app_mu);
     g_child_app = ctx->app;
     pthread_mutex_unlock(&g_child_app_mu);
+    g_child_ctx = ctx;
+    engine_child_restarts = child_restarts;
     ready(ctx);
     (void)xtc_app_run(ctx->app);
     pthread_mutex_lock(&g_child_app_mu);

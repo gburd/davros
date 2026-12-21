@@ -21,8 +21,8 @@ URL="http://127.0.0.1:$PORT"
 
 n_pass=0
 n_fail=0
-pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
-fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+pass() { echo "  [PASS] $*"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $*"; n_fail=$((n_fail + 1)); }
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)" >&2; exit 1; }
 TMP=$(mktemp -d)
@@ -34,7 +34,9 @@ stop_server() {
 trap 'stop_server; find "$TMP" -mindepth 0 -delete' EXIT
 
 start_server() {   # extra args...
-    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off "$@" > "$TMP/server.log" 2>&1 &
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off ${E2E_SERVER_ARGS:-} "$@" \
+        > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 120); do
         curl -s -o /dev/null "$URL/health" 2>/dev/null && return 0
@@ -231,6 +233,51 @@ if [ -n "${E2E_LORA_DEVICE:-}" ]; then
     grep -q 'CPU only' "$TMP/post.json" && [ "$c6" = 409 ] \
         && pass "--device $E2E_LORA_DEVICE: run-time load refused (409)" \
         || fail "--device $E2E_LORA_DEVICE: load answered $c6 $(cat "$TMP/post.json")"
+    stop_server
+fi
+
+# --isolate-engine: a run-time adapter outlives the engine process. Load
+# gamma, crash the engine process (DAVROS_TEST_FAULT=abort on a marked
+# request), and the new one serves gamma with the same text; an unloaded
+# adapter stays unloaded after the next crash.
+if [[ " ${E2E_SERVER_ARGS:-} " == *" --isolate-engine "* ]]; then
+    rm -f "$TMP/loras/gamma.lora.bin"
+    cp "$TMP/gamma.lora.bin" "$TMP/loras/"
+    export DAVROS_TEST_FAULT=abort
+    start_server --parallel 2 --lora-dir "$TMP/loras" || exit 1
+    unset DAVROS_TEST_FAULT
+    crash() {   # a marked request: the engine process aborts, a new one starts
+        curl -s -o /dev/null -m 60 -X POST "$URL/v1/chat/completions" \
+            -H "Content-Type: application/json" \
+            -d '{"messages":[{"role":"user","content":"hi @@davros-crash-engine@@"}],
+                 "max_tokens":4}'
+        for _ in $(seq 1 120); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/ready")" = 200 ] && return
+            sleep 0.25
+        done
+    }
+    l1=$(post /v1/lora/load '{"name":"gamma","path":"gamma.lora.bin"}')
+    ask r1 1 gamma > /dev/null
+    crash
+    ask r2 1 gamma > /dev/null
+    t1=$(content "$TMP/r1.json") t2=$(content "$TMP/r2.json")
+    [ "$l1" = 200 ] && [ -n "$t2" ] && [ "$t2" = "$t1" ] \
+        && pass "--isolate-engine: a run-time adapter gives the same text after a crash" \
+        || fail "--isolate-engine adapter after a crash: load $l1, before '${t1:0:40}'," \
+                "after '$(head -c 160 "$TMP/r2.json")'"
+    # After an unload and a crash the name loads again: the new engine
+    # process did not replay the unloaded adapter (it would refuse the
+    # name as taken, and the load would be a 500).
+    u1=$(post /v1/lora/unload '{"name":"gamma"}')
+    crash
+    r3=$(ask r3 1 "$ID" ',"lora":"gamma"')
+    l2=$(post /v1/lora/load '{"name":"gamma","path":"gamma.lora.bin"}')
+    ask r4 1 gamma > /dev/null
+    [ "$u1" = 200 ] && [ "$r3" = 404 ] && [ "$l2" = 200 ] &&
+        [ "$(content "$TMP/r4.json")" = "$t1" ] \
+        && pass "--isolate-engine: unloaded, then a crash: 404, and the name loads again" \
+        || fail "--isolate-engine unload, crash, load: unload $u1, request $r3, load $l2" \
+                "$(head -c 120 "$TMP/post.json")"
     stop_server
 fi
 

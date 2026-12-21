@@ -69,6 +69,7 @@
  */
 #include "engine/batch_core.h"
 #include "engine/device_worker.h"
+#include "api/engine_child.h"
 
 #include <xtc.h>
 #include <xtc_io.h>
@@ -647,9 +648,25 @@ int batch_core_prefill_floor(const BatchCore *bc) { (void)bc; return 0; }   /* n
 int batch_core_prefill_off(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_prefill_chunks(const BatchCore *bc, int cpu) { (void)bc; (void)cpu; return 0; }
 /* api/engine_child.c (the engine process's transport) is left out of the
- * simulation; api_info.o, which the DST keeps, asks whether it runs in an
- * engine process. It does not. */
+ * simulation; api_info.o, served_model.o and lora_endpoint.o, which the
+ * DST keeps, ask whether they run in an engine process (they do not) and
+ * name the isolated server's calls, which no simulated server makes. */
 int engine_child_is(void) { return 0; }
+char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, size_t n,
+                            int64_t timeout_ns) {
+    (void)ctx; (void)what; (void)body; (void)n; (void)timeout_ns;
+    return NULL;
+}
+void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n) {
+    (void)ctx; (void)what; (void)body; (void)n;
+}
+int engine_child_set_engine(int k, EngineShared *sh) { (void)k; (void)sh; return -1; }
+int api_engine_lora_call(ApiContext *ctx, int load, const char *name, const char *model,
+                         const char *path, int replace, char *why, size_t why_cap) {
+    (void)ctx; (void)load; (void)name; (void)model; (void)path; (void)replace; (void)why;
+    (void)why_cap;
+    return 0;
+}
 
 /* Read by the engine link's snapshots (engine_snapshot_fill): none here. */
 long long batch_core_prefill_rows(const BatchCore *bc) { (void)bc; return 0; }

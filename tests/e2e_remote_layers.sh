@@ -39,7 +39,9 @@
 #     The failure checks above run with --remote-retry-s 0. A hung worker
 #     (SIGSTOP) is caught by the FORWARD deadline (--client-timeout), and at
 #     start-up by --remote-retry-s, which bounds the first attempt too
-#     (2026-11-26: it waited for good).
+#     (2026-11-26: it waited for good);
+#   - --isolate-engine: the coordinator's stages run in the engine process,
+#     and after an engine-process crash the next one reconnects (Paris).
 # Usage: tests/e2e_remote_layers.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_remote_layers.sh <model.gguf>}"
@@ -49,8 +51,8 @@ BIN="./davros"
 PORT=$((25000 + $$ % 10000))
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0; n_skip=0
-pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
-fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+pass() { echo "  [PASS] $*"; n_pass=$((n_pass + 1)); }
+fail() { echo "  [FAIL] $*"; n_fail=$((n_fail + 1)); }
 skip() { echo "  [SKIP] $1"; n_skip=$((n_skip + 1)); }
 WORKER_PID=; SERVER_PID=
 cleanup() { [ -n "$WORKER_PID" ] && kill -9 "$WORKER_PID" 2>/dev/null
@@ -738,6 +740,43 @@ for s in false true; do
     fi
 done
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+
+# --isolate-engine: the coordinator's stages run in the engine process,
+# which opens the worker's connection; after it crashes (DAVROS_TEST_FAULT
+# =abort), the next engine process connects again and answers Paris.
+start_worker || { echo "worker did not restart"; exit 1; }
+IPORT2=$((PORT + 4))
+DAVROS_TEST_FAULT=abort $BIN "${COMMON[@]}" "${REMOTE[@]}" --server --port "$IPORT2" --web-ui off \
+    --isolate-engine > "$TMP/iso_srv.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 240); do
+    curl -s -o /dev/null "http://127.0.0.1:$IPORT2/health" 2>/dev/null && break
+    sleep 0.5
+done
+iso_ask() {   # <content>: the reply's body
+    curl -s --max-time 120 -X POST "http://127.0.0.1:$IPORT2/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}],
+             \"max_tokens\":16,\"temperature\":0}"
+}
+b1=$(iso_ask "What is the capital of France?")
+iso_ask "hi @@davros-crash-engine@@" > /dev/null
+for _ in $(seq 1 120); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$IPORT2/ready")" = 200 ] && break
+    sleep 0.25
+done
+b2=$(iso_ask "What is the capital of France?")
+rs=$(curl -s "http://127.0.0.1:$IPORT2/v1/config" | python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["isolate_engine"]["restarts"])' 2>/dev/null)
+if echo "$b1" | grep -q Paris && echo "$b2" | grep -q Paris && [ "$rs" = 1 ]; then
+    pass "--isolate-engine coordinator: Paris, then after an engine-process crash" \
+         "the new one reconnects (Paris)"
+else
+    fail "--isolate-engine coordinator: before '${b1:0:120}', after '${b2:0:120}'," \
+         "restarts '$rs'"
+fi
+kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
+kill_worker
 echo
 echo "=== $n_pass passed, $n_fail failed$([ "$n_skip" -gt 0 ] && echo ", $n_skip skipped") ==="
 [ "$n_fail" = 0 ]

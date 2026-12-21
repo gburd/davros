@@ -4,6 +4,7 @@
 #include "api/engine_child.h"
 
 #include "api/api_info.h"
+#include "api/served_model.h"
 #include "api/grammar_ref.h"
 #include "core/log.h"
 #include "engine/batch_core.h"
@@ -16,6 +17,7 @@
 #include <xtc_app.h>
 #include <xtc_blocking.h>
 #include <xtc_proc.h>
+#include <xtc_recovery.h>
 #include <xtc_xproc.h>
 
 #include <pthread.h>
@@ -24,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ENGINE_CHILD_ENTRY "davros-engine"
@@ -245,8 +248,40 @@ static void child_hello_fill(EpHello *h) {
 
 static char *child_config_json(void) { return api_config_json(g_child.ctx); }
 
-static char *child_text(uint8_t what) {
-    return what == EP_TEXT_METRICS ? api_engine_child_metrics(g_child.ctx) : NULL;
+static char *child_text(uint8_t what, const void *body, size_t n) {
+    if (what == EP_TEXT_METRICS) return api_engine_child_metrics(g_child.ctx);
+    if (what == EP_TEXT_SERVED) return served_models_child_text(g_child.ctx);
+    if (what >= EP_STATE_FIRST) return api_engine_child_state(g_child.ctx, what, body, n);
+    return NULL;
+}
+
+int engine_child_set_engine(int k, EngineShared *sh) {
+    EngineChild *ch = &g_child.ec;
+    if (k < EP_FIRST_SERVED || k >= EP_MAX_ENGINES) return -1;
+    if (sh) {
+        sh->link_child = 1;
+        while (ch->n_eng <= k) ch->eng[ch->n_eng++] = NULL;
+    }
+    if (k < ch->n_eng) ch->eng[k] = sh;
+    while (ch->n_eng > 0 && !ch->eng[ch->n_eng - 1]) ch->n_eng--;
+    return 0;
+}
+
+/* The --serve-model models the engine process loaded at startup join its
+ * side of the link at the indices served_model_load gave them in argv
+ * order (the server's shells have the same). */
+static void child_link_served(ApiContext *ctx) {
+    if (!ctx->models_on) return;
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
+        if (!e) continue;
+        /* Its engine starts at its first job (api_job_from_spec, on the
+         * root proc: starting one needs a proc), as in process. */
+        (void)engine_child_set_engine(served_model_link_k(e), served_model_view(e).engine);
+        model_registry_release(e);
+    }
 }
 
 void engine_child_ready(ApiContext *ctx) {
@@ -258,10 +293,13 @@ void engine_child_ready(ApiContext *ctx) {
     cp->ops.output = child_output;
     cp->ops.ud = cp;
     cp->ec.ops = &cp->ops;
-    cp->ec.n_eng = 1;   /* --engines N > 1 is refused under isolation for now */
-    cp->ec.eng[0] = &ctx->engine;
-    ctx->engine.link_child = 1;
+    cp->ec.n_eng = api_engines_count(ctx);
+    for (int k = 0; k < cp->ec.n_eng; k++) {
+        cp->ec.eng[k] = api_engine_at(ctx, k);
+        cp->ec.eng[k]->link_child = 1;
+    }
     cp->ec.link_pid = XTC_PID_NONE;
+    child_link_served(ctx);
     engine_child_hello_fill = child_hello_fill;
     engine_child_config_json = child_config_json;
     engine_child_text = child_text;
@@ -293,6 +331,10 @@ static void *child_stop_thread(void *arg) {
 static void child_entry(void *arg) {
     ChildProc *cp = &g_child;
     g_is_child = 1;
+    /* The server's log is this process's stdout too, a file or a pipe:
+     * line-buffered, so each notice lands when it is printed, in order with
+     * the server's, and none is lost to an _exit(). */
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (!arg) _exit(2);
     /* The spawn's bytes (engine_child_args_set): the count, then that many
      * NUL-terminated arguments. libxtc's copy lives as long as the root. */
@@ -329,4 +371,235 @@ static void child_entry(void *arg) {
 void engine_child_register(int (*child_main)(int argc, char **argv)) {
     g_child.child_main = child_main;
     (void)xtc_xproc_register_entry(ENGINE_CHILD_ENTRY, child_entry);
+}
+
+/* ── State calls: adapters and served models ──────────────────────────── */
+
+/* A state call's body: NUL-terminated strings, then the call's flags. */
+static size_t put_str(char *b, size_t off, size_t cap, const char *s) {
+    size_t l = strlen(s) + 1;
+    if (off + l > cap) return cap + 1;
+    memcpy(b + off, s, l);
+    return off + l;
+}
+
+/* A state call from any context: on a proc it calls at once; from a
+ * thread (the blocking pool, where model loads run) a proc on the app's
+ * loop makes it while the thread waits, at most the call's own bound and
+ * a second more: a proc spawned as the app stops may never run, and the
+ * thread must not outwait the server's teardown, which drains the pool
+ * (models_gate) while the thread holds the model registry: it gives up as
+ * soon as the server drains (the link marks engine 0 shut down when the
+ * app's drain reaches it). The record is
+ * the two sides' (refs): the last to let go frees it, so a proc that
+ * answers after the thread gave up frees the late answer. */
+typedef struct {
+    ApiContext     *ctx;
+    uint8_t         what;
+    size_t          n;
+    int64_t         timeout_ns;
+    char           *answer;
+    int             done, refs;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    unsigned char   body[];
+} StateCall;
+
+static void state_call_unref(StateCall *sc) {
+    pthread_mutex_lock(&sc->mu);
+    const int last = --sc->refs == 0;
+    pthread_mutex_unlock(&sc->mu);
+    if (!last) return;
+    free(sc->answer);
+    pthread_cond_destroy(&sc->cv);
+    pthread_mutex_destroy(&sc->mu);
+    free(sc);
+}
+
+/* The proc's end, also when the app's forced stop kills it mid-wait: the
+ * waiting thread is told (with no answer) and the proc's reference goes. */
+static void state_call_exit(void *arg) {
+    StateCall *sc = (StateCall *)arg;
+    pthread_mutex_lock(&sc->mu);
+    sc->done = 1;
+    pthread_cond_signal(&sc->cv);
+    pthread_mutex_unlock(&sc->mu);
+    state_call_unref(sc);
+}
+
+static void state_call_main(void *arg) {
+    StateCall *sc = (StateCall *)arg;
+    if (xtc_proc_at_exit(state_call_exit, sc) != XTC_OK) {
+        state_call_exit(sc);
+        return;
+    }
+    char *a = engine_link_state(&sc->ctx->elink, sc->what, sc->body, sc->n, sc->timeout_ns);
+    pthread_mutex_lock(&sc->mu);
+    sc->answer = a;
+    pthread_mutex_unlock(&sc->mu);
+}
+
+char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, size_t n,
+                            int64_t timeout_ns) {
+    if (!xtc_pid_is_none(xtc_self()))
+        return engine_link_state(&ctx->elink, what, body, n, timeout_ns);
+    if (!ctx->app || !atomic_load(&ctx->running) || atomic_load(&ctx->engine.shutdown))
+        return NULL;   /* stopping: no proc runs it */
+    StateCall *sc = (StateCall *)calloc(1, sizeof(*sc) + n);
+    if (!sc) return NULL;
+    sc->ctx = ctx; sc->what = what; sc->n = n; sc->timeout_ns = timeout_ns;
+    memcpy(sc->body, body, n);
+    sc->refs = 2;
+    pthread_mutex_init(&sc->mu, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&sc->cv, &ca);
+    pthread_condattr_destroy(&ca);
+    if (xtc_proc_spawn(xtc_app_loop(ctx->app), state_call_main, sc, NULL, NULL) != XTC_OK)
+        sc->refs = 1;   /* no proc holds it */
+    char *a = NULL;
+    pthread_mutex_lock(&sc->mu);
+    if (sc->refs == 2) {
+        struct timespec until;
+        clock_gettime(CLOCK_MONOTONIC, &until);
+        const int64_t ns = timeout_ns + 1000LL * 1000 * 1000;
+        until.tv_sec += (time_t)(ns / 1000000000LL);
+        until.tv_nsec += (long)(ns % 1000000000LL);
+        if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+        /* Woken every 100 ms to see whether the server stops: its
+         * teardown drains the pool this thread runs on. */
+        for (;;) {
+            if (sc->done || !atomic_load(&ctx->running) || atomic_load(&ctx->engine.shutdown))
+                break;
+            struct timespec now, step;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec > until.tv_sec ||
+                (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec))
+                break;
+            step = now;
+            step.tv_nsec += 100L * 1000 * 1000;
+            if (step.tv_nsec >= 1000000000L) { step.tv_sec++; step.tv_nsec -= 1000000000L; }
+            (void)pthread_cond_timedwait(&sc->cv, &sc->mu, &step);
+        }
+        if (sc->done) {
+            a = sc->answer;
+            sc->answer = NULL;
+        }
+    }
+    pthread_mutex_unlock(&sc->mu);
+    state_call_unref(sc);
+    return a;
+}
+
+/* A state call nobody waits for (an unload from the registry's reclaim,
+ * any thread): a proc makes it and drops the answer. */
+typedef struct { ApiContext *ctx; uint8_t what; size_t n; unsigned char body[]; } StatePost;
+
+static void state_post_main(void *arg) {
+    StatePost *sp = (StatePost *)arg;
+    free(engine_link_state(&sp->ctx->elink, sp->what, sp->body, sp->n, 60LL * 1000 * 1000 * 1000));
+    free(sp);
+}
+
+void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n) {
+    StatePost *sp = (StatePost *)malloc(sizeof(*sp) + n);
+    if (!sp || !ctx->app) { free(sp); return; }
+    sp->ctx = ctx; sp->what = what; sp->n = n;
+    memcpy(sp->body, body, n);
+    if (xtc_proc_spawn(xtc_app_loop(ctx->app), state_post_main, sp, NULL, NULL) != XTC_OK) free(sp);
+}
+
+int api_engine_lora_call(ApiContext *ctx, int load, const char *name, const char *model,
+                         const char *path, int replace, char *why, size_t why_cap) {
+    if (!ctx->server_config.isolate_engine || engine_child_is()) return 0;
+    char body[8192];
+    size_t n = put_str(body, 0, sizeof(body), name);
+    if (n <= sizeof(body)) n = put_str(body, n, sizeof(body), model ? model : "");
+    if (n <= sizeof(body)) n = put_str(body, n, sizeof(body), path ? path : "");
+    if (n >= sizeof(body)) {
+        snprintf(why, why_cap, "the adapter's name or path is too long");
+        return -1;
+    }
+    body[n++] = (char)(replace != 0);
+    char *a = engine_link_state(&ctx->elink, load ? EP_STATE_LORA_LOAD : EP_STATE_LORA_UNLOAD,
+                                body, n, 60LL * 1000 * 1000 * 1000);
+    int ok = a && a[0] == '+';
+    if (!ok) snprintf(why, why_cap, "the engine process: %s", a ? a : "did not answer");
+    free(a);
+    return ok ? 0 : -1;
+}
+
+/* The adapters of a body's model: the primary's, or a served model's
+ * (*ref holds it). */
+static LoraRegistry *state_loras(ApiContext *ctx, const char *model, ModelEntry **ref) {
+    *ref = NULL;
+    if (!model[0] || strcmp(model, api_model_id(ctx)) == 0) return &ctx->loras;
+    return served_model_loras(ctx, model, ref);
+}
+
+static char *state_lora(ApiContext *ctx, int load, const char *b, size_t n) {
+    const char *name = b, *end = b + n;
+    const char *model = name + strnlen(name, n) + 1;
+    const char *path = model < end ? model + strnlen(model, (size_t)(end - model)) + 1 : end;
+    const char *flag = path < end ? path + strnlen(path, (size_t)(end - path)) + 1 : end;
+    if (flag >= end) return strdup("a malformed adapter call");
+    ModelEntry *ref;
+    LoraRegistry *r = state_loras(ctx, model, &ref);
+    if (!r) return strdup("no model of that name is served");
+    char why[160] = "";
+    int rc = load ? lora_registry_load(r, name, path, *flag ? LORA_REG_REPLACE : 0, why,
+                                       sizeof(why))
+                  : lora_registry_unload(r, name);
+    model_registry_release(ref);
+    if (rc == 0) return strdup("+");
+    if (!why[0]) snprintf(why, sizeof(why), "no adapter %s", name);
+    return strdup(why);
+}
+
+/* The body's NUL-terminated fields in f (count of them); "" reads as NULL
+ * for the spec's. Returns the count. */
+static int state_fields(const char *b, size_t n, const char **f, int max) {
+    int c = 0;
+    for (size_t off = 0; off < n && c < max;) {
+        f[c++] = b + off;
+        off += strnlen(b + off, n - off) + 1;
+    }
+    return c;
+}
+
+static const char *or_null(const char *s) { return s && s[0] ? s : NULL; }
+
+static char *state_model(ApiContext *ctx, int load, const char *b, size_t n) {
+    const char *f[8] = { 0 };
+    const int c = state_fields(b, n, f, 8);
+    if (c < 2) return strdup("a malformed model call");
+    const int k = atoi(f[1]);
+    if (k < EP_FIRST_SERVED || k >= EP_MAX_ENGINES) return strdup("a link index out of range");
+    if (!load) return served_model_child_unload(ctx, f[0], k) == 0 ? strdup("+")
+                                                                   : strdup("no such model");
+    if (c < 8) return strdup("a malformed model load");
+    ModelLoadSpec spec = { or_null(f[3]), or_null(f[4]), or_null(f[5]), or_null(f[6]), f[0],
+                           or_null(f[7]) };
+    char why[512] = "";
+    long long bytes = 0;
+    int got_ctx = 0, trained = 0;
+    int st = served_model_child_load(ctx, f[0], k, f[2], &spec, &bytes, &got_ctx, &trained, why,
+                                     sizeof(why));
+    if (st != 0) return strdup(why[0] ? why : "the model did not load");
+    char ok[96];
+    snprintf(ok, sizeof(ok), "+%lld %d %d", bytes, got_ctx, trained);
+    return strdup(ok);
+}
+
+char *api_engine_child_state(ApiContext *ctx, uint8_t what, const void *body, size_t n) {
+    const char *b = (const char *)body;
+    if (n == 0 || !memchr(b, 0, n)) return strdup("a malformed state call");
+    switch (what & (uint8_t)~EP_STATE_REPLAY) {
+    case EP_STATE_LORA_LOAD: return state_lora(ctx, 1, b, n);
+    case EP_STATE_LORA_UNLOAD: return state_lora(ctx, 0, b, n);
+    case EP_STATE_MODEL_LOAD: return state_model(ctx, 1, b, n);
+    case EP_STATE_MODEL_UNLOAD: return state_model(ctx, 0, b, n);
+    default: return strdup("an unknown state call");
+    }
 }

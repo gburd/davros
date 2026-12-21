@@ -169,18 +169,28 @@ static void isolate_json(JsonBuf *jb, const ApiContext *ctx) {
 /* Under --isolate-engine the engine process's document (it places the
  * model and runs the batch core, so its devices, placement, parallel and
  * caches are the true ones; every setting comes from the same arguments),
- * with the server's isolate_engine object in place of the child's. Until
- * the first engine process sent one, the server's own view. */
+ * with the server's isolate_engine object and its list of served models
+ * (the engine process's is always empty: the server keeps the registry)
+ * in place of the child's. Until the first engine process sent one, the
+ * server's own view. Each key is found as text: inside a JSON string
+ * every quote is escaped, so the key's closing quote cannot match there. */
 char *api_config_json(const ApiContext *ctx) {
     char *child = ctx && ctx->server_config.isolate_engine && !engine_child_is()
                   ? engine_link_config((EngineLink *)&ctx->elink) : NULL;
-    const char *k = child ? strstr(child, "\"isolate_engine\":{") : NULL;
-    const char *e = k ? strchr(k, '}') : NULL;   /* the object holds no nested object */
-    if (!e) { free(child); return config_json_here(ctx); }
+    static const char served_key[] = "\"served\":[]";
+    char *k = child ? strstr(child, "\"isolate_engine\":{") : NULL;
+    char *e = k ? strchr(k, '}') : NULL;   /* the object holds no nested object */
+    char *sv = child ? strstr(child, served_key) : NULL;
+    if (!e || !sv || sv > k) { free(child); return config_json_here(ctx); }
     JsonBuf jb;
     jb_init(&jb);
-    child[k - child] = '\0';   /* the copy is ours: end the prefix there */
+    /* The copy is ours: cut it at each key. */
+    *sv = '\0';
+    *k = '\0';
     jb_raw(&jb, child);
+    jb_key(&jb, "served");
+    served_models_config((ApiContext *)ctx, &jb);
+    jb_raw(&jb, sv + sizeof(served_key) - 1);
     isolate_json(&jb, ctx);
     jb_raw(&jb, e + 1);
     free(child);
