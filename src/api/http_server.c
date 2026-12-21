@@ -143,7 +143,6 @@
 #include "api/bind_addr.h"
 #include "api/kv_events.h"
 #include "kv_cache/kv_records.h"
-#include "backend/isolate.h"
 #include "api/otlp.h"
 #include "api/http_request.h"
 
@@ -3343,11 +3342,6 @@ static void test_retire_cb(const char *name, void *user) {
 static void api_test_fault_arm_if_marked(const char *body) {
     if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
         atomic_store(&g_fault_armed, 1);
-    /* child-abort, child-segv, child-hang: the fault runs in the
-     * --isolate-engine device process, at the marked request's next step. */
-    const char *tf = getenv("DAVROS_TEST_FAULT");
-    if (tf && strncmp(tf, "child-", 6) == 0 && body && strstr(body, "@@davros-crash-engine@@"))
-        dv_isolate_test_fault_arm();
     if (g_stall_ms > 0 && body && strstr(body, "@@davros-stall@@")) atomic_store(&g_stall_armed, 1);
 }
 
@@ -5255,23 +5249,6 @@ static void on_mem_pressure(int level, void *user) {
  * (log, xtc_dump, _exit 70). On the engine proc; the process ends. */
 static void on_engine_hang(EngineShared *sh, int64_t ran_ns) {
     (void)debug_tail_spill("hung device job");
-    /* --isolate-engine: the hung step is in the device process. Killing it
-     * ends the step; the relay then restarts the engine and the process,
-     * and the server keeps serving. */
-    int k = sh->isolated ? dv_isolate_kill_child() : -1;
-    if (k > 0) {
-        DLOG_ERROR("[engine] a device job has run {:.0} s (--step-timeout {}): killing the device "
-                   "process (--isolate-engine)", (double)ran_ns / 1e9, sh->step_timeout_s);
-        return;
-    }
-    if (k == 0) {
-        DLOG_WARN("[engine] a device job has waited {:.0} s for the device process to restart",
-                  (double)ran_ns / 1e9);
-        return;
-    }
-    if (sh->isolated)
-        DLOG_ERROR("[engine] the device process did not end after SIGKILL (--isolate-engine): "
-                   "the device is lost");
     davros_log_flush();   /* the default ends in _exit, which runs no atexit drain */
     engine_default_on_hang(sh, ran_ns);
 }
@@ -5865,12 +5842,8 @@ static void tls_ctx_free(ApiContext *ctx) {
 /* Everything before the app: the socket, the gate, caches, the engine's
  * tables, the batch core and the device threads. */
 /* Why the --device parts cannot keep disk checkpoints (batch_core_kv_disk,
- * a tensor-parallel part, whose KV is split over its devices, or the
- * isolated device process), or NULL. */
+ * a tensor-parallel part, whose KV is split over its devices), or NULL. */
 static const char *kv_disk_parts(const ApiContext *ctx) {
-    /* The isolate proxy forwards no KV ops and carries the module's name,
-     * so the reason would read "vulkan" (review w8-api8c-3 F7). */
-    if (ctx->server_config.isolate_engine) return "--isolate-engine";
     BatchCoreOptions o;
     memset(&o, 0, sizeof(o));
     o.ops = ctx->part_ops;
@@ -6297,11 +6270,6 @@ TernaryError api_engine_setup(ApiContext *ctx) {
     sh->max_queued_tokens = ctx->server_config.max_queued_tokens;
     sh->queue_timeout_s = ctx->server_config.queue_timeout_s;
     sh->step_timeout_s = ctx->server_config.step_timeout_s;
-    sh->isolated = ctx->server_config.isolate_engine;
-    if (sh->isolated) {
-        dv_isolate_set_engine(&sh->pid, sh->step_timeout_s);
-        sh->device_live_since = dv_isolate_live_since;
-    }
     if (!sh->run_exclusive) { sh->run_exclusive = run_exclusive; sh->run_exclusive_ud = ctx; }
     if (!sh->on_hang) sh->on_hang = on_engine_hang;
     if (!sh->on_lost) sh->on_lost = on_engine_lost;

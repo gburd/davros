@@ -3,7 +3,6 @@
  * device interface. See cli/device_setup.h.
  */
 #include "cli/device_setup.h"
-#include "backend/isolate.h"
 #include "engine/placement.h"
 #include "engine/placement_cache.h"
 
@@ -240,12 +239,10 @@ void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *m
                                                                   : cfg->dim / cfg->n_heads;
     for (int i = 0; i < ctx->n_parts; i++) {
         const DvBackendOps *ops = ctx->part_ops[i];
-        /* The CPU backend's parts, in this process or in an --isolate-engine
-         * child ("cpu-isolated", which takes --kv-type from this one), keep
-         * the CPU's own KV rows (kvq_row_layout; the wide-head cache of a
-         * QK-norm model in F32 at any --kv-type), which the GPU byte counts
-         * below do not describe. */
-        if (strcmp(ops->name, "cpu") == 0 || strcmp(ops->name, "cpu-isolated") == 0) {
+        /* The CPU backend's parts keep the CPU's own KV rows (kvq_row_layout;
+         * the wide-head cache of a QK-norm model in F32 at any --kv-type),
+         * which the GPU byte counts below do not describe. */
+        if (strcmp(ops->name, "cpu") == 0) {
             ctx->part_kv[i] = mc && mc->has_qk_norm                ? "f32"
                               : kv_strategy_kv_type() == KV_TYPE_I8 ? "i8"
                               : kv_strategy_kv_type() == KV_TYPE_I4 ? "i4"
@@ -302,7 +299,6 @@ void device_teardown(ApiContext *ctx) {
         ctx->part_tp[i] = 0;
     }
     ctx->n_parts = 0;
-    if (ctx->server_config.isolate_engine) dv_isolate_stop();
     host_ffn_free(&ctx->moe_split);
     ctx->moe_split_n = 0;
     ctx->multi_device = 0;
@@ -1706,22 +1702,6 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
     return 0;
 }
 
-/* --isolate-engine: the module `name` in a child process (backend/isolate.h).
- * "cpu-isolated" (tests) puts the CPU backend there, so the matrix runs
- * the whole path without a GPU; the parts then count as GPU parts. A
- * --device list loads it once, for its first entry, and its other entries
- * open their devices in the same child (device_isolate_ops). */
-const DvBackendOps *device_isolate_load(const char *name, const DeviceSetupOptions *o,
-                                        ThreadPool *tp, char *err, size_t cap) {
-    const char *mod = strcmp(name, "cpu-isolated") == 0 ? "cpu" : name;
-    if (strcmp(mod, "cpu") == 0 && strcmp(name, "cpu-isolated") != 0) {
-        snprintf(err, cap, "--isolate-engine needs a GPU --device (vulkan, cuda or hip)");
-        return NULL;
-    }
-    DvIsolateModel m = { o->model_path, o->loaded_cfg, tp ? tp->num_threads : 1, o->simd_force };
-    return dv_isolate_start(mod, &m, err, cap);
-}
-
 /* The device bytes of layer l's routed experts (gate, up and down of
  * every expert), as the GGUF stores them. */
 static double expert_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -2219,11 +2199,8 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
 
 /* Why the MoE split cannot run this model on gd, or NULL. */
 static const char *moe_split_why(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
-                                 const TransformerWeights *w, const MoEConfig *mc,
-                                 const DeviceSetupOptions *o) {
+                                 const TransformerWeights *w, const MoEConfig *mc) {
     const char *why = host_ffn_model_ok(w, mc);
-    if (!why && o->isolate)
-        why = "the device process cannot call the host's experts (--isolate-engine)";
     if (!why)
         why = dv_op_has(ops, host_ffn_supported)
                   ? ops->host_ffn_supported(gd, cfg, w, mc)
@@ -2272,7 +2249,7 @@ static int override_mask(const DvBackendOps *ops, DvDevice *gd, const Config *cf
 static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                             const TransformerWeights *w, const MoEConfig *mc, int max_seq,
                             const DeviceSetupOptions *o, int *cpu) {
-    const char *why = moe_split_why(ops, gd, cfg, w, mc, o);
+    const char *why = moe_split_why(ops, gd, cfg, w, mc);
     int is_auto = !o->placement || strcmp(o->placement, "auto") == 0;
     /* --n-cpu-moe 0, or N short of the first MoE layer, leaves every
      * expert on the GPU: no split, as llama.cpp. */
@@ -2364,10 +2341,6 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         fprintf(stderr, "Error: --device %s: --lora adapters run on the CPU only so far\n", o->device);
         return -1;
     }
-    if (o->isolate && cfg->is_encoder) {
-        fprintf(stderr, "Error: --isolate-engine runs a decoder model; not an encoder yet\n");
-        return -1;
-    }
     /* A device list: layers over several devices (ROADMAP 5.6). */
     if (strchr(o->device, ',')) {
         if (device_setup_multi(ctx, cfg, w, mc, tp, max_seq, o) != 0) return -1;
@@ -2382,8 +2355,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     char name[32], err[512] = "";
     int index;
     parse_device(o->device, name, sizeof(name), &index);
-    const DvBackendOps *ops = o->isolate ? device_isolate_load(name, o, tp, err, sizeof(err))
-                                         : dv_backend_load(name, err, sizeof(err));
+    const DvBackendOps *ops = dv_backend_load(name, err, sizeof(err));
     if (!ops) {
         fprintf(stderr, "Error: --device %s: %s\n", o->device, err);
         return -1;
@@ -2457,7 +2429,7 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
         unsigned char *mask = NULL;
         if (o->n_override_tensor > 0) {
             mask = (unsigned char *)calloc((size_t)n_layers, 1);
-            const char *why = moe_split_why(ops, gd, cfg, w, mc, o);
+            const char *why = moe_split_why(ops, gd, cfg, w, mc);
             split = !mask ? -1 : override_mask(ops, gd, cfg, w, mc, o, why, mask);
         } else {
             split = moe_split_wanted(ops, gd, cfg, w, mc, max_seq, o, &cpu_moe);

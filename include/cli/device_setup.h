@@ -31,10 +31,6 @@ typedef struct {
     const int  *layer_list;
     int         layer_list_n;
     const char *layer_list_str; /* as written, for messages */
-    /* --isolate-engine: the device module runs in a child process
-     * (backend/isolate.h); the parent's Config and the model file name
-     * the model the child loads again. */
-    int           isolate;
     const Config *loaded_cfg;   /* the Config as the loader returned it */
     const char   *simd_force;   /* TN_FORCE_BACKEND as main() set it (NULL: auto) */
     /* --tensor-parallel: devices per tensor-parallel group (1 or 0: none);
@@ -146,13 +142,6 @@ int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
  * what holds it ("GPU's memory", "CPU part's KV budget"). Shared by
  * device_setup and device_setup_multi. */
 int device_ctx_cut(const DeviceSetupOptions *o, const char *who, int ctx_len, int max_seq);
-
-/* --isolate-engine: starts the device process with module `name` ("vulkan",
- * "cuda", "hip"; "cpu-isolated" for tests) and returns its proxy ops, or
- * NULL with the reason in err. Once per server: a --device list opens its
- * other entries' devices through the same ops (one child holds them all). */
-const DvBackendOps *device_isolate_load(const char *name, const DeviceSetupOptions *o,
-                                        ThreadPool *tp, char *err, size_t cap);
 
 /* Records in ctx->part_kv the KV cache each part holds, for /v1/config: a
  * CPU part's is --kv-type's; a device's is read from its kv_bytes_per_pos

@@ -635,7 +635,6 @@ set(GPU_SOURCES
 set(BACKEND_SOURCES
     src/backend/backend.c
     src/backend/cpu_backend.c
-    src/backend/isolate.c
 )
 
 set(RAG_SOURCES
@@ -1187,10 +1186,9 @@ if(ENABLE_TESTS)
         set(DST_LIB_SOURCES ${LIB_SOURCES})
         list(FILTER DST_LIB_SOURCES EXCLUDE REGEX
              ".*/(api/http_server|api/engine_child|runtime/xtc_rt|engine/batch_core|cli/batch_cmd)\\.c$")
-        list(FILTER DST_LIB_SOURCES EXCLUDE REGEX ".*/backend/isolate\\.c$")
         list(FILTER DST_LIB_SOURCES EXCLUDE REGEX
              ".*/(cli/cli_app|cli/repl|cli/eval_cmd|cli/quantize_cmd|agent/agent_loop)\\.c$")
-        add_executable(dst_engine tests/dst/engine.c tests/dst/fake_core.c tests/dst/isolate_stub.c
+        add_executable(dst_engine tests/dst/engine.c tests/dst/fake_core.c
                        ${DST_LIB_SOURCES}
                        ${DAVROS_KCOPY_OBJS})
         target_link_libraries(dst_engine PRIVATE xtc_sim Threads::Threads m ${DAVROS_LIBRT} ${CMAKE_DL_LIBS})

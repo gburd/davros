@@ -138,8 +138,7 @@ static int group_runs(MultiDev *d, int *nd, int n, const Config *cfg, const Tran
 /* Opens every device of the list and checks each can run the model.
  * Returns 0, or -1 with the reason printed and nothing left open. */
 static int open_all(const char *list, const Config *cfg, const TransformerWeights *w,
-                    const MoEConfig *mc, ThreadPool *tp, const DeviceSetupOptions *o, MultiDev *d,
-                    int *n_out) {
+                    const MoEConfig *mc, ThreadPool *tp, MultiDev *d, int *n_out) {
     char item[DEVICE_MULTI_MAX][40];
     int n = split_list(list, item, DEVICE_MULTI_MAX);
     if (n < 2) {
@@ -148,22 +147,6 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
         return -1;
     }
     memset(d, 0, (size_t)n * sizeof(*d));
-    /* --isolate-engine: one device process runs one module, and every
-     * entry's device opens in it (iso_name: that module). The entries are
-     * checked before the process starts. */
-    char iso_name[32] = "";
-    const DvBackendOps *iso_ops = NULL;
-    for (int i = 0; o->isolate && i < n; i++) {
-        char name[32];
-        int index;
-        parse_item(item[i], name, sizeof(name), &index);
-        if (strcmp(name, "cpu") == 0 || (i > 0 && strcmp(name, iso_name) != 0)) {
-            fprintf(stderr, "Error: --device %s with --isolate-engine: every entry a GPU of one "
-                    "backend (its device process runs one module), not %s\n", list, item[i]);
-            return -1;
-        }
-        snprintf(iso_name, sizeof(iso_name), "%s", name);
-    }
     for (int i = 0; i < n; i++) {
         char name[32], err[512] = "";
         int index;
@@ -190,9 +173,7 @@ static int open_all(const char *list, const Config *cfg, const TransformerWeight
             close_all(d, i);
             return -1;
         }
-        if (o->isolate && !iso_ops) iso_ops = device_isolate_load(name, o, tp, err, sizeof(err));
-        d[i].ops = o->isolate ? iso_ops
-                   : d[i].is_cpu ? dv_backend_cpu() : dv_backend_load(name, err, sizeof(err));
+        d[i].ops = d[i].is_cpu ? dv_backend_cpu() : dv_backend_load(name, err, sizeof(err));
         if (!d[i].ops) {
             fprintf(stderr, "Error: --device %s: %s\n", item[i], err);
             close_all(d, i);
@@ -641,7 +622,7 @@ int device_setup_multi(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     }
     /* Step 1: open every device, then the split: --gpu-layers' list, or
      * measured. */
-    if (open_all(o->device, cfg, w, mc, tp, o, d, &nd) != 0) return -1;
+    if (open_all(o->device, cfg, w, mc, tp, d, &nd) != 0) return -1;
     size_rooms(d, nd, device_attention(o));
     /* --tensor-parallel: the list's runs are its entries from here on. */
     if (group_runs(d, &nd, o->tp, cfg, w, mc, o->device) != 0) return -1;

@@ -1038,16 +1038,14 @@ DST_CFLAGS  := -std=c99 -Wall -Wextra -Wpedantic -Iinclude -D_POSIX_C_SOURCE=200
 # build at -std=c99 -Wpedantic.
 DST_XTC_CFLAGS = $$($(XTC_SIM_PC) --cflags xtc-sim | sed -E 's/(^| )-I/\1-isystem /g')
 # The objects that include libxtc headers are rebuilt against the sim build
-# (engine) or left out (server, runtime, the --isolate-engine child, whose
-# callers link tests/dst/isolate_stub.c, and the engine process's
+# (engine) or left out (server, runtime, the --isolate-engine process's
 # transport): the rest never see xtc_config.h.
 # The CLI app and the modes that run through it (cli_app.o calls the
 # server's api_engine_set_loop) are left out too: only main.o calls them.
 DST_OBJS    := $(filter-out build/engine/engine.o build/engine/engine_link.o build/engine/device_worker.o \
                build/api/http_server.o \
                build/api/conn_io.o build/runtime/xtc_rt.o build/engine/batch_core.o build/cli/batch_cmd.o \
-               build/backend/isolate.o build/api/engine_child.o \
-               build/cli/cli_app.o build/cli/repl.o build/cli/eval_cmd.o \
+               build/api/engine_child.o build/cli/cli_app.o build/cli/repl.o build/cli/eval_cmd.o \
                build/cli/quantize_cmd.o build/agent/agent_loop.o,$(LIB_OBJS))
 
 # Accel support as in the real build (Linux, FreeBSD), so the engine's GPU
@@ -1070,7 +1068,7 @@ $(XTC_SIM_LIB): $(XTC_SRC)/dist/configure $(XTC_SIM_BUILD)/conf.stamp
 # tests/dst/fake_core.c stands in for the batch core: 2 to 4 parts on as
 # many devices, 2 groups up to one per part, no model.
 DST_XTC_SRCS := src/engine/engine.c src/engine/engine_link.c src/engine/device_worker.c \
-                src/api/conn_io.c tests/dst/fake_core.c tests/dst/isolate_stub.c
+                src/api/conn_io.c tests/dst/fake_core.c
 
 # Compiled as C, linked by the C++ driver, as the test binaries are: chat_template.o is C++, and
 # clang's UBSan needs its C++ runtime (vptr checks), which `clang ... -lstdc++` does not link

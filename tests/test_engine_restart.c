@@ -17,8 +17,6 @@
  *     other procs keep running;
  *   - hang watchdog: a device job longer than step_timeout_s calls on_hang
  *     once (the server's default exits the process), and /ready's flag is set;
- *     under --isolate-engine (sh->isolated) it calls on_hang once per
- *     step_timeout_s instead and never sets the flag;
  *     an exclusive job that reports progress (engine_job_progress, as
  *     generate_ex does after each forward pass) runs past step_timeout_s
  *     untouched, and one that stops reporting trips it about
@@ -253,28 +251,6 @@ static void hang_test(void) {
     SH.step_timeout_s = 0;
     SH.on_hang = NULL;
     atomic_store(&SH.hung, 0);
-}
-
-/* --isolate-engine: the watchdog hands every timeout to on_hang (which
- * kills the device process in the server) and stays armed: once per
- * step_timeout_s while the job stays on the device, never `hung`. */
-static void hang_isolated_test(void) {
-    TestJob t;
-    SH.step_timeout_s = 1;
-    SH.on_hang = count_hang;
-    SH.isolated = 1;
-    atomic_store(&g_hangs, 0);
-    tj_init(&t, "slow-iso", 1600);      /* about 3.2 s on the device */
-    xtc_pid_t eng = admit(&t);
-    TestJob *one[1] = { &t };
-    wait_all(&eng, one, 1, 10000);
-    TEST_ASSERT(t.done == 1, "the slow job finishes (the test hook kills nothing)");
-    int hangs = atomic_load(&g_hangs);
-    TEST_ASSERT(hangs >= 2 && hangs <= 4, "on_hang about once per step_timeout_s (3.2 s at 1 s)");
-    TEST_ASSERT(atomic_load(&SH.hung) == 0, "an isolated engine never reports itself hung");
-    SH.isolated = 0;
-    SH.step_timeout_s = 0;
-    SH.on_hang = NULL;
 }
 
 /* The watchdog's clock is the exclusive job's last progress report: a job
@@ -535,7 +511,6 @@ static void driver(void *arg) {
         RUN_TEST(kill_test);
         RUN_TEST(fault_test);
         RUN_TEST(request_fault_test);
-        RUN_TEST(hang_isolated_test);   /* first: hang_test leaves this engine's watchdog spent */
         RUN_TEST(hang_test);
         RUN_TEST(hang_progress_test);
         RUN_TEST(call_dies_test);

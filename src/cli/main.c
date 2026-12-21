@@ -33,7 +33,6 @@
 #include "core/log.h"
 #include "cli/device_setup.h"
 #include "backend/backend.h"
-#include "backend/isolate.h"
 #include "api/engine_child.h"
 #include "api/otlp.h"
 #include <xtc_xproc.h>
@@ -634,7 +633,6 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
                                batch_given, a->placement, a->placement_reprobe,
                                model_id, mm->tp->num_threads,
                                a->gpu_layer_list, a->gpu_layer_n, a->gpu_layers_str,
-                               0 /* the old device proxy: the engine process runs the device */,
                                mm->loaded_cfg, mm->simd_forced,
                                a->tensor_parallel, a->cpu_moe,
                                a->override_tensor, a->n_override_tensor,
@@ -715,7 +713,6 @@ int main(int argc, char **argv) {
      * register its entry and let libxtc take the run when this is that
      * process (it never returns then; the entry runs davros_main() with
      * the server's prepared arguments). */
-    dv_isolate_register();
     engine_child_register(davros_main);
     (void)xtc_xproc_win_child_maybe(argc, argv);
     return davros_main(argc, argv);
@@ -766,13 +763,7 @@ static int davros_main(int argc, char **argv) {
             return 1;
         }
     }
-    if (args.device && strcmp(args.device, "cpu-isolated") == 0) {
-        /* The proxy it tested is gone: --isolate-engine runs the CPU engine
-         * itself in the engine process. */
-        fprintf(stderr, "Error: --device cpu-isolated is gone; --isolate-engine with --device cpu "
-                        "runs the CPU engine in its own process\n");
-        return 1;
-    }
+
     if (batch) {
         args.server_mode = 1;
         args.web_ui_mode = WEBUI_MODE_OFF;
@@ -1077,7 +1068,6 @@ static int davros_main(int argc, char **argv) {
         p = lm.config;
         w = lm.weights;
         mc = lm.moe_config;
-        /* What --isolate-engine's device process checks its load against. */
         loaded_cfg = lm.config;
         s = lm.state;
         src = lm.src;

@@ -221,6 +221,7 @@ section becomes the version's entry and is published as its release notes. Writi
 ### Removed
 
 - Remove the `adaptive_ai_engine` alias (deprecated in 0.2.0).
+- `--isolate-engine`'s device proxy, which ran only the GPU module in its child process and stepped it from the server, is gone, and with it the `cpu-isolated` test device (`--device cpu-isolated`). `--isolate-engine` now runs the whole engine in its child (see Changed).
 
 ### Added
 - `--draft-model` takes a DFlash draft, a block-diffusion drafter made for its model (a llama.cpp `dflash` GGUF from `convert_hf_to_gguf.py <draft> --target-model-dir <model>`, e.g. z-lab's Qwen3-4B-DFlash-b16 for Qwen3-4B): the server (`--parallel 2` or more) feeds it the model's hidden states at a few layers and it drafts a block of up to `--spec-tokens` tokens in one pass, on the CPU; the text is the text without drafts. `/v1/config` reports `"spec": "dflash"`. On a GPU part speculative decoding stays off with the reason in `spec_note`; DFlash 2 and DSpark drafts are refused at load.

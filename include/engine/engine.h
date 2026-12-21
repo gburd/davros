@@ -227,24 +227,11 @@ typedef struct EngineShared {
      * NULL = engine_default_on_hang. The server spills its xtc_tail ring
      * first; tests substitute their own. */
     void                    (*on_hang)(struct EngineShared *sh, int64_t ran_ns);
-    /* --isolate-engine: the device runs in a child process, so a hung job
-     * ends with that process (on_hang kills it) and the engine restarts.
-     * The watchdog then never sets `hung`, and checks again a timeout
-     * after each on_hang; the server's on_hang exits 70 when a killed
-     * process stays (dv_isolate_kill_child). */
-    int                       isolated;
     /* Called on the engine proc once, when a failed step found its GPU
      * device lost (DvBackendOps.device_lost), after every request it ended
      * was handed its 503 (NULL: nothing more; the engine refuses every
      * request from then on). The server drains and exits 70. */
     void                    (*on_lost)(struct EngineShared *sh);
-    /* --isolate-engine: when the device process now running came up (an
-     * xtc_clock_mono time, 0 while none runs; NULL: always live). A device
-     * job submitted during a restart reaches the device only then, so the
-     * hang watchdog counts its time from the later of the two: the new
-     * process's start is not step time, and a step that hangs on the new
-     * process is still killed a --step-timeout after it reached it. */
-    int64_t                 (*device_live_since)(void);
     /* Called on the engine proc once a drain has finished every job and
      * the devices are idle, before the engine returns (NULL: nothing). The
      * server writes its shutdown KV checkpoints here (ROADMAP 3.15). */

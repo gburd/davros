@@ -354,20 +354,16 @@ void print_usage(const char *prog_name) {
     printf("                      than this (a hung kernel); a supervisor restarts the\n");
     printf("                      process (default: %d; 0 = never). With\n",
            DAVROS_STEP_TIMEOUT_DEFAULT);
-    printf("                      --isolate-engine the device process is killed and\n");
+    printf("                      --isolate-engine the engine process ends and is\n");
     printf("                      restarted instead, and the server keeps serving.\n");
-    printf("  --isolate-engine    With a GPU --device and --server: run the device module\n");
-    printf("                      (Vulkan, CUDA, HIP) in a child process, so a driver\n");
-    printf("                      crash, a hung step or a lost GPU restarts that process,\n");
-    printf("                      not the server (without it a lost GPU exits 70);\n");
-    printf("                      running requests get a retryable 503, queued\n");
-    printf("                      ones are kept. Each step waits for the device in the\n");
-    printf("                      child, so the CPU does not prepare the next step while\n");
-    printf("                      the GPU runs (see CHANGELOG for the cost). Up to 5\n");
-    printf("                      restarts a minute; a 6th failure exits 70. A device\n");
-    printf("                      list runs every GPU in the one child (one backend, no\n");
-    printf("                      cpu entry); decoder models; Linux, macOS and the BSDs.\n");
-    printf("                      Implies --placement single (any other is refused).\n");
+    printf("  --isolate-engine    With --server: run the whole engine (the model, its\n");
+    printf("                      devices, sampling and the KV caches) in a child\n");
+    printf("                      process, so a driver crash, a hung step or a lost GPU\n");
+    printf("                      restarts that process, not the server. Running\n");
+    printf("                      requests get a retryable 503; queued ones keep their\n");
+    printf("                      place. Every placement and device runs as without\n");
+    printf("                      it. Up to 5 restarts a minute; a 6th failure exits\n");
+    printf("                      70. Linux, macOS and the BSDs.\n");
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
     printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
@@ -616,10 +612,6 @@ static int device_item_ok(const char *s, size_t len) {
 }
 
 int device_spec_ok(const char *s) {
-    /* cpu-isolated: the CPU backend behind --isolate-engine's child
-     * process, for tests of that path on hosts with no GPU. Not
-     * documented: tests only. */
-    if (s && strcmp(s, "cpu-isolated") == 0) return 1;
     /* A prefill device (openvino, openvino:NPU, openvino:1) stands alone:
      * it runs prompt chunks beside the CPU, not a range of layers. */
     if (s && strncmp(s, "openvino", 8) == 0 && (!s[8] || (s[8] == ':' && s[9] && !strchr(s, ','))))
