@@ -208,7 +208,7 @@ if(MSVC)
     # No TLS backend: tls_none.c's NOSYS xtc_tls_* stubs, as configure's
     # --with-tls=none, so the server links and refuses --tls-cert at start.
     add_library(xtc STATIC ${XTC_MSVC_SOURCES} ${XTC_SRC}/src/xtc_version.c
-                ${XTC_SRC}/src/xtc_strerror.c ${XTC_SRC}/src/xtc_deprecated.c ${XTC_FCTX})
+                ${XTC_SRC}/src/xtc_strerror.c ${XTC_FCTX})
     target_include_directories(xtc SYSTEM PUBLIC ${XTC_SRC}/src/inc ${XTC_SRC}/src/inc/compat)
     target_compile_definitions(xtc PRIVATE XTC_BUILDING_DLL XTC_TLS_BACKEND_NONE
                                PUBLIC WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)

@@ -3695,7 +3695,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
             xtc_down_info_t di = XTC_DOWN_INFO_INIT;
             uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
             o->msg = msg;
-            if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
+            if (xtc_down_info(msg, sz, &di) == XTC_OK) {
                 o->msg = NULL;
                 xtc_free(msg);
                 if (xtc_pid_eq(di.pid, eng)) {
@@ -4249,7 +4249,7 @@ static int batched_wait(Conn *c, ApiContext *ctx, EngineJob *const *jobs, int n,
         while (done < admitted && xtc_recv(&m, &sz, gone ? -1 : 0) == XTC_OK) {
             xtc_down_info_t di = XTC_DOWN_INFO_INIT;
             const uint8_t kind = sz ? ((uint8_t *)m)[0] : 0;
-            if (xtc_down_decode_ex(m, sz, &di) == XTC_OK) {
+            if (xtc_down_info(m, sz, &di) == XTC_OK) {
                 if (xtc_pid_eq(di.pid, eng)) {
                     eng = engine_wait_restart(esh, eng, ENGINE_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) { xtc_free(m); rc = -503; goto out; }
@@ -4350,7 +4350,7 @@ static int exclusive_wait(Conn *c, ApiContext *ctx, EngineJob *job, const char *
         while (!got && xtc_recv(&m, &sz, gone ? -1 : 0) == XTC_OK) {
             xtc_down_info_t di = XTC_DOWN_INFO_INIT;
             uint8_t kind = sz ? ((uint8_t *)m)[0] : 0;
-            if (xtc_down_decode_ex(m, sz, &di) == XTC_OK) {
+            if (xtc_down_info(m, sz, &di) == XTC_OK) {
                 if (xtc_pid_eq(di.pid, eng)) {
                     eng = engine_wait_restart(esh, eng, ENGINE_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) got = -1;
@@ -4755,7 +4755,7 @@ static int kill_request(xtc_pid_t pid, void *user) {
  * deadline (a client that stopped reading) is killed then. Before, the
  * listener returned at once and the loop stopped as soon as the engine
  * returned, freezing any request proc still writing: its fd, memory and
- * at-exit hook were never run (xtc_loop_fini frees a fiber without them).
+ * at-exit hook were never run (xtc_loop_destroy frees a fiber without them).
  * Runs here, not in api_server_stop's plain thread (where xtc_gate_drain
  * would also work, on a condition variable): the drain must start after the
  * engine has its shutdown message and end before xtc_app_shutdown's drain
@@ -4861,7 +4861,7 @@ static void listener_main(void *arg) {
         co.keepintvl_s = 5;
         co.keepcnt = 3;
         co.user_timeout_ms = (ctx->server_config.client_timeout_s > 0 ? ctx->server_config.client_timeout_s : 30) * 1000;
-        (void)xtc_net_apply_tcp_opts(fd, &co);
+        (void)xtc_net_apply_tcp_opts(fd, &co, NULL);
         Conn *c = (Conn *)calloc(1, sizeof(*c));   /* the request proc's from here */
         xtc_pid_t pid;
         uint64_t ref;

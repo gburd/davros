@@ -120,7 +120,7 @@ static void pump(xtc_pid_t *eng, int64_t timeout_ns) {
     size_t sz = 0;
     if (xtc_recv(&msg, &sz, timeout_ns) != XTC_OK) return;
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
+    if (xtc_down_info(msg, sz, &di) == XTC_OK) {
         if (xtc_pid_eq(di.pid, *eng)) *eng = engine_wait_restart(&SH, *eng, 5LL * 1000000000LL);
     } else if (sz >= sizeof(EngineJobMsg)) {
         uint8_t kind = ((uint8_t *)msg)[0];
@@ -343,7 +343,7 @@ static void request_fault_test(void) {
         size_t sz = 0;
         if (xtc_recv(&msg, &sz, 20LL * 1000000LL) != XTC_OK) continue;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, fp)) {
+        if (xtc_down_info(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, fp)) {
             down = 1;
             reason = di.reason;
         }
@@ -453,7 +453,7 @@ static void forged_down_test(void) {
     /* Every ref the caller's monitor could have: the forged DOWN must match
      * any of them, so it is the flag, not the ref, that turns it away. */
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    TEST_ASSERT(g_down_bytes && xtc_down_decode_ex(g_down_bytes, g_down_len, &di) == XTC_OK,
+    TEST_ASSERT(g_down_bytes && xtc_down_info(g_down_bytes, g_down_len, &di) == XTC_OK,
                 "the copy decodes as a DOWN");
     /* libxtc's DOWN is packed: a kind byte, then the 64-bit monitor ref.
      * Monitor refs count up per process, so the caller's monitor on the
@@ -496,7 +496,7 @@ static void router(void *arg) {
     size_t sz = 0;
     while (xtc_recv(&msg, &sz, 0) == XTC_OK) {
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, eng)) downs++;
+        if (xtc_down_info(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, eng)) downs++;
         xtc_free(msg);
     }
     atomic_store(&g_stale_downs, downs);

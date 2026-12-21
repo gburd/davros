@@ -484,7 +484,7 @@ char *debug_request_trace_json(const char *id, int *found) {
 
 /* /debug/runtime: libxtc's host-tuning findings, each the advisor's sentence
  * in "tuning" and its probe, current and recommended values in "findings".
- * xtc_runtime_tuning_check_ex runs the probes on this thread and touches no
+ * xtc_runtime_tuning_visit runs the probes on this thread and touches no
  * global state, so concurrent requests need no lock. */
 typedef struct { JsonBuf *advice, *fields; int n; } TuningOut;
 
@@ -506,14 +506,14 @@ char *debug_runtime_json(void) {
     jb_init(&fields);
     jb_raw(&jb, "{\"tuning\":[");
     TuningOut t = { &jb, &fields, 0 };
-    int captured = xtc_runtime_tuning_check_ex(add_finding, &t) >= 0;
+    int captured = xtc_runtime_tuning_visit(add_finding, &t, NULL) == XTC_OK;
     char *fj = jb_finish(&fields);
     jb_raw(&jb, "],"); jb_key(&jb, "findings"); jb_raw(&jb, "["); jb_raw(&jb, fj ? fj : ""); jb_raw(&jb, "]");
     free(fj);
     jb_raw(&jb, ","); jb_key(&jb, "count"); jb_int(&jb, t.n);
     jb_raw(&jb, ","); jb_key(&jb, "checked"); jb_bool(&jb, captured);
     jb_raw(&jb, ","); jb_key(&jb, "source");
-    jb_str(&jb, "libxtc xtc_runtime_tuning_check_ex(): read-only host probes (CPU governor, intel_pstate, "
+    jb_str(&jb, "libxtc xtc_runtime_tuning_visit(): read-only host probes (CPU governor, intel_pstate, "
                 "transparent hugepages, vm.swappiness, sched autogroup, io_uring under seccomp); "
                 "an empty list means the host is tuned or the probes do not apply");
     jb_raw(&jb, ","); jb_key(&jb, "libxtc"); jb_str(&jb, xtc_version_string());

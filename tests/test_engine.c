@@ -521,7 +521,7 @@ static void full_mailbox_test(void) {
         size_t sz = 0;
         if (xtc_recv(&msg, &sz, 10LL * 1000000LL) != XTC_OK) continue;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        int down = xtc_down_decode_ex(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, pid);
+        int down = xtc_down_info(msg, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, pid);
         xtc_free(msg);
         if (down) break;
     }

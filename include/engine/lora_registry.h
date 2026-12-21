@@ -23,7 +23,7 @@
  *     retired too, so a reader that found it in an old table never touches
  *     freed memory.
  *   - Retired tables and entries are freed by libxtc's reclaimer thread
- *     (xtc_rcu_retire_async_d) once every reader has left, never on a
+ *     (xtc_rcu_domain_retire_async) once every reader has left, never on a
  *     reader's thread or the server loop: a rank-64 adapter on a 7B model
  *     is hundreds of MB of arrays.
  * A swap (LORA_REG_REPLACE) puts the new adapter under the name in one

@@ -761,7 +761,7 @@ static int match_any(const xtc_msg_info_t *msg, void *ud) { (void)msg; (void)ud;
 static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t *info) {
     EngineLinkState *s = l->state;
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK && (info->flags & XTC_MSG_SYS)) {
+    if (xtc_down_info(msg, sz, &di) == XTC_OK && (info->flags & XTC_MSG_SYS)) {
         if (xtc_pid_eq(di.pid, s->child)) { on_child_death(l); return 1; }
         if (xtc_pid_eq(di.pid, s->sender)) {
             s->sender = XTC_PID_NONE;   /* the channel broke: the child's death follows */
@@ -860,7 +860,7 @@ void engine_link_main(void *arg) {
         void *msg = NULL;
         size_t sz = 0;
         xtc_msg_info_t info = XTC_MSG_INFO_INIT;
-        if (xtc_recv_match_ex(0, match_any, NULL, &msg, &sz, &info, timeout) != XTC_OK) continue;
+        if (xtc_recv_match_info(0, match_any, NULL, &msg, &sz, &info, timeout) != XTC_OK) continue;
         ended = link_handle(l, msg, sz, &info);
         xtc_free(msg);
     }
@@ -1254,7 +1254,7 @@ void engine_child_root(void *arg) {
         size_t sz = 0;
         if (xtc_recv(&m, &sz, -1) != XTC_OK) continue;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        int down = xtc_down_decode_ex(m, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, ch->link_pid);
+        int down = xtc_down_info(m, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, ch->link_pid);
         xtc_free(m);
         if (down) break;
     }

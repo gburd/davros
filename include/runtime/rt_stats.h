@@ -53,7 +53,7 @@ void davros_stats_fini(void);
  * fiber instead of filling the pool's queue ahead of the update checker,
  * the config writer and the trace capture, which call xtc_blocking_run
  * directly. A caller that waits longer than DAVROS_POOL_CREDIT_WAIT_NS gets
- * XTC_E_AGAIN (the route answers 503). The time until a pool thread starts
+ * XTC_E_TIMEDOUT (the route answers 503). The time until a pool thread starts
  * fn goes into davros_stats.pool_wait. Off a proc fn runs inline. Same
  * returns as xtc_blocking_run. */
 #define DAVROS_POOL_WINDOW_DEFAULT 48

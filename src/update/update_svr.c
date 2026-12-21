@@ -178,7 +178,7 @@ static int on_info(void *state, const void *msg, size_t sz) {
     UpdateSvr *u = (UpdateSvr *)state;
     if (xtc_app_is_shutdown_msg(msg, sz)) return XTC_SVR_STOP;
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK && u->in_flight && xtc_pid_eq(di.pid, u->worker)) {
+    if (xtc_down_info(msg, sz, &di) == XTC_OK && u->in_flight && xtc_pid_eq(di.pid, u->worker)) {
         u->in_flight = 0;
         u->worker = XTC_PID_NONE;
     }

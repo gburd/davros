@@ -380,7 +380,7 @@ static void listener_main(void *arg) {
         co.keepintvl_s = WORKER_KEEPINTVL_S;
         co.keepcnt = WORKER_KEEPCNT;
         co.user_timeout_ms = WORKER_PEER_DEAD_S * 1000;
-        (void)xtc_net_apply_tcp_opts(fd, &co);
+        (void)xtc_net_apply_tcp_opts(fd, &co, NULL);
         accept_one(wk, fd);
     }
 }

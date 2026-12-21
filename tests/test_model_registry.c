@@ -294,12 +294,12 @@ static void test_concurrent_reclaim(void) {
     ModelRegistry r;
     TEST_ASSERT(model_registry_init(&r, &k_ops, 0) == MODEL_REG_OK, "init");
     enum { NT = 4, N = 20000 };
-    uint64_t e0 = xtc_rcu_current_epoch_d(r.rcu);
+    uint64_t e0 = xtc_rcu_domain_current_epoch(r.rcu);
     pthread_t th[NT];
     ReclaimArg ra = { &r, N };
     for (int i = 0; i < NT; i++) pthread_create(&th[i], NULL, reclaimer, &ra);
     for (int i = 0; i < NT; i++) pthread_join(th[i], NULL);
-    uint64_t adv = xtc_rcu_current_epoch_d(r.rcu) - e0;
+    uint64_t adv = xtc_rcu_domain_current_epoch(r.rcu) - e0;
     if (adv != 2ull * NT * N) printf("    epoch advanced %llu, expected %llu\n",
                                      (unsigned long long)adv, 2ull * NT * N);
     TEST_ASSERT(adv == 2ull * NT * N, "every reclaim's two epoch advances happened");

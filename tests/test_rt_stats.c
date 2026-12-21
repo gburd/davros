@@ -25,6 +25,10 @@
 #include <xtc_trace.h>
 
 #include <xtc_fs.h>
+#include <xtc_dispatch.h>
+#include <xtc_future.h>
+#include <xtc_inject.h>
+#include <xtc_loop.h>
 #include <stdatomic.h>
 
 #include <pthread.h>
@@ -360,6 +364,52 @@ static void test_device_thread_identity(void) {
     davros_rt_shutdown();
 }
 
+/* stop_join while the last completion fiber has not run: its loop is not
+ * running, so the 5 s wait for the fiber's future runs out, and the worker
+ * must stay allocated for the fiber, which runs once the loop does. A run-out
+ * read as a completion frees the worker under the fiber, which then writes
+ * freed memory (an ASan report): libxtc 3.0's XTC_E_TIMEDOUT tested against
+ * 2.x's XTC_E_AGAIN did that. */
+static DeviceWorker *g_kept;   /* the worker stop_join keeps: reachable, for LSan */
+static atomic_int g_dispatched;
+
+static void job_completed(const char *name, void *user) {
+    (void)name; (void)user;
+    atomic_store(&g_dispatched, 1);
+}
+
+static int stop_loop(void *arg) { return xtc_loop_stop((xtc_loop_t *)arg); }
+
+static void test_stop_join_keeps_a_live_fiber(void) {
+    TEST_ASSERT_EQ(davros_rt_init(), 0, "init");
+    xtc_loop_t *loop = NULL;
+    TEST_ASSERT_EQ(xtc_loop_create(&loop), XTC_OK, "loop");
+    DeviceWorker *dw = loop ? device_worker_start("stuck") : NULL;
+    TEST_ASSERT(dw != NULL, "worker");
+    if (!dw) { if (loop) xtc_loop_destroy(loop); return; }
+    TEST_ASSERT_EQ(xtc_inject_attach("davros.device.completed", job_completed, NULL), XTC_OK,
+                   "attach");
+    device_worker_set_loop(dw, loop);
+    TEST_ASSERT_EQ(device_worker_submit(dw, nop_job, NULL, XTC_PID_NONE, 7), 0, "submit");
+    for (int i = 0; i < 5000 && !atomic_load(&g_dispatched); i++)
+        (void)xtc_thrd_sleep_ns(1000000LL);
+    TEST_ASSERT(atomic_load(&g_dispatched), "the completion went to the loop");
+    (void)xtc_inject_detach("davros.device.completed");
+
+    /* The fiber is queued on the idle loop: stop_join gives up on it and
+     * keeps the worker. Then the loop runs the fiber, and a second one that
+     * stops the loop. */
+    device_worker_stop_join(dw);
+    g_kept = dw;
+    xtc_future_t *stopped = NULL;
+    TEST_ASSERT_EQ(xtc_dispatch(loop, stop_loop, loop, &stopped, NULL), XTC_OK, "stopper");
+    (void)xtc_loop_run(loop);
+    if (stopped) (void)xtc_future_wait(stopped, NULL, 1000000000LL);
+    TEST_ASSERT(device_worker_idle(g_kept), "the late fiber finished on the kept worker");
+    xtc_loop_destroy(loop);
+    davros_rt_shutdown();
+}
+
 /* /debug/trace?id=: a request's events are its proc's, from its
  * DV_TAIL_REQUEST to its DV_TAIL_END (or the proc's next request); device
  * steps count only while one of its choices runs; another proc's events and
@@ -451,6 +501,7 @@ int main(void) {
     RUN_TEST(test_debug_runtime);
     RUN_TEST(test_tail_spill);
     RUN_TEST(test_device_thread_identity);
+    RUN_TEST(test_stop_join_keeps_a_live_fiber);
     RUN_TEST(test_request_trace);
     TEST_SUMMARY();
 }

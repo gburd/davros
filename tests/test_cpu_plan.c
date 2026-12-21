@@ -147,7 +147,7 @@ typedef struct { atomic_int cpu[8]; } SeenCpus;
 
 static void see_cpu(void *arg, int thread_id, int start, int end) {
     (void)start; (void)end;
-    xtc_topo_cpu_t t[2] = { XTC_TOPO_CPU_INIT, XTC_TOPO_CPU_INIT };
+    xtc_topology_cpu_t t[2] = { XTC_TOPOLOGY_CPU_INIT, XTC_TOPOLOGY_CPU_INIT };
     int n = xtc_topology(t, 2);
     if (thread_id < 8) atomic_store(&((SeenCpus *)arg)->cpu[thread_id], n == 1 ? t[0].cpu : -1);
 }

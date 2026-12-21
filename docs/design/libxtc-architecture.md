@@ -35,9 +35,9 @@ Measurements quoted here were taken on the authoring host, a 48-CPU x86-64 Linux
 | Admission | An engine-owned strict-FIFO unit queue replaces `GenQueue`. Connections are capped with `xtc_res` FDS metering on `xtc_net_accept`. Mailboxes are bounded. `xtc_credit` and `xtc_sem` are not used, because they cannot give strict FIFO for multi-unit waiters. |
 | Cancellation | The engine owns the id→job table (replaces `CancelState`). It monitors every request proc, so a dead client or a dead request proc cancels its job. In-step cancellation stays cooperative, through the per-token callback flag. |
 | Supervision | Root `ONE_FOR_ONE` supervisor, intensity set explicitly. Children: `engine`, `http_listener`, `update_checker`, `config_writer`. Request procs are unsupervised (`TEMPORARY`) and are monitored by the listener and the engine. |
-| Fiber stack | 256 KiB, set process-wide with `xtc_set_stack_size` before `xtc_app_create`. Rule: no model compute, tokenization or template rendering on a fiber. That work runs on a device thread or on the blocking pool. |
+| Fiber stack | 256 KiB, set process-wide with `xtc_runtime_set_stack_size` before `xtc_app_create`. Rule: no model compute, tokenization or template rendering on a fiber. That work runs on a device thread or on the blocking pool. |
 | HTTP | Keep the hand-written parser. Move I/O to `xtc_net_listen` / `xtc_net_accept` / non-blocking `recv`/`send` plus `xtc_proc_wait_fd` with deadlines. No TLS at first (§4). |
-| Build | git submodule `third_party/libxtc` pinned to `v2.1.2`, built out-of-source per davros variant by `dist/configure` (the canonical build), included with `-isystem`. Configure flags: `--with-tls=none --with-io-backend=epoll --with-accel=no` until a GPU phase needs accel. |
+| Build | git submodule `third_party/libxtc` pinned to `v2026.12.21` (ABI 3.0.0; `v2.1.2` when this was written), built out-of-source per davros variant by `dist/configure` (the canonical build), included with `-isystem`. Configure flags: `--with-tls=none --with-io-backend=epoll --with-accel=no` until a GPU phase needs accel. |
 | Sanitizers | ASan/UBSan: libxtc built with the same flags per variant. TSan: libxtc's fiber annotations exist only for clang, so the TSan tier that links libxtc moves to clang. |
 
 ---
@@ -189,15 +189,15 @@ A second device worker in the same process (§6, P4) needs these fixed first.
 |---|---|---|
 | Application lifecycle, root supervisor, registry | `xtc_app_create/start/run/shutdown/destroy`, `xtc_app_drain_on_signal` | `src/inc/xtc_app.h`; example `libxtc-examples/03_supervised_app.c` |
 | Supervision | `xtc_sup_*`, `xtc_child_spec_t` (policy PERMANENT/TRANSIENT/TEMPORARY), strategies, restart intensity | `src/inc/xtc_orc.h`, `docs/guide/04-supervision.md`, `man/man3/xtc_supervisor.3` |
-| Processes, mailboxes, monitors | `xtc_proc_spawn[_monitor]`, `xtc_send`, `xtc_recv[_match]`, `xtc_monitor`, `xtc_down_decode_ex`, `xtc_proc_mailbox_stats` | `src/inc/xtc_proc.h`, `docs/guide/03-processes-and-messages.md` |
+| Processes, mailboxes, monitors | `xtc_proc_spawn[_monitor]`, `xtc_send`, `xtc_recv[_match]`, `xtc_monitor`, `xtc_down_info`, `xtc_proc_mailbox_stats` | `src/inc/xtc_proc.h`, `docs/guide/03-processes-and-messages.md` |
 | Request/reply | `xtc_svr_*` (gen_server), `xtc_svr_call` | `src/inc/xtc_svr.h` |
 | Sockets | `xtc_net_listen`, `xtc_net_accept` (non-blocking, CLOEXEC, FDS-metered), `xtc_proc_wait_fd` (wakes on fd readiness **or** mailbox **or** timeout) | `src/inc/xtc_net.h`, `xtc_proc.h:508-559` |
-| Blocking work off the loop | `xtc_blocking_run`, `xtc_blocking_pool_size` | `src/inc/xtc_blocking.h`, `docs/guide/05-blocking-and-io.md` |
+| Blocking work off the loop | `xtc_blocking_run`, `xtc_runtime_set_blocking_threads` | `src/inc/xtc_blocking.h`, `docs/guide/05-blocking-and-io.md` |
 | Foreign thread → proc | `xtc_send` from any OS thread wakes the receiver (WAKE GUARANTEE, `xtc_proc.h:409-428`); `xtc_proc_wake`; `xtc_promise_set` from any thread | `xtc_proc.h`, `src/inc/xtc_future.h:31,69` |
 | Accelerator completion | `xtc_accel_wait_fence` (park on a sync_file/eventfd), `xtc_accel_run_blocking`, `xtc_accel_probe` | `src/inc/xtc_accel.h` |
 | Resource bounds | `xtc_res` (TASKS, FDS with `xtc_res_attach_net`, INBOX_MSGS), `mailbox_cap` + watermark | `src/inc/xtc_res.h`, `docs/guide/06-resource-limits.md` |
 | Scheduling weight on the I/O loop | `xtc_exec_class_create` (shares, latency bound; 16 per loop), `xtc_proc_set_class` | `src/inc/xtc_exec.h:197-233`, `docs/guide/08-scheduling.md` |
-| Stall detection | `xtc_loop_set_stall_budget/cb`, `xtc_loop_stall_count`, `xtc_yield_set_budget` / `xtc_yield_if_due` | `xtc_exec.h:236-266`, `src/inc/xtc_async.h:69-87` |
+| Stall detection | `xtc_loop_set_stall_budget/cb`, `xtc_loop_stall_count`, `xtc_loop_set_yield_budget` / `xtc_yield_if_due` | `xtc_exec.h:236-266`, `src/inc/xtc_async.h:69-87` |
 | Fault containment, cleanup | `xtc_fault_guard_install`, `xtc_proc_at_exit`, `xtc_scope`/`xtc_bracket`, `xtc_uncancelable`, `xtc_proc_critical_enter` | `xtc_proc.h:640-940`, `docs/philosophy/let-it-crash.md` |
 | Child OS processes | `xtc_osproc_spawn/wait/signal` (pidfd, no SIGCHLD handler) | `src/inc/xtc_osproc.h` |
 | Metrics, tracing | `xtc_counter/gauge/hist`, `xtc_metrics_iterate`, `xtc_tail_from_env`, `xtc_tail_spill_dial9`, `xtc_trace_causal_enable` | `src/inc/xtc_stats.h`, `src/inc/xtc_tail.h`, `docs/guide/10-observability.md` |
@@ -227,7 +227,7 @@ A second device worker in the same process (§6, P4) needs these fixed first.
 
 1. **Fiber stack size.** The default is 64 KiB with a guard page (`xtc_async.h:89-93`,
    `src/evt/coro_fctx.c:264`). It is process-wide and applies to later spawns.
-   `xtc_set_stack_size` rounds up to a page and rejects anything below 16 KiB. An overflow
+   `xtc_runtime_set_stack_size` rounds up to a page and rejects anything below 16 KiB. An overflow
    into the guard page is **not** contained: the fault handler detects it and escalates to
    process abort (`src/ptc/proc.c`, `__xtc_fault_handler`, stack-overflow check). Known
    incidents:
@@ -261,7 +261,7 @@ A second device worker in the same process (§6, P4) needs these fixed first.
 
    Decision: 256 KiB for every variant, and no compute, tokenization or template
    rendering on fibers. Stacks are reserved address space; only touched pages are
-   committed, and `xtc_stack_reclaim_enable` can return the tail on park.
+   committed, and `xtc_runtime_set_stack_reclaim` can return the tail on park.
 2. **Never block the loop thread** (`docs/guide/transitioning.md` Shift 2). `pthread_mutex`
    held across a yield deadlocks the loop. Use `xtc_amutex` if a fiber lock is ever needed;
    this design needs none. `nanosleep` on a loop stalls every proc; use `xtc_proc_sleep`.
@@ -273,8 +273,9 @@ A second device worker in the same process (§6, P4) needs these fixed first.
    correct only if fibers do not migrate.
 4. **Blocking pool.** It auto-sizes to `max(4, online CPUs)` workers, capped at 64
    (`xtc_blocking.h:72-84`). On the 48-CPU host that is 48 idle threads, so davros calls
-   `xtc_blocking_pool_size(4)` before first use. A kill of a proc inside `xtc_blocking_run`
-   lands only when the function returns (`KNOWN_ISSUES.md:283-310`). Up to 65 536 calls can
+   `xtc_runtime_set_blocking_threads(4)` before first use. A kill of a proc inside
+   `xtc_blocking_run` lands only when the function returns (`KNOWN_ISSUES.md:283-310`). Up to 65 536
+   calls can
    queue (`src/ptc/blocking.c:230`).
 5. **`xtc_accel_wait_fence` vs `xtc_accel_run_blocking`.**
    - `wait_fence` parks on a pollable fd and holds no thread, but it is Linux DRM only and
@@ -341,7 +342,7 @@ A second device worker in the same process (§6, P4) needs these fixed first.
 | Main = libxtc loop 0 | 1 | Runs `xtc_app_run`. Every proc lives here: root supervisor, listener, request procs, engine, update checker, config writer. |
 | CPU device thread | 1 | Persistent. Runs one step at a time and is the K-5 caller of `threadpool_dispatch`. |
 | K-5 pool workers | T−1 | Unchanged. |
-| libxtc blocking pool | libxtc's default since 2026-11-12: max(4, CPUs), growing to 64 (was `xtc_blocking_pool_size(4)`) | Prompt preparation (template + tokenization), large-body JSON parse, image decode, `--static-dir` reads, config save, update check. |
+| libxtc blocking pool | libxtc's default since 2026-11-12: max(4, CPUs), growing to 64 (was `xtc_runtime_set_blocking_threads(4)`) | Prompt preparation (template + tokenization), large-body JSON parse, image decode, `--static-dir` reads, config save, update check. |
 
 Total: T compute threads, as today. T7's role moves to the device thread. T5/T6 become
 fibers on loop 0, and T8 becomes a proc plus a pool call. There are no detached threads.
@@ -694,7 +695,7 @@ has started (§7, Q9).
 | 10 | any request → engine | `CANCEL_BY_ID`, `STATS`, `CLEAR_CACHES` | `xtc_svr_call` | replies: `{matched}`, `{slots, busy, waiting, kv_committed, kv_budget}`, `{ok\|busy}` |
 | 11 | engine → device thread | `STEP{plan*}` / `EXCLUSIVE{job*}` | `device_worker_submit` (mutex + cond, one slot) | the plan and its sessions belong to the device thread until #12 |
 | 12 | device thread → engine | `STEP_DONE{generation, plan*, err}` / `STEP_SUBMITTED{fence_fd}` | `xtc_send` from a foreign thread to `EngineResources.owner` | ownership returns to the engine |
-| 13 | runtime → engine, request, listener | `DOWN` | `xtc_monitor` | decoded with `xtc_down_decode_ex` |
+| 13 | runtime → engine, request, listener | `DOWN` | `xtc_monitor` | decoded with `xtc_down_info` |
 | 14 | request → update_checker | `GET`, `CHECK_NOW` | `xtc_svr_call` | reply: an `UpdateInfo` copy |
 | 15 | request → config_writer | `SAVE{json}` | `xtc_svr_call` | reply: `{status, body}` |
 | 16 | app → static children | `XTC_APP_SHUTDOWN_MSG` | `xtc_app_shutdown` (from `xtc_app_drain_on_signal`) | |
@@ -762,9 +763,17 @@ dependency on `generation_mutex` (`http_server.c:610`).
 
 ### 5.1 How libxtc is consumed
 
-- **Submodule** `third_party/libxtc` (codeberg `gregburd/libxtc`), pinned at tag `v2.1.2`.
-  Initialized without `--recursive`: libxtc's `examples/` submodule is not needed, and
-  configure says so and skips those tests.
+- **Submodule** `third_party/libxtc` (codeberg `gregburd/libxtc`), pinned at tag `v2.1.2` when
+  this was written and at `v2026.12.21` (ABI level 3.0.0, a development release of libxtc's 3
+  line) since 2026-12-21. Initialized without `--recursive`: libxtc's `examples/` submodule is
+  not needed, and configure says so and skips those tests.
+- **libxtc 3.0's outcome codes.** Every timed wait returns `XTC_E_TIMEDOUT` when it runs out
+  (2.x returned `XTC_E_AGAIN` from most of them), and `XTC_E_AGAIN` means only "would block
+  now" (an `XTC_NOWAIT` try, a full mailbox, a non-blocking accept or TLS step). davros tests a
+  run-out with `xtc_err_is_timeout(rc)`, never against either code. The compiler finds none of
+  these sites: the census in libxtc's `docs/upgrading-3.0.md` lists the timed calls, and each
+  davros caller is read against it at a libxtc bump. A call made outside its `@context` tag is
+  `XTC_E_STATE` in 3.0; davros branches on no wrong-context code.
 - Considered and rejected:
   - pkg-config `xtc`: needs a system install that matches davros's variant flags, and the
     portable `make dist` needs a specific static build.
@@ -898,16 +907,16 @@ thread (below).
   - `.gitmodules`, `third_party/libxtc` @ `v2.1.2`;
   - `Makefile` (§5.2), `CMakeLists.txt` (§5.3), `.github/workflows/{ci,release,security_audit}.yml`
     (submodules, cache);
-  - new `src/runtime/xtc_rt.c` + `include/runtime/xtc_rt.h`:
-    - `davros_rt_init()`: `xtc_set_stack_size(256 KiB)`, `xtc_blocking_pool_size(4)`;
-      called only in server mode, after `tn_simd_init` and calibration;
+  - new `src/runtime/xtc_rt.c` + `include/runtime/xtc_rt.h`: - `davros_rt_init()`:
+    `xtc_runtime_set_stack_size(256 KiB)`, `xtc_runtime_set_blocking_threads(4)`; called only in
+    server mode, after `tn_simd_init` and calibration;
     - `davros_rt_version()`;
   - `src/cli/main.c` `--version` also prints `libxtc <xtc_version_string()>`;
   - `NOTICE`, `docs/ai/project-overview.md`, `docs/ai/decision-log.md`.
 - **Tests:**
   - new `tests/test_xtc_runtime.c`: an `xtc_app` with one child that checks
-    `xtc_stack_size() == 256 KiB`, round-trips `xtc_send`/`xtc_recv`, runs `xtc_blocking_run`
-    on a painted 200 KiB stack buffer, and verifies a clean `xtc_app_destroy` +
+    `xtc_runtime_get_stack_size() == 256 KiB`, round-trips `xtc_send`/`xtc_recv`, runs
+    `xtc_blocking_run` on a painted 200 KiB stack buffer, and verifies a clean `xtc_app_destroy` +
     `xtc_blocking_shutdown` under LSan;
   - `release.yml`: `ldd davros` still shows libc/libm only.
 - **Risks:**

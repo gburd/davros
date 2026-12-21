@@ -76,7 +76,7 @@ static int wait_ready(int fd, int want_write, int64_t deadline_ns) {
         uint32_t interest = (want_write ? XTC_IO_WRITABLE : XTC_IO_READABLE) | XTC_IO_HUP | XTC_IO_ERR |
                             XTC_WAIT_FD_ONLY;
         int rc = xtc_proc_wait_fd(fd, interest, left, &rev);
-        return rc == XTC_OK ? 0 : -1;   /* XTC_E_AGAIN: the deadline */
+        return rc == XTC_OK ? 0 : -1;   /* XTC_E_TIMEDOUT: the deadline */
     }
     int ms = left < 0 ? -1 : (int)((left + 999999) / 1000000);
     return sock_poll(fd, want_write, ms) > 0 ? 0 : -1;

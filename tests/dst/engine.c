@@ -485,7 +485,7 @@ static void request_main(void *arg) {
         size_t sz = 0;
         if (xtc_recv(&msg, &sz, timeout) != XTC_OK) continue;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
+        if (xtc_down_info(msg, sz, &di) == XTC_OK) {
             xtc_free(msg);
             if (xtc_pid_eq(di.pid, eng)) {
                 eng = engine_wait_restart(r->sh, eng, 5000 * MS);
@@ -607,7 +607,7 @@ static void relay_main(void *arg) {
         size_t n = 0;
         if (xtc_recv(&m, &n, -1) != XTC_OK) continue;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        if (xtc_down_decode_ex(m, n, &di) == XTC_OK) {
+        if (xtc_down_info(m, n, &di) == XTC_OK) {
             xtc_free(m);
             int link_down = watching_link && xtc_pid_eq(di.pid, inc->C.link_pid);
             if (xtc_pid_eq(di.pid, inc->root) && !watching_link &&
@@ -878,7 +878,7 @@ static void wait_down(xtc_pid_t pid, const void *msg, size_t n) {
         size_t sz = 0;
         if (xtc_recv(&m, &sz, 5000 * MS) != XTC_OK) return;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        int down = xtc_down_decode_ex(m, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, pid);
+        int down = xtc_down_info(m, sz, &di) == XTC_OK && xtc_pid_eq(di.pid, pid);
         xtc_free(m);
         if (down) return;
     }

@@ -180,7 +180,7 @@ static void read_fiber(void *arg) {
     int ok = read_expert(c, j) == 0;
     /* tests: an expert's reads just finished (an attached test fails them) */
     XTC_INJECTION_POINT("davros.expert_cache.read_done");
-    if (ok && xtc_inject_check("davros.expert_cache.fail_read")) ok = 0;
+    if (ok && xtc_inject_has_attachment("davros.expert_cache.fail_read")) ok = 0;
     pthread_mutex_lock(&c->mu);
     if (!ok) sl->failed = 1;
     else c->st.read_bytes += j->span[0] + j->span[1] + j->span[2];
@@ -379,7 +379,7 @@ static int start_loop(ExpertCache *c) {
     const int lrc = xtc_loop_create(&c->loop);
     xtc_runtime_set_iowq_workers(bound, unbound);
     if (lrc != XTC_OK) return -1;
-    if (xtc_notify_create(&c->stop) != XTC_OK) return -1;
+    if (xtc_notify_create(NULL, &c->stop) != XTC_OK) return -1;
     xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
     po.name = "expert-io";
     xtc_pid_t pid;

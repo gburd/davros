@@ -182,9 +182,9 @@ static void walk_add(CpuidWalk *w, const CacheInfo *one, int found, int next_cpu
  * affinity alone. */
 static void *cpuid_walk_main(void *arg) {
     CpuidWalk *w = (CpuidWalk *)arg;
-    xtc_topo_cpu_t first = XTC_TOPO_CPU_INIT;
+    xtc_topology_cpu_t first = XTC_TOPOLOGY_CPU_INIT;
     int n = xtc_topology(&first, 1);
-    xtc_topo_cpu_t *cpus = n > 0 ? (xtc_topo_cpu_t *)calloc((size_t)n, sizeof(*cpus)) : NULL;
+    xtc_topology_cpu_t *cpus = n > 0 ? (xtc_topology_cpu_t *)calloc((size_t)n, sizeof(*cpus)) : NULL;
     if (cpus) {
         cpus[0].size = sizeof(cpus[0]);
         int got = xtc_topology(cpus, n);   /* a CPU that came online since counts, unlisted */
@@ -229,7 +229,7 @@ static int cpuid_walk(CacheInfo *ci) {
     w->refs = 2;
     w->at_cpu = -1;
     pthread_t th;
-    if (xtc_notify_create(&w->tick) != XTC_OK ||
+    if (xtc_notify_create(NULL, &w->tick) != XTC_OK ||
         pthread_create(&th, NULL, cpuid_walk_main, w) != 0) {
         if (w->tick) xtc_notify_destroy(w->tick);
         pthread_mutex_destroy(&w->mu);

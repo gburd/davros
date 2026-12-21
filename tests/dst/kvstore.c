@@ -637,7 +637,7 @@ static void coordinator_main(void *arg) {
             size_t sz = 0;
             if (xtc_recv(&m, &sz, 5 * MS) != XTC_OK) continue;
             xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-            const int down = xtc_down_decode_ex(m, sz, &di) == XTC_OK && di.ref == sref;
+            const int down = xtc_down_info(m, sz, &di) == XTC_OK && di.ref == sref;
             xtc_free(m);
             if (down) { g_drain_ended = 1; break; }
         }

@@ -116,8 +116,8 @@ void threadpool_dispatch_chunked(ThreadPool *tp, tn_task_fn fn, void *arg,
     long long t_begin = (long long)xtc_clock_mono();
     /* xtc_par calls fn as worker 0 (the caller) .. n-1: the per-thread
      * scratch indexing the tasks use. Its join time is the barrier. */
-    xtc_par_stats_t s0 = XTC_PAR_STATS_INIT, s1 = XTC_PAR_STATS_INIT;
-    (void)xtc_par_stats(tp->par, &s0);
+    xtc_par_stat_t s0 = XTC_PAR_STAT_INIT, s1 = XTC_PAR_STAT_INIT;
+    (void)xtc_par_stat(tp->par, &s0);
     /* XTC_E_STATE: a dispatch overlapping one in flight (another thread, or
      * from inside fn), which is a davros bug: nothing ran, and returning
      * would hand the caller stale output. Not inline either: that would
@@ -125,7 +125,7 @@ void threadpool_dispatch_chunked(ThreadPool *tp, tn_task_fn fn, void *arg,
     int rc = xtc_par_run(tp->par, (xtc_par_fn)fn, arg, total, chunk);
     XTC_ASSERT_F(rc == XTC_OK, "[threading] the simd pool refused a dispatch of %d items (%d): "
                  "a dispatch overlapped one in flight", total, rc);
-    (void)xtc_par_stats(tp->par, &s1);
+    (void)xtc_par_stat(tp->par, &s1);
     long long t_end = (long long)xtc_clock_mono();
     atomic_fetch_add_explicit(&tp->dispatch_ns, t_end - t_begin, memory_order_relaxed);
     atomic_fetch_add_explicit(&tp->barrier_ns, s1.join_ns - s0.join_ns, memory_order_relaxed);

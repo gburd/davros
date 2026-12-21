@@ -1334,7 +1334,7 @@ static void begin_shutdown(Engine *e) {
 
 static void handle(Engine *e, void *msg, size_t sz) {
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) { on_down(e, di.pid); return; }
+    if (xtc_down_info(msg, sz, &di) == XTC_OK) { on_down(e, di.pid); return; }
     xtc_room_info_t room = XTC_ROOM_INFO_INIT;
     if (xtc_room_decode(msg, sz, &room) == XTC_OK) {
         if (!DAVROS_DST_BUG(DST_BUG_ROOM_IGNORED)) resend_finished(e, room.pid, room.ref);
@@ -1737,7 +1737,7 @@ static int match_call(const xtc_msg_info_t *msg, void *ud) {
     if (msg->data_size >= sizeof(EngineReplyMsg) && ((const uint8_t *)msg->data)[0] == ENGINE_REPLY)
         return 1;
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    return (msg->flags & XTC_MSG_SYS) && xtc_down_decode_ex(msg->data, msg->data_size, &di) == XTC_OK &&
+    return (msg->flags & XTC_MSG_SYS) && xtc_down_info(msg->data, msg->data_size, &di) == XTC_OK &&
            di.ref == cm->ref;
 }
 
@@ -1761,7 +1761,7 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
     size_t rs = 0;
     int ok = -1;
     if (xtc_send(eng, &m, sizeof(m)) == XTC_OK &&
-        xtc_recv_match_ex(mark, match_call, &cm, &r, &rs, NULL, timeout_ns) == XTC_OK &&
+        xtc_recv_match_info(mark, match_call, &cm, &r, &rs, NULL, timeout_ns) == XTC_OK &&
         rs >= sizeof(EngineReplyMsg) && ((uint8_t *)r)[0] == ENGINE_REPLY)
         ok = ((EngineReplyMsg *)r)->ok;
     xtc_free(r);

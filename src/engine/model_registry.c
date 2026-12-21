@@ -85,7 +85,7 @@ static void entry_free_cb(void *p) {
  * out of memory) waits on the domain's synchronous list, which the next
  * model_registry_reclaim frees. */
 static void retire(ModelRegistry *r, void *p, xtc_rcu_free_fn fn) {
-    if (xtc_rcu_retire_async_d(r->rcu, p, fn) != XTC_OK) xtc_rcu_retire_d(r->rcu, p, fn);
+    if (xtc_rcu_domain_retire_async(r->rcu, p, fn) != XTC_OK) xtc_rcu_domain_retire(r->rcu, p, fn);
 }
 
 /* Drops one reference; the last one retires the entry. */
@@ -152,7 +152,7 @@ int model_registry_init(ModelRegistry *r, const ModelLoaderOps *ops, size_t budg
     r->ops = *ops;
     r->budget_bytes = budget_bytes;
     ModelTable *t = table_new(0);
-    if (!t || xtc_amutex_create(&r->wmu) != XTC_OK || xtc_notify_create(&r->freed_note) != XTC_OK ||
+    if (!t || xtc_amutex_create(&r->wmu) != XTC_OK || xtc_notify_create(NULL, &r->freed_note) != XTC_OK ||
         xtc_rcu_domain_create(&r->rcu) != XTC_OK) {
         if (r->wmu) xtc_amutex_destroy(r->wmu);
         if (r->freed_note) xtc_notify_destroy(r->freed_note);
@@ -200,8 +200,8 @@ void model_registry_reclaim(ModelRegistry *r) {
      * reclaimer could not take (retire's fallback). Since libxtc 2.4 two
      * synchronizers at once each advance the epoch (report 22), so
      * callers need no turn-taking. */
-    xtc_rcu_synchronize_d(r->rcu);
-    xtc_rcu_synchronize_d(r->rcu);
+    xtc_rcu_domain_synchronize(r->rcu);
+    xtc_rcu_domain_synchronize(r->rcu);
     /* The last free signals freed_note; a stored signal from an earlier
      * round only costs one more look. */
     const int64_t deadline = xtc_clock_mono() + 10LL * 1000 * 1000 * 1000;
@@ -216,7 +216,7 @@ void model_registry_reclaim(ModelRegistry *r) {
 ModelEntry *model_registry_acquire(ModelRegistry *r, const char *name) {
     if (!r || !name || !r->wmu) return NULL;
     ModelEntry *got = NULL;
-    xtc_rcu_read_lock_d(r->rcu);
+    xtc_rcu_domain_read_lock(r->rcu);
     for (;;) {
         const ModelTable *t = table_get(r);
         int i = find(t, name);
@@ -229,7 +229,7 @@ ModelEntry *model_registry_acquire(ModelRegistry *r, const char *name) {
          * published one, and the new one has the replacement, if any. */
         if (table_get(r) == t) break;
     }
-    xtc_rcu_read_unlock_d(r->rcu);
+    xtc_rcu_domain_read_unlock(r->rcu);
     if (got) atomic_store(&got->last_used_ns, (long long)xtc_clock_mono());
     return got;
 }
@@ -419,14 +419,14 @@ int model_registry_expire(ModelRegistry *r, int64_t now_ns, int64_t keep_alive_n
 int model_registry_room(ModelRegistry *r, const char *keep_name, size_t *room) {
     if (r->budget_bytes == 0) return -1;
     long long kept = 0;
-    xtc_rcu_read_lock_d(r->rcu);
+    xtc_rcu_domain_read_lock(r->rcu);
     const ModelTable *t = table_get(r);
     for (int i = 0; t && i < t->n; i++) {
         const ModelEntry *e = t->e[i];
         if (e->pinned || (keep_name && strcmp(e->name, keep_name) == 0))
             kept += (long long)e->bytes;
     }
-    xtc_rcu_read_unlock_d(r->rcu);
+    xtc_rcu_domain_read_unlock(r->rcu);
     *room = (size_t)kept < r->budget_bytes ? r->budget_bytes - (size_t)kept : 0;
     return 0;
 }
@@ -434,7 +434,7 @@ int model_registry_room(ModelRegistry *r, const char *keep_name, size_t *room) {
 int model_registry_list(ModelRegistry *r, ModelInfo *out, int max) {
     int n = 0;
     if (!r->wmu) return 0;
-    xtc_rcu_read_lock_d(r->rcu);
+    xtc_rcu_domain_read_lock(r->rcu);
     const ModelTable *t = table_get(r);
     for (int i = 0; t && i < t->n && n < max; i++) {
         const ModelEntry *e = t->e[i];
@@ -446,6 +446,6 @@ int model_registry_list(ModelRegistry *r, ModelInfo *out, int max) {
         m->last_used_ns = atomic_load(&e->last_used_ns);
         m->pinned = e->pinned;
     }
-    xtc_rcu_read_unlock_d(r->rcu);
+    xtc_rcu_domain_read_unlock(r->rcu);
     return n;
 }

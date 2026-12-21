@@ -106,10 +106,10 @@ int cpu_plan_engines(const CpuPlanCpu *host, int n, int n_eng, int per, int *cpu
 
 int cpu_plan_topology(CpuPlanCpu **out) {
     *out = NULL;
-    xtc_topo_cpu_t first = XTC_TOPO_CPU_INIT;
+    xtc_topology_cpu_t first = XTC_TOPOLOGY_CPU_INIT;
     int n = xtc_topology(&first, 1);
     if (n < 1) return -1;
-    xtc_topo_cpu_t *t = (xtc_topo_cpu_t *)calloc((size_t)n, sizeof(*t));
+    xtc_topology_cpu_t *t = (xtc_topology_cpu_t *)calloc((size_t)n, sizeof(*t));
     CpuPlanCpu *c = (CpuPlanCpu *)calloc((size_t)n, sizeof(*c));
     if (!t || !c) {
         free(t);

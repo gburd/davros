@@ -43,7 +43,7 @@
 
 #define KV_DISK_MAGIC   "DVKVCKP1"
 #define KV_DISK_SUFFIX  ".dvkv"
-#define KV_DISK_IO      ((size_t)1 << 26)   /* bytes per xtc_aio op (its length is 32 bits) */
+#define KV_DISK_IO      ((size_t)1 << 26)   /* bytes per xtc_aio op */
 #define KV_DISK_ALIGN   64
 #define KV_DISK_MAX_DIM 4096                /* cap on each shape field of a header */
 #define KV_DISK_TMP     ".tmp-"
@@ -214,9 +214,9 @@ void kv_disk_model_kv_type(KvDiskModel *m, int kv_type) {
  * the wall time the file system stamps mtimes with. Under the virtual clock
  * no file time means anything (the host's file system stamps them, not the
  * seed), and an offset sampled from real time would carry it into the run
- * (xtc_sim.h, xtc_sim_clock_active). */
+ * (xtc_sim.h, xtc_sim_clock_is_active). */
 int64_t kv_disk_now_ns(void) {
-    return xtc_sim_clock_active() ? xtc_clock_mono() : xtc_clock_real();
+    return xtc_sim_clock_is_active() ? xtc_clock_mono() : xtc_clock_real();
 }
 
 static int n_chunks(int n_tokens) { return (n_tokens + KV_DISK_CHUNK - 1) / KV_DISK_CHUNK; }
@@ -241,9 +241,10 @@ static int io_read(int fd, void *buf, size_t n, uint64_t off) {
     size_t done = 0;
     while (done < n) {
         size_t want = n - done < KV_DISK_IO ? n - done : KV_DISK_IO;
-        int r = xtc_aio_pread(fd, (char *)buf + done, (uint32_t)want, (int64_t)(off + done));
-        if (r <= 0) return -1;
-        done += (size_t)r;
+        char *p = (char *)buf + done;
+        size_t r = 0;
+        if (xtc_aio_pread(fd, p, want, (int64_t)(off + done), &r) != XTC_OK || r == 0) return -1;
+        done += r;
     }
     return 0;
 }
@@ -252,9 +253,10 @@ static int io_write(int fd, const void *buf, size_t n, uint64_t off) {
     size_t done = 0;
     while (done < n) {
         size_t want = n - done < KV_DISK_IO ? n - done : KV_DISK_IO;
-        int r = xtc_aio_pwrite(fd, (const char *)buf + done, (uint32_t)want, (int64_t)(off + done));
-        if (r <= 0) return -1;
-        done += (size_t)r;
+        const char *p = (const char *)buf + done;
+        size_t r = 0;
+        if (xtc_aio_pwrite(fd, p, want, (int64_t)(off + done), &r) != XTC_OK || r == 0) return -1;
+        done += r;
     }
     return 0;
 }
@@ -273,7 +275,7 @@ static void entry_path(const KvDisk *d, const char *name, char *out, size_t cap)
  * shortcut: raw open(2)/lstat(2) with O_CLOEXEC: libxtc 2026.11.29 has
  * XTC_FS_NOFOLLOW, XTC_FS_NONBLOCK and xtc_fs_lstat (report 21.12), but
  * its opens are not close-on-exec, so the update check's curl would hold
- * the checkpoint open; move to xtc_aio_open once they are. */
+ * the checkpoint open; move to xtc_aio_open_fd once they are. */
 static int open_regular(const char *path, int rw, int *fd) {
     *fd = -1;
 #if TN_WIN32

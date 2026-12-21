@@ -712,7 +712,7 @@ static void child_root(void *arg) {
     c.spawn.module[sizeof(c.spawn.module) - 1] = '\0';
     (void)davros_rt_init();
     pthread_t th;
-    if (xtc_notify_create(&c.go) != XTC_OK || xtc_notify_create(&c.done) != XTC_OK ||
+    if (xtc_notify_create(NULL, &c.go) != XTC_OK || xtc_notify_create(NULL, &c.done) != XTC_OK ||
         davros_rt_thread_create(&th, child_device_main, &c) != 0)
         return;
     child_wait_done(&c);
@@ -724,7 +724,7 @@ static void child_root(void *arg) {
         /* Through out_info, so the fd a part's create request carries is
          * ours (taken any other way, libxtc closes it). */
         xtc_msg_info_t info = XTC_MSG_INFO_INIT;
-        if (xtc_recv_match_ex(0, NULL, NULL, &m, &n, &info, -1) != XTC_OK) continue;
+        if (xtc_recv_match_info(0, NULL, NULL, &m, &n, &info, -1) != XTC_OK) continue;
         if (xtc_app_is_shutdown_msg(m, n)) {
             if (info.fd >= 0) close(info.fd);
             xtc_free(m);
@@ -1056,7 +1056,7 @@ static int relay_wait_hello(char *err, size_t cap, int *fixed) {
             return -1;
         }
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        if (xtc_down_decode_ex(m, n, &di) == XTC_OK) {
+        if (xtc_down_info(m, n, &di) == XTC_OK) {
             snprintf(err, cap, "the device process exited before it was ready (%s %d)",
                      di.kind == XTC_DOWN_KIND_SIGNAL ? "signal" : "status",
                      di.kind == XTC_DOWN_KIND_SIGNAL ? di.signal : di.exit_code);
@@ -1091,7 +1091,7 @@ static int relay_request(xtc_xproc_t *child, IsoHdr *h, const void *payload, siz
         size_t mn = 0;
         if (xtc_recv(&m, &mn, ISO_SETUP_WAIT_NS) != XTC_OK) return -1;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        if (xtc_down_decode_ex(m, mn, &di) == XTC_OK) { xtc_free(m); return -2; }
+        if (xtc_down_info(m, mn, &di) == XTC_OK) { xtc_free(m); return -2; }
         IsoHdr rh;
         if (mn >= sizeof(rh)) memcpy(&rh, m, sizeof(rh));
         if (mn >= sizeof(rh) && rh.seq == h->seq) {
@@ -1222,7 +1222,7 @@ static void relay_main(void *arg) {
             return;
         }
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        if (xtc_down_decode_ex(m, n, &di) != XTC_OK) {
+        if (xtc_down_info(m, n, &di) != XTC_OK) {
             relay_deliver(m, n);
             xtc_free(m);
             continue;
@@ -1849,9 +1849,9 @@ const DvBackendOps *dv_isolate_start(const char *name, const DvIsolateModel *m, 
      * short run crosses the 32-bit wrap (iso_next_seq). */
     const char *seq_from = getenv("DAVROS_TEST_ISOLATE_SEQ_FROM");
     if (seq_from) atomic_store(&g_iso.call.seq, (unsigned)strtoul(seq_from, NULL, 0));
-    if (xtc_notify_create(&g_iso.call.done) != XTC_OK ||
-        xtc_notify_create(&g_iso.hello) != XTC_OK ||
-        xtc_notify_create(&g_iso.up) != XTC_OK || xtc_loop_create(&g_iso.loop) != XTC_OK) {
+    if (xtc_notify_create(NULL, &g_iso.call.done) != XTC_OK ||
+        xtc_notify_create(NULL, &g_iso.hello) != XTC_OK ||
+        xtc_notify_create(NULL, &g_iso.up) != XTC_OK || xtc_loop_create(&g_iso.loop) != XTC_OK) {
         set_err(err, err_cap, "--isolate-engine: out of memory");
         return NULL;
     }

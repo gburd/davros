@@ -296,7 +296,7 @@ char *otlp_json(const OtlpSpan *spans, const ReqTrace *traces, int n, const char
 int otlp_start(const char *url, const char **why) {
     if (otlp_endpoint_parse(url, g.host, sizeof(g.host), &g.port, g.path, sizeof(g.path), why) != 0)
         return -1;
-    if (xtc_notify_create(&g.wake) != XTC_OK || xtc_notify_create(&g.done) != XTC_OK) {
+    if (xtc_notify_create(NULL, &g.wake) != XTC_OK || xtc_notify_create(NULL, &g.done) != XTC_OK) {
         *why = "--otlp-endpoint: out of memory";
         return -1;
     }

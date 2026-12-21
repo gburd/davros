@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Bytes per xtc_aio op: its length is 32 bits. */
+/* Bytes per xtc_aio op. */
 #define FILE_IO_CHUNK ((size_t)1 << 20)
 
 int davros_file_read_fd(int fd, size_t max_bytes, char **out, size_t *len) {
@@ -27,9 +27,10 @@ int davros_file_read_fd(int fd, size_t max_bytes, char **out, size_t *len) {
     size_t done = 0;
     while (done < (size_t)size) {
         size_t want = (size_t)size - done < FILE_IO_CHUNK ? (size_t)size - done : FILE_IO_CHUNK;
-        int r = xtc_aio_pread(fd, buf + done, (uint32_t)want, (int64_t)done);
-        if (r <= 0) break;   /* an error (a directory: EISDIR), or the file shrank */
-        done += (size_t)r;
+        size_t r = 0;
+        if (xtc_aio_pread(fd, buf + done, want, (int64_t)done, &r) != XTC_OK || r == 0)
+            break;   /* an error (a directory: EISDIR), or the file shrank */
+        done += r;
     }
     if (done != (size_t)size) { free(buf); return -1; }
     buf[done] = '\0';
@@ -106,9 +107,10 @@ int davros_file_replace(const char *path, const void *data, size_t len) {
     int ok = 1;
     while (ok && done < len) {
         size_t want = len - done < FILE_IO_CHUNK ? len - done : FILE_IO_CHUNK;
-        int r = xtc_aio_pwrite(fd, (const char *)data + done, (uint32_t)want, (int64_t)done);
-        if (r <= 0) ok = 0;
-        else done += (size_t)r;
+        const char *p = (const char *)data + done;
+        size_t r = 0;
+        if (xtc_aio_pwrite(fd, p, want, (int64_t)done, &r) != XTC_OK || r == 0) ok = 0;
+        else done += r;
     }
     ok = ok && xtc_aio_fdatasync(fd) == 0;
     ok = xtc_fs_close(fd) == XTC_OK && ok;

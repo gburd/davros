@@ -22,7 +22,7 @@
  *                     with ?id=<request id>, that request's chain (below),
  *                     which --trace-requests serves without the other routes
  *   GET /debug/dump   xtc_dump text: loops, procs, the calling thread's stack
- *   GET /debug/runtime  libxtc's host-tuning advisor (xtc_tuning_check): one
+ *   GET /debug/runtime  libxtc's host-tuning advisor (xtc_runtime_tuning_check): one
  *                     string per setting that is not in the state libxtc
  *                     recommends for a low-latency server; runs the probes now
  */

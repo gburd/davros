@@ -1540,7 +1540,7 @@ static void full_drain_driver(void *arg) {
         size_t sz = 0;
         if (xtc_recv(&m, &sz, 10LL * 1000000LL) != XTC_OK) continue;
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        down = xtc_down_decode_ex(m, sz, &di) == XTC_OK && di.ref == sref;
+        down = xtc_down_info(m, sz, &di) == XTC_OK && di.ref == sref;
         xtc_free(m);
     }
     TEST_ASSERT(down, "the server stops once drained");

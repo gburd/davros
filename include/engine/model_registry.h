@@ -19,7 +19,7 @@
  *     loaded for as long as the request runs.
  *   - Loads, unloads and swaps are serialised on one xtc_amutex. A writer
  *     builds a new table, publishes it, and hands the old one to
- *     xtc_rcu_retire_async_d. An entry leaves the table holding the table's
+ *     xtc_rcu_domain_retire_async. An entry leaves the table holding the table's
  *     reference; when the last reference goes, the entry is retired the
  *     same way, so a reader that found it in an old table never touches
  *     freed memory, and the model is unloaded only after the grace period.

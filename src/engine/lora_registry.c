@@ -53,7 +53,7 @@ static void entry_free_cb(void *p) {
  * or out of memory) waits on the domain's synchronous list instead, which
  * the next lora_registry_fini (or a later writer's synchronize) frees. */
 static void retire(LoraRegistry *r, void *p, xtc_rcu_free_fn fn) {
-    if (xtc_rcu_retire_async_d(r->rcu, p, fn) != XTC_OK) xtc_rcu_retire_d(r->rcu, p, fn);
+    if (xtc_rcu_domain_retire_async(r->rcu, p, fn) != XTC_OK) xtc_rcu_domain_retire(r->rcu, p, fn);
 }
 
 /* Drops one reference; the last one retires the entry. */
@@ -186,9 +186,9 @@ int lora_registry_load(LoraRegistry *r, const char *name, const char *path, unsi
     const int replace = (flags & LORA_REG_REPLACE) != 0;
     /* Step 1: refuse a taken name, a missing one to swap or a full
      * registry before reading the file. */
-    xtc_rcu_read_lock_d(r->rcu);
+    xtc_rcu_domain_read_lock(r->rcu);
     int rc = place_for(r, table_get(r), name, replace, why, why_cap);
-    xtc_rcu_read_unlock_d(r->rcu);
+    xtc_rcu_domain_read_unlock(r->rcu);
     if (rc != 0) return rc;
 
     /* Step 2: read it, holding no lock (it can be hundreds of MB). */
@@ -240,7 +240,7 @@ int lora_registry_unload(LoraRegistry *r, const char *name) {
 const LoRAWeights *lora_registry_acquire(LoraRegistry *r, const char *name) {
     if (!r || !r->wmu) return NULL;
     LoraEntry *got = NULL;
-    xtc_rcu_read_lock_d(r->rcu);
+    xtc_rcu_domain_read_lock(r->rcu);
     for (;;) {
         const LoraTable *t = table_get(r);
         int i = name ? find(t, name) : -1;
@@ -253,7 +253,7 @@ const LoRAWeights *lora_registry_acquire(LoraRegistry *r, const char *name) {
          * longer the published one, and the new one has the replacement. */
         if (table_get(r) == t) break;
     }
-    xtc_rcu_read_unlock_d(r->rcu);
+    xtc_rcu_domain_read_unlock(r->rcu);
     return got ? &got->w : NULL;
 }
 
@@ -265,16 +265,16 @@ void lora_registry_release(LoraRegistry *r, const LoRAWeights *w) {
 
 int lora_registry_count(LoraRegistry *r) {
     if (!r || !r->wmu) return 0;
-    xtc_rcu_read_lock_d(r->rcu);
+    xtc_rcu_domain_read_lock(r->rcu);
     int n = table_get(r)->n;
-    xtc_rcu_read_unlock_d(r->rcu);
+    xtc_rcu_domain_read_unlock(r->rcu);
     return n;
 }
 
 int lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_default,
                        char sha256[65]) {
     if (!r || !r->wmu || i < 0) return -1;
-    xtc_rcu_read_lock_d(r->rcu);
+    xtc_rcu_domain_read_lock(r->rcu);
     const LoraTable *t = table_get(r);
     const LoraEntry *e = i < t->n ? t->e[i] : NULL;
     if (e) {
@@ -282,6 +282,6 @@ int lora_registry_name(LoraRegistry *r, int i, char *buf, size_t cap, int *is_de
         if (is_default) *is_default = e == t->def;
         if (sha256) memcpy(sha256, e->w.sha256, 65);
     }
-    xtc_rcu_read_unlock_d(r->rcu);
+    xtc_rcu_domain_read_unlock(r->rcu);
     return e ? 0 : -1;
 }

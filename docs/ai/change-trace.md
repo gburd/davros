@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-21. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: libxtc v2026.12.21 (ABI 3.0.0) (wip/w9-xtc21)
+
+- What: third_party/libxtc from c71819c4 (v2026.12.12, ABI 2.8.0) to af6d6d86 (v2026.12.21,
+  the fourth development release of libxtc's 3 line, SONAME libxtc.so.3). libxtc's
+  scripts/migrate-3.0.sed over src, include, tests and tools (60 lines in 27 files: the
+  `_d` RCU names, xtc_down_info, xtc_topology_cpu_t, xtc_recv_match_info, xtc_par_stat,
+  xtc_sim_clock_is_active, xtc_slab_pressure_create, xtc_sim_external_t), then the hand list
+  (scripts/migrate-3.0.txt): xtc_aio_pread / xtc_aio_pwrite take a size_t length and return the
+  count through `size_t *out_n` (file_io.c, kv_disk.c); xtc_runtime_tuning_visit replaces
+  xtc_runtime_tuning_check_ex (/debug/runtime); xtc_notify_create(NULL, &n) (10 calls);
+  xtc_net_apply_tcp_opts(fd, &co, NULL) (2). CMakeLists.txt's MSVC library drops
+  src/xtc_deprecated.c, which 3.0 removed.
+- Before it, in its own commit: the five timed waits whose run-out davros compared with
+  XTC_E_AGAIN (device_worker.c's two, through last_done_settled(); http_server.c's models
+  keeper and TLS key rotator; kvstore.c's writer) test xtc_err_is_timeout(), which 2.8 has, so
+  that commit changes nothing on 2.8. Every other timed wait davros calls is read only against
+  XTC_OK (the census in libxtc's docs/upgrading-3.0.md, 17 of its 52 calls used).
+- Tests: with 2.x's comparison planted back on 3.0, e2e_models fails "keep-alive" (the keeper),
+  e2e_tls fails "no ticket key rotation in 10 s" (the rotator), test_kv_disk fails
+  pieces_driver "freed after the disk was idle" (the writer), and the new
+  test_rt_stats test_stop_join_keeps_a_live_fiber reports an ASan heap-use-after-free in
+  report_done (the device worker). libxtc's own build: 0 warnings with gcc and clang at the
+  davros flags (report 52 fixed).
+- Affected: third_party/libxtc, 27 files of the rename, src/runtime/file_io.c,
+  src/kv_cache/kv_disk.c, src/api/debug_endpoints.c, src/engine/device_worker.c,
+  src/api/http_server.c, src/kv_cache/kvstore.c, tests/test_rt_stats.c, CMakeLists.txt,
+  docs/design/libxtc-architecture.md, CHANGELOG.md.
+
 ### 2026-12-21: Qwen3-MoE prompt steps keep their scratch between calls (wip/w9-cpumoe3, row 5-255)
 
 - What: qwen3moe_attention_forward_rows keeps its N-wide Q, K, V and attention-output buffers in

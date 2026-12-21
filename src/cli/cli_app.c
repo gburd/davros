@@ -149,7 +149,7 @@ static int wait_job(CliApp *app, CliJob *cj, xtc_pid_t eng, CliPieceFn on_piece,
             xtc_down_info_t di = XTC_DOWN_INFO_INIT;
             uint8_t kind = sz ? ((uint8_t *)msg)[0] : 0;
             int end = 0;
-            if (xtc_down_decode_ex(msg, sz, &di) == XTC_OK) {
+            if (xtc_down_info(msg, sz, &di) == XTC_OK) {
                 if (xtc_pid_eq(di.pid, eng)) {
                     eng = engine_wait_restart(app->sh, eng, CLI_RESTART_WAIT_NS);
                     if (xtc_pid_is_none(eng)) end = -1;

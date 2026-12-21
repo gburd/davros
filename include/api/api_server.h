@@ -162,7 +162,7 @@ typedef struct {
      * streaming and the engine get 4 shares and a 1 ms latency bound, request
      * procs reading and parsing 2, the listener 1. */
     xtc_exec_class_t cls_stream, cls_request, cls_background;
-    struct psi_listener *pressure;  /* libxtc PSI listener (xtc_slab_pressure_listen_ex), or NULL */
+    struct psi_listener *pressure;  /* libxtc PSI listener (xtc_slab_pressure_create), or NULL */
     /* --device (backend/backend.h, 2026-11-15): the model's parts in
      * layer order, created by main before the server starts (slots =
      * --parallel); n_parts 0 = the CPU forward pass. gpu_ops / gpu_dev /

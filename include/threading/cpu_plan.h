@@ -17,7 +17,7 @@
  * threads take the rest, one each.
  */
 
-/* What cpu_plan_topology reads of one logical CPU (xtc_topo_cpu_t's
+/* What cpu_plan_topology reads of one logical CPU (xtc_topology_cpu_t's
  * fields), so the planner can be tested on a made-up host. */
 typedef struct {
     int cpu, core, node, perf_class;

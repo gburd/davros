@@ -303,7 +303,7 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
     ModelLoaderOps ops = served_model_ops(ctx);
     if (model_registry_init(&ctx->models, &ops, budget) != 0 ||
         xtc_gate_create(&ctx->models_gate) != XTC_OK ||
-        xtc_notify_create(&ctx->models_note) != XTC_OK) {
+        xtc_notify_create(NULL, &ctx->models_note) != XTC_OK) {
         fprintf(stderr, "Error: could not set up the model registry\n");
         return -1;
     }

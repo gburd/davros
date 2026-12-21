@@ -458,7 +458,7 @@ void kvstore_writer_main(void *arg) {
         }
         const int drain = xtc_app_is_shutdown_msg(msg, sz);
         xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-        const int down = !drain && xtc_down_decode_ex(msg, sz, &di) == XTC_OK;
+        const int down = !drain && xtc_down_info(msg, sz, &di) == XTC_OK;
         xtc_free(msg);
         if (drain && !writer_drain(k, &server_ref)) return;
         if (down && server_ref && di.ref == server_ref) return;
@@ -673,7 +673,7 @@ static int info_step(KvStore *k, const void *msg, size_t sz) {
         return pending_settled(k);
     }
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
-    if (xtc_down_decode_ex(msg, sz, &di) != XTC_OK) return pending_settled(k);
+    if (xtc_down_info(msg, sz, &di) != XTC_OK) return pending_settled(k);
     if (k->writer_ref && di.ref == k->writer_ref) {
         /* The writer died: its writes are lost (a temp file it left is
          * removed at the next scan); a new one takes the next put. */
