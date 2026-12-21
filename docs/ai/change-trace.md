@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-21: test_vk_model's position 299 against the scalar tier too (wip/w9-tests4, row 1-70)
+
+- What: part 5's three position-299 checks that miss the CPU on the run's own tier recompute
+  position 299 on the scalar tier (ref299_match, cpu_scalar_299) and pass within the same
+  bound and argmax of that.
+- Why: on arnold the CPU reference runs AVX2+FMA, which parts from the GPU and the scalar
+  tier at the tiny qwen4exp's router near tie at position 292 (row 1-64): an ISA tier is part
+  of the device, so the test, not the code, was wrong (7.18e-3 against 1e-3).
+- Affected: tests/test_vk_model.c.
+
 ### 2026-12-21: stdout line-buffered (wip/w9-tests4, row 1-49)
 
 - What: main() sets stdout line-buffered; e2e_moe_split runs its host-shape server under

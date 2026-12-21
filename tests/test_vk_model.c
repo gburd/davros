@@ -2648,6 +2648,60 @@ static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) 
     free(gl);
     vk_model_free(g);
 }
+
+/* Part 5's CPU logits at position 299 on the scalar tier, fed the same 300
+ * tokens from position 0 (seq for the first 24), or NULL. The state's logits
+ * keep the run's own tier's (the caller's reference may point at them). */
+static float *cpu_scalar_299(LoadedModel *M, ThreadPool *tp, const int *seq) {
+    const int V = M->config.vocab_size;
+    float *out = (float *)malloc((size_t)V * sizeof(float));
+    float *keep = (float *)malloc((size_t)V * sizeof(float));
+    if (!out || !keep) { free(out); free(keep); return NULL; }
+    memcpy(keep, M->state->logits, (size_t)V * sizeof(float));
+    char was[32] = "";
+    const char *env = getenv("TN_FORCE_BACKEND");
+    if (env) snprintf(was, sizeof(was), "%s", env);
+    setenv("TN_FORCE_BACKEND", "scalar", 1);
+    tn_simd_init();
+    const float *l = NULL;
+    M->state->current_pos = 0;
+    for (int p = 0; p < 300; p++)
+        l = transformer_forward(p < 24 ? seq[p] : 100 + p % 500, p, &M->config, cpu_weights(M),
+                                M->state, &M->moe_config, tp);
+    if (was[0]) setenv("TN_FORCE_BACKEND", was, 1);
+    else unsetenv("TN_FORCE_BACKEND");
+    tn_simd_init();
+    if (l) memcpy(out, l, (size_t)V * sizeof(float));
+    memcpy(M->state->logits, keep, (size_t)V * sizeof(float));
+    free(keep);
+    if (!l) { free(out); return NULL; }
+    return out;
+}
+
+/* Part 5's reference at position 299 (row 1-70): cl, the CPU's on this run's
+ * tier, and cs, the scalar tier's, made on first need. By row 1-64's ruling an
+ * ISA tier is part of the device: at a router near tie the tiers part (the
+ * tiny qwen4exp at position 292, where AVX2+FMA picks another expert than
+ * scalar), and the GPU may side with either. */
+typedef struct {
+    const float *cl;
+    float *cs;
+    LoadedModel *M;
+    ThreadPool *tp;
+    const int *seq;   /* the tokens at positions 0..23 */
+} Ref299;
+
+/* Whether g is within bound of the reference with its argmax: of this run's
+ * tier, or else of the scalar tier's (whose error is printed). */
+static int ref299_match(Ref299 *r, const float *g, double bound) {
+    const int V = r->M->config.vocab_size;
+    if (rel_l2(g, r->cl, V) < bound && argmax(g, V) == argmax(r->cl, V)) return 1;
+    if (!r->cs) r->cs = cpu_scalar_299(r->M, r->tp, r->seq);
+    if (!r->cs) return 0;
+    const double e = rel_l2(g, r->cs, V);
+    printf("    against the CPU's scalar tier: relative L2 %.2e\n", e);
+    return e < bound && argmax(g, V) == argmax(r->cs, V);
+}
 #endif
 
 int main(void) {
@@ -2926,13 +2980,15 @@ int main(void) {
         for (int p = 24; p < 300; p++)
             cl5 = transformer_forward(100 + p % 500, p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp);
         double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+        Ref299 r299 = { cl5, NULL, &M, tp, seq };
         double e5 = rel_l2(g5, cl5, V);
         printf("  position 299 (three attention tiles): relative L2 %.2e vs the CPU\n", e5);
-        TEST_ASSERT(e5 < bound && argmax(g5, V) == argmax(cl5, V), "long context (multi-tile attention) matches the CPU");
+        TEST_ASSERT(ref299_match(&r299, g5, bound),
+                    "long context (multi-tile attention) matches the CPU");
         if (gqa) {
             double e6 = rel_l2(gl, cl5, V);
             printf("  GQA-grouped attention, position 299: relative L2 %.2e vs the CPU\n", e6);
-            TEST_ASSERT(e6 < bound && argmax(gl, V) == argmax(cl5, V), "GQA-grouped attention matches the CPU");
+            TEST_ASSERT(ref299_match(&r299, gl, bound), "GQA-grouped attention matches the CPU");
         } else {
             printf("  (GQA-grouped attention: more than 8 query heads per KV head) skipped\n");
         }
@@ -2959,10 +3015,10 @@ int main(void) {
             double e7 = rel_l2(g6, cl5, V);
             printf("  attn_rows split-K (chunks of 64), position 299: relative L2 %.2e vs the "
                    "CPU\n", e7);
-            TEST_ASSERT(e7 < bound && argmax(g6, V) == argmax(cl5, V),
-                        "attn_rows split-K matches the CPU");
+            TEST_ASSERT(ref299_match(&r299, g6, bound), "attn_rows split-K matches the CPU");
         }
         free(g6);
+        free(r299.cs);
         vk_model_free(gs);
         part6c_long_beside_split(vk, &M, tp);
     }
