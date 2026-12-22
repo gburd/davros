@@ -2481,9 +2481,12 @@ static void recurrent_slots(CuDev *d, LoadedModel *M, ThreadPool *tp) {
 /* Part 23 (row 5-260): a recurrent model's draft undo (cu_model_seq_arm, seq_settle), as the
  * Vulkan module's part 21. Slot 0 reads a P-token prompt, then one step runs its decode row
  * and D draft rows, armed; settle keeps `keep` of them. The next step (one more token on slot
- * 0) must give the logits slot 1 gives after the same prompt and then, in one step, the decode
- * token and the kept drafts: the undo leaves the state of the rows kept, the conv history
- * included. keep D settles nothing. Bit for bit where 1 to D + 1 rows run the same kernels.
+ * 0) must give the logits slot 1 gives after the same prompt and then, in one step of the same
+ * 1 + D rows (slot 2's fill the rest), the decode token and the kept drafts: the undo leaves
+ * the state of the rows kept, the conv history included. keep D settles nothing. Bit for
+ * bit: the kept rows run in as many rows as the armed step's, since a step of fewer may take
+ * other kernels (against a 1 + keep row step the tiny qwen4exp Q8_0 sat 1.02e-3 from it at
+ * keep 2 on an A10G and on sm_120; row 1-72).
  * Qwen4 runs P 12 and D 8, so its n-gram conv ring (10 rows) and token ring (8), by position,
  * take the rejected drafts' entries over the ones the next rows read. Each keep runs with
  * graphs on and off (an armed step's graph lists its copies on the device). Last, a settle
@@ -2494,7 +2497,7 @@ static void draft_undo(CuDev *d, LoadedModel *M) {
     char err[256] = "";
     const int V = M->config.vocab_size;
     CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
-                                 M->config.n_layers, 2, 64, 16, err, sizeof(err));
+                                 M->config.n_layers, 3, 64, 16, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (draft undo)");
     if (g) cu_model_set_q8_activations(g, 0);
     float *a = (float *)malloc((size_t)16 * V * sizeof(float));
@@ -2518,21 +2521,30 @@ static void draft_undo(CuDev *d, LoadedModel *M) {
             int t = tok[P + 1 + keep] ^ 1, p = P + 1 + keep, s0 = 0, s1 = 1;
             unsigned char w1 = 1;
             ok = ok && fwd(g, &t, &p, &s0, &w1, 1, a) == 0;
-            /* ... and on slot 1, in the same step shapes, without drafts armed. */
+            /* ... and on slot 1 without drafts armed: its decode row and the kept drafts in a
+             * step of the same 1 + D rows, the rest slot 2's (from position 0), so they run
+             * the kernels slot 0's armed step ran. */
             for (int i = 0; i < P; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == P - 1; }
             ok = ok && fwd(g, tok, ps, sl, wt, P, b) == 0;
-            for (int i = 0; i <= keep; i++) { ps[i] = P + i; sl[i] = 1; wt[i] = 1; }
-            ok = ok && fwd(g, tok + P, ps, sl, wt, 1 + keep, b) == 0;
+            int tk[16];
+            for (int i = 0; i <= D; i++) {
+                const int kept = i <= keep;
+                tk[i] = tok[kept ? P + i : i - keep - 1];
+                ps[i] = kept ? P + i : i - keep - 1;
+                sl[i] = kept ? 1 : 2;
+                wt[i] = 1;
+            }
+            ok = ok && fwd(g, tk, ps, sl, wt, 1 + D, b) == 0;
             ok = ok && fwd(g, &t, &p, &s1, &w1, 1, b) == 0;
             const double e = ok ? rel_l2(a, b, V) : 1.0;
             if (e > worst) worst = e;
             printf("  draft undo (graphs %s): %d drafts, %d kept: next step relative L2 %.2e vs "
-                   "a slot fed only the kept rows\n", pass == 0 ? "on" : "off", D, keep, e);
+                   "a slot fed the kept rows in a step of as many rows\n",
+                   pass == 0 ? "on" : "off", D, keep, e);
         }
     }
     if (g) cu_model_set_graphs(g, 1);
-    const int same = g && cu_model_same_kernel_rows(g, 1) >= 1 + D;
-    TEST_ASSERT(ok && (same ? worst == 0.0 : worst < 1e-3),
+    TEST_ASSERT(ok && worst == 0.0,
                 "draft undo: the state after settle is the kept rows' (each keep, graphs on and "
                 "off)");
     /* Slot 0 armed with drafts its next step does not hold (the step runs one row elsewhere):
@@ -2542,7 +2554,7 @@ static void draft_undo(CuDev *d, LoadedModel *M) {
     int fail_ok = g && cu_model_seq_arm(g, 0, P + 1, D) == 0 &&
                   fwd(g, &t0, &p0, &s0, &w0, 1, a) == 0 && cu_model_seq_settle(g, 0, 0) == -1;
     TEST_ASSERT(fail_ok, "draft undo: settling a slot its step took no snapshot of fails");
-    TEST_ASSERT(g && cu_model_seq_arm(g, 2, 0, 0) == -1 && cu_model_seq_arm(g, 0, 1, 9) == -1,
+    TEST_ASSERT(g && cu_model_seq_arm(g, 3, 0, 0) == -1 && cu_model_seq_arm(g, 0, 1, 9) == -1,
                 "draft undo: a slot out of range or more than 8 drafts is refused");
     free(a);
     free(b);
