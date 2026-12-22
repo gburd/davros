@@ -155,6 +155,7 @@ typedef struct {
     int        failed;                     /* a part failed: the boundary ends the step's rows */
     unsigned   steps;                      /* steps completed (the last part collected) */
     double     t_plan;                     /* when the step in flight was planned (seconds) */
+    double     t_spec;                     /* when its plan began: a draft's passes run in plan */
     double     last_secs;                  /* plan to collect of the last completed step */
     int        prompt_step;                /* the step in flight has prompt rows only */
     atomic_int n_jobs;                     /* active jobs in the group */
@@ -2474,9 +2475,10 @@ static int plan(BatchCore *bc, int gi) {
     return gr->n_order;
 }
 
-/* After group gr's step was consumed: its time and each slot's drafts go
- * to the group's policy (the boundary's thread, after every task). */
-static void spec_learn(BatchCore *bc, Group *gr) {
+/* After group gr's step was consumed: its time (secs, from before its plan:
+ * a draft's passes run there) and each slot's drafts go to the group's
+ * policy (the boundary's thread, after every task). */
+static void spec_learn(BatchCore *bc, Group *gr, double secs) {
     if (!bc->opt.spec_tokens) return;
     /* Decode steps only (every row wants logits): a prompt chunk's time
      * says nothing about drafting. */
@@ -2489,7 +2491,7 @@ static void spec_learn(BatchCore *bc, Group *gr) {
     }
     /* A step that carried no draft row (no request's text had a match)
      * cost what a depth-0 step costs, whatever depth it asked for. */
-    spec_policy_step(&gr->spec, gr->spec_n, drafts ? gr->spec_depth : 0, tokens, gr->last_secs);
+    spec_policy_step(&gr->spec, gr->spec_n, drafts ? gr->spec_depth : 0, tokens, secs);
 }
 
 static void step_trace_report(void) {
@@ -2683,7 +2685,7 @@ static void step_cpu_finish(BatchCore *bc, int pf, double t0, TernaryError err) 
     gr->last_decode_rows = gr->decode_rows;
     gr->last_secs = now_s() - t0;
     /* A step the device took part in says nothing about drafting on the CPU. */
-    if (err == TN_OK && pf < 0) spec_learn(bc, gr);
+    if (err == TN_OK && pf < 0) spec_learn(bc, gr, gr->last_secs);
 }
 
 /* The step's chunk in flight (step_cpu with may_fence): its wait has
@@ -2887,7 +2889,7 @@ static void stage_collect(BatchCore *bc, int gi) {
         gr->last_secs = now_s() - gr->t_plan;
         if (err == TN_OK && gr->prompt_step && bc->kvio_on)
             prompt_cost_note(bc, gr->rows, gr->last_secs);
-        if (err == TN_OK) spec_learn(bc, gr);
+        if (err == TN_OK) spec_learn(bc, gr, now_s() - gr->t_spec);
         if (bc->routes > 1 && gr->rows > 0 && gr->rows == gr->n_order && gr->rows <= gr->probe_rows) {
             /* measured / predicted, averaged over about 16 pure decode
              * steps (one row per job: the probe says nothing about prompt
@@ -3148,7 +3150,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
             if (bc->mu) (void)xtc_amutex_lock(bc->mu, -1);
             double t0 = g_st.on ? now_s() : 0;
             int more = boundary(bc, gi);
-            double t1 = g_st.on ? now_s() : 0;
+            double t1 = now_s();
             int go = !(completed && !resumed) && more && plan(bc, gi) > 0;
             if (g_st.on && go) {
                 g_st.boundary += t1 - t0;
@@ -3161,6 +3163,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
             resumed = 0;
             gr->stage = gr->p0;
             gr->t_plan = now_s();
+            gr->t_spec = t1;
         }
         /* Step 3: begin the next stage if it is this device's and its part
          * is free: taken by compare-and-swap (KV I/O takes parts too), and

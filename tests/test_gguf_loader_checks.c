@@ -40,6 +40,7 @@
 #include "cli/model_load.h"
 #include "transformer/generate.h"
 #include "engine/batch_core.h"
+#include "engine/spec_policy.h"
 #include "math/q8_0_r16.h"
 #include "math/matmul_q4k_x8.h"
 #include "backend/q8_0_r16.h"
@@ -1526,6 +1527,7 @@ static void test_deepseek_nextn_view(void) {
  * (dflash.target_layers) of a DFT-wide target. No embedding or head: the
  * test lends it a table of its own (dflash_bind's job). */
 enum { DFD = 8, DFH = 4, DFFF = 16, DFB = 4, DFT = 8, DFV = 6, DFL = 2, DFMASK = 5 };
+static int g_df_ff = DFFF;   /* the next build_dflash()'s FFN width (a slow draft's is wider) */
 
 static void meta_arch_i32_array(GGUFHeader *h, const char *suffix, const int32_t *v, int n);
 static void ref_rope_neox(float *v, int hd, int pos, float theta);
@@ -1540,7 +1542,7 @@ static GGUFHeader *build_dflash(void) {
     meta_arch_u32(h, "attention.head_count_kv", 1);
     meta_arch_u32(h, "attention.key_length", DFH);
     meta_arch_u32(h, "attention.value_length", DFH);
-    meta_arch_u32(h, "feed_forward_length", DFFF);
+    meta_arch_u32(h, "feed_forward_length", (uint32_t)g_df_ff);
     meta_arch_u32(h, "vocab_size", DFV);
     meta_arch_u32(h, "block_size", DFB);
     meta_u32(h, "tokenizer.ggml.mask_token_id", DFMASK);
@@ -1550,13 +1552,13 @@ static GGUFHeader *build_dflash(void) {
     tensor_f32(h, "enc.output_norm.weight", DFD, 0);
     tensor_f32(h, "output_norm.weight", DFD, 0);
     for (int l = 0; l < DFL; l++) {
-        static const struct { const char *n; int a, b; } ts[] = {
+        const struct { const char *n; int a, b; } ts[] = {
             { "attn_norm.weight", DFD, 0 }, { "ffn_norm.weight", DFD, 0 },
             { "attn_q.weight", DFD, 2 * DFH }, { "attn_k.weight", DFD, DFH },
             { "attn_v.weight", DFD, DFH }, { "attn_output.weight", 2 * DFH, DFD },
             { "attn_q_norm.weight", DFH, 0 }, { "attn_k_norm.weight", DFH, 0 },
-            { "ffn_gate.weight", DFD, DFFF }, { "ffn_up.weight", DFD, DFFF },
-            { "ffn_down.weight", DFFF, DFD } };
+            { "ffn_gate.weight", DFD, g_df_ff }, { "ffn_up.weight", DFD, g_df_ff },
+            { "ffn_down.weight", g_df_ff, DFD } };
         for (size_t i = 0; i < sizeof(ts) / sizeof(ts[0]); i++) {
             char n[64];
             snprintf(n, sizeof(n), "blk.%d.%s", l, ts[i].n);
@@ -1819,8 +1821,13 @@ static void test_dflash_draft_matches_reference(void) {
  * rows reach the draft (drafts proposed and some kept: a draft with no
  * context would propose nothing), and a part without end_taps drafts
  * nothing, with the reason. Plants this catches: part_taps not asking the
- * part for taps, stage_collect not handing end_taps on (no drafts either way). */
-enum { DFCN = 2, DFCP = 6, DFCT = 24 };
+ * part for taps, stage_collect not handing end_taps on (no drafts either way).
+ * With slow set, the draft is always right (both heads' norms are zero, so
+ * every row's argmax is token 0) and its block pass costs far more than
+ * the part's step (its FFN is DFF_SLOW wide): the spec policy, which must
+ * count that pass in a drafting step's time, settles at depth 0. A plant
+ * of the step's time from after plan() keeps it drafting. */
+enum { DFCN = 2, DFCP = 6, DFCT = 24, DFF_SLOW = 1 << 16 };
 
 static int write_header(const GGUFHeader *h, const char *path);
 static char g_dfc_text[DFCN][DFCT * 4];
@@ -1870,7 +1877,25 @@ static int dfc_run(BatchCore *bc, int spec) {
     return finished;
 }
 
-static void test_dflash_beside_a_part(void) {
+/* With every draft kept, a drafting step still loses to a depth-0 step once
+ * it pays for the block pass: depth 0 has the best rate where both requests
+ * drafted (2 drafting: bucket 1). */
+static void dfc_check_slow(BatchCore *bc) {
+    const long long prop = batch_core_spec_proposed(bc), acc = batch_core_spec_accepted(bc);
+    const double *r = batch_core_spec_policy(bc, 0)->rate[1];
+    int best = 0, tried = 0;
+    for (int d = 1; d < DFB; d++) {
+        tried += r[d] > 0;
+        if (r[d] > r[best]) best = d;
+    }
+    printf("    a slow DFlash draft beside a CPU part: %lld drafts, %lld kept; tokens/s by depth "
+           "%.0f %.0f %.0f %.0f\n", prop, acc, r[0], r[1], r[2], r[3]);
+    TEST_ASSERT(prop > 0 && acc == prop, "a slow draft that is always right: every draft kept");
+    TEST_ASSERT(tried > 0 && best == 0, "a slow draft beside a part: the spec policy settles at "
+                                        "depth 0 (a step's time holds its block pass)");
+}
+
+static void dflash_beside_a_part(int slow) {
     /* The target: build_llama's shape at DFT wide, 3 layers (the draft taps
      * layers 1 and 2), an F32 file loaded as a server loads it. */
     D = DFT;
@@ -1896,7 +1921,14 @@ static void test_dflash_beside_a_part(void) {
             d[j] = 0.06f * (float)(((j + 5 * i) * 11 + i) % 13) - 0.33f +
                    (th->tensors[i].n_dims == 1 ? 1.0f : 0.0f);
     }
+    g_df_ff = slow ? DFF_SLOW : DFFF;
     GGUFHeader *dh = build_dflash();
+    g_df_ff = DFFF;
+    if (slow) {
+        GGUFTensor *tn = find_mut(th, "output_norm.weight"), *dn = find_mut(dh, "output_norm.weight");
+        memset((float *)tn->data, 0, tn->size_bytes);
+        memset((float *)dn->data, 0, dn->size_bytes);
+    }
     const char *tpath = tn_test_tmp("dflash_target.gguf");
     const char *dpath = tn_test_tmp("dflash_draft.gguf");
     const int written = write_header(th, tpath) == 0 && write_header(dh, dpath) == 0;
@@ -1964,9 +1996,9 @@ static void test_dflash_beside_a_part(void) {
     static char plain[DFCN][DFCT * 4];
     DvBackendOps no_taps = *cpu;
     no_taps.end_taps = NULL;
-    for (int run = 0; part && run < 3; run++) {
+    for (int run = slow; part && run < (slow ? 2 : 3); run++) {
         /* Run 0 without drafts, 1 with the draft, 2 with the draft on a part
-         * whose module lacks end_taps. */
+         * whose module lacks end_taps; slow: run 1 only. */
         static PrefixCache pc;
         prefix_cache_init(&pc, M.state->max_seq_len);
         const DvBackendOps *ops[1] = { run == 2 ? &no_taps : cpu };
@@ -1989,10 +2021,11 @@ static void test_dflash_beside_a_part(void) {
             if (run == 0) memcpy(plain[i], g_dfc_text[i], sizeof(plain[i]));
             else same &= strcmp(plain[i], g_dfc_text[i]) == 0;
         }
-        if (run) printf("    DFlash beside a CPU part%s: %lld drafts, %lld kept\n",
+        if (run && !slow) printf("    DFlash beside a CPU part%s: %lld drafts, %lld kept\n",
                         run == 2 ? " without end_taps" : "", prop, acc);
         TEST_ASSERT_EQ(fin, DFCN, "every request finishes");
-        if (run == 1) {
+        if (slow) dfc_check_slow(bc);
+        else if (run == 1) {
             TEST_ASSERT(same, "DFlash beside a part: the text without drafts");
             TEST_ASSERT(!why && acc > 0 && acc <= prop,
                         "DFlash beside a part: the part's taps reach the draft (drafts kept)");
@@ -2012,6 +2045,9 @@ static void test_dflash_beside_a_part(void) {
     unlink(tpath);
     unlink(dpath);
 }
+
+static void test_dflash_beside_a_part(void) { dflash_beside_a_part(0); }
+static void test_dflash_slow_draft_beside_a_part(void) { dflash_beside_a_part(1); }
 
 static void test_deepseek3_split_mla_matches_reference(void) {
     GGUFHeader *h = build_ds3_split();
@@ -9945,6 +9981,7 @@ int main(void) {
     RUN_TEST(test_deepseek_nextn_view);
     RUN_TEST(test_dflash_draft_matches_reference);
     RUN_TEST(test_dflash_beside_a_part);
+    RUN_TEST(test_dflash_slow_draft_beside_a_part);
     RUN_TEST(test_split_gguf);
     RUN_TEST(test_qwen35_context_is_the_state);
     RUN_TEST(test_q8_0_projections_zero_copy);
