@@ -136,6 +136,45 @@ int cu_qk_norm(void *st, float *q, float *k, float *v, const float *qn, const fl
                int nq, int nk, int nv, int hd, float eps);
 /* x[i] *= s (op 0) or x[i] = s * tanh(x[i] / s) (op 1, Gemma's final soft-cap), n elements. */
 int cu_scale(void *st, float *x, size_t n, int op, float s);
+/* LoRA (row 5-93): one entry of a per-layer, per-target table, by the
+ * adapter slot a row runs (cu_model.c): A [rank][n] and B transposed,
+ * [rank][d], as f16 on the device, rank 0 when the adapter has no such
+ * target. */
+typedef struct {
+    const void *a, *b;
+    int         rank;
+    float       scale;
+} CuLoraMod;
+/* Up to three LoRA targets that read one input (q, k and v; gate and up; o; down): for
+ * each, the per-slot module table tab[t], its output y[t] [rows][d[t]] (added to) and
+ * width d[t]. */
+typedef struct {
+    const CuLoraMod *tab[3];
+    float           *y[3];
+    int              d[3];
+    int              nt;
+} CuLoraGroup;
+/* LoRA for g's targets on rows rows of x [rows][n]: y_r += scale * B (A x_r), f32 sums, for
+ * each row whose slot[r] (device ints) is not -1 (tab[slot[r]] its module; rank 0: none).
+ * Two launches: the shrink into t [rows][3][CU_LORA_KMAX] (device scratch), then the
+ * expand. Ranks up to CU_LORA_KMAX. y must not overlap x. */
+#define CU_LORA_KMAX 256
+int cu_lora(void *st, const float *x, const CuLoraGroup *g, const int *slot, float *t, int n,
+            int rows);
+/* One row's steering (row 5-93; steering.c's steer_apply): v [n_layers]
+ * [dim] f32, has [n_layers], inv_norm2 [n_layers]; v NULL: none. */
+typedef struct {
+    const float *v;
+    const unsigned char *has;
+    const float *inv_norm2;
+    float scale;
+    int   mode, l0, l1;
+} CuSteerRow;
+/* After model layer `layer`, for rows rows of x [rows][dim]: y += scale
+ * d (mode 0) or y -= scale d dot(d, y) / dot(d, d) (mode 1, the dot in
+ * double as the CPU's), where row r's entry (sr, device) has a vector and
+ * a direction at that layer within its range. */
+int cu_steer(void *st, float *x, const CuSteerRow *sr, int dim, int rows, int layer);
 /* RoPE of q and k at each row's position pos[r] (device ints), as
  * math/rope.c's apply_rope_ex: layout 0 rotates pairs (2i, 2i + 1), 1
  * (NEOX) pairs (i, i + rot / 2), over the first rot dims of each head

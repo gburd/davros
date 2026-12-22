@@ -1418,6 +1418,88 @@ extern "C" int cu_scale(void *st, float *x, size_t n, int op, float s) {
     return LAUNCHED();
 }
 
+/* LoRA's shrink (row 5-93): block (r, 8 j + b) of 8 warps; warp w takes rank rows
+ * k = 8 b + w, k + 64, ... of target j of row r's adapter: t[r][j][k] = A_k . x_r, lanes
+ * striding over n and a warp sum. The grid does not depend on the ranks (graph replays). */
+__global__ void lora_a_kernel(const float *x, CuLoraGroup g, const int *slot, float *t, int n) {
+    const int r = blockIdx.x, j = blockIdx.y / 8, b = blockIdx.y % 8, s = slot[r];
+    if (s < 0) return;
+    const CuLoraMod e = g.tab[j][s];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const float *xr = x + (size_t)r * n;
+    float *tr = t + ((size_t)r * 3 + j) * CU_LORA_KMAX;
+    for (int k = 8 * b + w; k < e.rank; k += 64) {
+        const __half *a = (const __half *)e.a + (size_t)k * n;
+        float acc = 0.0f;
+        for (int i = lane; i < n; i += 32) acc += __half2float(a[i]) * xr[i];
+        acc = warp_sum(acc);
+        if (lane == 0) tr[k] = acc;
+    }
+}
+
+/* LoRA's expand: a thread per (row, output of the group's targets in turn):
+ * y_r[i] += scale * sum_k B^T[k][i] t[r][j][k], B kept transposed ([rank][d]) so a warp's
+ * loads are coalesced. */
+__global__ void lora_b_kernel(CuLoraGroup g, const int *slot, const float *t) {
+    const int r = blockIdx.y, s = slot[r];
+    if (s < 0) return;
+    int i = blockIdx.x * blockDim.x + threadIdx.x, j = 0;
+    while (j < g.nt && i >= g.d[j]) i -= g.d[j++];
+    if (j >= g.nt) return;
+    const CuLoraMod e = g.tab[j][s];
+    if (e.rank == 0) return;
+    const int d = g.d[j];
+    const __half *bt = (const __half *)e.b;
+    const float *tr = t + ((size_t)r * 3 + j) * CU_LORA_KMAX;
+    float acc = 0.0f;
+    for (int k = 0; k < e.rank; k++) acc += __half2float(bt[(size_t)k * d + i]) * tr[k];
+    g.y[j][(size_t)r * d + i] += e.scale * acc;
+}
+
+extern "C" int cu_lora(void *st, const float *x, const CuLoraGroup *g, const int *slot, float *t,
+                       int n, int rows) {
+    if (rows <= 0 || g->nt <= 0) return 0;
+    int dsum = 0;
+    for (int j = 0; j < g->nt; j++) dsum += g->d[j];
+    const dim3 ga((unsigned)rows, (unsigned)(8 * g->nt));
+    const dim3 gb((unsigned)((dsum + 255) / 256), (unsigned)rows);
+    lora_a_kernel<<<ga, 256, 0, ST(st)>>>(x, *g, slot, t, n);
+    lora_b_kernel<<<gb, 256, 0, ST(st)>>>(*g, slot, t);
+    return LAUNCHED();
+}
+
+/* Steering after a layer, a block per row: steer_apply's two modes, the project mode's
+ * dot in double (as the CPU's) over the block, then summed by one thread per warp. */
+__global__ void steer_kernel(float *x, const CuSteerRow *sr, int dim, int layer) {
+    const CuSteerRow e = sr[blockIdx.x];
+    if (!e.v || layer < e.l0 || layer > e.l1 || !e.has[layer]) return;
+    const float *d = e.v + (size_t)layer * dim;
+    float *y = x + (size_t)blockIdx.x * dim;
+    if (e.mode == 0) {
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) y[i] += e.scale * d[i];
+        return;
+    }
+    __shared__ double part[256];
+    double acc = 0.0;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) acc += (double)d[i] * y[i];
+    part[threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double s = 0.0;
+        for (int k = 0; k < (int)blockDim.x; k++) s += part[k];
+        part[0] = s;
+    }
+    __syncthreads();
+    const float c = (float)(e.scale * part[0] * e.inv_norm2[layer]);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) y[i] -= c * d[i];
+}
+
+extern "C" int cu_steer(void *st, float *x, const CuSteerRow *sr, int dim, int rows, int layer) {
+    if (rows <= 0) return 0;
+    steer_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(x, sr, dim, layer);
+    return LAUNCHED();
+}
+
 /* theta = freq_scale * (pos * freq[i]), in the CPU's order (math/rope.c). */
 /* rope.c's rope_angles for pair i, in its order: YaRN's ramp (rope_yarn_ramp_r) blends the
  * interpolated and extrapolated angles, and both outputs scale by the amplitude. The blend is

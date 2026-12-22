@@ -598,6 +598,19 @@ typedef struct {
     unsigned long   used;
 } CuGraph;
 
+/* A part's device copy of a LoRA adapter, and of a control vector (row 5-93). */
+typedef struct {
+    unsigned long long id;     /* LoRAWeights.id; 0: empty */
+    unsigned long long used;   /* ex_clock at its last step */
+    void *buf;                 /* every layer's and target's A then B, f16 */
+    size_t bytes;              /* buf's, counted in device_bytes */
+} CuLoraDev;
+
+typedef struct {
+    const SteerVec *v;
+    char *buf;                 /* [n_layers][dim] f32, inv_norm2 [n_layers], has [n_layers] */
+} CuSteerDev;
+
 struct CuModel {
     CuDev *dev;
     const Config *cfg;
@@ -827,6 +840,24 @@ struct CuModel {
      * host view). tp_n 1: the whole vocabulary, out_all = out_h. */
     int head, cls_v0, cls_vn;
     float *out_all;
+    /* LoRA adapters and steering (row 5-93), set for the next step by
+     * cu_model_set_extras. lora_dev[] holds device copies of the adapters
+     * recent steps ran (n_slots entries at most, by LoRAWeights.id), their
+     * modules in lora_tab_h / lora_tab_d [layer][target][n_slots]; each
+     * step row's entry (-1: none) and steering in lora_slot_h, steer_h, in
+     * device row order in ex_h (pinned: [max_rows] ints, then [max_rows]
+     * CuSteerRow), copied to ex_d at the step's start. steer_dev[] the vectors
+     * steps met, by address. */
+    CuLoraDev *lora_dev;
+    unsigned long long ex_clock;
+    CuLoraMod *lora_tab_h, *lora_tab_d;
+    int *lora_slot_h;
+    CuSteerRow *steer_h;
+    void *ex_h, *ex_d;
+    float *ex_t;              /* the shrink's output [max_rows][3][CU_LORA_KMAX] */
+    CuSteerDev *steer_dev;
+    int n_steer_dev;
+    int lora_on, steer_on;    /* the next step's (cu_model_set_extras) */
 };
 
 /* Part layer i's projections (i == n_layers: the head's) into ws, at most
@@ -1971,6 +2002,17 @@ void cu_model_free(CuModel *m) {
     cudaFreeHost(m->out_h);
     for (int i = 0; i < CU_GRAPH_CACHE; i++)
         if (m->graph[i].exec) cudaGraphExecDestroy(m->graph[i].exec);
+    for (int k = 0; m->lora_dev && k < m->n_slots; k++) cudaFree(m->lora_dev[k].buf);
+    for (int k = 0; k < m->n_steer_dev; k++) cudaFree(m->steer_dev[k].buf);
+    free(m->lora_dev);
+    free(m->steer_dev);
+    free(m->lora_tab_h);
+    free(m->lora_slot_h);
+    free(m->steer_h);
+    cudaFree(m->lora_tab_d);
+    cudaFree(m->ex_d);
+    cudaFree(m->ex_t);
+    cudaFreeHost(m->ex_h);
     free(m);
 }
 
@@ -3722,10 +3764,257 @@ static void tp_out(CuModel *m, const CuW *wt, const float *in, int n) {
 
 /* Gemma's post-norms (one rank: tensor parallel refuses them): x += rmsnorm(wt . in + b) by
  * the norm w, as qwen3moe_attention.c and ffn.c order them; b NULL: no bias. */
+/* ── LoRA adapters and steering on the part (row 5-93) ─────────────────────────
+ *
+ * cu_model_set_extras (before begin) uploads what the step's rows need and
+ * fills the host tables (lora_slot_h, steer_h) in step row order;
+ * stage_meta puts them in device row order (ex_slot_h, ex_steer_h), and
+ * the step's first launch copies them to the device, so a graph replay
+ * reads the next step's. The recording depends only on whether the step
+ * has adapters and steering (graph_for's bits 58 and 59). cu_lora follows
+ * lora_matmul.c: t = A x in f32 from the projection's f32 input, then
+ * y += scale * B t, a row without an adapter never written; one launch
+ * for the targets that share an input. */
+#define CU_LORA_TARGETS 7
+
+/* The input and output widths of target t at part layer y. */
+static void lora_shape(const CuModel *m, const CuLayer *y, int t, int *n, int *d) {
+    const int in[CU_LORA_TARGETS] = { m->dim, m->dim, m->dim, y->qd, m->dim, m->dim, y->hid };
+    const int out[CU_LORA_TARGETS] = { y->qd, y->kvd, y->kvd, m->dim, y->hid, y->hid, m->dim };
+    *n = in[t];
+    *d = out[t];
+}
+
+/* Entry k: l's A and B as f16 for the part's layers, and their modules
+ * into lora_tab_h's entry k ([layer][target][n_slots]), copied to the
+ * device. Returns 0, or -1 out of device memory. */
+static int lora_dev_load(CuModel *m, int k, const LoRAWeights *l) {
+    size_t bytes = 0;
+    for (int i = 0; i < m->n_layers; i++)
+        for (int t = 0; t < CU_LORA_TARGETS; t++) {
+            const LoRAModule *mo = lora_target(l, (LoRaTargetBit)t, m->l0 + i);
+            int n, d;
+            lora_shape(m, &m->L[i], t, &n, &d);
+            if (mo && mo->rank > 0) bytes += (size_t)mo->rank * (size_t)(n + d) * 2;
+        }
+    uint16_t *h = (uint16_t *)malloc(bytes ? bytes : 2);
+    void *dv = NULL;
+    if (!h || cudaMalloc(&dv, bytes ? bytes : 2) != cudaSuccess) {
+        free(h);
+        return -1;
+    }
+    size_t at = 0;
+    for (int i = 0; i < m->n_layers; i++)
+        for (int t = 0; t < CU_LORA_TARGETS; t++) {
+            const LoRAModule *mo = lora_target(l, (LoRaTargetBit)t, m->l0 + i);
+            CuLoraMod *e = &m->lora_tab_h[((size_t)i * CU_LORA_TARGETS + t) * m->n_slots + k];
+            memset(e, 0, sizeof(*e));
+            if (!mo || mo->rank <= 0) continue;
+            int n, d;
+            lora_shape(m, &m->L[i], t, &n, &d);
+            const size_t na = (size_t)mo->rank * n, nb = (size_t)d * mo->rank;
+            for (size_t j = 0; j < na; j++) h[at + j] = dv_float_to_half(mo->A[j]);
+            /* B [d][rank] goes in transposed, [rank][d] (lora_b_kernel reads it by output). */
+            for (int o = 0; o < d; o++)
+                for (int k = 0; k < mo->rank; k++)
+                    h[at + na + (size_t)k * d + o] =
+                        dv_float_to_half(mo->B[(size_t)o * mo->rank + k]);
+            e->a = (const char *)dv + at * 2;
+            e->b = (const char *)dv + (at + na) * 2;
+            e->rank = mo->rank;
+            e->scale = mo->scale;
+            at += na + nb;
+        }
+    const size_t tab = (size_t)m->n_layers * CU_LORA_TARGETS * m->n_slots * sizeof(CuLoraMod);
+    const int ok = (!bytes || cudaMemcpy(dv, h, bytes, cudaMemcpyHostToDevice) == cudaSuccess) &&
+                   cudaMemcpy(m->lora_tab_d, m->lora_tab_h, tab, cudaMemcpyHostToDevice) ==
+                       cudaSuccess;
+    free(h);
+    if (!ok) {
+        cudaFree(dv);
+        return -1;
+    }
+    m->lora_dev[k].id = l->id;
+    m->lora_dev[k].buf = dv;
+    m->lora_dev[k].bytes = bytes ? bytes : 2;
+    m->device_bytes += m->lora_dev[k].bytes;
+    return 0;
+}
+
+/* The entry holding l, loading it into the least recently used entry no
+ * row of this step took yet when none does; -1 out of memory. A step's
+ * rows have at most n_slots adapters. */
+static int lora_dev_find(CuModel *m, const LoRAWeights *l) {
+    int victim = -1;
+    for (int k = 0; k < m->n_slots; k++) {
+        if (m->lora_dev[k].id == l->id) return k;
+        if (m->lora_dev[k].used == m->ex_clock) continue;
+        if (victim < 0 || m->lora_dev[k].used < m->lora_dev[victim].used) victim = k;
+    }
+    if (victim < 0) return -1;
+    cudaFree(m->lora_dev[victim].buf);
+    m->device_bytes -= m->lora_dev[victim].bytes;
+    memset(&m->lora_dev[victim], 0, sizeof(m->lora_dev[victim]));
+    return lora_dev_load(m, victim, l) == 0 ? victim : -1;
+}
+
+/* The device copy of v (its rows, has and inv_norm2), kept for the part's
+ * life: vectors are never freed while parts exist. */
+static const CuSteerDev *steer_dev_find(CuModel *m, const SteerVec *v) {
+    for (int i = 0; i < m->n_steer_dev; i++)
+        if (m->steer_dev[i].v == v) return &m->steer_dev[i];
+    if (m->n_steer_dev >= STEER_MAX_VECTORS + 1 || v->dim != m->dim) return NULL;
+    const size_t nl = (size_t)v->n_layers, fb = nl * (size_t)v->dim * 4;
+    char *dv = NULL;
+    if (cudaMalloc((void **)&dv, fb + nl * 4 + nl) != cudaSuccess) return NULL;
+    if (cudaMemcpy(dv, v->v, fb, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dv + fb, v->inv_norm2, nl * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(dv + fb + nl * 4, v->has, nl, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(dv);
+        return NULL;
+    }
+    CuSteerDev *e = &m->steer_dev[m->n_steer_dev++];
+    e->v = v;
+    e->buf = dv;
+    m->device_bytes += fb + nl * 4 + nl;
+    return e;
+}
+
+unsigned cu_model_extras(const CuModel *m, const char *why[2]) {
+    /* Each reason names both features, so one string serves both. */
+    const char *no = !m ? "no " CU_API " part"
+                   : m->host ? "LoRA adapters and steering do not run on a " CU_API " MoE split "
+                               "part (host FFN) yet"
+                   : m->tp_n > 1 ? "LoRA adapters and steering do not run on a tensor-parallel "
+                                   "part yet"
+                   : m->q4 || m->q35 ? "LoRA adapters and steering do not run on Qwen3.5 or "
+                                       "Qwen4 (nor on the CPU)"
+                   : m->g4_pw > 0 || m->w->g4 ? "LoRA adapters and steering do not run on a "
+                                                CU_API " Gemma 4 part yet"
+                   : NULL;
+    if (why) why[0] = why[1] = no;
+    return no ? 0u : (unsigned)(DV_STEP_LORA | DV_STEP_STEER);
+}
+
+/* The step tables, made at the first step with extras. */
+static int extras_alloc(CuModel *m) {
+    if (m->lora_tab_d) return 0;
+    const size_t R = (size_t)m->max_rows;
+    const size_t tab = (size_t)m->n_layers * CU_LORA_TARGETS * m->n_slots * sizeof(CuLoraMod);
+    m->lora_dev = (CuLoraDev *)calloc((size_t)m->n_slots, sizeof(CuLoraDev));
+    m->steer_dev = (CuSteerDev *)calloc(STEER_MAX_VECTORS + 1, sizeof(CuSteerDev));
+    m->lora_tab_h = (CuLoraMod *)calloc(1, tab);
+    m->lora_slot_h = (int *)malloc(R * sizeof(int));
+    m->steer_h = (CuSteerRow *)malloc(R * sizeof(CuSteerRow));
+    if (!m->lora_dev || !m->steer_dev || !m->lora_tab_h || !m->lora_slot_h || !m->steer_h ||
+        cudaMalloc((void **)&m->lora_tab_d, tab) != cudaSuccess ||
+        cudaMalloc((void **)&m->ex_d, R * (sizeof(int) + sizeof(CuSteerRow))) != cudaSuccess ||
+        cudaMalloc((void **)&m->ex_t, R * 3 * CU_LORA_KMAX * sizeof(float)) != cudaSuccess ||
+        cudaMallocHost((void **)&m->ex_h, R * (sizeof(int) + sizeof(CuSteerRow))) != cudaSuccess)
+        return -1;
+    return cudaMemcpy(m->lora_tab_d, m->lora_tab_h, tab, cudaMemcpyHostToDevice) == cudaSuccess
+               ? 0 : -1;
+}
+
+int cu_model_set_extras(CuModel *m, const DvRowExtras *ex, int n) {
+    if (!m) return -1;
+    m->lora_on = m->steer_on = 0;
+    if (!ex) return 0;
+    if (n > m->max_rows || !cu_model_extras(m, NULL)) return -1;
+    cudaSetDevice(m->dev->index);
+    if (extras_alloc(m) != 0) return -1;
+    m->ex_clock++;
+    for (int r = 0; r < n; r++) {
+        m->lora_slot_h[r] = -1;
+        memset(&m->steer_h[r], 0, sizeof(m->steer_h[r]));
+        const LoRAWeights *l = ex[r].lora;
+        if (l) {
+            if (l->rank > CU_LORA_KMAX) {
+                fprintf(stderr, CU_TAG " a LoRA adapter of rank %d: a part takes rank %d at "
+                        "most\n", l->rank, CU_LORA_KMAX);
+                return -1;
+            }
+            const int k = lora_dev_find(m, l);
+            if (k < 0) return -1;
+            m->lora_dev[k].used = m->ex_clock;
+            m->lora_slot_h[r] = k;
+            m->lora_on = 1;
+        }
+        /* steer_apply's rule: nothing for a scale of 0 or an empty range. */
+        const SteerUse *u = &ex[r].steer;
+        if (!u->v || u->scale == 0.0f || u->l1 < 0 || u->l1 < u->l0) continue;
+        const CuSteerDev *d = steer_dev_find(m, u->v);
+        if (!d) return -1;
+        const size_t nl = (size_t)u->v->n_layers, fb = nl * (size_t)u->v->dim * 4;
+        CuSteerRow *sr = &m->steer_h[r];
+        sr->v = (const float *)d->buf;
+        sr->inv_norm2 = (const float *)(d->buf + fb);
+        sr->has = (const unsigned char *)(d->buf + fb + nl * 4);
+        sr->scale = u->scale;
+        sr->mode = (int)u->mode;
+        sr->l0 = u->l0 < 0 ? 0 : u->l0;
+        sr->l1 = u->l1;
+        m->steer_on = 1;
+    }
+    return 0;
+}
+
+/* Step row r's tables into device row i (stage_meta's order). */
+static void extras_row(CuModel *m, int r, int i) {
+    if (!m->lora_on && !m->steer_on) return;
+    int *slot = (int *)m->ex_h;
+    CuSteerRow *sr = (CuSteerRow *)(slot + m->max_rows);
+    slot[i] = m->lora_slot_h[r];
+    sr[i] = m->steer_h[r];
+}
+
+/* The step's device-ordered tables to the device, on the stream ahead of
+ * the step (graph or not: the graph reads them where they are). */
+static void extras_copy(CuModel *m, int n) {
+    if (!m->lora_on && !m->steer_on) return;
+    const size_t R = (size_t)m->max_rows;
+    if (cudaMemcpyAsync(m->ex_d, m->ex_h, R * sizeof(int), cudaMemcpyHostToDevice,
+                        m->dev->stream) != cudaSuccess ||
+        cudaMemcpyAsync((char *)m->ex_d + R * sizeof(int), (char *)m->ex_h + R * sizeof(int),
+                        (size_t)n * sizeof(CuSteerRow), cudaMemcpyHostToDevice,
+                        m->dev->stream) != cudaSuccess)
+        m->failed = 1;
+}
+
+/* LoRA for targets ts[0..nt) of part layer i, all reading x (n rows), into ys[] (one
+ * launch: cu_lora). */
+static void lora_group(CuModel *m, int i, const int *ts, int nt, const float *x, float *const *ys,
+                       int n) {
+    CuLoraGroup g;
+    memset(&g, 0, sizeof(g));
+    int in = 0;
+    for (int j = 0; j < nt; j++) {
+        lora_shape(m, &m->L[i], ts[j], &in, &g.d[j]);
+        g.tab[j] = m->lora_tab_d + ((size_t)i * CU_LORA_TARGETS + ts[j]) * m->n_slots;
+        g.y[j] = ys[j];
+    }
+    g.nt = nt;
+    CHK(cu_lora((void *)m->dev->stream, x, &g, (const int *)m->ex_d, m->ex_t, in, n));
+}
+
+/* Steering after part layer i for n rows of x. */
+static void record_steer(CuModel *m, int i, int n) {
+    CHK(cu_steer((void *)m->dev->stream, m->x,
+                 (const CuSteerRow *)((const char *)m->ex_d + (size_t)m->max_rows * sizeof(int)),
+                 m->dim, n, m->l0 + i));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+}
+
+/* lt: the LoRA target of wt at part layer li (-1: none), whose delta goes
+ * in before the bias and the norm, as on the CPU. */
 static void post_norm(CuModel *m, const CuW *wt, const float *in, const float *w,
-                      const float *b, int n) {
+                      const float *b, int n, int li, int lt) {
     void *st = (void *)m->dev->stream;
     mm(m, wt, in, m->xb, n, 0);
+    if (m->lora_on && lt >= 0) {
+        float *ys[1] = { m->xb };
+        lora_group(m, li, &lt, 1, in, ys, n);
+    }
     if (b) CHK(cu_add_bias(st, m->xb, b, n, m->dim));
     CHK(cu_rmsnorm(st, m->xb, w, m->xb, m->dim, n, m->cfg->rms_norm_eps));
     CHK(cu_add_bias(st, m->x, m->xb, 1, n * m->dim));
@@ -3751,7 +4040,8 @@ static void norm_rows(CuModel *m, const float *w, const CuW *const *ws, int nw, 
         CHK(cu_rmsnorm(st, m->x, w, m->xb, m->dim, n, eps));
         return;
     }
-    CHK(cu_rmsnorm_h(st, m->x, w, m->xb, m->xh, m->dim, n, r32, eps));
+    /* LoRA's shrink reads every row of xb in F32. */
+    CHK(cu_rmsnorm_h(st, m->x, w, m->xb, m->xh, m->dim, n, m->lora_on ? n : r32, eps));
     m->xh_of = m->xb;
 }
 
@@ -3895,6 +4185,7 @@ static void record_in(CuModel *m, int n) {
     else if (cudaMemcpyAsync(m->x, m->meta_h, (size_t)n * m->dim * 4, cudaMemcpyHostToDevice,
                              s) != cudaSuccess)
         m->failed = 1;
+    extras_copy(m, n);
     /* Qwen4: every stream starts as the row's embedding. */
     if (m->q4) CHK(cu_hc_combine((void *)s, m->res, m->x, NULL, n, m->q4_hc, m->dim));
     if (m->g4_pw > 0) record_g4_ple(m, n);
@@ -3990,6 +4281,12 @@ static void record_attn(CuModel *m, int l, int n) {
         mm(m, &y->wk, m->xb, m->k, n, 0);
         if (!y->no_wv) mm(m, &y->wv, m->xb, m->v, n, 0);
     }
+    /* LoRA's q, k and v deltas, before the biases, norms and RoPE (attention.c's order). */
+    if (m->lora_on) {
+        static const int T_QKV[3] = { LORA_TARGET_Q, LORA_TARGET_K, LORA_TARGET_V };
+        float *ys[3] = { m->q, m->k, m->v };
+        lora_group(m, l, T_QKV, 3, m->xb, ys, n);
+    }
     /* No attn_v (Gemma 4's global layers): V is K's projection, before K's norm and RoPE
      * (qwen3moe_attention.c's order). */
     if (own_kv && y->no_wv)
@@ -4026,10 +4323,17 @@ static void record_attn(CuModel *m, int l, int n) {
     if (y->qsa) record_qsa(m, y, n, scale);
     if (m->q35) CHK(cu_q35_gate(st, m->qg, m->att, n, m->nq, hd, 1));
     if (y->post_att) {
-        post_norm(m, &y->wo, m->att, y->post_att, y->bo, n);
+        post_norm(m, &y->wo, m->att, y->post_att, y->bo, n, l, LORA_TARGET_O);
         return;
     }
     tp_out(m, &y->wo, m->att, n);
+    /* LoRA's o delta into the residual, where wo's product went, before the bias. */
+    if (m->lora_on) {
+        static const int T_O[1] = { LORA_TARGET_O };
+        float *ys[1] = { m->x };
+        lora_group(m, l, T_O, 1, m->att, ys, n);
+        m->xh_of = m->xq_of = m->xr_of = NULL;
+    }
     if (y->bo) CHK(cu_add_bias(st, m->x, y->bo, n, dim));
 }
 
@@ -4176,12 +4480,20 @@ static void dense_ffn(CuModel *m, const CuLayer *y, int n) {
     norm_rows(m, y->rms_ffn, gu, 2, n);
     mm(m, &y->w1, m->xb, m->hb, n, 0);
     mm(m, &y->w3, m->xb, m->hb2, n, 0);
+    /* LoRA's gate and up deltas, before the activation (ffn.c's order). */
+    if (m->lora_on) {
+        static const int T_GU[2] = { LORA_TARGET_GATE, LORA_TARGET_UP };
+        const int i = (int)(y - m->L);
+        float *ys[2] = { m->hb, m->hb2 };
+        lora_group(m, i, T_GU, 2, m->xb, ys, n);
+    }
     /* The rank's share of the FFN (tensor parallel), else the layer's own width (Gemma 4's
      * differ by layer). */
     const size_t hid = m->tp_n > 1 ? (size_t)m->hidden : (size_t)y->hid, hn = (size_t)n * hid;
     if (mm_reads_xh(m, &y->w2, n)) {
-        CHK(cu_act_mul_h(st, m->hb, m->hb2, m->xh, hn,
-                         (size_t)mm_f32_rows(m, &y->w2, n) * hid, m->cfg->act_type));
+        /* LoRA's down shrink reads every row of hb in F32. */
+        const size_t f32 = m->lora_on ? (size_t)n : (size_t)mm_f32_rows(m, &y->w2, n);
+        CHK(cu_act_mul_h(st, m->hb, m->hb2, m->xh, hn, f32 * hid, m->cfg->act_type));
         m->xh_of = m->hb;
     } else {
         CHK(cu_act_mul(st, m->hb, m->hb2, hn, m->cfg->act_type));
@@ -4227,8 +4539,16 @@ static void record_ffn(CuModel *m, int l, int n) {
     }
     dense_ffn(m, y, n);
     if (y->ex.rsc) record_g4_moe(m, y, n);
-    else if (y->post_ffn) post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n);
+    else if (y->post_ffn) post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n, l, LORA_TARGET_DOWN);
     else tp_out(m, &y->w2, m->hb, n);
+    /* LoRA's down delta, into the residual wo's product went to (a post-norm layer's
+     * delta goes inside post_norm). */
+    if (m->lora_on && !y->post_ffn && !y->ex.rsc) {
+        static const int T_DOWN[1] = { LORA_TARGET_DOWN };
+        float *ys[1] = { m->x };
+        lora_group(m, l, T_DOWN, 1, m->hb, ys, n);
+        m->xh_of = m->xq_of = m->xr_of = NULL;
+    }
     /* Gemma 4: the per-layer embedding's tail, then x *= layer_output_scale after the FFN's
      * residual (gemma4_layer_tail). */
     if (y->pg.q) record_g4_tail(m, y, l, n);
@@ -4315,6 +4635,7 @@ static void record_layer(CuModel *m, int l, int n) {
     }
     record_attn(m, l, n);
     record_ffn(m, l, n);
+    if (m->steer_on) record_steer(m, l, n);
 }
 
 static void record_out(CuModel *m, int n, int nw) {
@@ -5196,13 +5517,17 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
      * both come back (bits 61 and 62; row 5-193), and on whether the
      * greedy rows have EOS masks (bit 63: the mask kernel, its count read
      * on the device), and on whether the draft undo records (bit 57: its
-     * copies, their lists read on the device). */
+     * copies, their lists read on the device), and on whether the step runs
+     * adapters and steering (bits 58 and 59: their kernels, the tables read
+     * on the device; row 5-93). */
     const uint64_t ids = m->n_greedy > 0, all = m->n_greedy > 0 && m->n_greedy == nw;
     const uint64_t masked = m->n_mask > 0, armed = m->rb_on != 0;
+    const uint64_t lora = m->lora_on != 0, steer = m->steer_on != 0;
     uint64_t key = ((uint64_t)n << 50) | ((uint64_t)(unsigned)m->n_gr << 40) |
                    ((uint64_t)(unsigned)m->n_dec << 30) | ((uint64_t)(unsigned)m->n_blocks << 20) |
                    ((uint64_t)(unsigned)m->n_rest << 10) | (uint64_t)(unsigned)m->n_split |
-                   (armed << 57) | (ids << 61) | (all << 62) | (masked << 63);
+                   (armed << 57) | (lora << 58) | (steer << 59) | (ids << 61) | (all << 62) |
+                   (masked << 63);
     int lru = 0;
     for (int i = 0; i < CU_GRAPH_CACHE; i++) {
         CuGraph *c = &m->graph[i];
@@ -5616,6 +5941,7 @@ static int stage_meta(CuModel *m, const DvStep *st) {
         }
         posb[i] = st->pos[r];
         slotb[i] = st->slot[r];
+        extras_row(m, r, i);
         if (!m->head) idx[r] = i;
         else if (!w || w[r]) {
             /* want 2: the row samples greedily, its argmax on the device
@@ -5726,7 +6052,17 @@ static void queue_step(CuModel *m, int n, int nw) {
     if (cudaEventRecord(d->ev_end[d->cur], d->stream) != cudaSuccess) m->failed = 1;
 }
 
+static int model_begin(CuModel *m, const DvStep *st, int *fence_fd);
+
+/* model_begin, after which the next step runs no adapter or steering
+ * unless cu_model_set_extras says so again. */
 int cu_model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
+    const int rc = model_begin(m, st, fence_fd);
+    if (m) m->lora_on = m->steer_on = 0;
+    return rc;
+}
+
+static int model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     *fence_fd = -1;
     if (!m || !st || st->n <= 0 || st->n > m->max_rows || (m->first ? !st->tokens : !st->x))
         return -1;

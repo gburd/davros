@@ -172,6 +172,18 @@ size_t cu_model_fixed_bytes(const Config *cfg, const TransformerWeights *w, cons
                             int l0, int l1, int n_slots, int max_seq, int max_rows,
                             const DvHostFfn *host);
 
+/* The next step's rows' LoRA adapters and steering (row 5-93; ex NULL:
+ * none), n rows as the step's: what that step's begin applies (only that
+ * one: every begin clears them). Between steps, none in flight. Uploads an
+ * adapter or vector the part has not met (it keeps n_slots adapters by id
+ * and every vector it met). Returns 0, or -1 (out of device memory, an
+ * adapter rank past 256, or a part that runs neither: cu_model_extras):
+ * the step must not run. */
+int cu_model_set_extras(CuModel *m, const DvRowExtras *ex, int n);
+/* The DV_STEP_* features m's steps apply, and for the others why into
+ * why[0] (LoRA) and why[1] (steering) when why is not NULL. */
+unsigned cu_model_extras(const CuModel *m, const char *why[2]);
+
 /* One step, as DvBackendOps begin/end (backend/backend.h): begin queues it,
  * offers the host its wait (DvHost.wait_offload) and returns *fence_fd -1;
  * end (after the host's wait, or waiting itself) returns the logits of the

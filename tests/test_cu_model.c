@@ -129,6 +129,7 @@
 #include "core/f16.h"
 #include "core/gguf_quant.h"
 #include "core/gguf_reader.h"
+#include "core/lora.h"
 #include "core/run_state.h"
 #include "engine/host_ffn.h"
 #include "kv_cache/kv_quant_ops.h"
@@ -141,6 +142,7 @@
 #include "transformer/gemma4.h"
 #include "transformer/gemma3n.h"
 #include "transformer/qwen4.h"
+#include "transformer/steering.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -3112,6 +3114,218 @@ static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     host_ffn_free(&h);
 }
 
+/* LoRA adapters and steering on a part (row 5-93), as test_vk_model's part 23. Two seeded
+ * rank-8 adapters on all seven targets (f16 values, as a .lora.bin holds) and a seeded control
+ * vector; slot 0 runs adapter a, slot 1 adapter b and steering, slot 2 nothing. One 3-row
+ * decode step after each slot's own 8-row prompt step: each row's logits against the CPU's run
+ * of the same sequence with the same extras (GEMM_MAX_REL: the prompt steps run on cuBLAS),
+ * and the plain row bit for bit against the same steps on a part that never had extras. A
+ * part whose steps do not apply them is caught by the CPU comparison, a row given another
+ * row's adapter too. */
+static void lora_fill(LoRAModule *mo, int rank, int n, int d, unsigned *seed) {
+    float *A = (float *)malloc((size_t)rank * n * sizeof(float));
+    float *B = (float *)malloc((size_t)d * rank * sizeof(float));
+    for (size_t i = 0; A && i < (size_t)rank * n; i++) {
+        *seed = *seed * 1664525u + 1013904223u;
+        A[i] = round_f16(((float)(*seed >> 8) / 16777216.0f - 0.5f) * 0.12f);
+    }
+    for (size_t i = 0; B && i < (size_t)d * rank; i++) {
+        *seed = *seed * 1664525u + 1013904223u;
+        B[i] = round_f16(((float)(*seed >> 8) / 16777216.0f - 0.5f) * 0.12f);
+    }
+    mo->A = A;
+    mo->B = B;
+    mo->rank = rank;
+    mo->scale = 4.0f;
+}
+
+/* A seeded adapter on every target of every layer of M (lora_free frees it). */
+static int lora_make(LoRAWeights *l, const LoadedModel *M, unsigned seed, unsigned long long id) {
+    const Config *c = &M->config;
+    int q_dim, kv_dim;
+    const int lhd = M->moe_config.has_qk_norm && M->moe_config.attn_head_dim > 0
+                        ? M->moe_config.attn_head_dim : 0;
+    q_dim = lhd ? c->n_heads * lhd : c->dim;
+    kv_dim = lhd ? c->n_kv_heads * lhd : config_kv_dim(c);
+    memset(l, 0, sizeof(*l));
+    l->n_layers = c->n_layers;
+    l->rank = 8;
+    l->id = id;
+    LoRAModule **arr[7] = { &l->q, &l->k, &l->v, &l->o, &l->gate, &l->up, &l->down };
+    const int n[7] = { c->dim, c->dim, c->dim, q_dim, c->dim, c->dim, c->hidden_dim };
+    const int d[7] = { q_dim, kv_dim, kv_dim, c->dim, c->hidden_dim, c->hidden_dim, c->dim };
+    for (int t = 0; t < 7; t++) {
+        *arr[t] = (LoRAModule *)calloc((size_t)c->n_layers, sizeof(LoRAModule));
+        if (!*arr[t]) return -1;
+        for (int k = 0; k < c->n_layers; k++) {
+            lora_fill(&(*arr[t])[k], 8, n[t], d[t], &seed);
+            if (!(*arr[t])[k].A || !(*arr[t])[k].B) return -1;
+        }
+    }
+    return 0;
+}
+
+/* Every module of l at scale s. */
+static void lora_scale_set(LoRAWeights *l, float s) {
+    LoRAModule *arr[7] = { l->q, l->k, l->v, l->o, l->gate, l->up, l->down };
+    for (int t = 0; t < 7; t++)
+        for (int k = 0; arr[t] && k < l->n_layers; k++) arr[t][k].scale = s;
+}
+
+/* A seeded vector with a direction on every odd layer. */
+static int steer_make(SteerVec *v, const LoadedModel *M) {
+    const int L = M->config.n_layers, dim = M->config.dim;
+    memset(v, 0, sizeof(*v));
+    v->n_layers = L;
+    v->dim = dim;
+    v->v = (float *)calloc((size_t)L * dim, sizeof(float));
+    v->has = (uint8_t *)calloc((size_t)L, 1);
+    v->inv_norm2 = (float *)calloc((size_t)L, sizeof(float));
+    if (!v->v || !v->has || !v->inv_norm2) return -1;
+    unsigned seed = 7;
+    for (int l = 1; l < L; l += 2) {
+        double nn = 0;
+        for (int i = 0; i < dim; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            const float f = ((float)(seed >> 8) / 16777216.0f - 0.5f) * 0.5f;
+            v->v[(size_t)l * dim + i] = f;
+            nn += (double)f * f;
+        }
+        v->has[l] = 1;
+        v->inv_norm2[l] = (float)(1.0 / nn);
+    }
+    return 0;
+}
+
+/* The CPU's logits of seq's 8 prompt rows and its 9th row, with ex's adapter and steering. */
+static void extras_cpu(LoadedModel *M, ThreadPool *tp, const int *seq, const DvRowExtras *ex,
+                       float *out) {
+    M->state->current_pos = 0;
+    M->state->active_lora = ex->lora;
+    M->state->steer = ex->steer;
+    const float *lg = NULL;
+    for (int p = 0; p < 9; p++)
+        lg = transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state, &M->moe_config,
+                                 tp);
+    if (lg) memcpy(out, lg, (size_t)M->config.vocab_size * sizeof(float));
+    M->state->active_lora = NULL;
+    memset(&M->state->steer, 0, sizeof(M->state->steer));
+}
+
+/* The test adapters' scale for M, as test_vk_model's lora_scale_pick(). */
+static void lora_scale_pick(LoadedModel *M, ThreadPool *tp, const int *seq, LoRAWeights *la,
+                            LoRAWeights *lb) {
+    const int V = M->config.vocab_size;
+    float *ref = (float *)malloc((size_t)V * sizeof(float));
+    float *base = (float *)malloc((size_t)V * sizeof(float));
+    const DvRowExtras none = { NULL, { NULL, 0.0f, STEER_ADD, 0, -1 } };
+    float s = 1.0f;
+    if (ref && base) {
+        extras_cpu(M, tp, seq, &none, base);
+        for (; s < 4.0f; s *= 2.0f) {
+            lora_scale_set(la, s);
+            const DvRowExtras a = { la, { NULL, 0.0f, STEER_ADD, 0, -1 } };
+            extras_cpu(M, tp, seq, &a, ref);
+            if (rel_l2(ref, base, V) > 0.1) break;
+        }
+    }
+    lora_scale_set(la, s);
+    lora_scale_set(lb, s);
+    printf("  the test adapters at scale %.0f\n", (double)s);
+    free(ref);
+    free(base);
+}
+
+/* Each slot's 8 prompt rows (one step a slot, its own extras), then one 3-row step of the
+ * three slots' 9th rows into gl [3][V]. ex NULL: no extras at all. */
+static int extras_gpu(CuModel *g, const int *seq, const DvRowExtras *ex, float *gl) {
+    int ps[9], sl[9];
+    unsigned char wt[9];
+    for (int s = 0; s < 3; s++) {
+        for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = s; wt[i] = 0; }
+        DvRowExtras e8[8];
+        for (int i = 0; ex && i < 8; i++) e8[i] = ex[s];
+        if (cu_model_set_extras(g, ex ? e8 : NULL, 8) != 0 ||
+            fwd(g, seq + 9 * s, ps, sl, wt, 8, NULL) != 0)
+            return -1;
+    }
+    int tk[3];
+    for (int s = 0; s < 3; s++) { tk[s] = seq[9 * s + 8]; ps[s] = 8; sl[s] = s; wt[s] = 1; }
+    if (cu_model_set_extras(g, ex, 3) != 0) return -1;
+    return fwd(g, tk, ps, sl, wt, 3, gl);
+}
+
+static void row_extras(CuDev *dv, LoadedModel *M, ThreadPool *tp, const int *seq24) {
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    CuModel *g = cu_model_create(dv, &M->config, &M->weights, &M->moe_config, 0,
+                                 M->config.n_layers, 3, 64, 24, err, sizeof(err));
+    TEST_ASSERT(g != NULL, "upload the model (LoRA and steering)");
+    if (!g) return;
+    if (!cu_model_extras(g, NULL)) {
+        const char *why[2];
+        (void)cu_model_extras(g, why);
+        printf("  (%s) LoRA and steering skipped\n", why[0]);
+        cu_model_free(g);
+        return;
+    }
+    cu_model_set_q8_activations(g, 0);
+    static LoRAWeights la, lb;
+    static SteerVec sv;
+    int seq[27];
+    for (int i = 0; i < 27; i++) seq[i] = seq24[(i * 7) % 24];
+    const int made = lora_make(&la, M, 11, 101) == 0 && lora_make(&lb, M, 29, 202) == 0 &&
+                     steer_make(&sv, M) == 0;
+    TEST_ASSERT(made, "make two adapters and a vector");
+    if (made) lora_scale_pick(M, tp, seq, &la, &lb);
+    DvRowExtras ex[3];
+    memset(ex, 0, sizeof(ex));
+    ex[0].lora = &la;
+    ex[1].lora = &lb;
+    ex[1].steer = (SteerUse){ &sv, 4.0f, STEER_ADD, 0, M->config.n_layers - 1 };
+    float *gl = (float *)malloc((size_t)3 * V * sizeof(float));
+    float *gp = (float *)malloc((size_t)3 * V * sizeof(float));
+    float *ref = (float *)malloc((size_t)V * sizeof(float));
+    float *base = (float *)malloc((size_t)V * sizeof(float));
+    CuModel *h = g ? cu_model_create(dv, &M->config, &M->weights, &M->moe_config, 0,
+                                     M->config.n_layers, 3, 64, 24, err, sizeof(err)) : NULL;
+    if (h) cu_model_set_q8_activations(h, 0);
+    const int ok = made && gl && gp && ref && base && h && extras_gpu(g, seq, ex, gl) == 0 &&
+                   extras_gpu(h, seq, NULL, gp) == 0;
+    TEST_ASSERT(ok, "gpu steps with and without adapters and steering");
+    /* The prompt steps run on cuBLAS (F16 inputs), so the bound is theirs. */
+    const double bound = GEMM_MAX_REL;
+    for (int s = 0; ok && s < 3; s++) {
+        extras_cpu(M, tp, seq + 9 * s, &ex[s], ref);
+        const DvRowExtras none = { NULL, { NULL, 0.0f, STEER_ADD, 0, -1 } };
+        extras_cpu(M, tp, seq + 9 * s, &none, base);
+        const double e = rel_l2(gl + (size_t)s * V, ref, V), moved = rel_l2(ref, base, V);
+        printf("  slot %d (%s): relative L2 %.2e vs the CPU's run with it (bound %.0e); the "
+               "extras move the CPU's logits by %.2e\n", s,
+               s == 0 ? "adapter a" : s == 1 ? "adapter b, steering" : "none", e, bound, moved);
+        TEST_ASSERT(e < bound && argmax(gl + (size_t)s * V, V) == argmax(ref, V),
+                    "a part's row with its extras matches the CPU's");
+        if (s < 2) TEST_ASSERT(moved > 5 * bound, "the extras move the logits well past the bound");
+    }
+    TEST_ASSERT(ok && memcmp(gl + 2 * (size_t)V, gp + 2 * (size_t)V, (size_t)V * 4) == 0,
+                "a row without extras keeps its bits beside rows with them");
+    /* Project mode on slot 1, and a vector the part has met: steer_apply's other branch. */
+    ex[1].steer.mode = STEER_PROJECT;
+    ex[1].steer.scale = 1.0f;
+    const int okp = ok && extras_gpu(g, seq, ex, gl) == 0;
+    if (okp) extras_cpu(M, tp, seq + 9, &ex[1], ref);
+    const double ep = okp ? rel_l2(gl + (size_t)V, ref, V) : 1.0;
+    printf("  slot 1 (adapter b, project): relative L2 %.2e vs the CPU\n", ep);
+    TEST_ASSERT(okp && ep < bound && argmax(gl + (size_t)V, V) == argmax(ref, V),
+                "steering's project mode matches the CPU's");
+    free(gl); free(gp); free(ref); free(base);
+    cu_model_free(h);
+    cu_model_free(g);
+    lora_free(&la);
+    lora_free(&lb);
+    steer_vec_free(&sv);
+}
+
 /* cu_model_supported refuses every Config and weight feature the kernels do
  * not implement (2026-12-02: a Command-R file passed it). Needs no GPU and
  * no model file, only the host's helpers (cu_set_host): a small dense F16
@@ -3513,6 +3727,7 @@ int main(void) {
     printf("  (built without CUDA: make CUDA=1) skipped\n");
     TEST_SUMMARY();
 #else
+    setvbuf(stdout, NULL, _IONBF, 0);   /* a run killed by a timeout keeps what it printed */
     tn_simd_init();
     tn_q8_0_f32_activations = 1;
     cu_set_host(dv_backend_host());
@@ -3595,6 +3810,17 @@ int main(void) {
     }
     printf("  prompt tokens: %d %d %d %d %d %d %d %d\n", toks[0], toks[1], toks[2], toks[3],
            toks[4], toks[5], toks[6], toks[7]);
+    {
+        int seq24[24];
+        for (int i = 0; i < 24; i++) seq24[i] = toks[i % 8];
+        row_extras(d, &M, tp, seq24);
+        /* DAVROS_CU_TEST_PART=extras: that case alone. */
+        const char *only = getenv("DAVROS_CU_TEST_PART");
+        if (only && strcmp(only, "extras") == 0) {
+            cu_model_free(gm); loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
+            TEST_SUMMARY();
+        }
+    }
     float *gl = (float *)malloc((size_t)24 * V * sizeof(float));
     single_rows(gm, &M, tp, toks, gl);
     /* 2. Slot 1 prefills the 8 tokens in one step (cuBLAS). */

@@ -146,7 +146,9 @@ static size_t cb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const Tr
 
 static int cb_begin(DvPart *dp, const DvStep *s, int *fence_fd) {
     CbPart *p = part(dp);
-    return p->tp ? cu_tp_begin(p->tp, s, fence_fd) : cu_model_begin(p->m, s, fence_fd);
+    if (p->tp) return s->extras ? -1 : cu_tp_begin(p->tp, s, fence_fd);
+    if (cu_model_set_extras(p->m, s->extras, s->n) != 0) return -1;
+    return cu_model_begin(p->m, s, fence_fd);
 }
 
 static float *cb_end(DvPart *dp) {
@@ -237,6 +239,15 @@ static void cb_part_kernels(const DvPart *p, char *buf, size_t cap) {
     else cu_model_kernels(part(p)->m, buf, cap);
 }
 
+static unsigned cb_step_extras(const DvPart *p, const char *why[2]) {
+    if (part(p)->tp) {
+        if (why) why[0] = why[1] = "LoRA adapters and steering do not run on a tensor-parallel "
+                                   "part yet";
+        return 0;
+    }
+    return cu_model_extras(part(p)->m, why);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, CU_BACKEND_NAME,
     cb_list, cb_open, cb_close, cb_device_name, cb_device_memory,
@@ -255,7 +266,7 @@ static const DvBackendOps g_ops = {
     cb_end_ids,
     cb_seq_arm, cb_seq_settle,
     cb_part_kernels,
-    NULL,   /* step_extras: no adapter or steering on its parts yet */
+    cb_step_extras,
 };
 
 #if defined(_WIN32)
