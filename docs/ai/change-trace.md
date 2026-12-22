@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: the x8 expert repack on all CPUs; decode's x8 down units in phase 2 (wip/w9-cpumoe3, row 5-255)
+
+- What: ex8_realize makes a pool of xtc_ncpus() threads and cuts each slab into its experts' 8-row
+  groups (ex8_repack_task; the same bytes whichever thread writes them). moe_experts: when no x8
+  unit of the down pass needs the AMX tiles, phase 2's items are 16 output rows and a thread runs
+  every x8 expert's down unit for its rows before reducing them (phase2_x8_task), one dispatch.
+- Why: the repack was 16.2 s of Qwen4's 19.5 s load on thor; a decode step's x8 down units took
+  a dispatch of their own each layer (Qwen4 decode -2.3%).
+- Bits: unchanged (all-logits equal before and after, thor and arnold).
+- Measured: thor, load Qwen3-Coder 16.07 -> 5.45 s, Qwen4 19.53 -> 5.49 s; decode Qwen4 x8/master
+  0.977 -> 0.986, Qwen3-Coder 0.992 -> 0.996; prompt unchanged.
+- Affected: src/core/gguf_loader.c, src/transformer/moe_experts.c, CHANGELOG.md.
+
 ### 2026-12-22: Q4_K experts in the x8 form on the CPU (wip/w9-cpumoe3, row 5-255)
 
 - What: load_routed_experts records each layer's Q4_K expert slabs (ex8_defer_layer: gate and up

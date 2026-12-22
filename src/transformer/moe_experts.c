@@ -593,6 +593,22 @@ static void x8_task(void *arg, int thread_id, int start, int end) {
     if (amx) tn_q8_0_amx_end();
 }
 
+/* Phase 2 with the x8 experts' down units folded in, for a step whose
+ * units need no tiles (a decode step: one use each): item it is output rows
+ * [16 it, 16 it + 16), whose x8 down dots this thread writes into dd just
+ * before phase 2's reduction reads them. One dispatch, not two, with the
+ * same units and so the same bits. */
+static void phase2_x8_task(void *arg, int thread_id, int start, int end) {
+    const MoEPlan *m = (const MoEPlan *)arg;
+    for (int it = start; it < end; it++) {
+        for (int a = 0; a < m->n_act; a++)
+            if (m->x8_first[a + 1] > m->x8_first[a])
+                x8_task(arg, thread_id, m->x8_first[a] + it, m->x8_first[a] + it + 1);
+        const int r0 = it * MOE_X8_UNIT;
+        phase2_task(arg, thread_id, r0, r0 + MOE_X8_UNIT < m->dim ? r0 + MOE_X8_UNIT : m->dim);
+    }
+}
+
 /* Phase 1's rows (items below p1_items, in chunks of MOE_P1X8_ROWS) and
  * then pass 0's x8 units, in one dispatch of chunk 1. */
 #define MOE_P1X8_ROWS 32
@@ -871,6 +887,11 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
         if (tn_imatrix_hook) imatrix_rows(&m);
         rc = gemm_pass(&m, 1, tp);
         units = m.x8u ? x8_units(&m, 1) : 0;
+        if (rc == 0 && units && !ext && !m.x8_amx) {
+            threadpool_dispatch_chunked(tp, phase2_x8_task, &m,
+                                        (dim + MOE_X8_UNIT - 1) / MOE_X8_UNIT, 0);
+            return 0;
+        }
         if (rc == 0 && units) threadpool_dispatch_chunked(tp, x8_task, &m, units, 1);
     }
     if (!ext) {

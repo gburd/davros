@@ -31,6 +31,7 @@
 #include "transformer/moe_experts.h"
 #include "transformer/moe_ffn.h"
 #include "kv_cache/kv_strategy.h"
+#include "threading/thread_pool.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -402,22 +403,36 @@ static TernaryError ex8_defer(GGUFWeightStore *s, const ExpX8Deferred *d) {
 /* Repacks one expert slab into the x8 form, expert by expert into one
  * buffer, points the layer's expert pointers at the copies and drops the
  * slab's pages. The type slot is the caller's to set. TN_ERR_OOM leaves
- * the pointers as they were. */
-static TernaryError ex8_repack(GGUFWeightStore *store, ExpX8Deferred *d) {
+ * the pointers as they were. The 8-row groups are cut on tp (NULL: on
+ * this thread), each group's bytes the same either way. */
+typedef struct {
+    const ExpX8Deferred *d;
+    TnQ4KX8Block *x8;
+} Ex8RepackJob;
+
+static void ex8_repack_task(void *arg, int thread_id, int start, int end) {
+    (void)thread_id;
+    const Ex8RepackJob *j = (const Ex8RepackJob *)arg;
+    const ExpX8Deferred *d = j->d;
     const int nb = d->n_inner / 256, groups = d->rows / 8;
     const size_t per = x8_bytes(d->n_inner, d->rows), row_b = (size_t)nb * 144;
+    for (int i = start; i < end; i++) {
+        const int e = i / groups, g = i % groups;
+        const uint8_t *src = (const uint8_t *)d->t.data + d->off + (size_t)e * d->stride;
+        TnQ4KX8Block *dst = (TnQ4KX8Block *)((uint8_t *)j->x8 + (size_t)e * per);
+        const uint8_t *rows[8];
+        for (int r = 0; r < 8; r++) rows[r] = src + (size_t)(g * 8 + r) * row_b;
+        tn_q4k_repack_x8(dst + (size_t)g * (size_t)nb, rows, nb);
+    }
+}
+
+static TernaryError ex8_repack(GGUFWeightStore *store, ExpX8Deferred *d, ThreadPool *tp) {
+    const size_t per = x8_bytes(d->n_inner, d->rows);
     TnQ4KX8Block *x8 = (TnQ4KX8Block *)tn_aligned_alloc(per * (size_t)d->n_experts,
                                                         TN_SIMD_ALIGN);
     if (!x8) return TN_ERR_OOM;
-    for (int e = 0; e < d->n_experts; e++) {
-        const uint8_t *src = (const uint8_t *)d->t.data + d->off + (size_t)e * d->stride;
-        TnQ4KX8Block *dst = (TnQ4KX8Block *)((uint8_t *)x8 + (size_t)e * per);
-        for (int g = 0; g < groups; g++) {
-            const uint8_t *rows[8];
-            for (int i = 0; i < 8; i++) rows[i] = src + (size_t)(g * 8 + i) * row_b;
-            tn_q4k_repack_x8(dst + (size_t)g * (size_t)nb, rows, nb);
-        }
-    }
+    Ex8RepackJob j = { d, x8 };
+    threadpool_dispatch_chunked(tp, ex8_repack_task, &j, d->n_experts * (d->rows / 8), 0);
     if (store_add(store, x8) != 0) { tn_aligned_free(x8); return TN_ERR_OOM; }
     for (int e = 0; e < d->n_experts; e++) d->experts[e] = (tn_i8 *)x8 + (size_t)e * per;
     d->done = 1;
@@ -567,6 +582,9 @@ static int ex8_realize(GGUFWeightStore *s, int l0, int l1, long long room) {
     }
     if (!ex8_kv_ok(s, room, need, slabs)) return 0;
     const long long t0 = (long long)xtc_clock_mono();
+    /* The repack is a load-time copy no forward pass is waiting on, so it
+     * takes every CPU the process may use (a NULL pool: this thread). */
+    ThreadPool *tp = xtc_ncpus() > 1 ? threadpool_create(xtc_ncpus()) : NULL;
     /* A type slot's slabs (a layer's gate and up, or its down) are recorded
      * next to each other and change type together: all repacked, or none. */
     int done = 0;
@@ -576,7 +594,7 @@ static int ex8_realize(GGUFWeightStore *s, int l0, int l1, long long room) {
         ExpX8Deferred *d = &s->ex8[i];
         if (d->done || d->layer < l0 || d->layer >= l1) { i = j; continue; }
         size_t k = i;
-        while (k < j && ex8_repack(s, &s->ex8[k]) == TN_OK) k++;
+        while (k < j && ex8_repack(s, &s->ex8[k], tp) == TN_OK) k++;
         if (k < j) {
             while (k-- > i) ex8_undo(&s->ex8[k]);
             break;
@@ -586,6 +604,7 @@ static int ex8_realize(GGUFWeightStore *s, int l0, int l1, long long room) {
         done += (int)(j - i);
         i = j;
     }
+    if (tp) threadpool_destroy(tp);
     if (done)
         printf("[GGUF] Q4_K experts: %d slabs (%.2f GB) repacked for the x8 kernels in %.1f s\n",
                done, need / 1e9, (double)((long long)xtc_clock_mono() - t0) * 1e-9);
