@@ -81,7 +81,8 @@ void main() {
             // asked for; the logits do not show it (docs/reports/
             // vk-f16-kv-subnormals-2026-12-07.md), so none is.
             F16Buf(p.kc + base * esz).v[ok] = float16_t(clamp(kv, -65504.0, 65504.0));
-            if (p.vc != 0ul) F16Buf(p.vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
+            if (p.vc != 0ul)
+                F16Buf(p.vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
         } else {
             F32Buf(p.kc + base * esz).v[ok] = kv;
             if (p.vc != 0ul) F32Buf(p.vc + base * esz).v[ov] = vv;

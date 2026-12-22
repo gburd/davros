@@ -652,8 +652,9 @@ struct VkModel {
      * one row of lora + rope elements a position (hd = that, nk 1), the latent serving as both
      * K and V. Its RoPE table (mla_freq [rope / 2]) and YaRN bounds are its own; the scratch
      * rows mq ([nq][nope + rope]: q_nope then q_pe), mqn_s ([nq][nope]: q_nope compact, the
-     * k_b stack's input), mqa ([nq][lora + rope]: q_abs then q_pe), mla_in (the latent and rope key, [lora + rope]), mlat ([nq][lora]: each head's
-     * latent sum) and mqr (the query LoRA's [ql]); the static head-to-"expert" table mpick
+     * k_b stack's input), mqa ([nq][lora + rope]: q_abs then q_pe), mla_in (the latent and
+     * rope key, [lora + rope]), mlat ([nq][lora]: each head's latent sum) and mqr (the query
+     * LoRA's [ql]); the static head-to-"expert" table mpick
      * ([rows][nq]: h) that moe_sort turns into the per-head stacks' entries. */
     int mla, mla_lora, mla_rope, mla_nope, mla_v, mla_ql;
     float mla_scale, mla_corr[2];
@@ -1859,7 +1860,8 @@ static VkBuf *upload_stack(VkModel *m, tn_i8 *const *ex, int wt, int ne, int n, 
     return b;
 }
 
-static VkBuf *upload_experts(VkModel *m, tn_i8 *const *ex, int gt, int ne, int n, int d, size_t *stride) {
+static VkBuf *upload_experts(VkModel *m, tn_i8 *const *ex, int gt, int ne, int n, int d,
+                             size_t *stride) {
     return upload_stack(m, ex, expert_type(gt), ne, n, d, stride);
 }
 
@@ -3308,7 +3310,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     /* moe_sort's buffers: the experts' (row, pick) entries, and MLA's (row, head) ones
      * (record_mla), at the larger of the two counts. */
     if (m->moe_pipes || m->mla) {
-        const size_t Ee = m->moe_pipes ? R * (size_t)m->top_k : 0, Em = m->mla ? R * (size_t)m->nq : 0;
+        const size_t Ee = m->moe_pipes ? R * (size_t)m->top_k : 0;
+        const size_t Em = m->mla ? R * (size_t)m->nq : 0;
         const size_t Es = Ee > Em ? Ee : Em, ns = (size_t)(m->ne > m->nq ? m->ne : m->nq);
         const int tl = m->moe_pipes ? moe_tiles((int)Ee, m->ne) : 0;
         const int tm = m->mla ? moe_tiles((int)Em, m->nq) : 0;
@@ -3667,11 +3670,13 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         const size_t Ee = moe ? R * (size_t)mc->num_experts_per_tok : 0, Em = mla ? R * nq : 0;
         const size_t ne = moe ? (size_t)mc->num_experts : 0, Es = Ee > Em ? Ee : Em;
         const size_t ns = ne > nq ? ne : nq;
-        const int tl = moe ? moe_tiles((int)Ee, (int)ne) : 0, tm = mla ? moe_tiles((int)Em, (int)nq) : 0;
+        const int tl = moe ? moe_tiles((int)Ee, (int)ne) : 0;
+        const int tm = mla ? moe_tiles((int)Em, (int)nq) : 0;
         total += 3 * Es * 4 + (ns + 1) * 4 + (size_t)(tl > tm ? tl : tm) * 4;
     }
     if (mla) {   /* record_mla's rows and mpick */
-        const size_t E = R * nq, lora = (size_t)mc->kv_lora_rank, rope = (size_t)mc->qk_rope_head_dim;
+        const size_t E = R * nq, lora = (size_t)mc->kv_lora_rank;
+        const size_t rope = (size_t)mc->qk_rope_head_dim;
         const size_t nope = (size_t)mc->qk_nope_head_dim;
         total += E * (nope + rope + nope + lora + rope + lora + 1) * 4 + R * (lora + rope) * 4;
         if (mc->q_lora_rank > 0) total += R * (size_t)mc->q_lora_rank * 4;

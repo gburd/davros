@@ -485,6 +485,7 @@ typedef struct {
     int    t13, t2;
     size_t s13, s2;
     float *rb, *b1, *b3, *b2;
+    float *psb;   /* DeepSeek-V3's selection-only bias [ne] (exp_probs_b); NULL: none */
     /* The layer's shared expert (Qwen2-MoE, Qwen3.5-MoE; sh1.q NULL: none): gate, up and
      * down as dense projections, and the gate's row [dim] (NULL: weight 1). */
     CuW    sh1, sh3, sh2;
@@ -498,10 +499,11 @@ typedef struct {
 /* A host layer's router and experts as the streamed prompt steps copy
  * them (CuModel.st_*): byte offsets into one buffer, each 256-aligned, in
  * upload_moe's layout (gate, up and down of every expert at strides s13
- * and s2; the GPT-OSS biases where the model has them, else NO_PIECE). */
+ * and s2; the GPT-OSS biases and DeepSeek-V3's selection bias where the
+ * model has them, else NO_PIECE). */
 #define NO_PIECE ((size_t)-1)
 typedef struct {
-    size_t router, rb, e1, e3, e2, b1, b3, b2, bytes;
+    size_t router, rb, e1, e3, e2, b1, b3, b2, psb, bytes;
     size_t s13, s2;
     int    t13, t2;
 } CuStLay;
@@ -540,6 +542,16 @@ typedef struct {
     int       qsa, qi;
     CuW       xk, xq;
     float    *xkn, *xqn;
+    /* An absorbed MLA layer (record_mla; CuModel.mla): the query's rows (mqn: wq, or the
+     * query LoRA's q_b [nq (nope + rope)] after q_a [ql] and its norm mqa_n), the KV
+     * compression (mla_kv [lora + rope]) and the latent's norm mla_n, and the per-head
+     * k_b [nq][lora][nope] and v_b [nq][v][lora] stacks in the GEMV's layout at strides skb and
+     * svb, of types tkb and tvb; wo is CuLayer's. */
+    CuW       mq_w, mqa_w, mla_kv;
+    float    *mqa_n, *mla_n;
+    void     *mkb, *mvb;
+    size_t    skb, svb;
+    int       tkb, tvb;
 } CuLayer;
 
 /* The tokens a Qwen4 part keeps per slot for the n-gram hash: the last
@@ -581,11 +593,14 @@ static void rb_bytes(size_t b[4], int n_slots, int cap, int n_lin, int nv, int s
  * weights: q and tr NULL). */
 #define CU_LAYER_WS 19
 static void layer_ws(CuLayer *y, CuW **ws) {
-    /* Gemma 4's F32 tail weights run on the F32 GEMV alone (tail_mm), no projection kernel:
-     * an empty entry. */
+    /* Gemma 4's F32 tail weights and an F32 shared expert run on the F32 GEMV alone (tail_mm),
+     * no projection kernel: an empty entry. */
     static CuW none;
+    CuW *sh[3] = { &y->ex.sh1, &y->ex.sh3, &y->ex.sh2 };
+    for (int i = 0; i < 3; i++)   /* DeepSeek2's F32 shared expert: tail_mm too */
+        if (sh[i]->wt == CU_WT_F32) sh[i] = &none;
     CuW *t[CU_LAYER_WS] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
-                            &y->ex.sh1, &y->ex.sh3, &y->ex.sh2, &y->lqkv, &y->lz, &y->la,
+                            sh[0], sh[1], sh[2], &y->lqkv, &y->lz, &y->la,
                             &y->lb, &y->lout, &y->xk, &y->xq,
                             y->pg.wt == CU_WT_F32 ? &none : &y->pg,
                             y->pp.wt == CU_WT_F32 ? &none : &y->pp };
@@ -651,10 +666,24 @@ struct CuModel {
      * row, ehid wide; scratch for E = max_rows x top_k entries. */
     int ne, top_k, ehid, moe_gating, moe_norm;   /* moe_gating: cu_moe_route's gating */
     float moe_scale;
+    int moe_grp, moe_grp_used;           /* expert groups (DeepSeek-V3); 0: none */
     float *rlog, *wgt, *eh, *eh2, *ey;   /* [R][ne], [E], [E][ehid] x 2, [E][dim] */
     int *pick, *eid, *eer, *eofs;        /* [E] x 3, [ne + 1] */
     int shid;                            /* shared expert width, 0: no device layer has one */
     float *shy, *shl;                    /* its output [R][dim] and gate logits [R] */
+    /* Absorbed MLA (DeepSeek-V2/V3, mla 1; record_mla), the Vulkan module's form: the latent
+     * and rope widths, nope and v head widths, the query LoRA's width (0: none) and the
+     * attention scale; a layer's KV is one F16 row of lora + rope a position (hd that, nk 1),
+     * the latent serving as K and V. mla_freq [rope / 2] and mla_rope its RoPE table and
+     * options; the scratch rows mq ([R][nq][nope + rope]), mqn ([R][nq][nope], k_b's input),
+     * mqa ([R][nq][lora + rope], the attention's query), mla_in ([R][lora + rope]), mlat
+     * ([R][nq][lora]: q_abs, then the latent sums) and mqr ([R][ql]); mpick [R][nq]: h, the
+     * head of entry r nq + h, and its sort (meid, meer, mofs). */
+    int mla, mla_lora, mla_rope, mla_nope, mla_v, mla_ql;
+    float mla_scale;
+    CuRope mla_rp;
+    float *mla_freq, *mq, *mqn, *mqa, *mla_in, *mlat, *mqr;
+    int *mpick, *meid, *meer, *mofs;
     /* Qwen3.5 (q35 1; 2: Qwen3-Next's head blocks): the part's linear
      * (n_lin) and attention (n_kvl) layers, their shape, each slot's
      * recurrent state rs [slot][n_lin][nv][ss][ss] and conv history cs
@@ -895,6 +924,8 @@ static int part_ws(CuModel *m, int i, CuW **ws) {
 }
 
 static int head_width(const Config *cfg, const MoEConfig *mc) {
+    /* Absorbed MLA: the cache's one row of latent and rope key a position (record_mla). */
+    if (mc && mc->has_mla) return mc->kv_lora_rank + mc->qk_rope_head_dim;
     return mc && (mc->has_qk_norm || mc->has_linear_attn) && mc->attn_head_dim > 0
                ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
 }
@@ -905,6 +936,11 @@ static int head_width(const Config *cfg, const MoEConfig *mc) {
  * (Config.kv_heads_global); every other model's layers share head_width and n_kv_heads. */
 static int layer_hd(const Config *cfg, const MoEConfig *mc, int l) {
     return config_layer_head_dim(cfg, head_width(cfg, mc), mc ? mc->attn_head_dim_swa : 0, l);
+}
+
+/* Layer l's KV heads: absorbed MLA keeps one row a position, one head (head_width). */
+static int layer_nk(const Config *cfg, const MoEConfig *mc, int l) {
+    return mc && mc->has_mla ? 1 : config_layer_kv_heads(cfg, l);
 }
 
 /* Layers [l0, l1)'s widest head and K/V row, a slot position's KV elements over all of them,
@@ -918,13 +954,15 @@ static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int 
         /* A Gated DeltaNet layer (Qwen3.5) keeps no KV; nor does a layer that reads an earlier
          * layer's (Gemma 4), whose widths the scratch still takes. */
         if (mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)) continue;
-        const int hd = layer_hd(cfg, mc, l), kvd = hd * config_layer_kv_heads(cfg, l);
+        const int hd = layer_hd(cfg, mc, l), kvd = hd * layer_nk(cfg, mc, l);
         if (hd > s.hd) s.hd = hd;
         if (kvd > s.kvd) s.kvd = kvd;
         if (hd % 32) odd = hd;
         if (config_kv_source(cfg, l) == l) s.pos_elems += (size_t)kvd;
     }
     s.q8_hd = odd ? odd : s.hd;
+    /* cu_attn_mla reads F16 rows only: an MLA part's 8-bit KV request keeps F16 (cu_kv_q8). */
+    if (mc && mc->has_mla) s.q8_hd = 1;
     return s;
 }
 
@@ -1009,7 +1047,10 @@ static const char *layer_unsupported(const TransformerWeights *w, int l, int hos
              ((const TrMatrix *)ws[i])->n > 12288))
             return "a trellis matrix wider than the " CU_API " rotation takes";
     }
-    if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) || (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
+    /* MLA keeps its latent's norm in rms_attn_sub_norm (upload_mla); its wq .. wo are
+     * its own (lin set, mla_unsupported). */
+    if ((w->rms_attn_sub_norm && w->rms_attn_sub_norm[l] && !(lin && w->mla_wkv_a)) ||
+        (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]))
         return "sub-norms are not on the " CU_API " path yet";
     /* Gemma's post-norms run in a dense layer (post_norm) and in Gemma 4's MoE layers (after
      * both branches); another routed-expert layer's FFN adds into x itself. */
@@ -1043,10 +1084,84 @@ static int device_moe(const MoEConfig *mc, const unsigned char *host, int l) {
     return mc && mc->is_moe && moe_layer_is_moe(mc, l) && !(host && host[l]);
 }
 
+/* An MLA k_b or v_b stack's loader type (WEIGHT_TYPE_*, mla_head_stack) as the expert type
+ * cu_moe_gemv reads it in, or -1: each head's matrix is one "expert" (record_mla). */
+static int mla_stack_type(int weight_type) {
+    switch (weight_type) {
+    case WEIGHT_TYPE_F16: return CU_WT_F16;
+    case WEIGHT_TYPE_Q8_0: return CU_WT_Q8_0;
+    case WEIGHT_TYPE_Q4K: return CU_WT_Q4K;
+    case WEIGHT_TYPE_Q6K: return CU_WT_Q6K;
+    case WEIGHT_TYPE_Q5_0: return CU_WT_Q5_0;
+    case WEIGHT_TYPE_Q5_1: return CU_WT_Q5_1;
+    default: return -1;
+    }
+}
+
+/* Bytes of one row of n weights of an MLA stack type mla_stack_type takes, as the loader's
+ * tn_dense_row_bytes steps through the stack (mla_head_stack); 0 for any other type. */
+static size_t mla_row_bytes(int weight_type, int n) {
+    switch (weight_type) {
+    case WEIGHT_TYPE_F16: return (size_t)n * 2;
+    case WEIGHT_TYPE_Q8_0: return (size_t)n / 32 * 34;
+    case WEIGHT_TYPE_Q4K: return (size_t)n / 256 * 144;
+    case WEIGHT_TYPE_Q6K: return (size_t)n / 256 * 210;
+    case WEIGHT_TYPE_Q5_0: return (size_t)n / 32 * 22;
+    case WEIGHT_TYPE_Q5_1: return (size_t)n / 32 * 24;
+    default: return 0;
+    }
+}
+
+/* MLA's attention scale, mla_attention.c's mla_kq_scale (llama.cpp deepseek2.cpp's kq_scale):
+ * mscale^2 / sqrt(nope + rope), with mscale = 1 + rope_yarn_log_mul ln(1 / freq_scale) under
+ * YaRN, else 1. This must stay identical to the CPU's. */
+static float mla_kq_scale(const Config *cfg, const MoEConfig *mc) {
+    float mscale = 1.0f;
+    if (cfg->rope_yarn_ext_factor != 0.0f && cfg->rope_yarn_log_mul != 0.0f &&
+        cfg->rope_freq_scale < 1.0f)
+        mscale = 1.0f + cfg->rope_yarn_log_mul * logf(1.0f / cfg->rope_freq_scale);
+    return mscale * mscale / sqrtf((float)(mc->qk_nope_head_dim + mc->qk_rope_head_dim));
+}
+
+/* Whether an MLA model's attention runs on the device (record_mla), or why not: the absorbed
+ * layout only (the fused one, legacy V2-Lite files, expands K and V per head), widths the
+ * kernels take, per-head k_b and v_b stacks cu_moe_gemv reads, and one device (tensor
+ * parallel splits no latent). */
+static const char *mla_unsupported(const Config *cfg, const TransformerWeights *w,
+                                   const MoEConfig *mc) {
+    if (!mc->mla_absorbed)
+        return "MLA's fused layout (a legacy file without a query LoRA) runs on the CPU only";
+    const int lora = mc->kv_lora_rank, rope = mc->qk_rope_head_dim, nope = mc->qk_nope_head_dim;
+    const int vd = mc->v_head_dim, ql = mc->q_lora_rank;
+    if (lora % 32 || nope % 32 || vd % 32 || rope % 4 || rope <= 0 || (ql > 0 && ql % 32))
+        return "MLA widths that are not multiples of 32 (the rope width of 4)";
+    if (lora + rope > 640 || lora > 512)
+        return "an MLA latent row wider than cu_attn_mla takes (640, a latent of 512)";
+    if (cfg->n_heads > CU_MOE_MAXE) return "more MLA heads than the head sort takes";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const int kt = mla_stack_type(w->mla_wk_b_type[l]);
+        const int vt = mla_stack_type(w->mla_wv_b_type[l]);
+        if (kt < 0 || vt < 0)
+            return "only F16, Q8_0, Q5_0, Q5_1, Q4_K and Q6_K MLA k_b and v_b stacks run on "
+                   CU_API;
+        if (((kt == CU_WT_Q4K || kt == CU_WT_Q6K) && nope % 256) ||
+            ((vt == CU_WT_Q4K || vt == CU_WT_Q6K) && lora % 256))
+            return "K-quant MLA k_b or v_b stacks need widths that are multiples of 256";
+        const int t[4] = { ql > 0 ? w->mla_wq_a_type[l] : w->mla_wq_type[l],
+                           ql > 0 ? w->mla_wq_b_type[l] : WEIGHT_TYPE_F16,
+                           w->mla_wkv_a_type[l], w->wo_type[l] };
+        for (int i = 0; i < 4; i++)
+            if (map_type(t[i]) < 0 || map_type(t[i]) == CU_WT_TR)
+                return "an MLA projection type the " CU_API " module does not read";
+    }
+    return NULL;
+}
+
 /* A shared expert matrix's GGUF type (shared_w*_type_per_layer) as the loader type the
  * dense projections' upload takes (map_type), or -1. */
 static int shared_type(int gguf) {
     switch (gguf) {
+    case GGUF_TYPE_F32: return WEIGHT_TYPE_F32;   /* DeepSeek2's (DS_LOAD_SHEXP_HEAP) */
     case GGUF_TYPE_F16: return WEIGHT_TYPE_F16;
     case GGUF_TYPE_BF16: return WEIGHT_TYPE_BF16;
     case GGUF_TYPE_Q8_0: return WEIGHT_TYPE_Q8_0;
@@ -1086,7 +1201,7 @@ static const char *shared_unsupported(const Config *cfg, const TransformerWeight
                        w->shared_w2_type_per_layer[l] };
     for (int i = 0; i < 3; i++) {
         const int lt = shared_type(t[i]);
-        if (lt < 0 || map_type(lt) < 0)
+        if (lt < 0 || (lt != WEIGHT_TYPE_F32 && map_type(lt) < 0))
             return "a shared expert type the " CU_API " module does not read";
         const int kq = lt == WEIGHT_TYPE_Q4K || lt == WEIGHT_TYPE_Q5K || lt == WEIGHT_TYPE_Q6K ||
                        lt == WEIGHT_TYPE_Q2K || lt == WEIGHT_TYPE_Q3K || lt == WEIGHT_TYPE_IQ4XS;
@@ -1108,7 +1223,9 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
     /* Not run on an AMD GPU yet (none in reach), as the MoE split. */
     return "routed experts are not tested on HIP yet";
 #endif
-    if (mc->first_k_dense_replace > 0 || mc->moe_layer_step > 0)
+    /* DeepSeek's leading dense layers run the dense FFN (device_moe); Llama 4's interleaved
+     * ones do not run here. */
+    if (mc->moe_layer_step > 0)
         return "dense layers among the MoE layers are not on the " CU_API " expert path yet";
     if (mc->num_experts_per_tok < 1 || mc->num_experts_per_tok > CU_MOE_MAXK ||
         mc->num_experts > CU_MOE_MAXE)
@@ -1117,19 +1234,18 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
         mc->expert_gating_func != MOE_GATING_SIGMOID &&
         mc->expert_gating_func != MOE_GATING_SOFTMAX_WEIGHT)
         return "only softmax, sigmoid and softmax-of-the-picks expert gating run on " CU_API;
-    if (mc->n_expert_groups > 1 || mc->weight_before_ffn)
-        return "group-limited routing and routing weights before the FFN are not on the " CU_API
-               " path yet";
+    if (mc->weight_before_ffn)
+        return "routing weights before the FFN are not on the " CU_API " path yet";
+    if (mc->n_expert_groups > CU_MOE_MAXG)
+        return "more expert groups than the " CU_API " router takes";
     if (!w->has_expert_quant || !w->moe_gate_w || !w->expert_w13_quant_per_layer ||
         !w->expert_w2_quant_per_layer)
         return "experts not in the GGUF stacked layout";
     if (mc->expert_hidden_dim % 32) return "expert width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
         if (!device_moe(mc, host, l)) continue;
-        /* A router logit bias and the experts' biases (GPT-OSS) run; a
-         * selection-only bias (DeepSeek-V3's moe_probs_b) does not. */
-        if (w->moe_probs_b && w->moe_probs_b[l])
-            return "an expert selection bias (DeepSeek-V3) is not on the " CU_API " path yet";
+        /* A router logit bias, the experts' biases (GPT-OSS) and a selection-only bias
+         * (DeepSeek-V3's moe_probs_b) run on the device's layers. */
         int a = expert_type(w->expert_w13_quant_per_layer[l]);
         int b = expert_type(w->expert_w2_quant_per_layer[l]);
         if (a < 0 || b < 0)
@@ -1222,10 +1338,13 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
                                      const MoEConfig *mc, const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host || !g_host->dequant) return "the " CU_API " module was not given the host's helpers";
-    if (w->q35_is_q2_0_model || (mc && (mc->has_mla || mc->is_ssm || mc->is_nemotron_h ||
-                                         mc->is_rwkv7)))
+    if (w->q35_is_q2_0_model || (mc && (mc->is_ssm || mc->is_nemotron_h || mc->is_rwkv7)))
         return "only attention models, and Qwen3.5/3.6's Gated DeltaNet, run on " CU_API
                " so far";
+    if (mc && mc->has_mla) {
+        const char *why = mla_unsupported(cfg, w, mc);
+        if (why) return why;
+    }
     if (mc && mc->has_linear_attn) {
         const char *why = q35_unsupported(cfg, w, mc);
         if (why) return why;
@@ -1244,7 +1363,8 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->layers_are_ternary || w->wcls_is_ternary) return "ternary weights run on the CPU only";
     if (cfg->is_encoder) return "encoder models run through enc_create (cuda/cu_encoder.h), not as parts";
     int hd = head_width(cfg, mc);
-    if (hd != cfg->dim / cfg->n_heads && !(mc && (mc->has_qk_norm || mc->has_linear_attn)))
+    if (hd != cfg->dim / cfg->n_heads &&
+        !(mc && (mc->has_qk_norm || mc->has_linear_attn || mc->has_mla)))
         return "head width differs from dim/heads";
     /* rope_kernel rotates rope_dim dims (Phi-3) as pairs of the same layout. */
     if (cfg->rope_dim % 2) return "an odd partial-rotary width";
@@ -1288,9 +1408,9 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (cfg->v_norm && !qk_norm_w(w, mc, 0, 0))
         return "a V norm without the per-head QK-norm";
     /* V from K's projection (Gemma 4's global layers: record_attn copies K into V) is the
-     * wide-head attention's, qwen3moe_attention.c's. */
+     * wide-head attention's, qwen3moe_attention.c's; MLA's V is the latent (record_mla). */
     for (int l = 0; l < cfg->n_layers; l++)
-        if (!w->wv[l] && !(mc && mc->has_qk_norm) &&
+        if (!w->wv[l] && !(mc && (mc->has_qk_norm || mc->has_mla)) &&
             !(mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)))
             return "a layer without attn_v outside the wide-head attention";
     if (cfg->ple_dim > 0 && (!w->g4 || !w->g4->tok || !g_host->dequant ||
@@ -1321,7 +1441,8 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->ffn_dim)
         for (int l = 0; l < cfg->n_layers; l++)
             if (w->ffn_dim[l] % 32) return "a layer's FFN width is not a multiple of 32";
-    for (int l = 0; l < cfg->n_layers; l++) {
+    /* MLA's attention is its own kernel (cu_attn_mla, mla_unsupported). */
+    for (int l = 0; !(mc && mc->has_mla) && l < cfg->n_layers; l++) {
         const int lnk = config_layer_kv_heads(cfg, l);
         if (lnk <= 0 || cfg->n_heads % lnk) return "heads not a multiple of KV heads";
         if (!cu_attn_ok(layer_hd(cfg, mc, l), cfg->n_heads / lnk))
@@ -1330,7 +1451,10 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
     }
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     for (int l = 0; l < cfg->n_layers; l++) {
-        const int lin = mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l);
+        /* An MLA layer has no wq .. wo of the generic attention (mla_unsupported checks its
+         * own), as a Gated DeltaNet layer has none. */
+        const int lin = (mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)) ||
+                        (mc && mc->has_mla);
         /* A device MoE layer's dense projections: Gemma 4's branch beside the experts. */
         const int host_l = host && host[l], moe_l = host_l || device_moe(mc, host, l);
         const int no_ffn = host_l || (moe_l && !g4_moe(w));
@@ -1774,9 +1898,10 @@ static int expert_loader_type(int gguf) {
 /* ne experts of d rows of n (the loader's per-expert pointers ex, GGUF type
  * gt) as one piece of m's arena, expert e at e x *stride, each in the
  * GEMV's device layout. NULL on failure. */
-static void *upload_experts(CuModel *m, tn_i8 *const *ex, int gt, int ne, int n, int d,
-                            size_t *stride) {
-    const int wt = expert_type(gt), t = expert_loader_type(gt);
+/* ne matrices of d rows of n (ex[e], loader type t) in the GEMV's device layout of type wt
+ * as one piece of m's arena, matrix e at e x *stride. NULL on failure. */
+static void *upload_stack(CuModel *m, tn_i8 *const *ex, int wt, int t, int ne, int n, int d,
+                          size_t *stride) {
     const size_t one = plain_bytes(wt, n, d);
     *stride = one;
     unsigned char *dst = (unsigned char *)dev_take(m, one * (size_t)ne);
@@ -1790,6 +1915,11 @@ static void *upload_experts(CuModel *m, tn_i8 *const *ex, int gt, int ne, int n,
         if (!ok) return NULL;
     }
     return dst;
+}
+
+static void *upload_experts(CuModel *m, tn_i8 *const *ex, int gt, int ne, int n, int d,
+                            size_t *stride) {
+    return upload_stack(m, ex, expert_type(gt), expert_loader_type(gt), ne, n, d, stride);
 }
 
 static int upload_weight_tr(CuModel *m, CuW *o, const void *src, int t, int n, int d, CuW *const *prev,
@@ -2059,16 +2189,18 @@ static int upload_proj(CuModel *m, CuW *const *ws, int i, const void *src, int t
     return rc;
 }
 
+static int upload_tail_w(CuModel *m, CuW *o, const void *src, int t, int n, int d);
+
 /* Layer l's shared expert into x: three dense projections, then its
  * gate's row (F32; upload_moe's, and a streamed host layer's). */
 static int upload_shared(CuModel *m, CuExperts *x, const MoEConfig *mc, int l) {
     const TransformerWeights *w = m->w;
     const int sh = mc->shared_expert_hidden_dim;
-    if (upload_weight(m, &x->sh1, w->moe_shared_w1[l], shared_type(w->shared_w1_type_per_layer[l]),
+    if (upload_tail_w(m, &x->sh1, w->moe_shared_w1[l], shared_type(w->shared_w1_type_per_layer[l]),
                       m->dim, sh) != 0 ||
-        upload_weight(m, &x->sh3, w->moe_shared_w3[l], shared_type(w->shared_w3_type_per_layer[l]),
+        upload_tail_w(m, &x->sh3, w->moe_shared_w3[l], shared_type(w->shared_w3_type_per_layer[l]),
                       m->dim, sh) != 0 ||
-        upload_weight(m, &x->sh2, w->moe_shared_w2[l], shared_type(w->shared_w2_type_per_layer[l]),
+        upload_tail_w(m, &x->sh2, w->moe_shared_w2[l], shared_type(w->shared_w2_type_per_layer[l]),
                       sh, m->dim) != 0)
         return -1;
     if (w->moe_shared_gate && w->moe_shared_gate[l]) {
@@ -2099,6 +2231,10 @@ static int upload_moe(CuModel *m, CuExperts *x, const MoEConfig *mc, int l) {
         if (!src[i] || !src[i][l]) continue;
         *dst[i] = (float *)dev_upload(m, src[i][l], bytes[i]);
         if (!*dst[i]) return -1;
+    }
+    if (w->moe_probs_b && w->moe_probs_b[l]) {
+        x->psb = (float *)dev_upload(m, w->moe_probs_b[l], ne * 4);
+        if (!x->psb) return -1;
     }
     if (has_shared(w, mc, l) && upload_shared(m, x, mc, l) != 0) return -1;
     if (g4_moe(w)) {
@@ -2143,11 +2279,12 @@ static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const M
     ST_PIECE(y.e1, ne * y.s13);
     ST_PIECE(y.e3, ne * y.s13);
     ST_PIECE(y.e2, ne * y.s2);
-    y.rb = y.b1 = y.b3 = y.b2 = NO_PIECE;
+    y.rb = y.b1 = y.b3 = y.b2 = y.psb = NO_PIECE;
     if (w->moe_gate_b && w->moe_gate_b[l]) ST_PIECE(y.rb, ne * 4);
     if (w->moe_b1 && w->moe_b1[l]) ST_PIECE(y.b1, ne * eh * 4);
     if (w->moe_b3 && w->moe_b3[l]) ST_PIECE(y.b3, ne * eh * 4);
     if (w->moe_b2 && w->moe_b2[l]) ST_PIECE(y.b2, ne * dim * 4);
+    if (w->moe_probs_b && w->moe_probs_b[l]) ST_PIECE(y.psb, ne * 4);
 #undef ST_PIECE
     y.bytes = off;
     return y;
@@ -2270,12 +2407,52 @@ static int upload_linear(CuModel *m, CuLayer *y, int l) {
     return y->lconv && y->lssm_a && y->ldtb && y->lnorm ? 0 : -1;
 }
 
+/* MLA layer l into y (record_mla's weights, CuLayer's comment): the query (or its LoRA, its
+ * norm and q_b), the KV compression, the latent's norm, k_b and v_b as per-head stacks in the
+ * GEMV's layout, and wo. 0, or -1 when an upload failed. */
+static int upload_mla(CuModel *m, CuLayer *y, int l) {
+    const TransformerWeights *w = m->w;
+    const int dim = m->dim, nq = m->nq, lora = m->mla_lora, rope = m->mla_rope;
+    const int nope = m->mla_nope, vd = m->mla_v, ql = m->mla_ql, qw = nope + rope;
+    if (ql > 0) {
+        if (upload_weight(m, &y->mqa_w, w->mla_wq_a[l], w->mla_wq_a_type[l], dim, ql) != 0 ||
+            upload_weight(m, &y->mq_w, w->mla_wq_b[l], w->mla_wq_b_type[l], ql, nq * qw) != 0)
+            return -1;
+        y->mqa_n = (float *)dev_upload(m, w->mla_q_a_norm[l], (size_t)ql * 4);
+        if (!y->mqa_n) return -1;
+    } else if (upload_weight(m, &y->mq_w, w->mla_wq[l], w->mla_wq_type[l], dim, nq * qw) != 0) {
+        return -1;
+    }
+    if (upload_weight(m, &y->mla_kv, w->mla_wkv_a[l], w->mla_wkv_a_type[l], dim,
+                      lora + rope) != 0 ||
+        upload_weight(m, &y->wo, w->wo[l], w->wo_type[l], nq * vd, dim) != 0)
+        return -1;
+    y->mla_n = (float *)dev_upload(m, w->rms_attn_sub_norm[l], (size_t)lora * 4);
+    if (!y->mla_n) return -1;
+    /* Head h's k_b [lora][nope] and v_b [v][lora] at h x their row bytes (mla_head_stack). */
+    const int kt = w->mla_wk_b_type[l], vt = w->mla_wv_b_type[l];
+    const size_t kb1 = (size_t)lora * mla_row_bytes(kt, nope);
+    const size_t vb1 = (size_t)vd * mla_row_bytes(vt, lora);
+    tn_i8 **hs = (tn_i8 **)malloc(2 * (size_t)nq * sizeof(*hs));
+    if (!hs) return -1;
+    for (int h = 0; h < nq; h++) {
+        hs[h] = w->mla_wk_b[l] + (size_t)h * kb1;
+        hs[nq + h] = w->mla_wv_b[l] + (size_t)h * vb1;
+    }
+    y->tkb = mla_stack_type(kt);
+    y->tvb = mla_stack_type(vt);
+    y->mkb = upload_stack(m, hs, y->tkb, kt, nq, nope, lora, &y->skb);
+    y->mvb = upload_stack(m, hs + nq, y->tvb, vt, nq, lora, vd, &y->svb);
+    free(hs);
+    return y->mkb && y->mvb ? 0 : -1;
+}
+
 static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     const TransformerWeights *w = m->w;
     /* The layer's own attention shape (Gemma 4's differ by layer); a tensor-parallel rank
      * takes the model's, which every layer shares there. */
     y->hd = m->tp_n > 1 ? m->hd : layer_hd(m->cfg, mc, l);
-    y->nk = m->tp_n > 1 ? m->nk : config_layer_kv_heads(m->cfg, l);
+    y->nk = m->tp_n > 1 ? m->nk : layer_nk(m->cfg, mc, l);
     y->qd = m->tp_n > 1 ? m->qd : m->nq * y->hd;
     /* A layer that reads an earlier layer's KV (Gemma 4) holds none: kvd 0. */
     const int src_l = config_kv_source(m->cfg, l);
@@ -2303,7 +2480,8 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     /* Gemma 4's dense branch beside a device layer's experts (record_g4_moe). */
     const int np = host_l || (device_moe(mc, NULL, l) && !g4_moe(w)) ? 4 : 7;
     if (y->lin && upload_linear(m, y, l) != 0) return -1;
-    for (int i = y->lin ? 4 : 0; i < np; i++) {
+    if (m->mla && upload_mla(m, y, l) != 0) return -1;
+    for (int i = y->lin || m->mla ? 4 : 0; i < np; i++) {
         if (y->kv_src >= 0 && (i == 1 || i == 2)) continue;   /* no K or V of its own */
         if (src[i] && upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
     }
@@ -2374,7 +2552,8 @@ static int alloc_buffers(CuModel *m) {
     size_t qd = (size_t)m->qd;
     size_t kv = (size_t)m->n_slots * (size_t)m->pos_elems * (size_t)m->max_seq;
     m->kc = dev_alloc(m, kv * (m->kv_q8 ? 1 : 2));
-    m->vc = dev_alloc(m, kv * (m->kv_q8 ? 1 : 2));
+    /* Absorbed MLA keeps one row a position, K and V at once: no V cache. */
+    m->vc = m->mla ? NULL : dev_alloc(m, kv * (m->kv_q8 ? 1 : 2));
     if (m->kv_q8) {
         m->kv_sc.k = dev_alloc(m, kv / 32 * 2);
         m->kv_sc.v = dev_alloc(m, kv / 32 * 2);
@@ -2424,6 +2603,35 @@ static int alloc_buffers(CuModel *m) {
             m->rb_rows = m->rb_pos + S; m->rb_snapped = m->rb_rows + S;
             memset(m->rb_list_h, 0, li);
         }
+    }
+    if (m->mla) {
+        /* record_mla's rows (CuModel.mla's comment), the RoPE table and the head of each
+         * (row, head) entry with its sort (part_layout counts them in this order). */
+        const size_t nq = (size_t)m->nq, E = R * nq, lora = (size_t)m->mla_lora;
+        const size_t rope = (size_t)m->mla_rope, nope = (size_t)m->mla_nope;
+        float *fr = (float *)malloc(rope / 2 * sizeof(float));
+        if (!fr) return -1;
+        g_host->rope_freqs(fr, (int)rope, m->cfg->rope_theta > 0.0f ? m->cfg->rope_theta : 10000.0f,
+                           NULL, 0);
+        m->mla_freq = (float *)dev_upload(m, fr, rope / 2 * 4);
+        free(fr);
+        m->mq = (float *)dev_take(m, E * (nope + rope) * 4);
+        m->mqn = (float *)dev_take(m, E * nope * 4);
+        m->mqa = (float *)dev_take(m, E * (lora + rope) * 4);
+        m->mla_in = (float *)dev_take(m, R * (lora + rope) * 4);
+        m->mlat = (float *)dev_take(m, E * lora * 4);
+        if (m->mla_ql > 0) m->mqr = (float *)dev_take(m, R * (size_t)m->mla_ql * 4);
+        int *pk = (int *)malloc(E * sizeof(int));
+        if (!pk) return -1;
+        for (size_t i = 0; i < E; i++) pk[i] = (int)(i % nq);
+        m->mpick = (int *)dev_upload(m, pk, E * 4);
+        free(pk);
+        m->meid = (int *)dev_take(m, E * 4);
+        m->meer = (int *)dev_take(m, E * 4);
+        m->mofs = (int *)dev_take(m, (nq + 1) * 4);
+        if (!m->mla_freq || !m->mq || !m->mqn || !m->mqa || !m->mla_in || !m->mlat ||
+            (m->mla_ql > 0 && !m->mqr) || !m->mpick || !m->meid || !m->meer || !m->mofs)
+            return -1;
     }
     if (m->q4) {
         /* The step's streams and mixer scratch; the n-gram embedding's rows
@@ -2556,7 +2764,8 @@ static int alloc_buffers(CuModel *m) {
     }
     if (m->host && cudaMallocHost((void **)&m->hx_h, R * dim * 4) != cudaSuccess) m->hx_h = NULL;
     if (m->host && !m->hx_h) return -1;
-    return m->kc && m->vc && m->x && m->xb && m->q && m->k && m->v && m->att && m->hb && m->hb2 && m->xh && m->xq &&
+    return m->kc && (m->vc || m->mla) && m->x && m->xb && m->q && m->k && m->v && m->att &&
+           m->hb && m->hb2 && m->xh && m->xq &&
            (m->tr_wide == 0 || m->xr) &&
            (!m->head || m->logits) && (m->attn_split == 1 || m->attn_part) &&
            m->meta_d && m->meta_h && m->greedy && m->row_src &&
@@ -2635,6 +2844,25 @@ static void rope_setup(CuModel *m, const Config *cfg, const MoEConfig *mc) {
         r->freq_scale = r->attn_factor = 1.0f;
         r->ext_factor = 0.0f;
     }
+    if (m->mla) {
+        /* MLA's q_pe and k_pe: NORM pairs over its rope width with the model's YaRN
+         * (mla_attention.c's rope_apply_yarn and yarn_corr_dims over rope), the rope key one
+         * head at the end of a row of lora + rope (kstride). */
+        CuRope *q = &m->mla_rp;
+        *q = *r;
+        q->layout = 0;
+        q->rot = m->mla_rope;
+        q->kstride = m->mla_lora + m->mla_rope;
+        q->corr0 = q->corr1 = 0.0f;
+        if (q->ext_factor != 0.0f) {
+            const float pi = 3.14159265358979323846f, lb = logf(cfg->rope_theta);
+            const float rd = (float)q->rot, ctx = (float)cfg->rope_orig_ctx_len;
+            float a = floorf(rd * logf(ctx / (cfg->rope_yarn_beta_fast * 2.0f * pi)) / (2.0f * lb));
+            float b = ceilf(rd * logf(ctx / (cfg->rope_yarn_beta_slow * 2.0f * pi)) / (2.0f * lb));
+            q->corr0 = a < 0.0f ? 0.0f : a > rd - 1.0f ? rd - 1.0f : a;
+            q->corr1 = b < 0.0f ? 0.0f : b > rd - 1.0f ? rd - 1.0f : b;
+        }
+    }
     if (r->ext_factor == 0.0f) return;
     const float pi = 3.14159265358979323846f, log_base = logf(cfg->rope_theta);
     const float rd = (float)r->rot, ctx = (float)cfg->rope_orig_ctx_len;
@@ -2706,6 +2934,14 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->vocab = cfg->vocab_size;
+    if (mc && mc->has_mla) {
+        m->nk = 1;   /* one latent row a position (head_width) */
+        m->mla = 1;
+        m->mla_lora = mc->kv_lora_rank; m->mla_rope = mc->qk_rope_head_dim;
+        m->mla_nope = mc->qk_nope_head_dim; m->mla_v = mc->v_head_dim;
+        m->mla_ql = mc->q_lora_rank > 0 ? mc->q_lora_rank : 0;
+        m->mla_scale = mla_kq_scale(cfg, mc);
+    }
     m->full_qd = m->hd * m->nq; m->full_hidden = m->hidden;
     for (int l = l0; l < l1; l++)
         if ((stream || !(host && host->layers[l])) && device_moe(mc, NULL, l)) {
@@ -2715,6 +2951,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
                             : mc->expert_gating_func == MOE_GATING_SOFTMAX_WEIGHT ? 2 : 0;
             m->moe_norm = mc->expert_weights_norm != 0;
             m->moe_scale = mc->expert_weights_scale;
+            m->moe_grp = mc->n_expert_groups > 1 ? mc->n_expert_groups : 0;
+            m->moe_grp_used = mc->n_group_used;
             break;
         }
     m->tp_n = 1;
@@ -2761,7 +2999,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         m->pos_elems = (int)ps.pos_elems;
         m->kv_q8 = cu_kv_q8(ps.q8_hd);
         for (int l = l0; l < l1; l++)
-            m->mixed |= layer_hd(cfg, mc, l) != m->hd || config_layer_kv_heads(cfg, l) != m->nk;
+            m->mixed |= layer_hd(cfg, mc, l) != m->hd || layer_nk(cfg, mc, l) != m->nk;
     }
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0;
     m->g4_pw = cfg->ple_dim > 0 ? cfg->n_layers * cfg->ple_dim : 0;   /* a first part's */
@@ -2892,7 +3130,9 @@ static size_t qsa_bytes_per_pos(const MoEConfig *mc, int layers) {
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
     const PartShape ps = part_shape(cfg, mc, l0, l1);
-    return (size_t)2 * ps.pos_elems * kv_sixteenths(ps.q8_hd) / 16 +
+    /* K and V a position, or MLA's one row that is both (record_mla). */
+    const size_t copies = mc && mc->has_mla ? 1 : 2;
+    return copies * ps.pos_elems * kv_sixteenths(ps.q8_hd) / 16 +
            qsa_bytes_per_pos(mc, qsa_layer_count(mc, l0, l1));
 }
 
@@ -2956,10 +3196,10 @@ static int shared_pieces(const TransformerWeights *w, const MoEConfig *mc, int l
                         shared_type(w->shared_w3_type_per_layer[l]),
                         shared_type(w->shared_w2_type_per_layer[l]) };
     for (int i = 0; i < 3; i++) {
-        const int wt = map_type(st[i]);
+        const int wt = st[i] == WEIGHT_TYPE_F32 ? CU_WT_F32 : map_type(st[i]);
         const int pn = i == 2 ? s : (int)dim, pd = i == 2 ? (int)dim : s;
         if (wt < 0) return 0;
-        *off += arena_round(plain_bytes(wt, pn, pd));
+        *off += arena_round(wt == CU_WT_F32 ? (size_t)pn * pd * 4 : plain_bytes(wt, pn, pd));
         if (wt != CU_WT_F16 && (size_t)pn * (size_t)pd * 2 > *tmp)
             *tmp = (size_t)pn * (size_t)pd * 2;
     }
@@ -3009,7 +3249,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
          * Qwen3.5's wq gives [Q | gate], twice the query width. */
         const int lhd = n > 1 ? head_width(cfg, mc) : layer_hd(cfg, mc, l);
         const int fqd = lhd * cfg->n_heads, fkvd = lhd * (n > 1 ? cfg->n_kv_heads
-                                                                 : config_layer_kv_heads(cfg, l));
+                                                                 : layer_nk(cfg, mc, l));
         const int lh = w->ffn_dim ? w->ffn_dim[l] : (int)fhid;   /* Gemma 4's differ */
         const int nn[7] = { (int)dim, (int)dim, (int)dim, fqd, (int)dim, lh, (int)dim };
         const int dd[7] = { q35 ? 2 * fqd : fqd, fkvd, fkvd, (int)dim, lh, (int)dim, lh };
@@ -3034,7 +3274,36 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(q35nv * 4);
             PIECE((size_t)mc->ssm_state_size * 4);
         }
-        for (int i = lin ? 4 : 0; i < np; i++) {
+        if (mc && mc->has_mla) {   /* upload_mla, in its order */
+            const int nq = cfg->n_heads, lora = mc->kv_lora_rank, rope = mc->qk_rope_head_dim;
+            const int nope = mc->qk_nope_head_dim, vd = mc->v_head_dim;
+            const int ql = mc->q_lora_rank > 0 ? mc->q_lora_rank : 0, qw = nope + rope;
+            const void *ms[4] = { ql > 0 ? (const void *)w->mla_wq_a[l]
+                                         : (const void *)w->mla_wq[l],
+                                  ql > 0 ? (const void *)w->mla_wq_b[l] : NULL,
+                                  w->mla_wkv_a[l], w->wo[l] };
+            const int mt[4] = { ql > 0 ? w->mla_wq_a_type[l] : w->mla_wq_type[l],
+                                ql > 0 ? w->mla_wq_b_type[l] : 0, w->mla_wkv_a_type[l],
+                                w->wo_type[l] };
+            const int mn[4] = { (int)dim, ql, (int)dim, nq * vd };
+            const int md[4] = { ql > 0 ? ql : nq * qw, nq * qw, lora + rope, (int)dim };
+            for (int k = 0; k < 4; k++) {
+                if (!ms[k]) continue;
+                const size_t b = weight_bytes(ms[k], mt[k], mn[k], md[k]);
+                if (b == 0) return 0;
+                PIECE(b);
+                const size_t h = (size_t)mn[k] * (size_t)md[k] * 2;
+                if (map_type(mt[k]) != CU_WT_F16 && h > *tmp) *tmp = h;
+            }
+            if (ql > 0) PIECE((size_t)ql * 4);
+            PIECE((size_t)lora * 4);
+            const int kt = mla_stack_type(w->mla_wk_b_type[l]);
+            const int vt = mla_stack_type(w->mla_wv_b_type[l]);
+            if (kt < 0 || vt < 0) return 0;
+            PIECE((size_t)nq * plain_bytes(kt, nope, lora));
+            PIECE((size_t)nq * plain_bytes(vt, lora, vd));
+        }
+        for (int i = lin || (mc && mc->has_mla) ? 4 : 0; i < np; i++) {
             if (!src[i] || (shared_kv && (i == 1 || i == 2))) continue;   /* V from K (Gemma 4) */
             int pn, pd, ts = ty[i];
             size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
@@ -3055,6 +3324,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(ne * plain_bytes(a, (int)dim, (int)eh));
             PIECE(ne * plain_bytes(c, (int)eh, (int)dim));
             if (w->moe_gate_b && w->moe_gate_b[l]) PIECE(ne * 4);
+            if (w->moe_probs_b && w->moe_probs_b[l]) PIECE(ne * 4);
             if (w->moe_b1 && w->moe_b1[l]) PIECE(ne * eh * 4);
             if (w->moe_b3 && w->moe_b3[l]) PIECE(ne * eh * 4);
             if (w->moe_b2 && w->moe_b2[l]) PIECE(ne * dim * 4);
@@ -3191,6 +3461,21 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(b[3]);
         }
     }
+    if (mc && mc->has_mla) {   /* alloc_buffers' MLA rows, RoPE table, heads and their sort */
+        const size_t nq = (size_t)cfg->n_heads, E = R * nq, lora = (size_t)mc->kv_lora_rank;
+        const size_t rope = (size_t)mc->qk_rope_head_dim, nope = (size_t)mc->qk_nope_head_dim;
+        PIECE(rope / 2 * 4);
+        PIECE(E * (nope + rope) * 4);
+        PIECE(E * nope * 4);
+        PIECE(E * (lora + rope) * 4);
+        PIECE(R * (lora + rope) * 4);
+        PIECE(E * lora * 4);
+        if (mc->q_lora_rank > 0) PIECE(R * (size_t)mc->q_lora_rank * 4);
+        PIECE(E * 4);
+        PIECE(E * 4);
+        PIECE(E * 4);
+        PIECE((nq + 1) * 4);
+    }
     if (q4) {   /* alloc_buffers' streams, mixer scratch and n-gram rows and ring */
         const size_t q4w = (size_t)q4->hc * dim, hc = (size_t)q4->hc;
         PIECE(R * q4w * 4);
@@ -3287,7 +3572,8 @@ static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const 
     const size_t arena = part_layout(cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, rank, n, hl,
                                      stream, &tmp);
     if (arena == 0) return 0;
-    const int kv_allocs = cu_kv_q8(head_width(cfg, mc)) ? 4 : 2;
+    const int kv_allocs = (cu_kv_q8(part_shape(cfg, mc, l0, l1).q8_hd) ? 4 : 2) /
+                          (mc && mc->has_mla ? 2 : 1);
     const size_t st = stream ? alloc_cost(st_biggest(cfg, w, mc, l0, l1, hl)) : 0;
     /* Qwen4's indexer keys: alloc_buffers' two allocations at their alloc_cost, less the
      * per-position bytes the KV count adds for them (cu_model_kv_bytes_per_pos). */
@@ -3899,6 +4185,8 @@ unsigned cu_model_extras(const CuModel *m, const char *why[2]) {
                                        "Qwen4 (nor on the CPU)"
                    : m->g4_pw > 0 || m->w->g4 ? "LoRA adapters and steering do not run on a "
                                                 CU_API " Gemma 4 part yet"
+                   : m->mla ? "LoRA adapters and steering do not run on a "
+                              CU_API " MLA (DeepSeek-V2/V3) part yet"
                    : NULL;
     if (why) why[0] = why[1] = no;
     return no ? 0u : (unsigned)(DV_STEP_LORA | DV_STEP_STEER);
@@ -4254,7 +4542,7 @@ static void record_qsa(CuModel *m, const CuLayer *y, int n, float scale) {
     CHK(cu_qsa_store(st, m->qsa_kr, raw, pool, y->xkn, m->qsa_freq, pos, slot, n, d,
                      m->qsa_ratio, m->max_seq, m->qsa_rot, eps));
     mm(m, &y->xq, m->xb, m->qsa_q, n, 0);
-    CuRope rq = { 1, m->qsa_rot, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    CuRope rq = { 1, m->qsa_rot, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0 };
     CHK(cu_qk_norm(st, m->qsa_q, NULL, NULL, y->xqn, NULL, n, m->qsa_h, 0, 0, d, eps));
     CHK(cu_rope(st, m->qsa_q, NULL, pos, m->qsa_freq, n, m->qsa_h, 0, d, &rq));
     CHK(cu_qsa_pick(st, m->qsa_q, pool, pos, slot, m->qsa_score, m->qsa_sel, m->qsa_nsel, n,
@@ -4264,9 +4552,69 @@ static void record_qsa(CuModel *m, const CuLayer *y, int n, float scale) {
                          m->pos_elems, m->qsa_stride, scale));
 }
 
+/* An absorbed MLA layer's attention for n rows (mla_absorbed_forward_rows' order, the Vulkan
+ * module's record_mla): x += wo . v_b(attention over the latent cache of q_abs = k_b . q_nope
+ * and q_pe). A position's KV row is [rmsnorm(c) | rope(k_pe)] (cu_kv_store with one head of
+ * lora + rope, K only); each head's k_b and v_b run as cu_moe_gemv "experts" over the step's
+ * (row, head) entries, sorted by head once a step (cu_moe_sort on mpick). */
+static void record_mla(CuModel *m, int l, int n) {
+    void *st = (void *)m->dev->stream;
+    const Config *cfg = m->cfg;
+    const CuLayer *y = &m->L[l];
+    const int dim = m->dim, R = m->max_rows, nq = m->nq, lora = m->mla_lora;
+    const int rope = m->mla_rope, nope = m->mla_nope, vd = m->mla_v, qw = nope + rope;
+    const int kw = lora + rope, E = n * nq;
+    const float eps = cfg->rms_norm_eps;
+    const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R;
+    /* Step 1: the input norm, the KV compression and the query (or its LoRA). norm_rows leaves
+     * the prompt rows of xb only in xh (F16), so both matmuls on xb run before the query
+     * LoRA's q_b converts mqr into xh. */
+    const CuW *in1[2] = { m->mla_ql > 0 ? &y->mqa_w : &y->mq_w, &y->mla_kv };
+    norm_rows(m, y->rms_att, in1, 2, n);
+    mm(m, &y->mla_kv, m->xb, m->mla_in, n, 0);
+    if (m->mla_ql > 0) {
+        mm(m, &y->mqa_w, m->xb, m->mqr, n, 0);
+        CHK(cu_rmsnorm(st, m->mqr, y->mqa_n, m->mqr, m->mla_ql, n, eps));
+        mm(m, &y->mq_w, m->mqr, m->mq, n, 0);
+    } else {
+        mm(m, &y->mq_w, m->xb, m->mq, n, 0);
+    }
+    /* Step 2: the latent's norm (each row's first lora, in place), then RoPE on q_pe (each
+     * head's last rope of qw) and k_pe (the row's last rope of kw), NORM pairs with YaRN. */
+    CHK(cu_mla_rows(st, m->mla_in, y->mla_n, NULL, n, lora, kw, 0, 0, 0, eps, 0));
+    CHK(cu_rope(st, m->mq + nope, m->mla_in + lora, pos, m->mla_freq, n, nq, 1, qw, &m->mla_rp));
+    /* Step 3: the cache row [c | k_pe] at each row's position (K only). */
+    CHK(cu_kv_store(st, m->mla_in, NULL, m->kc, NULL, NULL, pos, slot, n, 1, kw, m->max_seq,
+                    y->kv_ofs, m->pos_elems));
+    /* Step 4: q_nope compact, q_abs = k_b[h] . q_nope[h] into mlat, then [q_abs | q_pe] into
+     * the attention's query rows. The entries sort by head once for both stacks. */
+    CHK(cu_mla_rows(st, m->mq, NULL, m->mqn, E, nope, qw, 0, nope, 0, 0.0f, 1));
+    CHK(cu_moe_sort(st, m->mpick, m->meid, m->meer, m->mofs, E, nq));
+    CHK(cu_moe_gemv(st, y->mkb, y->skb, y->tkb, m->mqn, m->mlat, m->mofs, m->meer, nope, lora, nq,
+                    1, E, 1, 1));
+    CHK(cu_mla_rows(st, m->mlat, NULL, m->mqa, E, lora, lora, 0, kw, 0, 0.0f, 1));
+    CHK(cu_mla_rows(st, m->mq, NULL, m->mqa, E, rope, qw, nope, kw, lora, 0.0f, 1));
+    /* Step 5: the attention, a block a (row, head), into each entry's latent sum. */
+    CHK(cu_attn_mla(st, m->mqa, m->kc, pos, slot, m->mlat, n, nq, kw, lora, m->max_seq,
+                    y->kv_ofs, m->pos_elems, m->mla_scale));
+    /* Step 6: each head's v_b over its latent sum into att, then x += wo . att. */
+    CHK(cu_moe_gemv(st, y->mvb, y->svb, y->tvb, m->mlat, m->att, m->mofs, m->meer, lora, vd, nq, 1,
+                    E, 1, 1));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    if (cfg->residual_scale > 0.0f) {
+        post_norm(m, &y->wo, m->att, NULL, NULL, n, l, -1);
+        return;
+    }
+    mm(m, &y->wo, m->att, m->x, n, 1);
+}
+
 static void record_attn(CuModel *m, int l, int n) {
     if (m->L[l].lin) {
         record_linear(m, l, n);
+        return;
+    }
+    if (m->mla) {
+        record_mla(m, l, n);
         return;
     }
     void *st = (void *)m->dev->stream;
@@ -4431,10 +4779,10 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
 static void record_shared(CuModel *m, const CuExperts *ex, int n) {
     void *st = (void *)m->dev->stream;
     if (ex->shg) CHK(cu_gemv_wide(st, ex->shg, CU_WT_F32, m->xb, m->shl, m->dim, 1, n, 0));
-    mm(m, &ex->sh1, m->xb, m->hb, n, 0);
-    mm(m, &ex->sh3, m->xb, m->hb2, n, 0);
+    tail_mm(m, &ex->sh1, m->xb, m->hb, n);
+    tail_mm(m, &ex->sh3, m->xb, m->hb2, n);
     CHK(cu_act_mul(st, m->hb, m->hb2, (size_t)n * ex->sh1.d, m->cfg->act_type));
-    mm(m, &ex->sh2, m->hb, m->shy, n, 0);
+    tail_mm(m, &ex->sh2, m->hb, m->shy, n);
 }
 
 /* Layer y's routed experts for n rows of m->xb into the residual m->x, as
@@ -4456,7 +4804,8 @@ static void record_moe_route(CuModel *m, const CuExperts *ex, int n) {
     CHK(cu_gemv_wide(st, ex->router, CU_WT_F32, ex->rsc ? m->g4a : m->xb, m->rlog, m->dim, m->ne,
                      n, 0));
     CHK(cu_moe_route(st, m->rlog, ex->rb, ex->esc, m->pick, m->wgt, n, m->ne, m->top_k,
-                     m->moe_gating, m->moe_norm, m->moe_scale));
+                     m->moe_gating, m->moe_norm, m->moe_scale, ex->psb, m->moe_grp,
+                     m->moe_grp_used));
 }
 
 static void record_moe_experts(CuModel *m, const CuExperts *ex, int n) {
@@ -5235,6 +5584,7 @@ static void st_fill_task(void *arg, int i0, int i1) {
             if (y->b1 != NO_PIECE) memcpy(f->dst + y->b1, w->moe_b1[l], ne * eh * 4);
             if (y->b3 != NO_PIECE) memcpy(f->dst + y->b3, w->moe_b3[l], ne * eh * 4);
             if (y->b2 != NO_PIECE) memcpy(f->dst + y->b2, w->moe_b2[l], ne * dim * 4);
+            if (y->psb != NO_PIECE) memcpy(f->dst + y->psb, w->moe_probs_b[l], ne * 4);
             continue;
         }
         unsigned char *h;
@@ -5383,6 +5733,7 @@ static CuExperts st_experts(const CuModel *m, int i) {
     if (y->b1 != NO_PIECE) ex.b1 = (float *)(void *)(b + y->b1);
     if (y->b3 != NO_PIECE) ex.b3 = (float *)(void *)(b + y->b3);
     if (y->b2 != NO_PIECE) ex.b2 = (float *)(void *)(b + y->b2);
+    if (y->psb != NO_PIECE) ex.psb = (float *)(void *)(b + y->psb);
     /* The layer's shared expert, resident (upload_layer). */
     const CuExperts *r = &m->L[i].ex;
     ex.sh1 = r->sh1;
@@ -6767,8 +7118,9 @@ int cu_model_qsa_sel(const CuModel *m, int rows, int *sel, int *nsel, int *strid
 }
 
 int cu_model_kv_info(const CuModel *m, int *q8, size_t *bytes_per_pos) {
-    /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. */
-    if (!m || m->tp_n > 1 || m->q35) return -1;
+    /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. MLA's one row
+     * (K = V) has no export form yet. */
+    if (!m || m->tp_n > 1 || m->q35 || m->mla) return -1;
     const size_t row = (size_t)m->pos_elems;   /* every layer's heads x width */
     *q8 = m->kv_q8;
     *bytes_per_pos = 2u * (m->kv_q8 ? row / 32u * 34u : row * 2u);

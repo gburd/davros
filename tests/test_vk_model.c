@@ -1645,7 +1645,8 @@ static void supported_refusals(void) {
         wv.moe_probs_b = sr_biases;
         why = vk_model_supported(&c0, &wv, &mv);
         char m5[200];
-        snprintf(m5, sizeof(m5), "vk_model_supported takes DeepSeek-V3's groups, selection bias and "
+        snprintf(m5, sizeof(m5),
+                 "vk_model_supported takes DeepSeek-V3's groups, selection bias and "
                  "a leading dense layer (%s)", why ? why : "taken");
         TEST_ASSERT(why == NULL, m5);
         static const unsigned char host1[SR_L] = { 0, 1 };

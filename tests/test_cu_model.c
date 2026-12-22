@@ -373,7 +373,9 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             const int lhd = config_layer_head_dim(c, hd, mc->attn_head_dim_swa, l);
             const int qd = lhd * c->n_heads, kvd = lhd * config_layer_kv_heads(c, l);
             const int lh = w->ffn_dim ? w->ffn_dim[l] : hid;   /* Gemma 4 E2B's differ */
-            const int n7[7] = { dim, dim, dim, qd, dim, lh, dim };
+            /* MLA's wo reads every head's v_head_dim outputs (mla_attention.c). */
+            const int wo_n = mc->has_mla ? c->n_heads * mc->v_head_dim : qd;
+            const int n7[7] = { dim, dim, dim, wo_n, dim, lh, dim };
             const int d7[7] = { q35 ? 2 * qd : qd, kvd, kvd, dim, lh, dim, lh };
             ns[l] = n7[i];
             ds[l] = d7[i];
@@ -514,8 +516,9 @@ static void kv_io_check(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *tok
     const Config *c = &M->config;
     const MoEConfig *mc = &M->moe_config;
     char err[256] = "";
-    if (mc->has_linear_attn) {
-        /* A recurrent state is not a per-position quantity (cu_model_kv_info). */
+    if (mc->has_linear_attn || mc->has_mla) {
+        /* A recurrent state is not a per-position quantity (cu_model_kv_info); MLA's one
+         * latent row a position (K = V) has no export form yet. */
         CuModel *g = cu_model_create(d, c, &M->weights, mc, 0, c->n_layers, 2, 64, P, err,
                                      sizeof(err));
         int q8 = 0;
@@ -1897,6 +1900,11 @@ static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
         printf("  (head width not a multiple of 32: no 8-bit KV) 8-bit KV comparison skipped\n");
         return;
     }
+    /* Absorbed MLA's latent rows stay F16 on the device (part_shape), F32 on the CPU. */
+    if (mc->has_mla) {
+        printf("  (MLA's latent KV is not 8-bit on either device) 8-bit KV comparison skipped\n");
+        return;
+    }
     /* A QK-norm model's CPU cache is F32 whatever --kv-type says
      * (kv_strategy), so the GPU's 8-bit cache is scored against the F32 one
      * with a fixed bound there. */
@@ -2097,8 +2105,8 @@ static void window_sinks(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *to
     TransformerWeights *ws[2] = { &M->weights, &R };
     const int L = M->config.n_layers, dim = M->config.dim, nh = M->config.n_heads;
     const int V = M->config.vocab_size, sinks = M->moe_config.has_qk_norm;
-    if (M->moe_config.has_linear_attn) {
-        printf("  (Qwen3.5's attention takes no output bias, sinks or window on the CPU) "
+    if (M->moe_config.has_linear_attn || M->moe_config.has_mla) {
+        printf("  (Qwen3.5's and MLA's attention take no output bias, sinks or window on the CPU) "
                "sliding window, sinks and output bias skipped\n");
         return;
     }
@@ -3521,9 +3529,20 @@ static void supported_refusals(void) {
         snprintf(msg, sizeof(msg), "cu_model_supported takes GPT-OSS's routing, expert biases, "
                  "clamped SwiGLU and MXFP4 experts (%s)", why ? why : "taken");
         TEST_ASSERT(why == NULL, msg);
+        /* DeepSeek-V3 (row 5-10, 2026-12-21): a selection bias, groups and a leading dense
+         * layer run; a selection bias beside the MoE split does not. */
         w.moe_probs_b = sr_biases;
-        TEST_ASSERT(cu_model_supported(&c, &w, &m) != NULL,
-                    "cu_model_supported refuses an expert selection bias (DeepSeek-V3)");
+        MoEConfig mv = m;
+        Config cv = c;
+        cv.act_type = 0;   /* SiLU: a leading dense layer's FFN (GPT-OSS's act has none) */
+        mv.n_expert_groups = 2; mv.n_group_used = 1; mv.first_k_dense_replace = 1;
+        mv.expert_gating_func = MOE_GATING_SIGMOID;
+        TransformerWeights wv = w;
+        wv.w3 = w0.w3;   /* the dense layer's up projection (GPT-OSS's block has none) */
+        why = cu_model_supported(&cv, &wv, &mv);
+        snprintf(msg, sizeof(msg), "cu_model_supported takes DeepSeek-V3's selection bias, groups "
+                 "and a leading dense layer (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
         TEST_ASSERT(cu_model_supported(&c, &w0, &mc) != NULL,
                     "cu_model_supported refuses the clamped SwiGLU in a dense model");
         Config cn = c0;   /* SmolLM3's NoPE layers (row 5-13, 2026-12-21) */

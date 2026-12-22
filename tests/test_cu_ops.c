@@ -78,6 +78,7 @@
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
 #include "sampling/sampling.h"
+#include "transformer/moe_router.h"
 #include "transformer/mxfp4_dot.h"
 #include "transformer/qwen4_qsa.h"
 #include "cuda/cu_compat.h"
@@ -546,7 +547,7 @@ static void rope_parts(void) {
     float *f_d = (float *)dev_copy(NULL, HD / 2 * 4);
     for (int c = 0; c < 6; c++) {
         const int layout = c & 1, kind = c / 2, rot = kind == 2 ? 96 : HD;
-        CuRope r = { layout, rot, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        CuRope r = { layout, rot, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0 };
         float corr[2] = { 0.0f, 0.0f }, freq[HD / 2];
         rope_precompute_freqs(freq, rot, 10000.0f);
         if (kind == 1) {   /* attention.c's bounds for these settings */
@@ -1183,7 +1184,8 @@ static int moe_run(const void *w_d, size_t stride, const float *lg_d, const floa
                    int *pick_d, float *wgt_d, int *eid_d, int *er_d, int *ofs_d, float *out_d,
                    float *out, int *pick) {
     int E = rows * MK;
-    if (cu_moe_route(NULL, lg_d, NULL, NULL, pick_d, wgt_d, rows, ME, MK, 0, 1, 0.0f) != 0 ||
+    if (cu_moe_route(NULL, lg_d, NULL, NULL, pick_d, wgt_d, rows, ME, MK, 0, 1, 0.0f, NULL, 0,
+                     0) != 0 ||
         cu_moe_sort(NULL, pick_d, eid_d, er_d, ofs_d, E, ME) != 0 ||
         cu_moe_gemv(NULL, w_d, stride, CU_WT_Q4K, x_d, out_d, ofs_d, er_d, MN, MD, ME, MK, E, 1,
                     1) != 0)
@@ -1409,7 +1411,8 @@ static void route_parts(void) {
             const float *e = c / (NNE * 60) % 2 ? e_d : NULL;
             int p[RR * RK], pr[RR * RK];
             float w[RR * RK], wr[RR * RK];
-            ok = cu_moe_route(NULL, lg_d, b, e, p_d, w_d, RR, ne, k, gating, norm, scale) == 0 &&
+            ok = cu_moe_route(NULL, lg_d, b, e, p_d, w_d, RR, ne, k, gating, norm, scale, NULL, 0,
+                              0) == 0 &&
                  cu_moe_route_ref(NULL, lg_d, b, e, pr_d, wr_d, RR, ne, k, gating, norm,
                                   scale) == 0 &&
                  cudaMemcpy(p, p_d, (size_t)RR * k * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -1428,6 +1431,63 @@ static void route_parts(void) {
                 "cu_moe_route has cu_moe_route_ref's picks and weights, bit for bit");
     cudaFree(lg_d); cudaFree(b_d); cudaFree(e_d); cudaFree(w_d); cudaFree(wr_d); cudaFree(p_d);
     cudaFree(pr_d);
+    free(lg);
+}
+
+/* Part 7c (row 5-10, 2026-12-21): cu_moe_route's DeepSeek-V3 routing, sigmoid gating with a
+ * selection-only bias and group-limited routing (8 groups, the best 4 kept), renormalised and
+ * scaled, against moe_router.c's moe_router_select: the picks exactly and the weights within
+ * 1e-6 relative, on 37 rows of 256 experts top 8 and of 64 experts top 4, groups on and off,
+ * uniform logits and a grid of halves (ties). Dropping the bias or the groups moves picks
+ * (counted), so each piece is seen. */
+static void route_v3_parts(void) {
+    enum { RR = 37, RNE = 256, RK = 8 };
+    float *lg = (float *)malloc((size_t)RR * RNE * 4), sel[RNE];
+    float *lg_d = (float *)dev_copy(NULL, (size_t)RR * RNE * 4);
+    float *s_d = (float *)dev_copy(NULL, RNE * 4), *w_d = (float *)dev_copy(NULL, RR * RK * 4);
+    int *p_d = (int *)dev_copy(NULL, RR * RK * 4);
+    int ok = lg && lg_d && s_d && w_d && p_d, bad = 0, nobias = 0, nogroup = 0, cases = 0;
+    TEST_ASSERT(ok, "router (DeepSeek-V3) buffers on the device");
+    for (int c = 0; ok && c < 8; c++) {
+        const int ne = c % 2 ? 64 : RNE, k = c % 2 ? 4 : RK, grp = c / 2 % 2 ? 8 : 0;
+        for (int i = 0; i < RR * ne; i++) lg[i] = route_logit(c / 4);
+        for (int i = 0; i < ne; i++) sel[i] = 0.5f * frand();
+        int p[RR * RK];
+        float w[RR * RK];
+        ok = cudaMemcpy(lg_d, lg, (size_t)RR * ne * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(s_d, sel, (size_t)ne * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cu_moe_route(NULL, lg_d, NULL, NULL, p_d, w_d, RR, ne, k, 1, 1, 2.5f, s_d, grp,
+                          4) == 0 &&
+             cudaMemcpy(p, p_d, (size_t)RR * k * 4, cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(w, w_d, (size_t)RR * k * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int r = 0; ok && r < RR; r++) {
+            float sc[RNE], cw[RK], s2[RNE], w2[RK];
+            int cp[RK], p2[RK];
+            const MoERouterOpts o = { MOE_GATING_SIGMOID, 1, 2.5f, sel, NULL, grp, 4 };
+            memcpy(sc, lg + (size_t)r * ne, (size_t)ne * 4);
+            moe_router_select(sc, cp, cw, ne, k, &o);
+            for (int i = 0; i < k; i++)
+                bad += cp[i] != p[r * k + i] || fabsf(cw[i] - w[r * k + i]) > 1e-6f * fabsf(cw[i]);
+            const MoERouterOpts o2 = { MOE_GATING_SIGMOID, 1, 2.5f, NULL, NULL, grp, 4 };
+            memcpy(s2, lg + (size_t)r * ne, (size_t)ne * 4);
+            moe_router_select(s2, p2, w2, ne, k, &o2);
+            nobias += memcmp(p2, cp, (size_t)k * sizeof(int)) != 0;
+            if (grp) {
+                const MoERouterOpts o3 = { MOE_GATING_SIGMOID, 1, 2.5f, sel, NULL, 0, 0 };
+                memcpy(s2, lg + (size_t)r * ne, (size_t)ne * 4);
+                moe_router_select(s2, p2, w2, ne, k, &o3);
+                nogroup += memcmp(p2, cp, (size_t)k * sizeof(int)) != 0;
+            }
+        }
+        cases++;
+    }
+    printf("  router DeepSeek-V3: %d cases of %d rows (sigmoid, selection bias, 8 groups keep 4): "
+           "%d picks or weights differ from moe_router_select; rows the bias moves %d, the "
+           "groups %d\n", cases, RR, bad, nobias, nogroup);
+    TEST_ASSERT(ok, "router (DeepSeek-V3) steps ran");
+    TEST_ASSERT(ok && bad == 0, "cu_moe_route's selection bias and groups pick as moe_router.c");
+    TEST_ASSERT(nobias > 0 && nogroup > 0, "the selection bias and the groups move some picks");
+    cudaFree(lg_d); cudaFree(s_d); cudaFree(w_d); cudaFree(p_d);
     free(lg);
 }
 
@@ -1627,7 +1687,8 @@ static void gpt_oss_pieces(void) {
     float *y_d[2] = { (float *)dev_copy(y, sizeof(y)), (float *)dev_copy(y, sizeof(y)) };
     float *g_d = (float *)dev_copy(g, sizeof(g)), *u_d = (float *)dev_copy(u, sizeof(u));
     int ok = lg_d && b_d && w_d && eb_d && p_d && eid_d && er_d && y_d[0] && y_d[1] && g_d && u_d;
-    ok = ok && cu_moe_route(NULL, lg_d, b_d, NULL, p_d, w_d, GR_R, GR_NE, GR_K, 2, 0, 0.0f) == 0 &&
+    ok = ok && cu_moe_route(NULL, lg_d, b_d, NULL, p_d, w_d, GR_R, GR_NE, GR_K, 2, 0, 0.0f, NULL, 0,
+                            0) == 0 &&
          cu_moe_bias(NULL, y_d[0], eb_d, eid_d, er_d, GR_E, GR_D, 0) == 0 &&
          cu_moe_bias(NULL, y_d[1], eb_d, eid_d, er_d, GR_E, GR_D, 1) == 0 &&
          cu_act_mul(NULL, g_d, u_d, GR_N, 3) == 0 &&
@@ -1737,7 +1798,8 @@ static void typed_experts(int wt, const char *name) {
     const int E = MR * MK, gemm = cu_kq_gemm_usable();
     double worst[2] = { 0, 0 };
     for (int pass = 0; ok && pass < 1 + gemm; pass++) {
-        ok = cu_moe_route(NULL, lg_d, NULL, NULL, pick_d, wgt_d, MR, ME, MK, 0, 1, 0.0f) == 0 &&
+        ok = cu_moe_route(NULL, lg_d, NULL, NULL, pick_d, wgt_d, MR, ME, MK, 0, 1, 0.0f, NULL, 0,
+                          0) == 0 &&
              cu_moe_sort(NULL, pick_d, eid_d, er_d, ofs_d, E, ME) == 0 &&
              (pass ? cu_moe_gemm(NULL, w_d, one, wt, xh_d, out_d, ofs_d, er_d, n, MD, ME, MK,
                                  MR, 1, 1)
@@ -1818,6 +1880,7 @@ int main(void) {
     kq_parts();
     moe_parts();
     route_parts();
+    route_v3_parts();
     qsa_parts();
     f16_out_parts();
     gpt_oss_parts();

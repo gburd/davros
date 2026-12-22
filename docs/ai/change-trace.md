@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: MLA and DeepSeek-V3 routing on Vulkan and CUDA (wip/w9-gpufam6, rows 5-13, 5-10)
+
+- What: absorbed MLA attention on the GPU (record_mla in both modules; attn_mla.comp,
+  mla_row.comp, cu_attn_mla, cu_mla_rows): one cache row [latent | k_pe] a position (K = V, one
+  KV head, no V cache), q_abs on k_b's per-head stacks, v_b after; DeepSeek-V3 routing
+  (selection-only bias, group-limited routing) in moe_route.comp and cu_moe_route, leading dense
+  layers per layer; CUDA runs an F32 shared expert (DeepSeek2's loader) on tail_mm, and its
+  MoE split streams the selection bias with a host layer's set (CuStLay.psb).
+  tools/mktiny_mla.py writes a small DeepSeek-V3-layout GGUF that test_cu_model and
+  test_vk_model run as DAVROS_TEST_MLA_MODEL.
+- Why: MLA models were refused outright (5-13's list; 5-10's routing). GLM-4.7-Flash and
+  GigaChat 3.1 are among the most downloaded refused files (HF top 1000, 2026-12-21).
+- Caveats: mla_kq_scale is copied into each module and must stay identical to the CPU's. MLA
+  parts refuse KV export (vk_model_kv_*, cu_model_kv_*): the latent row has no canonical K/V
+  form yet, so the host keeps no checkpoint of an MLA part. MLA parts refuse LoRA and steering
+  (*_model_extras). The fused layout, tensor parallel and, on Vulkan, a selection bias beside
+  the MoE split stay refused.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/{attn_mla,mla_row,moe_route,rope,kv_store}.comp,
+  src/cuda/cu_model.c, cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_{vk,cu}_{ops,model}.c,
+  tools/mktiny_mla.py.
+
 ### 2026-12-22: Granite on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
 
 - What: Granite's residual scale on the attention's and the dense FFN's outputs (the post-norm

@@ -185,6 +185,7 @@ int cu_steer(void *st, float *x, const CuSteerRow *sr, int dim, int rows, int la
 typedef struct {
     int layout, rot;
     float freq_scale, ext_factor, attn_factor, corr0, corr1;
+    int kstride;   /* elements from one K head to the next (0: hd), MLA's rope key (record_mla) */
 } CuRope;
 int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int rows, int nq, int nk,
             int hd, const CuRope *r);
@@ -199,16 +200,31 @@ int cu_act_mul(void *st, float *g, const float *u, size_t n, int act);
  * and into g's first n32 elements only (the rest of g is left as is). */
 int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t n, size_t n32, int act);
 /* Routed experts (row 5-18). The most picks a row and experts a layer. */
+/* Absorbed MLA (record_mla, 2026-12-21). cu_mla_rows, a block per row: mode 0 normalizes
+ * x[r][0 .. n) in place (rows of xs elements) by RMSNorm with weight w, mode 1 copies
+ * x[r][xo .. xo + n) to out[r][oo ..] (rows of xs and os). cu_attn_mla: the attention over
+ * the latent cache (F16 rows of w = lora + rope elements, kv_store's layout with one head),
+ * q [rows][nq][w] each head's [q_abs | q_pe], out [rows][nq][lora] each head's latent sum;
+ * -1 when w > 640 or lora > 512. */
+int cu_mla_rows(void *st, float *x, const float *w, float *out, int rows, int n, int xs, int xo,
+                int os, int oo, float eps, int mode);
+int cu_attn_mla(void *st, const float *q, const void *kc, const int *pos, const int *slot,
+                float *out, int rows, int nq, int w, int lora, int max_seq, int kv_ofs,
+                int pos_elems, float scale);
 #define CU_MOE_MAXK 16
 #define CU_MOE_MAXE 512
+#define CU_MOE_MAXG 64   /* expert groups (DeepSeek-V3's group-limited routing) */
 /* logits [rows][ne] plus bias [ne] (NULL: none) to pick and wgt [rows][k]:
  * gating 0 softmax, 1 sigmoid, then the top k (lowest index on a tie); 2
  * the top k raw logits, then a softmax of those k (GPT-OSS, moe_router.c's
- * SOFTMAX_WEIGHT). Renormalised to sum 1 if norm, times scale (0: 1), then
- * each pick's weight times esc[its expert] (Gemma 4; NULL: none). -1: k or
- * ne out of range. */
+ * SOFTMAX_WEIGHT). DeepSeek-V3: the top k by the probability plus sel [ne]
+ * (a selection-only bias; NULL: none) within the n_grp_used best of n_grp
+ * groups (n_grp <= 1: none), the weights the probabilities. Renormalised to
+ * sum 1 if norm, times scale (0: 1), then each pick's weight times esc[its
+ * expert] (Gemma 4; NULL: none). -1: k, ne or n_grp out of range. */
 int cu_moe_route(void *st, const float *logits, const float *bias, const float *esc, int *pick,
-                 float *wgt, int rows, int ne, int k, int gating, int norm, float scale);
+                 float *wgt, int rows, int ne, int k, int gating, int norm, float scale,
+                 const float *sel, int n_grp, int n_grp_used);
 /* Tests: cu_moe_route one thread a row, every step in order: the bits
  * cu_moe_route must give. */
 int cu_moe_route_ref(void *st, const float *logits, const float *bias, const float *esc,

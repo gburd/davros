@@ -48,6 +48,18 @@ static __device__ float block_sum(float v) {
     return warp_sum(t);
 }
 
+/* The max of v over a block, as block_sum. */
+static __device__ float block_max(float v) {
+    __shared__ float s[32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_max(v);
+    __syncthreads();
+    if (lane == 0) s[w] = v;
+    __syncthreads();
+    float t = lane < nw ? s[lane] : -3.402823e38f;
+    return warp_max(t);
+}
+
 /* Four bytes as floats: unsigned, and signed. */
 static __device__ __forceinline__ float4 u8x4(uint32_t u) {
     return make_float4((float)(u & 0xffu), (float)((u >> 8) & 0xffu), (float)((u >> 16) & 0xffu),
@@ -1520,7 +1532,8 @@ __global__ void rope_kernel(float *q, float *k, const int *pos, const float *fre
         }
         float c = cosf(th) * ms, s = sinf(th) * ms;
         int a = p.layout == 1 ? i : 2 * i, b = p.layout == 1 ? i + half_ : 2 * i + 1;
-        float *v = h < nq ? q + ((size_t)r * nq + h) * hd : k + ((size_t)r * nk + (h - nq)) * hd;
+        const size_t ks = p.kstride > 0 ? (size_t)p.kstride : (size_t)hd;
+        float *v = h < nq ? q + ((size_t)r * nq + h) * hd : k + ((size_t)r * nk + (h - nq)) * ks;
         float v0 = v[a], v1 = v[b];
         v[a] = v0 * c - v1 * s;
         v[b] = v0 * s + v1 * c;
@@ -1652,10 +1665,48 @@ __global__ void moe_route_ref_kernel(const float *logits, const float *bias, con
  * and then the reference takes the lower index. Lane i keeps pick i, so
  * GPT-OSS's softmax of the picks and the weights' sums run over lanes in
  * pick order, the reference's order. */
+/* Group-limited routing over a warp's keys (lane + 32 j holds expert e's in key[j]): each
+ * group of ne / n_grp consecutive experts scores its two best keys (its one key for groups of
+ * one), the n_grp_used best groups (higher score, then lower index: top_k_select's order) stay
+ * and every other expert's key becomes -FLT_MAX: moe_router.c's mask_expert_groups. The keys
+ * meet in shared memory, a row of it per warp (the kernel's four rows a block). */
+template <int NJ>
+static __device__ void route_mask_groups(float *key, int lane, int ne, int n_grp, int n_grp_used) {
+    __shared__ float ks[4][CU_MOE_MAXE];
+    __shared__ float gs[4][CU_MOE_MAXG];
+    __shared__ unsigned char keep[4][CU_MOE_MAXG];
+    const int wr = threadIdx.x >> 5, per = ne / n_grp;
+#pragma unroll
+    for (int j = 0; j < NJ; j++)
+        if (lane + 32 * j < ne) ks[wr][lane + 32 * j] = key[j];
+    __syncwarp();
+    for (int g = lane; g < n_grp; g += 32) {
+        float a = -3.402823e38f, b = -3.402823e38f;
+        for (int i = 0; i < per; i++) {
+            const float x = ks[wr][g * per + i];
+            if (x > a) { b = a; a = x; } else if (x > b) b = x;
+        }
+        gs[wr][g] = per > 1 ? a + b : a;
+    }
+    __syncwarp();
+    for (int g = lane; g < n_grp; g += 32) {
+        int rank = 0;
+        for (int f = 0; f < n_grp; f++)
+            rank += gs[wr][f] > gs[wr][g] || (gs[wr][f] == gs[wr][g] && f < g);
+        keep[wr][g] = rank < n_grp_used && gs[wr][g] > -3.402823e38f;
+    }
+    __syncwarp();
+#pragma unroll
+    for (int j = 0; j < NJ; j++)
+        if (lane + 32 * j < ne && !keep[wr][(lane + 32 * j) / per]) key[j] = -3.402823e38f;
+    __syncwarp();
+}
+
 template <int NJ>
 __global__ void __launch_bounds__(128)
 moe_route_kernel(const float *logits, const float *bias, const float *esc, int *pick, float *wgt,
-                 int rows, int ne, int k, int gating, int norm, float scale) {
+                 int rows, int ne, int k, int gating, int norm, float scale, const float *sel,
+                 int n_grp, int n_grp_used) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (r >= rows) return;
     const float *L = logits + (size_t)r * ne;
@@ -1691,7 +1742,17 @@ moe_route_kernel(const float *logits, const float *bias, const float *esc, int *
             if (lane + 32 * j < ne) v[j] = 1.0f / (1.0f + expf(-v[j]));
     }
 
-    /* The k picks: each lane's best free expert, then the warp's. Every
+    /* DeepSeek-V3 (2026-12-21): the picks rank by the probability plus a selection-only bias
+     * (sel; NULL: none) within the n_grp_used best of n_grp groups of consecutive experts
+     * (a group scores its two best keys, moe_router.c's mask_expert_groups); the weights
+     * stay the probabilities. A masked expert's key is -FLT_MAX: never picked. */
+    float key[NJ];
+#pragma unroll
+    for (int j = 0; j < NJ; j++)
+        key[j] = v[j] + (sel && lane + 32 * j < ne ? sel[lane + 32 * j] : 0.0f);
+    if (n_grp > 1 && n_grp_used > 0 && n_grp_used < n_grp && ne % n_grp == 0)
+        route_mask_groups<NJ>(key, lane, ne, n_grp, n_grp_used);
+    /* The k picks: each lane's best free expert by key, then the warp's. Every
      * lane ends a pass with the same winner: the comparison is a total
      * order. */
     unsigned taken = 0;
@@ -1699,19 +1760,21 @@ moe_route_kernel(const float *logits, const float *bias, const float *esc, int *
     float mw = 0.0f, top = 0.0f, sum = 0.0f;
     for (int i = 0; i < k; i++) {
         int best = -1;
-        float bv = -3.402823e38f;
+        float bk = -3.402823e38f, bv = -3.402823e38f;
 #pragma unroll
         for (int j = 0; j < NJ; j++)
-            if (lane + 32 * j < ne && !(taken >> j & 1u) && v[j] > bv) {
+            if (lane + 32 * j < ne && !(taken >> j & 1u) && key[j] > bk) {
+                bk = key[j];
                 bv = v[j];
                 best = lane + 32 * j;
             }
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
-            const float ov = CU_SHFL_XOR(bv, o);
+            const float ok = CU_SHFL_XOR(bk, o), ov = CU_SHFL_XOR(bv, o);
             const int ob = CU_SHFL_XOR(best, o);
-            if (ov > bv || (ov == bv && ob < best)) { bv = ov; best = ob; }
+            if (ok > bk || (ok == bk && ob < best)) { bk = ok; bv = ov; best = ob; }
         }
+        if (best < 0) bv = -3.402823e38f;   /* no expert left: the reference's -FLT_MAX */
         if (best >= 0 && (best & 31) == lane) taken |= 1u << (best >> 5);
         if (lane == i) { mine = best; mw = bv; }
         if (i == 0) top = bv;
@@ -1844,13 +1907,13 @@ __global__ void moe_combine_kernel(float *x, const float *y, const float *wgt, c
 
 extern "C" int cu_moe_route(void *st, const float *logits, const float *bias, const float *esc,
                             int *pick, float *wgt, int rows, int ne, int k, int gating, int norm,
-                            float scale) {
-    if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE) return -1;
+                            float scale, const float *sel, int n_grp, int n_grp_used) {
+    if (k < 1 || k > CU_MOE_MAXK || ne < k || ne > CU_MOE_MAXE || n_grp > CU_MOE_MAXG) return -1;
     /* Four rows a block, a lane's experts the fewest that cover ne. */
     const unsigned g = (unsigned)((rows + 3) / 4);
 #define ROUTE(NJ)                                                                       \
     moe_route_kernel<NJ><<<g, 128, 0, ST(st)>>>(logits, bias, esc, pick, wgt, rows, ne, k,     \
-                                                gating, norm, scale)
+                                                gating, norm, scale, sel, n_grp, n_grp_used)
     if (ne <= 32) ROUTE(1);
     else if (ne <= 64) ROUTE(2);
     else if (ne <= 128) ROUTE(4);
@@ -1939,7 +2002,8 @@ __global__ void kv_store_kernel(const float *k, const float *v, __half *kc, __ha
         int h = t / hd, e = t % hd;
         size_t o = ((sl * pos_elems + kv_ofs + (size_t)h * hd) * max_seq + p * hd) + e;
         kc[o] = __float2half_rn(fminf(fmaxf(k[(size_t)r * total + t], -65504.0f), 65504.0f));
-        vc[o] = __float2half_rn(fminf(fmaxf(v[(size_t)r * total + t], -65504.0f), 65504.0f));
+        if (vc)   /* none for absorbed MLA, whose one row is K and V (record_mla) */
+            vc[o] = __float2half_rn(fminf(fmaxf(v[(size_t)r * total + t], -65504.0f), 65504.0f));
     }
 }
 
@@ -2824,6 +2888,97 @@ __global__ void gather_rows_kernel(const float *src, float *dst, const int *idx,
     const float *s = src + (size_t)idx[blockIdx.x] * width;
     float *d = dst + (size_t)blockIdx.x * width;
     for (int i = threadIdx.x; i < width; i += blockDim.x) d[i] = s[i];
+}
+
+/* MLA's row helpers (record_mla, 2026-12-21), a block per row: mode 0, x[r][0 .. n) =
+ * rmsnorm(x[r][0 .. n)) * w in place, rows of xs elements (rmsnorm_kernel's sum and scale);
+ * mode 1, out[r][oo .. oo + n) = x[r][xo .. xo + n), rows of xs and os elements. */
+__global__ void mla_rows_kernel(float *x, const float *w, float *out, int n, int xs, int xo,
+                                int os, int oo, float eps, int mode) {
+    float *xr = x + (size_t)blockIdx.x * xs;
+    if (mode == 1) {
+        float *o = out + (size_t)blockIdx.x * os + oo;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) o[i] = xr[xo + i];
+        return;
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = block_sum(ss);
+    const float sc = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) xr[i] = xr[i] * sc * w[i];
+}
+
+extern "C" int cu_mla_rows(void *st, float *x, const float *w, float *out, int rows, int n, int xs,
+                           int xo, int os, int oo, float eps, int mode) {
+    if (rows <= 0) return 0;
+    mla_rows_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(x, w, out, n, xs, xo, os, oo, eps, mode);
+    return LAUNCHED();
+}
+
+/* Absorbed MLA attention (2026-12-21), a block of 256 threads per (row, head), as
+ * mla_attention.c's mla_absorbed_items: s[t] = (q_abs . c[t] + q_pe . k_pe[t]) * scale over
+ * the row's positions 0 .. pos, out = sum_t softmax(s)[t] c[t]. The cache keeps one F16 row of
+ * W = lora + rope elements a position (kv_store_kernel's [pos][hd] with one head): c serves as
+ * both K and V. q [rows][nq][W] holds [q_abs | q_pe], out [rows][nq][lora]. Online softmax over
+ * tiles of 256 positions: a thread a position for the scores, MLA_DPT output dims a thread for
+ * the sums (lora <= 256 * MLA_DPT: DeepSeek's and GigaChat's 512). */
+#define MLA_DPT 2
+__global__ void __launch_bounds__(256)
+attn_mla_kernel(const float *q, const __half *kc, const int *pos, const int *slot, float *out,
+                int nq, int w, int lora, int max_seq, int kv_ofs, int pos_elems, float scale) {
+    __shared__ float qs[640];
+    __shared__ float sc[256];
+    const int r = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
+    const int n_ctx = pos[r] + 1;
+    const size_t base = ((size_t)slot[r] * pos_elems + kv_ofs) * (size_t)max_seq;
+    const float *qh = q + ((size_t)r * nq + h) * w;
+    for (int i = t; i < w; i += blockDim.x) qs[i] = qh[i];
+    __syncthreads();
+    float acc[MLA_DPT] = { 0.0f }, m = -3.402823e38f, l = 0.0f;
+    for (int t0 = 0; t0 < n_ctx; t0 += 256) {
+        const int nt = min(256, n_ctx - t0);
+        if (t < nt) {
+            const __half *row = kc + base + (size_t)(t0 + t) * w;
+            float s = 0.0f;
+            for (int d = 0; d < w; d++) s += qs[d] * __half2float(row[d]);
+            sc[t] = s * scale;
+        }
+        __syncthreads();
+        float tm = -3.402823e38f;
+        for (int i = t; i < nt; i += blockDim.x) tm = fmaxf(tm, sc[i]);
+        tm = block_max(tm);
+        const float mn = fmaxf(m, tm), corr = expf(m - mn);
+#pragma unroll
+        for (int j = 0; j < MLA_DPT; j++) acc[j] *= corr;
+        l *= corr;
+        float ls = 0.0f;
+        if (t < nt) { const float e = expf(sc[t] - mn); sc[t] = e; ls = e; }
+        ls = block_sum(ls);
+        l += ls;
+        m = mn;
+        __syncthreads();   /* sc[] holds the weights */
+#pragma unroll
+        for (int j = 0; j < MLA_DPT; j++) {
+            const int d = t + j * 256;
+            if (d < lora)
+                for (int i = 0; i < nt; i++)
+                    acc[j] += sc[i] * __half2float(kc[base + (size_t)(t0 + i) * w + d]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < MLA_DPT; j++)
+        if (t + j * 256 < lora) out[((size_t)r * nq + h) * lora + t + j * 256] = acc[j] / l;
+}
+
+extern "C" int cu_attn_mla(void *st, const float *q, const void *kc, const int *pos,
+                           const int *slot, float *out, int rows, int nq, int w, int lora,
+                           int max_seq, int kv_ofs, int pos_elems, float scale) {
+    if (rows <= 0) return 0;
+    if (w > 640 || lora > 256 * MLA_DPT) return -1;
+    attn_mla_kernel<<<dim3((unsigned)rows, (unsigned)nq), 256, 0, ST(st)>>>(
+        q, (const __half *)kc, pos, slot, out, nq, w, lora, max_seq, kv_ofs, pos_elems, scale);
+    return LAUNCHED();
 }
 
 extern "C" int cu_gather_rows(void *st, const float *src, float *dst, const int *idx, int count, int width) {
