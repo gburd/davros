@@ -777,9 +777,11 @@ static void part23_granite_nope_softcap(VkCtx *vk, LoadedModel *M, ThreadPool *t
          * its residual off range (relative L2 9e-3 alone; A10G, 2026-12-22). */
         if (saved.residual_scale <= 0.0f) M->config.residual_scale = 0.5f;
         M->config.nope_step = 4;
-        /* Small enough to bend this model's scores; at 2, with the other planted pieces, the
-         * cooperative-matrix f16 inputs' error on Qwen3-0.6B reached 3.4e-2 (A10G, 2026-12-22),
-         * at 4 it is 3.4e-3 and dropping the cap still fails. */
+        /* Small enough to bend this model's scores, large enough that the four planted pieces
+         * together stay inside the f16 prompt GEMMs' rounding: at 2, beside a residual scale of
+         * 0.5 to 0.9, Qwen3-0.6B's 8-row step sat 1e-2 to 4.5e-2 from the CPU on Vulkan and on
+         * CUDA alike (both f16 inputs with f32 sums; 1.2e-5 with the step on the f32 matvec),
+         * at 4 3.4e-3 (A10G, 2026-12-22). Dropping the cap still fails. */
         M->config.attn_softcap = 4.0f;
     }
     float *gl = (float *)malloc((size_t)P * V * sizeof(float));

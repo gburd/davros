@@ -2116,7 +2116,17 @@ static void window_sinks(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *to
      * its trained range, where the prompt step's f16 activations alone moved the logits past
      * the bound (T4, 2026-12-09); a GPU that drops the bias still fails. */
     for (int i = 0; i < dim; i++) bias[i] = 0.005f * (float)((i * 37) % 11 - 5);
-    for (int h = 0; h < nh; h++) sk[h] = (float)(h % 5) - 1.0f;
+    /* Sinks of -1 to 3 in units of a score at the usual 1 / sqrt(head width) query scale, so
+     * a model with a smaller one gets sinks as much smaller (at most as large: Gemma 4's scale
+     * of 1 follows its QK norm). At -1 to 3 Granite 3.3's scale of 1/64, an eighth of the
+     * usual, lets the sink outweigh the whole first row's scores, and that row's residual
+     * leaves the range the model was trained on (a 24-row step's relative L2 5e-2 on CUDA
+     * with every GEMM in f32; A10G, 2026-12-22). */
+    const int hd17 = M->moe_config.has_qk_norm && M->moe_config.attn_head_dim > 0
+                         ? M->moe_config.attn_head_dim : dim / nh;
+    const float as17 = M->config.attn_scale > 0.0f ? M->config.attn_scale * sqrtf((float)hd17)
+                                                   : 1.0f;
+    for (int h = 0; h < nh; h++) sk[h] = (as17 < 1.0f ? as17 : 1.0f) * ((float)(h % 5) - 1.0f);
     for (int l = 0; l < L; l++) { bo[l] = bias; as[l] = sk; }
     M->config.swa_window = WIN;
     /* Gemma 4's pattern sets each layer's head width and KV heads: it keeps its own. */
@@ -2168,28 +2178,35 @@ static void window_sinks(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *to
     free(bias); free(sk); free(bo); free(as); free(gl);
 }
 
-/* Row 5-13 (2026-12-21): SmolLM3's NoPE layers (every fourth layer leaves Q and K unrotated)
- * and Gemma 2's attention soft-cap, planted into the test model where the CPU reference is the
- * wide-head attention (qwen3moe_attention.c, the one that reads both, as every SmolLM3 and
- * Gemma 2 file's is). An 8-row prompt step and 8 one-row steps against the CPU fed the same
- * tokens one at a time; a device that rotates a NoPE layer or leaves the scores uncapped is far
- * outside the bound. */
-static void nope_softcap(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
+/* Row 5-13 (2026-12-21): Granite's logit scale and, where the CPU reference is the wide-head
+ * attention (qwen3moe_attention.c, the one that reads the rest, as every Granite, SmolLM3 and
+ * Gemma 2 file's is), Granite's residual scale, SmolLM3's NoPE layers (every fourth layer leaves
+ * Q and K unrotated) and Gemma 2's attention soft-cap, planted into the test model. An 8-row
+ * prompt step and 8 one-row steps against the CPU fed the same tokens one at a time; a device
+ * that drops a scale, rotates a NoPE layer or leaves the scores uncapped is far outside the
+ * bound. */
+static void granite_nope_softcap(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
     enum { P = 16, PR = 8 };
     const Config saved = M->config;
-    const int V = M->config.vocab_size;
-    if (!M->moe_config.has_qk_norm) {
-        printf("  (NoPE layers, soft-cap: the CPU reference does not read them here; skipped)\n");
-        return;
+    const int V = M->config.vocab_size, wide = M->moe_config.has_qk_norm;
+    M->config.logit_scale = 0.25f;
+    if (wide) {
+        /* A Granite file keeps its own residual scale: 0.5 planted over Granite 3.3's 0.22 left
+         * its residual off range (relative L2 9e-3 alone; A10G, 2026-12-22). */
+        if (saved.residual_scale <= 0.0f) M->config.residual_scale = 0.5f;
+        M->config.nope_step = 4;
+        /* Small enough to bend this model's scores, large enough that the four planted pieces
+         * together stay inside the f16 prompt GEMMs' rounding: at 2, beside a residual scale of
+         * 0.5 to 0.9, Qwen3-0.6B's 8-row step sat 1e-2 to 4.5e-2 from the CPU on Vulkan and on
+         * CUDA alike (both f16 inputs with f32 sums; 1.2e-5 with the step on the f32 matvec),
+         * at 4 3.4e-3 (A10G, 2026-12-22). Dropping the cap still fails. */
+        M->config.attn_softcap = 4.0f;
     }
-    M->config.nope_step = 4;
-    /* Small enough to bend this model's scores. */
-    M->config.attn_softcap = 2.0f;
     float *gl = (float *)malloc((size_t)P * V * sizeof(float));
     char err[256] = "";
     CuModel *g = gl ? cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
                                       M->config.n_layers, 1, 64, PR, err, sizeof(err)) : NULL;
-    TEST_ASSERT(g != NULL, "upload the model with NoPE layers and the soft-cap");
+    TEST_ASSERT(g != NULL, "upload the model with Granite's scales, NoPE layers and the soft-cap");
     if (g) cu_model_set_q8_activations(g, 0);   /* the f32 path, as parts 1-6 */
     int seq[P], ps[P], sl[P];
     unsigned char wt[P];
@@ -2197,7 +2214,7 @@ static void nope_softcap(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *to
     int ok = g && fwd(g, seq, ps, sl, wt, PR, gl) == 0;
     for (int p = PR; ok && p < P; p++)
         ok = fwd(g, &seq[p], &ps[p], &sl[p], &wt[p], 1, gl + (size_t)p * V) == 0;
-    TEST_ASSERT(ok, "gpu steps (NoPE layers, soft-cap)");
+    TEST_ASSERT(ok, "gpu steps (Granite's scales, NoPE layers, soft-cap)");
     double worst = 0;
     int same_top = 1;
     M->state->current_pos = 0;
@@ -2208,11 +2225,13 @@ static void nope_softcap(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *to
         if (argmax(a, V) != argmax(c, V) && !near_tie(c, V, argmax(c, V), argmax(a, V)))
             same_top = 0;
     }
-    printf("  SmolLM3's NoPE layers and Gemma 2's soft-cap: 8-row step and 8 one-row steps, "
-           "worst relative L2 %.2e (bound %.0e), argmax %s\n", worst, GEMM_MAX_REL,
-           same_top ? "same or a near tie" : "differs");
+    printf("  Granite's logit scale%s: 8-row step and 8 one-row steps, worst relative L2 %.2e "
+           "(bound %.0e), argmax %s\n",
+           wide ? ", Granite's residual scale, SmolLM3's NoPE layers and Gemma 2's soft-cap" : "",
+           worst, GEMM_MAX_REL, same_top ? "same or a near tie" : "differs");
     TEST_ASSERT(ok && worst < GEMM_MAX_REL && same_top,
-                "NoPE layers and the soft-cap: logits match the CPU at every position");
+                "Granite's scales, NoPE layers and the soft-cap: logits match the CPU at every "
+                "position");
     cu_model_free(g);
     M->config = saved;
     free(gl);
@@ -3511,6 +3530,18 @@ static void supported_refusals(void) {
         cn.nope_step = 4;
         TEST_ASSERT(cu_model_supported(&cn, &w0, &mc) == NULL,
                     "cu_model_supported takes SmolLM3's NoPE layers");
+        /* Granite (row 5-13, 2026-12-21): the residual and logit scales; Granite-MoE's
+         * experts add their output unscaled, so a MoE model with the residual scale stays
+         * refused. */
+        Config cg = c0;
+        cg.residual_scale = 0.22f; cg.logit_scale = 0.25f;
+        TEST_ASSERT(cu_model_supported(&cg, &w0, &mc) == NULL,
+                    "cu_model_supported takes Granite's residual and logit scales");
+        Config cgm = c;
+        cgm.residual_scale = 0.22f;
+        w.moe_probs_b = NULL;   /* the residual scale alone refuses this GPT-OSS model */
+        TEST_ASSERT(cu_model_supported(&cgm, &w, &m) != NULL,
+                    "cu_model_supported refuses Granite-MoE's residual scale");
         Config cc2 = c0;   /* Gemma 2's attention soft-cap (row 5-13, 2026-12-21) */
         cc2.attn_softcap = 50.0f;
         TEST_ASSERT(cu_model_supported(&cc2, &w0, &mc) == NULL,
@@ -3716,7 +3747,7 @@ static void supported_refusals(void) {
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
         "a gateless FFN (no w3)", "NoPE layers' temperature (Llama 4)",
         "an FFN-norm bias (StarCoder2)",
-        "a residual scale (Granite)", "a logit scale",
+        "-", "-",   /* Granite's residual and logit scales (row 5-13): taken above */
         "a QK-norm over all heads (OLMo 2)",
         "-",   /* a shared expert's gate (Qwen2-MoE): row 5-232, taken below */
         "-",   /* layers reading an earlier layer's KV (Gemma 4 E2B/E4B): taken above */
@@ -3731,7 +3762,7 @@ static void supported_refusals(void) {
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
         "the FFN's activation sparsity (Gemma 3n)",
         "sliding layers' own RoPE base with a partial rotary width",
-        "-",   /* Gemma 2's attention soft-cap (row 5-13): taken above, nope_softcap */
+        "-",   /* Gemma 2's attention soft-cap (row 5-13): taken above, granite_nope_softcap */
         "hyper-connections without Gated DeltaNet or routed experts",
     };
     for (size_t i = 0; i < sizeof(what) / sizeof(what[0]); i++) {
@@ -3976,7 +4007,7 @@ int main(void) {
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);
         if (room_for_copy(gm, "sliding window and sinks")) window_sinks(d, &M, tp, toks);
-        if (room_for_copy(gm, "NoPE layers, soft-cap")) nope_softcap(d, &M, tp, toks);
+        if (room_for_copy(gm, "Granite, NoPE, soft-cap")) granite_nope_softcap(d, &M, tp, toks);
         if (room_for_copy(gm, "KV export")) kv_io_check(d, &M, tp, toks);
         if (room_for_copy(gm, "recurrent slots")) recurrent_slots(d, &M, tp);
         if (room_for_copy(gm, "draft undo")) draft_undo(d, &M);

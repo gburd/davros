@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: Granite on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
+
+- What: Granite's residual scale on the attention's and the dense FFN's outputs (the post-norm
+  branch of record_attn / record_step on Vulkan, post_norm with no norm on CUDA, after the
+  output bias as qwen3moe_attention.c and ffn.c order it) and its logit scale before the final
+  soft-cap; both *_supported functions take them. Part 17 / window_sinks plant their sinks in
+  units of the model's query scale.
+- Why: Granite was refused at start (5-13's list); Granite 4.2 is the second-most downloaded
+  refused family (HF top 1000, 2026-12-21).
+- Caveats: Granite-MoE (`granitemoe`) stays refused: its experts add to the residual unscaled in
+  moe_combine. Tensor parallel refuses the residual scale (post_norm sums on one device).
+- Affected: src/gpu/vk_model.c, src/cuda/cu_model.c, tests/test_vk_model.c (parts 17, 23),
+  tests/test_cu_model.c (window_sinks, granite_nope_softcap).
+
 ### 2026-12-22: the x8 expert repack on all CPUs; decode's x8 down units in phase 2 (wip/w9-cpumoe3, row 5-255)
 
 - What: ex8_realize makes a pool of xtc_ncpus() threads and cuts each slab into its experts' 8-row

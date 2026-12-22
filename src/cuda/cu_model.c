@@ -1276,8 +1276,10 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
                " path yet";
     if (w->final_norm_b || w->wcls_b)
         return "final-norm and classifier biases (Phi-2) are not on the " CU_API " path yet";
-    if (cfg->residual_scale != 0.0f || cfg->logit_scale != 0.0f)
-        return "residual and logit scales (Granite) are not on the " CU_API " path yet";
+    /* Granite's residual scale runs on the attention's and the dense FFN's outputs; routed
+     * experts (Granite-MoE) add theirs to the residual in cu_moe_combine, unscaled. */
+    if (cfg->residual_scale != 0.0f && mc && mc->is_moe)
+        return "Granite-MoE's residual scale is not on the " CU_API " path yet";
     if (cfg->qk_norm_full)
         return "a QK-norm over all heads (OLMo 2) is not on the " CU_API " path yet";
     /* Gemma 4's pieces run: the V norm (beside the per-head QK-norm), per-layer head widths
@@ -3770,8 +3772,6 @@ static void tp_out(CuModel *m, const CuW *wt, const float *in, int n) {
                         m->tp_counter, m->tp_err, m->tp_rank, m->tp_n, count, m->tp_budget));
 }
 
-/* Gemma's post-norms (one rank: tensor parallel refuses them): x += rmsnorm(wt . in + b) by
- * the norm w, as qwen3moe_attention.c and ffn.c order them; b NULL: no bias. */
 /* ── LoRA adapters and steering on the part (row 5-93) ─────────────────────────
  *
  * cu_model_set_extras (before begin) uploads what the step's rows need and
@@ -4013,18 +4013,23 @@ static void record_steer(CuModel *m, int i, int n) {
     m->xh_of = m->xq_of = m->xr_of = NULL;
 }
 
-/* lt: the LoRA target of wt at part layer li (-1: none), whose delta goes
+/* Gemma's post-norms and Granite's residual scale (one rank: tensor parallel refuses both):
+ * x += residual_scale * rmsnorm(wt . in + b) by the norm w, as qwen3moe_attention.c and ffn.c
+ * order them; b NULL: no bias, w NULL: no norm, a zero residual_scale: 1.
+ * lt: the LoRA target of wt at part layer li (-1: none), whose delta goes
  * in before the bias and the norm, as on the CPU. */
 static void post_norm(CuModel *m, const CuW *wt, const float *in, const float *w,
                       const float *b, int n, int li, int lt) {
     void *st = (void *)m->dev->stream;
+    const float rs = m->cfg->residual_scale;
     mm(m, wt, in, m->xb, n, 0);
     if (m->lora_on && lt >= 0) {
         float *ys[1] = { m->xb };
         lora_group(m, li, &lt, 1, in, ys, n);
     }
     if (b) CHK(cu_add_bias(st, m->xb, b, n, m->dim));
-    CHK(cu_rmsnorm(st, m->xb, w, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+    if (w) CHK(cu_rmsnorm(st, m->xb, w, m->xb, m->dim, n, m->cfg->rms_norm_eps));
+    if (rs > 0.0f) CHK(cu_scale(st, m->xb, (size_t)n * m->dim, 0, rs));
     CHK(cu_add_bias(st, m->x, m->xb, 1, n * m->dim));
     m->xh_of = m->xq_of = m->xr_of = NULL;
 }
@@ -4330,7 +4335,7 @@ static void record_attn(CuModel *m, int l, int n) {
      * picked cells only, over the dense output just written. */
     if (y->qsa) record_qsa(m, y, n, scale);
     if (m->q35) CHK(cu_q35_gate(st, m->qg, m->att, n, m->nq, hd, 1));
-    if (y->post_att) {
+    if (y->post_att || cfg->residual_scale > 0.0f) {
         post_norm(m, &y->wo, m->att, y->post_att, y->bo, n, l, LORA_TARGET_O);
         return;
     }
@@ -4546,12 +4551,13 @@ static void record_ffn(CuModel *m, int l, int n) {
         return;
     }
     dense_ffn(m, y, n);
+    const int post = y->post_ffn || m->cfg->residual_scale > 0.0f;
     if (y->ex.rsc) record_g4_moe(m, y, n);
-    else if (y->post_ffn) post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n, l, LORA_TARGET_DOWN);
+    else if (post) post_norm(m, &y->w2, m->hb, y->post_ffn, NULL, n, l, LORA_TARGET_DOWN);
     else tp_out(m, &y->w2, m->hb, n);
     /* LoRA's down delta, into the residual wo's product went to (a post-norm layer's
      * delta goes inside post_norm). */
-    if (m->lora_on && !y->post_ffn && !y->ex.rsc) {
+    if (m->lora_on && !post && !y->ex.rsc) {
         static const int T_DOWN[1] = { LORA_TARGET_DOWN };
         float *ys[1] = { m->x };
         lora_group(m, l, T_DOWN, 1, m->hb, ys, n);
@@ -4680,7 +4686,10 @@ static void record_out(CuModel *m, int n, int nw) {
      * alike: the GEMV through its switch gives each row the bits of a row
      * alone, and a GEMM of the F16 copy reads twice a Q8_0 head's bytes. */
     mm_by_rows(m, &m->cls, m->xb, m->logits, nw, 0);
-    /* Gemma's final soft-cap, forward.c's logits_softcap; before the greedy argmax. */
+    /* Granite's logit scale, then Gemma's final soft-cap (forward.c's logits_finish); before
+     * the greedy argmax. */
+    if (m->cfg->logit_scale > 0.0f)
+        CHK(cu_scale(st, m->logits, (size_t)nw * m->cls_vn, 0, m->cfg->logit_scale));
     if (m->cfg->final_softcap > 0.0f)
         CHK(cu_scale(st, m->logits, (size_t)nw * m->cls_vn, 1, m->cfg->final_softcap));
     /* Greedy rows (row 5-193): every wanted row's argmax, a few us, and
@@ -6309,6 +6318,8 @@ const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, cons
     if ((mc && mc->attn_head_dim_swa > 0) || cfg->kv_heads_global > 0 || cfg->v_norm ||
         cfg->final_softcap > 0.0f || w->g4)
         return "tensor parallel does not take Gemma 4's layers yet";
+    /* post_norm sums a block's output on one device. */
+    if (cfg->residual_scale > 0.0f) return "tensor parallel does not take Granite's residual scale";
     for (int l = 0; l < cfg->n_layers; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
