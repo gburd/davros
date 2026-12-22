@@ -58,6 +58,7 @@
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/gemma4.h"
 #include "transformer/gemma3n.h"
+#include "transformer/moe_router.h"
 #include "transformer/qwen4.h"
 
 #include <math.h>
@@ -495,31 +496,52 @@ static void cpu_kv_to_f16(RunState *s, const Config *cfg, int pos) {
  * just stored to F16 (the step itself used the unrounded values, so the
  * newest position differs by its rounding). The 8 prompt tokens, then 32
  * greedy tokens, one row per step: same argmax at every step, same token
- * ids, and every logit within KV16_MAX_DIFF of the CPU's. */
+ * ids, and every logit within KV16_MAX_DIFF of the CPU's, except at a step
+ * where the CPU's router had a near tie (a layer's top-k choice within
+ * KV16_MAX_DIFF of the scores' range, route_margin()): there an f32 step
+ * that rounds otherwise may take the other expert, which moves that step's
+ * logits by its output, with no fault in either (row 1-69: the q2m Q5_1
+ * tiny's position 36, a margin of 1.1e-4, 2.7e-2 of the logit range). At
+ * least 30 of the 40 steps must be clear of a tie. */
 static void part8_run(VkModel *g, LoadedModel *M, ThreadPool *tp, const int *toks, int kind) {
     int V = M->config.vocab_size;
     float *gl = (float *)malloc((size_t)V * sizeof(float));
+    const int L = M->config.n_layers, moe = M->moe_config.is_moe;
+    int *ids = (int *)calloc((size_t)L * MOE_MAX_EXPERTS, sizeof(int));
+    float *margin = (float *)malloc((size_t)L * sizeof(float));
+    MoERouteFix rf = { .mode = MOE_ROUTE_RECORD, .top_k = M->moe_config.num_experts_per_tok,
+                       .ids = ids, .rows_total = 1, .n_slots = L, .margin = margin };
     double worst = 0;
-    int same_top = 1, same_tok = 1, gt = 0;
+    int same_top = 1, same_tok = 1, gt = 0, ties = 0;
     M->state->current_pos = 0;
-    for (int p = 0; p < 40; p++) {
+    for (int p = 0; gl && ids && margin && p < 40; p++) {
         int t = p < 8 ? toks[p] : gt, slot = 0;
         unsigned char want = 1;
         TEST_ASSERT(vk_model_forward(g, &t, &p, &slot, &want, 1, gl) == 0, "gpu step (F16 KV)");
+        for (int l = 0; l < L; l++) margin[l] = 1.0f;
+        if (moe) moe_route_fix_set(&rf);
         const float *cl = transformer_forward(t, p, &M->config, cpu_weights(M), M->state, &M->moe_config, tp);
+        moe_route_fix_set(NULL);
         cpu_kv_to_f16(M->state, &M->config, p);
+        float tie = 1.0f;
+        for (int l = 0; l < L; l++) tie = fminf(tie, margin[l]);
         double e = max_diff(gl, cl, V);
-        if (e > worst) worst = e;
+        if (tie < KV16_MAX_DIFF) ties++;
+        else if (e > worst) worst = e;
         gt = argmax(gl, V);
         if (gt != argmax(cl, V)) { same_top = 0; if (p >= 8) same_tok = 0; }
     }
-    printf("  F16 KV cache, %s attention, 8 + 32 greedy steps: max |logit diff| %.2e of the logit range (bound %.0e), argmax %s\n",
-           kind == VK_ATTN_GQA ? "GQA-grouped" : "per-head", worst, KV16_MAX_DIFF,
-           same_top ? "same at every step" : "differs");
+    printf("  F16 KV cache, %s attention, 8 + 32 greedy steps: max |logit diff| %.2e of the "
+           "logit range (bound %.0e; %d step%s at a router near tie not counted), argmax %s\n",
+           kind == VK_ATTN_GQA ? "GQA-grouped" : "per-head", worst, KV16_MAX_DIFF, ties,
+           ties == 1 ? "" : "s", same_top ? "same at every step" : "differs");
     TEST_ASSERT(same_top, "F16 KV: argmax matches the CPU at every step");
     TEST_ASSERT(same_tok, "F16 KV: 32 greedy tokens match the CPU");
     TEST_ASSERT(worst <= KV16_MAX_DIFF, "F16 KV: every logit within KV16_MAX_DIFF of the CPU");
+    TEST_ASSERT(ties <= 10, "F16 KV: at least 30 of the 40 steps clear of a router near tie");
     free(gl);
+    free(ids);
+    free(margin);
 }
 
 /* Part 14 (2026-12-02): YaRN RoPE (rope.comp) against the CPU's

@@ -174,6 +174,26 @@ void moe_route_fix_layer(int layer) {
     s_fix->row = s_fix->row0;
 }
 
+/* How far a top-k choice is from a tie: the k-th pick's score less the best
+ * score not picked, over the range of the finite scores (1 when every
+ * expert is picked or the scores are flat). Experts a group mask set to
+ * -inf take no part. */
+static float route_margin(const float *scores, int n, int k, const int *sel) {
+    unsigned char in[MOE_MAX_EXPERTS] = { 0 };
+    float lo = FLT_MAX, hi = -FLT_MAX, rest = -FLT_MAX;
+    if (k <= 0 || k >= n || n > MOE_MAX_EXPERTS || sel[k - 1] < 0) return 1.0f;
+    for (int i = 0; i < k; i++)
+        if (sel[i] >= 0) in[sel[i]] = 1;
+    for (int e = 0; e < n; e++) {
+        if (!isfinite(scores[e])) continue;
+        if (scores[e] < lo) lo = scores[e];
+        if (scores[e] > hi) hi = scores[e];
+        if (!in[e] && scores[e] > rest) rest = scores[e];
+    }
+    if (rest == -FLT_MAX || hi <= lo) return 1.0f;
+    return (scores[sel[k - 1]] - rest) / (hi - lo);
+}
+
 /* The top-k choice under the thread's fixed-routing context: free,
  * recorded (RECORD), or the kept ids with the free choice counted against
  * them (REPLAY). The slot is the context's (layer, row); each call takes
@@ -189,6 +209,7 @@ static void route_choose(const float *scores, int num_experts, int top_k, int *s
     if (!fixed) return;
     if (f->mode == MOE_ROUTE_RECORD) {
         memcpy(kept, selected, (size_t)top_k * sizeof(int));
+        if (f->margin) f->margin[slot] = route_margin(scores, num_experts, top_k, selected);
         return;
     }
     for (int i = 0; i < top_k; i++) {

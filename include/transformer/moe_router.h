@@ -74,8 +74,8 @@ void moe_router_select(float *expert_scores, int *selected_experts, float *selec
  * REPLAY also counts, per row, the experts this pass's own router would
  * have chosen that the kept set lacks (LookAtMyQuant's same_choices, from
  * the same pass instead of a separate free one). The context is per
- * thread, set by --fit-measure around its own passes only; every other
- * path sees none.
+ * thread, set by --fit-measure around its own passes and by tests that
+ * read the CPU's choice; every other path sees none.
  */
 enum { MOE_ROUTE_FREE = 0, MOE_ROUTE_RECORD, MOE_ROUTE_REPLAY };
 typedef struct {
@@ -88,6 +88,7 @@ typedef struct {
     int layer;           /* the current layer (moe_route_fix_layer) */
     long long row;       /* the next row's index within the layer */
     long long differ, chosen;   /* REPLAY: would-be picks not in the kept set, and all picks */
+    float *margin;       /* RECORD, when not NULL: [n_slots], route_margin() of each slot */
 } MoERouteFix;
 
 /* The calling thread's context (NULL: free routing). A pass calls

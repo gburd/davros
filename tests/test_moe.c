@@ -220,6 +220,44 @@ static void test_moe_router_groups_and_bias(void) {
     TEST_ASSERT(pick_nb[0] != r0 || pick_nb[1] != r1, "without the bias the picks differ");
 }
 
+/* A recorded choice's margin: the k-th pick's score less the best one not
+ * picked, over the scores' range (softmax probabilities here); experts a
+ * group mask set to -inf take no part. */
+static void test_moe_router_margin(void) {
+    enum { NE = 4, K = 2 };
+    const float logits[NE] = { 2.0f, 1.0f, 0.99f, -1.0f };
+    float p[NE], sum = 0.0f;
+    for (int e = 0; e < NE; e++) sum += p[e] = expf(logits[e]);
+    for (int e = 0; e < NE; e++) p[e] /= sum;
+    int ids[K] = { 0 };
+    float margin = -1.0f;
+    MoERouteFix f = { .mode = MOE_ROUTE_RECORD, .top_k = K, .ids = ids, .rows_total = 1,
+                      .n_slots = 1, .margin = &margin };
+    float sc[NE], wgt[K];
+    int pick[K];
+    memcpy(sc, logits, sizeof(sc));
+    moe_route_fix_set(&f);
+    moe_route_fix_layer(0);
+    moe_router_select(sc, pick, wgt, NE, K, NULL);
+    moe_route_fix_set(NULL);
+    const float want = (p[1] - p[2]) / (p[0] - p[3]);
+    TEST_ASSERT(ids[0] == 0 && ids[1] == 1, "the record keeps the picks");
+    TEST_ASSERT(fabsf(margin - want) < 1e-6f, "the margin is the 2nd and 3rd's gap over the range");
+
+    /* Two groups of two, one kept: the other group's experts do not count. */
+    MoERouterOpts o;
+    memset(&o, 0, sizeof(o));
+    o.n_groups = 2;
+    o.n_group_used = 1;
+    memcpy(sc, logits, sizeof(sc));
+    moe_route_fix_set(&f);
+    moe_route_fix_layer(0);
+    moe_router_select(sc, pick, wgt, NE, K, &o);
+    moe_route_fix_set(NULL);
+    TEST_ASSERT(ids[0] == 0 && ids[1] == 1 && margin == 1.0f,
+                "every expert of the kept group picked: no tie to be near");
+}
+
 /* ================================================================
  * TEST 4: FFN output finite + Leak-free cleanup
  * ================================================================ */
@@ -337,6 +375,7 @@ int main(void) {
     RUN_TEST(test_moe_router_topk);
     RUN_TEST(test_moe_router_scores_sum_1);
     RUN_TEST(test_moe_router_groups_and_bias);
+    RUN_TEST(test_moe_router_margin);
     RUN_TEST(test_moe_ffn_output_finite);
     RUN_TEST(test_moe_dense_unchanged);
     TEST_SUMMARY();
