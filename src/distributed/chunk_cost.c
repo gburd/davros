@@ -92,16 +92,16 @@ static double more_t(const ChunkCost *c, int k, int more) {
     return c->r > 0.0 ? t + (more - k) * c->r : t * more / k;
 }
 
-int chunk_cost_next(const ChunkCost *lo, const ChunkCost *up, const ChunkCost *far, int k,
+int chunk_cost_next(const ChunkCost *lo, const ChunkCost *up, const ChunkCost *wk, int k,
                     int max_rows) {
     ChunkFit a = { 0.0, 0.0 }, b = { 0.0, 0.0 }, f;
     (void)chunk_cost_fit(lo, &a);
     (void)chunk_cost_fit(up, &b);
     const ChunkFit here = { a.w + b.w, a.r + b.r };
-    const int near = side_rows(&here, k, max_rows);
-    const int far_on = far && chunk_cost_fit(far, &f);
-    const int there = far_on ? side_rows(&f, k, max_rows) : max_rows;
-    int rows = near < there ? near : there;
+    const int here_rows = side_rows(&here, k, max_rows);
+    const int wk_on = wk && chunk_cost_fit(wk, &f);
+    const int there = wk_on ? side_rows(&f, k, max_rows) : max_rows;
+    int rows = here_rows < there ? here_rows : there;
     /* The side that sets the size asks for k again and cannot read a slope
      * from it (on the coordinator, its lower or upper layers, whichever
      * took longer): take a third more rows, rounded up (the least the
@@ -109,11 +109,11 @@ int chunk_cost_next(const ChunkCost *lo, const ChunkCost *up, const ChunkCost *f
      * chunk of them would pass 1.5 caps (more_t; still under the worker's
      * 10 s TCP user timeout). */
     const double t_lo = newest_t(lo), t_up = newest_t(up);
-    const int stuck = (near == k && side_stuck(t_lo >= t_up ? lo : up, k)) ||
-                      (far_on && there == k && side_stuck(far, k));
+    const int stuck = (here_rows == k && side_stuck(t_lo >= t_up ? lo : up, k)) ||
+                      (wk_on && there == k && side_stuck(wk, k));
     const int more = k + (k + 2) / 3;
     const double t_here = more_t(lo, k, more) + more_t(up, k, more);
-    const double t_there = far_on ? more_t(far, k, more) : 0.0;
+    const double t_there = wk_on ? more_t(wk, k, more) : 0.0;
     if (rows == k && stuck && (t_here > t_there ? t_here : t_there) <= 1.5 * CHUNK_CAP_S)
         rows = more < max_rows ? more : max_rows;
     return rows;

@@ -547,11 +547,11 @@ static void test_tiled_rows_match_one_row(void) {
             ok &= transformer_forward_multi(&tokens[k], &pos[k], &st1[k], 1, &cfg, &w, &sb, NULL,
                                             tp, got1[k]) == TN_OK;
         TEST_ASSERT(ok && memcmp(got, got1, sizeof(got)) == 0, what[pass]);
-        int near = 1;
+        int within = 1;
         for (int k = 0; k < NR; k++)
             for (int i = 0; i < D_VOCAB; i++)
-                if (fabsf(want[k][i] - got[k][i]) > TOL) near = 0;
-        TEST_ASSERT(near, "each of the 80 rows equals its single-token forward");
+                if (fabsf(want[k][i] - got[k][i]) > TOL) within = 0;
+        TEST_ASSERT(within, "each of the 80 rows equals its single-token forward");
         if (pass == 0)
             TEST_ASSERT(memcmp(gotp, got, sizeof(got)) == 0,
                         "80 rows with A's KV paged == contiguous (bits)");

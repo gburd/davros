@@ -946,21 +946,21 @@ static double run_q8_wt(VkCtx *vk, VkPipe *pq, VkPipe *pv, int wt, uint32_t per_
     vk_download(vk, bq, 0, xq, xq_bytes);
     const float *xs = (const float *)(const void *)(xq + (size_t)rows * n);
     const float *xsum = xs + (size_t)rows * (n / 32);   /* each block's code sum */
-    int far = 0;
+    int off = 0;
     for (int b = 0; b < rows * n / 32; b++) {
         int sum = 0;
         for (int i = 0; i < 32; i++) {
-            far += fabsf(xr[b * 32 + i] - (float)xq[b * 32 + i]) > 1.0f;
+            off += fabsf(xr[b * 32 + i] - (float)xq[b * 32 + i]) > 1.0f;
             xr[b * 32 + i] = xs[b] * (float)xq[b * 32 + i];   /* x as matvec_q8 sees it */
             sum += xq[b * 32 + i];
         }
-        far += xsum[b] != (float)sum;
+        off += xsum[b] != (float)sum;
     }
     free(xq);
-    if (far) {
+    if (off) {
         vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bq); vk_buf_free(vk, bo);
         free(w); free(x); free(o); free(o0); free(xr);
-        return 1.0 + far;
+        return 1.0 + off;
     }
     double num = 0, den = 0;
     for (int r = 0; r < rows; r++)

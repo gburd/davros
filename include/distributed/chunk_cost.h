@@ -61,7 +61,7 @@ void chunk_cost_add(ChunkCost *c, int k, double t);
 int chunk_cost_fit(const ChunkCost *c, ChunkFit *f);
 
 /* The rows of the chunk after one of k rows. The coordinator's side is lo
- * and up together (both run on it between two frames), the worker's is far
+ * and up together (both run on it between two frames), the worker's is wk
  * (NULL or empty: not measured); for each, as many rows as make a frame of
  * max(CHUNK_BUDGET_S, min(2 w, CHUNK_CAP_S)) seconds, but at least a
  * quarter budget of rows beyond w. The slower side's count wins, at most
@@ -73,7 +73,7 @@ int chunk_cost_fit(const ChunkCost *c, ChunkFit *f);
  * slope (none yet, or k under 4 rows with every held point at k), the next
  * chunk takes a third more rows, so a host whose first chunks ran slow is
  * measured again (review w8-api8c-3 F11). */
-int chunk_cost_next(const ChunkCost *lo, const ChunkCost *up, const ChunkCost *far, int k,
+int chunk_cost_next(const ChunkCost *lo, const ChunkCost *up, const ChunkCost *wk, int k,
                     int max_rows);
 
 #endif /* DAVROS_DISTRIBUTED_CHUNK_COST_H */

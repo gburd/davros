@@ -108,7 +108,7 @@ typedef struct {
     double           flight, wait;
     /* Each side's recent chunks (chunk_resize): this host's layers below
      * and above the remote range, and the worker's flights. */
-    ChunkCost        lo, up, far;
+    ChunkCost        lo, up, wk;
     double           t_lo;     /* run_segments' seconds before its remote segment's send */
     /* The call: rows tokens[0..n) from position pos0, and its report. */
     const int       *tokens;
@@ -289,7 +289,7 @@ static Chunk chunk_take(Prefill *p) {
  * budget, not one fixed 64-row chunk, however slow either host is. The
  * frame carries its k, so a worker needs nothing new. */
 static void chunk_resize(Prefill *p, int k) {
-    p->rows = chunk_cost_next(&p->lo, &p->up, &p->far, k, RPC_ROWS_MAX);
+    p->rows = chunk_cost_next(&p->lo, &p->up, &p->wk, k, RPC_ROWS_MAX);
 }
 
 /* Reports chunk ch to the caller. Returns nonzero to stop. */
@@ -312,7 +312,7 @@ static TernaryError serial_chunk(Prefill *p, int *stop) {
     } else {
         chunk_cost_add(&p->lo, ch.k, p->t_lo);
         chunk_cost_add(&p->up, ch.k, t - p->t_lo - p->flight);
-        chunk_cost_add(&p->far, ch.k, p->flight);
+        chunk_cost_add(&p->wk, ch.k, p->flight);
     }
     chunk_resize(p, ch.k);
     DLOG_DEBUG("[dist] chunk {} rows at {}: {:.3} s; then {} rows", ch.k, ch.pos, t, p->rows);
@@ -344,7 +344,7 @@ static void pipe_resize(Prefill *p, const Chunk *cur, const Chunk *next, double 
                         double t_up) {
     if (next) chunk_cost_add(&p->lo, next->k, t_lo);
     chunk_cost_add(&p->up, cur->k, t_up);
-    if (p->wait > p->flight / 8.0) chunk_cost_add(&p->far, cur->k, p->flight);
+    if (p->wait > p->flight / 8.0) chunk_cost_add(&p->wk, cur->k, p->flight);
     chunk_resize(p, next ? next->k : cur->k);
     DLOG_DEBUG("[dist] chunk {} rows at {}: flight {:.3} s (waited {:.3}), next {} rows lower "
                "{:.3} s, upper {:.3} s; then {} rows", cur->k, cur->pos, p->flight, p->wait,
