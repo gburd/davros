@@ -49,10 +49,8 @@ TMP=$(mktemp -d)
 DIR="$TMP/kv"
 n_pass=0
 n_fail=0
-n_skip=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
-skip() { echo "  [SKIP] $1"; n_skip=$((n_skip + 1)); }
 PIDS=""
 cleanup() {
     for p in $PIDS; do kill -9 "$p" 2>/dev/null; done
@@ -665,13 +663,7 @@ print(max([struct.unpack_from("<i", open(f, "rb").read(48), 44)[0]
 PY
 )
 msg="shutdown writes the snapshot store: the earlier conversation's reply too"
-# A memory-pressure event empties the store by design. libxtc's unprivileged PSI
-# listener reports one in its first seconds on a host whose stall total since
-# boot passed 150 ms, stalling or not (libxtc report 38), so check only without one.
-drop=$(grep -m1 -o '\[engine\] memory pressure: .*' "$TMP/ps.log")
-if [ -n "$drop" ]; then
-    skip "$msg: the store was dropped (\"$drop\")"
-elif [ "$nt" -ge $((pa + 64)) ]; then
+if [ "$nt" -ge $((pa + 64)) ]; then
     pass "$msg ($nt positions, prompt $pa)"
 else
     fail "snapshot store at shutdown: longest checkpoint $nt positions, prompt $pa"
@@ -887,6 +879,5 @@ case "$r" in
 esac
 stop "$SPID"
 
-skipped=; [ "$n_skip" -gt 0 ] && skipped=", $n_skip skipped"
-echo "=== e2e_kv_disk: $n_pass passed, $n_fail failed$skipped ==="
+echo "=== e2e_kv_disk: $n_pass passed, $n_fail failed ==="
 [ "$n_fail" -eq 0 ]

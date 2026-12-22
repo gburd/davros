@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: the pressure-drop skips become plain checks (wip/w9-xtc21p2, libxtc report 38)
+
+- What: tests/e2e_kv_disk.sh section 11b (the snapshot store written at shutdown) and
+  tests/e2e_server_io.sh section 7c (a second prompt keeps the first one's blocks) check again
+  whether or not the server logged a memory-pressure drop; the skip helper and the summary's
+  skip count leave e2e_kv_disk, and docs/WEBUI_GUIDE.md drops the sentence about a false event
+  in a server's first seconds.
+- Why: both skips covered libxtc report 38 (an unprivileged PSI trigger fired on its first stall
+  update on a long-uptime host). libxtc v2026.12.21's listener reads the PSI total at create and
+  at each event and passes an event on only when the total grew by the trigger's 150 ms.
+- Tests: arnold (kernel 7.3, 4 d uptime), report 38's probe: the 2.8 library 5 of 20 runs with a
+  false event, the 3.0 one 0 of 20. The two checks on the 2.8 tree are the plant.
+- Affected: tests/e2e_kv_disk.sh, tests/e2e_server_io.sh, docs/WEBUI_GUIDE.md, CHANGELOG.md.
+
 ### 2026-12-21: the whole engine in the --isolate-engine child (wip/w9-engproc, option B)
 
 - What: --isolate-engine re-runs davros as an engine process (xtc_xproc_spawn_entry, the
