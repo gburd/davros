@@ -523,7 +523,7 @@ def scrape_davros(base):
             "davros_gpu_busy_seconds_total", "davros_simd_pool_dispatch_seconds_total",
             "davros_simd_pool_barrier_seconds_total", "davros_gpu_step_gap_seconds_sum",
             "davros_gpu_step_gap_seconds_count", "davros_spec_proposed_total",
-            "davros_spec_accepted_total")
+            "davros_spec_accepted_total", "davros_preemptions_total")
     out = {}
     try:
         with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
@@ -762,6 +762,8 @@ def main():
                         m1 = scrape_davros(base)
                         d = {k: m1[k] - m0.get(k, 0.0) for k in m1}
                         w = us.wall
+                        if "davros_preemptions_total" in d:
+                            r["preemptions"] = int(d["davros_preemptions_total"])
                         if "davros_device_busy_seconds_total" in d:
                             r["util"]["davros_device_busy_frac"] = round(d["davros_device_busy_seconds_total"] / w, 3)
                         for dev in ("cpu0", "gpu0"):
@@ -800,7 +802,9 @@ def main():
                     else:
                         print(f"{tag} ok, {r['output_tok_s']:.1f} tok/s, "
                               f"TTFT p50 {r['ttft_ms']['median']:.0f} ms, "
-                              f"TPOT p50 {r['tpot_ms']['median']:.1f} ms", flush=True)
+                              f"TTFT p99 {r['ttft_ms']['p99']:.0f} ms, "
+                              f"TPOT p50 {r['tpot_ms']['median']:.1f} ms, "
+                              f"preemptions {r.get('preemptions', '-')}", flush=True)
             finally:
                 if kind in DOCKER_KINDS:   # the client process does not own the container
                     subprocess.run(["docker", "stop", "-t", "30", f"bench-{kind}-{port}"],
