@@ -233,6 +233,7 @@ int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, co
 typedef struct {
     int window;
     const float *sinks;
+    float softcap;   /* Gemma 2: scores -> softcap tanh(score / softcap) after the scale; 0: none */
 } CuAttnOpt;
 /* Causal attention of q [rows][nq][hd] over each row's slot, positions
  * 0..pos[r] (a window's last ones, opt), into out [rows][nq][hd], one

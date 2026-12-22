@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: Gemma 2 on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
+
+- What: Gemma 2's attention soft-cap (a score s becomes cap tanh(s / cap) after the scale and
+  before the mask, qwen3moe_attention.c's order): a specialization constant (CAP) of attn,
+  attn_gqa and attn_rows on Vulkan, CuAttnOpt.softcap in attn_kernel and attn_rows_kernel on
+  CUDA; both *_supported functions take attn_softcap. test_vk_model's NULL-MoEConfig refusal
+  now runs only where the weights show the need (experts, QK norm): Gemma 2's own head width
+  does not, and the old condition read past wq.
+- Why: Gemma 2 was refused at start (5-13's list).
+- Caveats: Qwen4's sparse attention (attn_sel) takes no soft-cap; a Qwen4 model with one stays
+  refused.
+- Affected: src/gpu/vk_model.c, src/gpu/shaders/attn*.comp, src/cuda/cu_model.c,
+  cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_vk_model.c (part 23),
+  tests/test_cu_model.c (nope_softcap).
+
 ### 2026-12-22: SmolLM3 on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
 
 - What: SmolLM3's NoPE layers (nope_step, every fourth) skip the RoPE dispatch in Vulkan's

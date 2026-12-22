@@ -480,7 +480,7 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask, const Att
     int n_split = (A_SEQ + CHUNK - 1) / CHUNK;
     float *part_d = (float *)dev_copy(NULL, (size_t)nr * c->nq * n_split * (c->hd + 2) * 4);
     float *sk_d = opt && opt->sinks ? (float *)dev_copy(opt->sinks, (size_t)c->nq * 4) : NULL;
-    const CuAttnOpt dopt = { opt ? opt->window : 0, sk_d };
+    const CuAttnOpt dopt = { opt ? opt->window : 0, sk_d, 0.0f };
     char what[160], tag[48] = "";
     if (opt) snprintf(tag, sizeof(tag), " window %d%s", opt->window, opt->sinks ? " sinks" : "");
     if (!q_d || !o_d || !pos_d || !slot_d || !blk_d || !part_d || (opt && opt->sinks && !sk_d)) {

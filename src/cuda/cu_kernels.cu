@@ -2013,6 +2013,10 @@ attn_kernel(const float *__restrict__ q, const void *__restrict__ kc, const void
                     }
                 }
             }
+            /* Gemma 2's soft-cap after the scale (q was scaled): qwen3moe_attention.c's order. */
+            if (opt.softcap > 0.0f)
+#pragma unroll
+                for (int g = 0; g < GM; g++) sc[g] = opt.softcap * tanhf(sc[g] / opt.softcap);
         }
         float p[GM];
 #pragma unroll
@@ -2376,6 +2380,8 @@ __global__ void __launch_bounds__(AR_WARPS * 32)
 #pragma unroll
             for (int i = 0; i < 4; i++) {
                 int t = t0 + nb * 8 + qc + (i & 1), hr = i >> 1;
+                /* Gemma 2's soft-cap on the scaled score (q was scaled), then the mask. */
+                if (opt.softcap > 0.0f) s[nb][i] = opt.softcap * tanhf(s[nb][i] / opt.softcap);
                 if (t > lim[hr] || t >= n_ctx || (win > 0 && t + win <= lim[hr]))
                     s[nb][i] = NEG_BIG;
                 mx[hr] = fmaxf(mx[hr], s[nb][i]);
@@ -2456,7 +2462,7 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
                             int pos_elems, float scale, int n_split, int chunk, const int *rowmap,
                             const CuAttnOpt *opt) {
     int G = nq / nk;
-    const CuAttnOpt o = opt ? *opt : CuAttnOpt{ 0, NULL };
+    const CuAttnOpt o = opt ? *opt : CuAttnOpt{ 0, NULL, 0.0f };
     if (!cu_attn_ok(hd, G)) return -1;
     if (rows <= 0) return 0;
     if (!part) n_split = 1;
@@ -2532,7 +2538,7 @@ extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const
                                  const CuAttnOpt *opt) {
     if (n_blocks <= 0) return 0;
     if (hd != 64 && hd != 128) return -1;
-    const CuAttnOpt o = opt ? *opt : CuAttnOpt{ 0, NULL };
+    const CuAttnOpt o = opt ? *opt : CuAttnOpt{ 0, NULL, 0.0f };
     dim3 g((unsigned)n_blocks, (unsigned)nq);
     if (hd == 64)
         attn_rows_launch<64>(ST(st), g, q, kc, vc, sc, pos, slot, out, blocks, nq, nk, max_seq,
