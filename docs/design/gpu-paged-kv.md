@@ -252,31 +252,35 @@ the part's `n_slots` slot regions, indexed by `DvStep.slot` as now:
 
 ## The planner
 
-`src/cli/device_setup.c`, the planner functions only. Today every fit counts
-`slots x ctx x kv_bytes_per_pos` of KV: `gpu_layers_fit` (at a 1024-position context for auto's
-split), `device_part_ctx` (which then cuts the context per request until that fits),
-`moe_split_fit`, and `build_parts`' CPU side (`fit_cpu_context`). With paging, a fit counts a
-KV floor instead, and the part takes whatever the weights leave as blocks:
+`src/cli/device_setup.c`, the planner functions only. Paging must never make a start worse than
+the contiguous part on the same flags, so the planner keeps the contiguous part's choices and
+spends only what is left over:
 
-    floor = max(max_seq, slots x min(max_seq, DEVICE_CTX_STEP))   tokens (256 a request)
-    layers: the most g with weights(g) + floor x per_pos(g) <= room
-    kv_blocks = min((room - weights(g)) / (16 x per_pos(g)), slots x ceil(max_seq / 16))
+- Layers: `gpu_layers_fit` and `moe_split_fit` count `slots x ctx x kv_bytes_per_pos` as before,
+  so a paged server puts the same layers on the GPU as the contiguous one would.
+- Reservation: `gpu_kv_plan` takes the contiguous part's context per request (`device_part_ctx`)
+  and reserves `slots x` that context in blocks, so every request the contiguous server admitted
+  at once is admitted at once. When the part sized for the whole asked context still fits beside
+  that reservation, it serves the whole context (a request may then grow past the contiguous
+  cut, into blocks nobody holds); otherwise the contiguous cut stands.
+- Blocks: `kv_blocks_for` gives the part what its room leaves after its other bytes, at least
+  the reservation and at most every request's whole context; a CPU part holds as many, capped by
+  its KV budget (`--kv-ram-fraction`), and the pool has the fewest any part holds.
+- Where the contiguous part does not fit at all, or would cut a `--ctx-size` the user gave (the
+  start is then refused), the paged part reserves only `kv_floor`: one whole context and
+  `DEVICE_CTX_STEP` (256) positions for every request. That is the start paging adds: it serves,
+  and a request that finds no free block waits (admission by estimate) or preempts the newest
+  job (`plan_blocks`), as on the CPU-only server.
 
-and, with a CPU part, the CPU's `kv_blocks` from its KV budget (`--kv-ram-fraction`, as
-`fit_cpu_context` sizes it) the same way; every part is then made with the smallest of the
-counts, which is the pool's size. The floor is the least the planner already cuts a context to
-(`DEVICE_CTX_STEP`) for every request, plus one whole context, so a lone request of the full
-context always fits; the context per request is no longer cut for VRAM unless even the floor
-does not fit (then `device_part_ctx`'s bisection runs on the floor, as now on the reservation).
-A request that finds no free block waits (admission by estimate) or preempts the newest job
-(`plan_blocks`), as on the CPU-only server.
+Spending the left-over VRAM on more GPU layers instead of more blocks is a choice for the
+placement's cost model (a layer against requests admitted at once), which does not weigh it yet:
+the 2026-12-22 floki run with a floor-only reservation put 24 layers on the GPU in place of 22 and
+gained 21 % c16 throughput but doubled the median time to first token. A proposed row.
 
 When the server does not page (a module or part that answers `kv_blocks` 0, data mode, TP,
-`--isolate-engine`, `--kv-disk-dir`), every function keeps today's arithmetic. The choice is
-known before the fit (`device_paged`: the module's op and the options), so one argument
-selects the formula. The placement cache keys already hold the GPU layer count the fit gave,
-which paging changes, so a split cached by a contiguous start is not reused by a paged one.
-A paged start prints `[GPU] KV in blocks: N blocks of 16 positions (...)`.
+`--kv-disk-dir`), every function keeps today's arithmetic (`device_paged`
+decides it before the fit). A paged start prints `[GPU] KV in blocks: N blocks of 16
+positions (...)`.
 
 One case keeps the fixed table for now: auto with a model that fits the GPU whole and
 `--parallel` above 1, since `plan_fit` may still choose data mode after the GPU part exists,
@@ -352,6 +356,27 @@ only up to the GPU's batch-variance (a prompt computed in one chunk and a prompt
 a cached prefix take different kernels); the e2e check compares greedy text, as the CPU's
 cache tests do.
 
+A hit reuses at most `n_known - min_tail` positions (`reuse_limit`: two prompt rows stay on
+device parts, row 5-290), so every row the job computes lies past its cached blocks and no
+step writes a registered block, which other slots may read; the core counts any that does
+(`batch_core_cached_writes`). Whole blocks alone would reuse less than the per-slot server
+did wherever the match ends inside a block (a chat template's 8 shared tokens, a repeat of
+16k + 1 tokens), so on parts that all have `kv_block_copy` (CPU, Vulkan, CUDA) the match goes
+on inside the next block (`slot_match_partial`):
+
+- The slot's own last partial block: a job that ends mid-block leaves that block private and
+  unregistered (a partial block is never registered), at the back of the free list
+  (`kv_pool_unref_last`), and the slot records it (`Slot.tail_*`). The slot's next job takes
+  it back (`kv_pool_reclaim`) when its chain still ends at the same parent generation and its
+  tokens still begin the same way: no copy, the rows are as the old job left them.
+- Else copy-on-write: the registered child of the chain that shares the most of the next
+  tokens (`kv_pool_longest_child`) is held, a fresh block is taken, and before the job's first
+  step on each part that part copies the cached block's rows into it (`Slot.cow_*`,
+  `cow_copies` in `stage_begin`); the job writes past the matched rows in its copy, and the
+  hold ends after the step. The cached block stays registered and findable.
+
+A prefill device's job and a disk fetch reuse whole blocks only.
+
 ## KV I/O (disk checkpoints, kv_read / kv_write)
 
 `kv_read` and `kv_write` (ABI `DV_ABI_KV_IO`) move a slot's KV for positions `[p0, p1)`; the
@@ -418,15 +443,10 @@ own):
 
 ## Measurements
 
-A from master, B from the branch, an A/A first, at least 6 interleaved rounds, pinned; floki
-under `benchlock.sh floki` in its windows, thor under `host-lease run /lan/thor`.
-
-| Run | Host | Config | What is compared |
-|---|---|---|---|
-| 7B dense split | floki RTX 3070 Ti | Qwen2.5-7B Q8_0, auto split, --parallel 1 / 4 / 16, ctx 2048 | GPU layers, tok/s, TTFT, each device's busy share |
-| MoE split | floki | Qwen3-30B-A3B Q4_K_M, --n-cpu-moe auto, --parallel 4 / 16 | GPU expert layers, tok/s, TTFT |
-| Long context, whole on GPU | thor RTX PRO 4000 | a model that fits whole, the largest --parallel x --ctx-size that starts | the largest that starts, then tok/s at it |
-| Table cost | floki | a 1.7B model whole on the GPU, c1 decode at 2048 positions | tok/s within the A/A |
-
-Results go in `docs/reports/` with the environment record and the verdict (STABLE / NOISY /
-UNSTABLE), and the summary here.
+`docs/reports/gpu-paged-kv-2026-12-22.md` has the runs, their environment and verdicts. In short:
+on thor's RTX PRO 4000 (Qwen3-30B-A3B whole, 16 x 3072, the same blocks both arms) decode is
+within the A/A at 1 and 4 clients and 4 % faster at 16 with a shorter time to first token; on an
+A10G the CUDA and Vulkan parts are within or near the A/A with drafting off. The same card that
+master caps at 16 x 3328 starts 16 x 16384 and 4 x 32768, and Gemma 4 31B goes from 4 x 1280 to
+4 x 4096. attn_kernel reads a tile's two block ids once a tile, a tile ahead: a lookup per
+position cost 2.5 % of a c1 decode step on thor.

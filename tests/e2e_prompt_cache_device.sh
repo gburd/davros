@@ -7,7 +7,12 @@
 #   - every hit reused n - k tokens, or n - 2 for k = 1 (cached_tokens):
 #     on device parts a hit leaves at least two prompt rows, since a lone
 #     last row would run as a decode row, on other kernels than the cold
-#     run's prompt step gave it;
+#     run's prompt step gave it; a paged part (KV in blocks) reuses at
+#     least that (its slot's own last partial block, or a copy of a cached
+#     one's rows) and at most n - 2;
+#   - a repeat of 16j + 1 and 16j + 2 tokens reuses n - 2: on a paged part
+#     the match ends inside a cached block (33) or on its end (34), and the
+#     repeat never writes the cached block;
 #   - CUDA: each cached reply is the cold reply token for token. CUDA's
 #     prompt rows are batch invariant for dense layers (one cuBLASLt
 #     algorithm a weight shape, ROADMAP 3.18 row 5-147); a model with MoE
@@ -72,13 +77,18 @@ moe_dev=0
 if grep -q 'experts' "$TMP/server.log" && ! grep -q 'the MoE split' "$TMP/server.log"; then
     moe_dev=1
 fi
+# A paged part (row 3-13): the block size from the server's own line
+# ("[GPU] KV in blocks: N blocks of B positions"), 0 for a part that keeps whole contexts.
+block=$(sed -n 's/.*KV in blocks: [0-9]* blocks of \([0-9]*\) positions.*/\1/p' "$TMP/server.log" |
+        head -1)
 
-python3 - "$PORT" "$KIND" "$LP_TOL" "$moe_dev" <<'PY'
+python3 - "$PORT" "$KIND" "$LP_TOL" "$moe_dev" "${block:-0}" <<'PY'
 import json
 import sys
 import urllib.request
 
 port, kind, tol, moe_dev = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4] == "1"
+block = int(sys.argv[5])
 URL = f"http://127.0.0.1:{port}/v1/completions"
 n_pass = n_fail = 0
 
@@ -111,7 +121,13 @@ for k in (1, 2, 3, 5, 9):
     ask(base[:-k] + [3000 + 7 * k + i for i in range(k)], True, 1)
     toks, lp, cached = ask(base, True)
     want = n - max(k, 2)
-    check(cached == want, f"tail {k}: the hit reused {cached} of {n} tokens (want {want})")
+    if not block:
+        check(cached == want, f"tail {k}: the hit reused {cached} of {n} tokens (want {want})")
+    else:
+        # The block cache keeps every earlier request's blocks (and copies a cached block's
+        # first rows), so a hit may reuse more than the shared prefix, never more than n - 2.
+        check(want <= cached <= n - 2,
+              f"tail {k}: the hit reused {cached} of {n} tokens (want {want} to {n - 2})")
     shared = 0
     while shared < min(len(toks), len(cold_toks)) and toks[shared] == cold_toks[shared]:
         shared += 1
@@ -127,6 +143,18 @@ for k in (1, 2, 3, 5, 9):
         check(shared > 0 and d <= tol, f"tail {k}: log-probabilities within {tol} of the cold"
               f" reply's over {shared} shared tokens (max {d:.2e}; text"
               f" {'equal' if toks == cold_toks else 'differs'})")
+# A repeat of a prompt of 16j + 1 and 16j + 2 tokens leaves its last two rows (n - 2): on a
+# paged part row n - 2 falls inside the cached block 1 (33: a copy of its first 15 rows) or
+# starts block 2 (34).
+for n2 in (33, 34):
+    p2 = list(range(2000 + n2, 2000 + 2 * n2))
+    cold2, _, _ = ask(p2, False)
+    ask(p2, True)
+    toks, _, cached = ask(p2, True)
+    want = n2 - 2
+    check(cached == want, f"repeat of {n2}: the hit reused {cached} of {n2} tokens (want {want})")
+    if kind == "cuda" and not moe_dev:
+        check(toks == cold2, f"repeat of {n2}: the cached reply is the cold reply token for token")
 print(f"=== e2e_prompt_cache_device: {n_pass} passed, {n_fail} failed ===")
 sys.exit(1 if n_fail else 0)
 PY

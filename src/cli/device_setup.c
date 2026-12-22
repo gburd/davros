@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <limits.h>
 #include <string.h>
 #include <xtc.h>
 #include <xtc_accel.h>
@@ -155,6 +156,42 @@ static long long free_ram(void) {
 /* device_part_ctx's grain and floor, as device_multi's MULTI_CTX_STEP. */
 #define DEVICE_CTX_STEP 256
 
+/* Whether the server's parts on ops page their KV (docs/design/gpu-paged-kv.md): the module
+ * has the kv_blocks op, and the start is one batch_core_paged takes (one route, no disk
+ * checkpoints, no tensor-parallel group, a model whose attention KV grows with the context).
+ * The planner then counts a part's KV by the blocks it will hold. */
+static int device_paged(const DvBackendOps *ops, const MoEConfig *mc, const DeviceSetupOptions *o) {
+    if (!dv_op_has(ops, kv_blocks) || o->tp > 1 || o->kv_disk) return 0;
+    if (o->placement && strcmp(o->placement, "data") == 0) return 0;
+    return !(mc && (mc->is_ssm || mc->is_nemotron_h));
+}
+
+/* The positions of KV a paged part must hold at least: one whole context, and the least
+ * context per request the planner cuts to (DEVICE_CTX_STEP) for every request. A request
+ * past that waits for blocks or preempts (batch_core's plan_blocks). Contiguous: every
+ * request's whole context. */
+static long long kv_floor(int paged, int slots, int ctx) {
+    const long long s = slots > 0 ? slots : 1, all = s * ctx;
+    if (!paged) return all;
+    const long long each = s * (ctx < DEVICE_CTX_STEP ? ctx : DEVICE_CTX_STEP);
+    return each > ctx ? each : ctx;
+}
+
+/* The blocks a paged part made at ctx positions a request takes: what room leaves after the
+ * part's other bytes (fixed), at most every request's whole context, at least least_pos
+ * positions (gpu_kv_plan's). 0 when not even that fits (the caller has checked it does). */
+static int kv_blocks_for(size_t room, size_t fixed, size_t per_pos, int slots, int ctx,
+                         long long least_pos) {
+    const long long per_block = (long long)per_pos * DV_KV_BLOCK;
+    const long long ctx_blocks = (ctx + DV_KV_BLOCK - 1) / DV_KV_BLOCK;
+    const long long all = (slots > 0 ? slots : 1) * ctx_blocks;
+    const long long least = (least_pos + DV_KV_BLOCK - 1) / DV_KV_BLOCK;
+    long long fit = per_block > 0 && room > fixed ? (long long)(room - fixed) / per_block : 0;
+    if (fit > all) fit = all;
+    if (fit > INT_MAX) fit = INT_MAX;
+    return fit < least ? 0 : (int)fit;
+}
+
 /* Whether the part of ps's layers at `pos` positions and the KV of slots
  * requests fit room. The part is counted as it would be made at pos: a
  * Vulkan part's split-K scratch exists only from 1024 positions (review
@@ -162,21 +199,21 @@ static long long free_ram(void) {
  * fits at a shorter one. */
 static int part_fits_at(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                         const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
-                        size_t room, int slots, size_t per_pos, int pos) {
+                        size_t room, int slots, int paged, size_t per_pos, int pos) {
     GpuPartSize at = *ps;
     at.max_seq = pos;
     const size_t fixed = device_part_bytes(ops, gd, cfg, w, mc, &at);
-    return (double)fixed + (double)slots * pos * (double)per_pos <= (double)room;
+    return (double)fixed + (double)kv_floor(paged, slots, pos) * (double)per_pos <= (double)room;
 }
 
 int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                     const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
-                    size_t room, int slots) {
+                    size_t room, int slots, int paged) {
     const size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, ps->l0, ps->l1);
     const int want = ps->max_seq;
-    if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, per_pos, want)) return want;
+    if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, paged, per_pos, want)) return want;
     if (want <= DEVICE_CTX_STEP ||
-        !part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, per_pos, DEVICE_CTX_STEP))
+        !part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, paged, per_pos, DEVICE_CTX_STEP))
         return 0;
     /* Bisect over the multiples of DEVICE_CTX_STEP below want: lo steps
      * fit, hi + 1 steps do not (or are want itself, which did not). A part
@@ -187,7 +224,7 @@ int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
     int lo = 1, hi = (want - 1) / DEVICE_CTX_STEP;
     while (lo < hi) {
         const int mid = lo + (hi - lo + 1) / 2;
-        if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, per_pos, mid * DEVICE_CTX_STEP))
+        if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, paged, per_pos, mid * DEVICE_CTX_STEP))
             lo = mid;
         else
             hi = mid - 1;
@@ -233,6 +270,18 @@ static int fit_cpu_context(const Config *cfg, const MoEConfig *mc, int cpu_layer
     long long fit = budget / slots;
     int floor = ctx_len < 256 ? ctx_len : 256;
     return fit < floor ? 0 : (int)fit;
+}
+
+/* fit_cpu_context's budget in positions: what the CPU part's KV of cpu_layers may hold
+ * (at least one host context; 0: free RAM unknown, no cap). */
+static long long cpu_kv_budget(const Config *cfg, const MoEConfig *mc, int cpu_layers,
+                               int host_ctx) {
+    Config c = *cfg;
+    c.n_layers = cpu_layers;
+    const long long ram = free_ram();
+    if (ram <= 0) return 0;
+    const long long budget = kv_strategy_budget_tokens(&c, mc, ram);
+    return budget < host_ctx ? host_ctx : budget;
 }
 
 void device_note_kv_types(ApiContext *ctx, const Config *cfg, const MoEConfig *mc) {
@@ -391,18 +440,24 @@ static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
                          const Config *cfg, int first) {
     int tok[64];
     float *x = NULL;
-    int ps[64], sl[64];
+    int ps[64], sl[64], ids[64];
+    const int *tb[64];
     if (rows > 64) rows = 64;
     for (int r = 0; r < rows; r++) {
         tok[r] = cfg->bos_token_id >= 0 ? cfg->bos_token_id : 1;
         ps[r] = pos;
         sl[r] = r % n_slots;
+        ids[r] = sl[r];   /* a paged part: block id slot for the slot's first block */
+        tb[r] = &ids[r];
     }
+    const int paged = dv_op_has(ops, kv_blocks) && ops->kv_blocks(p) > sl[rows - 1];
+    if (dv_op_has(ops, kv_blocks) && ops->kv_blocks(p) > 0 && (!paged || pos >= DV_KV_BLOCK))
+        return 0;
     if (!first) {   /* a later part: zero hidden states (the time does not depend on them) */
         x = (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
         if (!x) return 0;
     }
-    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL, NULL };
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL, paged ? tb : NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
     if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -600,6 +655,7 @@ typedef struct {
     const char *pred_mode;
     double pred_step;
     int attention;             /* the GPU parts' DvPartSpec.attention (dv_spec_attention) */
+    int paged;                 /* the parts page their KV (device_paged) */
 } PartPlan;
 
 /* One probe round of plan_fit: the GPU part gp and the CPU probe part cp
@@ -1113,7 +1169,9 @@ static int plan_split(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
 
 /* The most layers (counting from the last) whose weights and the KV of
  * `slots` x ps->max_seq positions fit the GPU, with the classifier on it
- * (device_part_bytes; ps's layers are ignored). */
+ * (device_part_bytes; ps's layers are ignored). A paged part counts the same
+ * reservation, so paging never costs the layers or the requests a contiguous part
+ * would have held (build_parts spends what is left over). */
 static int gpu_layers_fit(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                           const TransformerWeights *w, const MoEConfig *mc, GpuPartSize ps,
                           int slots) {
@@ -1180,6 +1238,39 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
     return "layers";
 }
 
+/* The KV plan of a paged GPU part of ps's layers for o->slots requests of up to ps->max_seq
+ * positions, given ctx_m, the context a contiguous part would have (device_part_ctx; 0: it
+ * would not fit). Returns the context per request to serve (0: none fits) and sets *least to
+ * the positions the part must hold at least.
+ *
+ * A paged part reserves what the contiguous part would: o->slots x ctx_m positions on the same
+ * layers, so it admits every request the contiguous one did. With that reservation it serves
+ * the whole asked context when the part sized for it still fits beside the reservation (the
+ * blocks the room leaves then let requests grow past ctx_m), else ctx_m. Only where the
+ * contiguous part does not fit at all, or would cut a --ctx-size the user gave, does the part
+ * reserve less: kv_floor's one context and DEVICE_CTX_STEP positions a request, the new
+ * capability paging adds (a start the contiguous part refuses).
+ *
+ * shortcut: VRAM left over after the reservation goes to blocks, never to more GPU layers
+ * (gpu_layers_fit counts the contiguous reservation); choosing between the two needs the
+ * placement's cost model to weigh a layer against admitted requests. */
+static int gpu_kv_plan(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                       const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                       size_t room, const DeviceSetupOptions *o, int ctx_m, long long *least) {
+    const size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, ps->l0, ps->l1);
+    const int want = ps->max_seq;
+    if (ctx_m > 0 && !(o->ctx_given && ctx_m < want)) {
+        *least = (long long)(o->slots > 0 ? o->slots : 1) * ctx_m;
+        GpuPartSize at = *ps;
+        const double fixed = (double)device_part_bytes(ops, gd, cfg, w, mc, &at);
+        const double need = (double)*least > (double)want ? (double)*least : (double)want;
+        return fixed + need * (double)per_pos <= (double)room ? want : ctx_m;
+    }
+    const int ctx = device_part_ctx(ops, gd, cfg, w, mc, ps, room, o->slots, 1);
+    *least = ctx > 0 ? kv_floor(1, o->slots, ctx) : 0;
+    return ctx;
+}
+
 /* Sizes the context and creates the parts for the chosen placement: the
  * CPU part first (data: the whole model; a split: layers [0, n - gl)),
  * then the GPU's (data or single: the whole model; a split: the last gl
@@ -1209,7 +1300,7 @@ static void draft_room(ApiContext *ctx, const DvBackendOps *ops, DvDevice *gd,
         ctx->draft_dev = (DvDraft){ ctx->draft_cfg, &ctx->draft_bound, ctx->draft_mc };
         GpuPartSize at = *ps;
         at.draft = &ctx->draft_dev;
-        const int fit = device_part_ctx(ops, gd, cfg, w, mc, &at, room, o->slots);
+        const int fit = device_part_ctx(ops, gd, cfg, w, mc, &at, room, o->slots, 0);
         if (fit == 0) ctx->draft_why = "the draft does not fit beside the model on the device";
         else if (fit < ps->max_seq && o->ctx_given && o->slots_given)
             ctx->draft_why = "--ctx-size and --parallel leave no room for the draft on the device";
@@ -1233,14 +1324,21 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     DvDevice *gd = pp.gd, *cd = pp.cd;
     int gl = pp.gl, data = pp.data;
     int n_layers = cfg->n_layers, host_seq = cfg->seq_len, host_limit = ctx->server_config.max_tokens_limit;
-    /* Step 1: one context per slot for both parts. */
+    /* shortcut: auto's probe (plan_fit) may still pick data, whose routes keep each slot's
+     * whole context, so a whole-model part with requests to share keeps the fixed table;
+     * page it when plan_fit can rebuild the part after its pick. */
+    if (pp.auto_fit && o->slots > 1) pp.paged = 0;
+    /* Step 1: one context per slot for both parts. Paged, the GPU part first reserves
+     * what a contiguous part would (gpu_kv_plan), so paging never admits fewer requests. */
     int ctx_len = max_seq;
+    long long kv_least = 0;   /* paged: the positions the GPU part reserves at least */
     {
         size_t dev = device_room(ops, gd), room = device_part_room(ops, gd, dev);
         GpuPartSize ps = { n_layers - gl, n_layers, max_seq, o->rows,
                            file_bytes(o->model_path), device_attention(o), o->slots, NULL };
         draft_room(ctx, ops, gd, cfg, w, mc, o, &ps, room, gl == n_layers && !data);
-        ctx_len = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots);
+        ctx_len = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots, 0);
+        if (pp.paged) ctx_len = gpu_kv_plan(ops, gd, cfg, w, mc, &ps, room, o, ctx_len, &kv_least);
         if (ps.draft) {
             const DvPartSpec ds = { ps.l0, ps.l1, o->slots, ctx_len, o->rows, mc, NULL,
                                     dv_spec_attention(ops, ps.attention), ps.draft, 0 };
@@ -1267,9 +1365,15 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         }
     }
     int cpu_layers = data ? n_layers : n_layers - gl;
+    long long cpu_budget = 0;   /* paged: the CPU part's KV budget, in positions */
     if (cd && !pp.auto_fit) {
         double budget = 0;
-        int fit = fit_cpu_context(cfg, mc, cpu_layers, o->slots, ctx_len, max_seq, &budget);
+        /* Paged, the CPU part must hold the GPU part's reservation, not every request's
+         * whole context; its blocks are then capped by its budget (Step 2). */
+        const int cpu_ctx = pp.paged ? (int)(kv_least / (o->slots > 0 ? o->slots : 1)) : ctx_len;
+        int fit = fit_cpu_context(cfg, mc, cpu_layers, o->slots, cpu_ctx, max_seq, &budget);
+        cpu_budget = cpu_kv_budget(cfg, mc, cpu_layers, max_seq);
+        if (pp.paged && fit == cpu_ctx) fit = ctx_len;
         if (fit == 0 && pp.auto_pipe && o->gpu_layers == GPU_LAYERS_UNSET) {
             /* auto chose this split, and the CPU's own path already holds
              * the model and its KV: serve there rather than refuse. */
@@ -1305,21 +1409,41 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     if (ctx_len < cfg->seq_len) cfg->seq_len = ctx_len;
     if (ctx->server_config.max_tokens_limit > ctx_len) ctx->server_config.max_tokens_limit = ctx_len;
 
-    /* Step 2: the parts, in layer order. */
+    /* Step 2: the parts, in layer order. Paged, the GPU part takes the blocks its room
+     * leaves and the CPU part as many (the server's pool has the fewest any part holds). */
+    int blocks = 0;
+    if (pp.paged) {
+        const GpuPartSize ps = { n_layers - gl, n_layers, ctx_len, o->rows,
+                                 file_bytes(o->model_path), device_attention(o), o->slots,
+                                 ctx->draft_room > 0 ? &ctx->draft_dev : NULL };
+        const size_t room = device_part_room(ops, gd, device_room(ops, gd));
+        blocks = kv_blocks_for(room, device_part_bytes(ops, gd, cfg, w, mc, &ps),
+                               ops->kv_bytes_per_pos(gd, cfg, mc, n_layers - gl, n_layers),
+                               o->slots, ctx_len, kv_least);
+        /* The CPU part holds as many, within its KV budget (never below the reservation,
+         * which fit_cpu_context checked). */
+        const long long cap = cpu_budget / DV_KV_BLOCK;
+        if (cd && !pp.auto_fit && cap > 0 && blocks > cap && cap * DV_KV_BLOCK >= kv_least)
+            blocks = (int)cap;
+    }
     if (cd && !pp.auto_fit) {
         DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc, NULL, DV_ATTN_HEAD, NULL,
-                          0 };
+                          blocks };
         if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
             ops->close(gd);
             return -1;
         }
     }
     DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows, mc, NULL,
-                      pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL, 0 };
+                      pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL, blocks };
     if (add_draft_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
         device_teardown(ctx);
         return -1;
     }
+    if (blocks > 0)
+        printf("[GPU] KV in blocks: %d blocks of %d positions (%lld positions for %d request%s "
+               "of up to %d)\n", blocks, DV_KV_BLOCK, (long long)blocks * DV_KV_BLOCK, o->slots,
+               o->slots == 1 ? "" : "s", ctx_len);
     /* Step 3: auto with a model that fits: the GPU, the CPU or both. */
     int probe_rows = o->rows < 16 ? o->rows : 16;
     if (pp.auto_fit) {
@@ -2147,7 +2271,8 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
     size_t dev = device_room(ops, gd), per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, 0, n);
     DvPart *p = NULL;
     char err[256] = "";
-    const int attention = device_attention(o);
+    const int attention = device_attention(o), paged = device_paged(ops, mc, o);
+    int blocks = 0;
     double fixed = moe_split_fixed(ops, gd, cfg, w, mc, tp, rows, attention, err, sizeof(err));
     if (fixed <= 0) {
         fprintf(stderr, "Error: --device %s (%s): the MoE split's part: %s\n", o->device,
@@ -2180,11 +2305,21 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         /* --ctx-size given: the whole of it or no fit (auto then moves
          * more layers' experts to the host). */
         const int least = o->ctx_given ? max_seq : 256;
-        ctx_len = placement_fit_positions((double)dev * MOE_SPLIT_ROOM, weights, (double)per_pos,
-                                          o->slots, max_seq, least);
+        const double room = (double)dev * MOE_SPLIT_ROOM;
+        ctx_len = placement_fit_positions(room, weights, (double)per_pos, o->slots, max_seq,
+                                          least);
+        /* Paged: the contiguous part's reservation (o->slots x ctx_len) first, as
+         * gpu_kv_plan; the whole context when it still fits beside it, the blocks what the
+         * room leaves. */
+        const long long kv_least = (long long)o->slots * ctx_len;
+        if (paged && ctx_len > 0 && ctx_len < max_seq &&
+            weights + (double)(kv_least > max_seq ? kv_least : max_seq) * per_pos <= room)
+            ctx_len = max_seq;
+        blocks = paged && ctx_len > 0 ? kv_blocks_for((size_t)room, (size_t)weights, per_pos,
+                                                      o->slots, ctx_len, kv_least) : 0;
         if (ctx_len > 0) {
             DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn,
-                              dv_spec_attention(ops, attention), NULL, 0 };
+                              dv_spec_attention(ops, attention), NULL, blocks };
             p = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
         } else {
             snprintf(err, sizeof(err), "the model less the experts of %d layer%s, with its step "
@@ -2209,7 +2344,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn,
-                      dv_spec_attention(ops, attention), NULL, 0 };
+                      dv_spec_attention(ops, attention), NULL, blocks };
     /* auto's fitted split with GPU expert layers, one request a slot: the
      * shape with every layer's experts on the host instead, if faster. */
     if (grow && !mask && ctx->moe_split_n < n && o->slots <= MOE_HOST_ALL_SLOTS &&
@@ -2530,6 +2665,7 @@ static int device_place(ApiContext *ctx, Config *cfg, const TransformerWeights *
     pp.w = w;
     pp.pipe_cached = -1;
     pp.attention = dv_spec_attention(ops, device_attention(o));
+    pp.paged = device_paged(ops, mc, o);
     pp.gd = open_checked(ops, index, cfg, w, mc, o->device);
     if (!pp.gd) return -1;
     const char *mode = choose_mode(o, cfg, max_seq, &pp);

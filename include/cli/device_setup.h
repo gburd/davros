@@ -45,6 +45,7 @@ typedef struct {
     long               moe_cache_mib;   /* --moe-cache-mib (MOE_CACHE_AUTO: auto) */
     int                ctx_given;       /* --ctx-size was given: a part may not cut it */
     int                slots_given;     /* --parallel was given */
+    int                kv_disk;         /* --kv-disk-dir: disk checkpoints (parts keep slots) */
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */
@@ -132,10 +133,12 @@ size_t device_part_room(const DvBackendOps *ops, DvDevice *d, size_t room);
  * multiple of 256 below it that fits; 0 when not even min(256,
  * ps->max_seq) fits, and the part is refused before part_create allocates
  * past the heap. Each try counts the part at its own context, as a
- * backend's scratch can depend on it. */
+ * backend's scratch can depend on it. paged: the KV counted is the blocks a paged part must
+ * hold at least (one context, and 256 positions for each request), not every request's whole
+ * context. */
 int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                     const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
-                    size_t room, int slots);
+                    size_t room, int slots, int paged);
 
 /* A part's context per request (ctx_len) below the one the host allocated
  * (max_seq), after the caller printed the part's line: with --ctx-size

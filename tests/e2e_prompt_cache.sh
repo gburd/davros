@@ -6,6 +6,8 @@
 # usage.prompt_tokens_details.cached_tokens on the cached turns.
 #
 # Usage: tests/e2e_prompt_cache.sh <model.gguf>
+# E2E_SERVER_ARGS adds server flags (e.g. "--device vulkan --gpu-layers 12 --parallel 2":
+# the paged parts' block cache, row 3-13).
 # Requires a real downloaded model; not part of `make test`.
 set -u
 
@@ -15,7 +17,9 @@ BIN="./davros"
 . "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
 PORT="${E2E_PORT:-8099}"
 
-"$BIN" --model "$MODEL" --server --port "$PORT" --threads 4 >/tmp/davros_e2e_cache.log 2>&1 &
+# shellcheck disable=SC2086  # E2E_SERVER_ARGS is a list of flags
+"$BIN" --model "$MODEL" --server --port "$PORT" --threads 4 ${E2E_SERVER_ARGS:-} \
+    >/tmp/davros_e2e_cache.log 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
 for _ in $(seq 1 120); do curl -s "localhost:$PORT/health" >/dev/null && break; sleep 1; done

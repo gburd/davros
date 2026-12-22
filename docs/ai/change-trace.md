@@ -4,6 +4,40 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: the GPU part's KV in blocks (wip/w9-gpupaged, row 3-13)
+
+- What: DV_ABI_PAGED_KV (DvPartSpec.kv_blocks, DvStep.table, the kv_blocks op). Every Vulkan and
+  CUDA part keeps its KV in 16-position blocks laid out as today's slot region with max_seq 16;
+  a part made without kv_blocks uses the fixed table (slot s's block s x max_blocks + p / 16).
+  The kernels that read or write KV (kv_store, attn, attn_gqa, attn_rows, attn_sel; CUDA's
+  kv_store, attn_kernel, attn_rows_kernel, attn_sel_kernel) look the block up through the step's
+  tables (stage_tables: a row-relative offset per row, then entries), per position, except that
+  CUDA's decode attn_kernel reads a 32-position tile's two block ids once a tile, a tile ahead
+  (a lookup per position cost 2.5 % of a c1 decode step on thor). Absorbed MLA (attn_mla.comp,
+  attn_mla_kernel) reads its one latent row a position, K and V at once, from each block. The
+  batch core pages with parts (batch_core_paged) on a pool with no storage (KvPoolSpec.
+  no_storage), sized by the fewest blocks any part holds and bounded by cfg->seq_len; the CPU
+  part keeps a KvPool over its layers and attaches each row's state to its table. The planner
+  counts a paged part's KV as kv_floor (one context, and 256 positions a request) and gives the
+  part what its room leaves (kv_blocks_for). The block prefix cache registers after each parts
+  step. A hit never reuses past n_known - min_tail (reuse_limit), so no step row writes a
+  registered block (batch_core_cached_writes counts any). On parts that all have the
+  kv_block_copy op (CPU, Vulkan, CUDA), a match that ends inside a block takes the slot's own
+  last partial block back when the chain still leads to it (Slot.tail_*, kept at the free
+  list's back by kv_pool_unref_last), else a fresh block that every part fills with a copy of
+  the registered block's rows (Slot.cow_*, before the job's first step on the part), so the
+  reuse count is the per-slot server's. The device draft's context step (cu_model_draft_ctx)
+  stages its fixed table into tbl_d.
+- Why: a device part reserved n_slots x max_seq of KV per layer at start, which cost GPU layers
+  in a split and context in a whole-GPU server.
+- Caveats: data mode, --kv-disk-dir (kv_read / kv_write name slots), tensor-parallel parts, Mamba and Nemotron-H keep the fixed table;
+  so does auto with a whole-fitting model and --parallel > 1 (plan_fit may pick data after the
+  part exists). Qwen4's indexer keys stay per slot. A prefill device's job and a disk fetch
+  reuse whole blocks only. The device draft's KV stays per slot (row 3-141).
+- Affected: include/backend/backend.h, src/engine/batch_core.c, src/kv_cache/kv_pool.c,
+  src/backend/cpu_backend.c, src/gpu/ (vk_model.c, vk_backend.c, shaders), src/cuda/,
+  src/cli/device_setup.c, src/api/http_server.c, docs/design/gpu-paged-kv.md, tests.
+
 ### 2026-12-24: an isolated server gives an evicted model's repacked rows back (wip/w9-iso2, row 1-90)
 
 - What: served_model_unload()'s --isolate-engine branch calls malloc_trim(0) after it frees the
@@ -728,7 +762,6 @@
   Qwen3-Coder and Qwen4, prompt and decode, within 0.5%. Same bits in every arm.
 - Tests: none; the change removes hints only (the A/B's all-logits hashes show equal bits).
 - Affected: src/transformer/moe_experts.c, CHANGELOG.md.
-
 ### 2026-12-22: Gemma 2 on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
 
 - What: Gemma 2's attention soft-cap (a score s becomes cap tanh(s / cap) after the scale and
@@ -743,7 +776,6 @@
 - Affected: src/gpu/vk_model.c, src/gpu/shaders/attn*.comp, src/cuda/cu_model.c,
   cu_kernels.cu, include/cuda/cu_kernels.h, tests/test_vk_model.c (part 23),
   tests/test_cu_model.c (nope_softcap).
-
 ### 2026-12-22: SmolLM3 on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
 
 - What: SmolLM3's NoPE layers (nope_step, every fourth) skip the RoPE dispatch in Vulkan's
@@ -871,7 +903,6 @@
   tokens when that is under 16 (Qwen4 thinks 6 tokens there).
 - Affected: src/transformer/gen_session.c, include/transformer/gen_session.h,
   tests/test_tool_calls.c, tests/e2e_tools.py, CHANGELOG.md.
-
 ### 2026-12-20: a recurrent state's draft undo on CUDA (wip/w9-cudaundo, row 5-260)
 
 - What: cu_model_seq_arm and cu_model_seq_settle (DvBackendOps seq_arm, seq_settle; ABI 25,

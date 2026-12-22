@@ -133,6 +133,11 @@ ask() {   # -> reply content
         python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"], end="")' 2>/dev/null
 }
 
+ctx_len() {   # -> the server's context per request (/v1/config model.context_length)
+    curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["model"]["context_length"])'
+}
+
 device() {   # -> "kind gpu_layers"
     curl -s "http://127.0.0.1:$PORT/v1/config" |
         python3 -c 'import json,sys; d=json.load(sys.stdin)["features"]["device"]; print(d["kind"], d["gpu_layers"])'
@@ -283,7 +288,24 @@ PY
 }
 start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement single || exit 1
 serial=$(ask8)
+paged_line=$(grep -c '^\[GPU\] KV in blocks' "$TMP/server.log")
+paged_ctx=$(ctx_len)
 stop_server
+# Row 3-13: the split's parts page their KV (the [GPU] blocks line); --kv-disk-dir keeps
+# each slot's whole context (the fixed table), and the replies are the same.
+start_server --device "$DEV" --gpu-layers "$GL" --parallel 8 $ROWS16 --placement single \
+    --kv-disk-dir "$TMP/kvd" || exit 1
+fixed=$(ask8)
+fixed_line=$(grep -c '^\[GPU\] KV in blocks' "$TMP/server.log")
+fixed_ctx=$(ctx_len)
+stop_server
+# Paging never costs the fixed table's context per request (gpu_kv_plan).
+if [ "$paged_line" = 1 ] && [ "$fixed_line" = 0 ] && [ "$fixed" = "$serial" ] &&
+   [ "${paged_ctx:-0}" -ge "${fixed_ctx:-1}" ] && ! grep -q '<no reply>' <<< "$serial"; then
+    pass "paged KV: the split pages, its context $paged_ctx >= the fixed table's $fixed_ctx, and its 8 replies equal the fixed table's"
+else
+    fail "paged KV: blocks lines $paged_line/$fixed_line, context $paged_ctx/$fixed_ctx, replies $([ "$fixed" = "$serial" ] && echo same || echo differ)"
+fi
 # --placement layers: auto runs the pipeline only from the request count
 # its startup probe gives (up to 8 on floki's RTX), so these 8 short
 # requests might never fill group 1.

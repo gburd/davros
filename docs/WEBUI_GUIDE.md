@@ -498,9 +498,14 @@ reuses the blocks it shares with any earlier request, and when the pool runs out
 started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).
 `--admission reserve` starts a request only once the pool also holds its `max_tokens` beside
 what the running requests may still grow to, so none is ever paused, at the cost of starting
-fewer at once (the default, `estimate`, starts one once its prompt fits). Mamba and Nemotron-H
-models and `--device` parts keep a whole context per request and always reserve;
-`--admission estimate` is refused for them. When a device's memory holds fewer positions a
+fewer at once (the default, `estimate`, starts one once its prompt fits). `--device` parts
+page too: each holds the KV of the same 16-token blocks over its layers, as many as its memory
+leaves after the weights (`[GPU] KV in blocks: N blocks of 16 positions` at start). Mamba and
+Nemotron-H models, and `--device` parts in data mode (`--placement data`), with
+`--kv-disk-dir` or `--tensor-parallel`, keep a whole context per request
+and always reserve; `--admission estimate` is refused for them. `--placement auto` with a
+model the GPU holds whole and `--parallel` above 1 keeps whole contexts too (it may still pick
+data mode once the GPU part exists). When a device's memory holds fewer positions a
 request than the host's context, the server starts with the shorter context and warns on stderr
 (a longer prompt is then refused); with `--ctx-size` given it refuses to start instead. Qwen3.5 pages its full-attention layers but reuses
 no cached blocks (its recurrent state cannot be rewound), and a preempted Qwen3.5 request is

@@ -1148,21 +1148,25 @@ static void test_part_ctx(void) {
     GpuPartSize ps = { 0, 24, 4096, 512, 0, DV_ATTN_HEAD, 1, NULL };
     /* 1.1 GB: 1.0 GB and the KV of 4096 positions fit only without the
      * scratch; the count at 4096 (1.14 GB) alone is over. */
-    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1100000000, 1), 768,
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1100000000, 1, 0), 768,
                    "a part over its room at 4096 positions fits at 768, its count without the "
                    "scratch");
-    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1200000000, 1), 4096,
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1200000000, 1, 0), 4096,
                    "room for the scratch: the whole 4096");
     /* 5-163: 96 KB short of 4096 positions costs one 256-position step,
      * not half the context. */
-    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1140000000, 1), 3840,
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1140000000, 1, 0), 3840,
                    "a part a little over its room loses one step");
-    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1150000000, 4), 3328,
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1150000000, 4, 0), 3328,
                    "4 requests: the largest multiple of 256 that fits (halving gave 2048)");
-    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1000100000, 1), 0,
+    /* Row 3-13: paged, the 4 requests need one context and 256 positions each, not 4 whole
+     * contexts, so the whole 4096 fits where contiguous KV cut it to 3328. */
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1150000000, 4, 1), 4096,
+                   "4 requests, paged: the whole context fits");
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1000100000, 1, 0), 0,
                    "not even 256 positions: refused");
     ps.max_seq = 100;
-    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1000100000, 1), 100,
+    TEST_ASSERT_EQ(device_part_ctx(&cnt, NULL, &cfg, &w, NULL, &ps, 1000100000, 1, 0), 100,
                    "a context under 256 is its own floor");
 }
 
