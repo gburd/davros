@@ -379,7 +379,7 @@ static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
         x = (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
         if (!x) return 0;
     }
-    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL };
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
     if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -1581,7 +1581,7 @@ static double probe_prompt_rows(const DvBackendOps *cpu, DvPart *cp, const Confi
         pos[r] = r;
     }
     for (int k = 0; tok && pos && sl && k < 4; k++) {
-        DvStep st = { rows, tok, NULL, pos, sl, NULL, NULL };
+        DvStep st = { rows, tok, NULL, pos, sl, NULL, NULL, NULL };
         double t0 = secs_now();
         int fd = -1, ok = cpu->begin(cp, &st, &fd) == 0;
         if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -1697,8 +1697,6 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
     printf("[%s] greedy text can differ from a CPU-only server's after a prompt the device ran: "
            "the CPU rounds activations to 8 bits, the device does not (an NPU computes in f16)\n",
            ops->name);
-    lora_registry_refuse(&ctx->loras, "LoRA adapters are not on the prefill device; this server "
-                         "runs prompt chunks with --device");
     return 0;
 }
 
@@ -2329,24 +2327,18 @@ static int split_cached(PartPlan *pp, const DvBackendOps *cpu, const Config *cfg
     return g;
 }
 
-int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
-                 ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
+static int device_place(ApiContext *ctx, Config *cfg, const TransformerWeights *w,
+                        const MoEConfig *mc, ThreadPool *tp, int max_seq,
+                        const DeviceSetupOptions *o) {
     /* The batch core the parts run in has no remote ranges; the server
      * would keep the GPU's copy unused and run the sequential path. */
     if (dist_plan_active()) {
         fprintf(stderr, "Error: --device %s cannot be combined with --remote-layers yet\n", o->device);
         return -1;
     }
-    if (lora_registry_count(&ctx->loras) > 0) {
-        fprintf(stderr, "Error: --device %s: --lora adapters run on the CPU only so far\n", o->device);
-        return -1;
-    }
     /* A device list: layers over several devices (ROADMAP 5.6). */
     if (strchr(o->device, ',')) {
-        if (device_setup_multi(ctx, cfg, w, mc, tp, max_seq, o) != 0) return -1;
-        lora_registry_refuse(&ctx->loras, "LoRA adapters run on the CPU only so far; this server "
-                             "runs the model with --device");
-        return 0;
+        return device_setup_multi(ctx, cfg, w, mc, tp, max_seq, o) != 0 ? -1 : 0;
     }
     if (o->layer_list_n > 1) {
         fprintf(stderr, "Error: --gpu-layers %s: a list of counts needs a --device list\n", o->layer_list_str);
@@ -2503,14 +2495,51 @@ int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, cons
     }
     pp.auto_pipe = is_auto && pp.gl < n_layers;
     ctx->placement = mode;
-    if (build_parts(ctx, cfg, w, mc, max_seq, o, pp) != 0) return -1;
-    /* The parts' forward passes apply no adapter (the GPU parts ignore
-     * active_lora, the CPU part's rows run on its own RunStates): a
-     * run-time load would serve base-model text on the batched path. */
-    if (ctx->n_parts > 0)
-        lora_registry_refuse(&ctx->loras, "LoRA adapters run on the CPU only so far; this server "
-                             "runs the model with --device");
+    return build_parts(ctx, cfg, w, mc, max_seq, o, pp) != 0 ? -1 : 0;
+}
+
+/* What every part applies of DvStep.extras (row 5-93) into
+ * ctx->part_extras[] and ctx->extras, the reason for a feature some part
+ * lacks into ctx->extras_why[]. A model whose parts do not all apply LoRA
+ * refuses adapters (a run-time load too); one given at startup is an
+ * error. */
+static int extras_check(ApiContext *ctx, const DeviceSetupOptions *o) {
+    ctx->extras = DV_STEP_LORA | DV_STEP_STEER;
+    ctx->extras_why[0] = ctx->extras_why[1] = NULL;
+    /* The prefill device's chunks take neither, and an encoder on the
+     * device has no part to apply them. */
+    if (ctx->prefill_part) {
+        ctx->extras = 0;
+        ctx->extras_why[0] = "LoRA adapters are not on the prefill device; this server runs "
+                             "prompt chunks with --device";
+        ctx->extras_why[1] = "steering is not on the prefill device";
+    }
+    if (ctx->enc_dev.enc) {
+        ctx->extras = 0;
+        ctx->extras_why[0] = "LoRA adapters do not apply to an encoder model";
+        ctx->extras_why[1] = "steering does not apply to an encoder model";
+    }
+    for (int i = 0; i < ctx->n_parts; i++) {
+        const char *why[2];
+        const unsigned e = dv_part_step_extras(ctx->part_ops[i], ctx->parts[i], why);
+        ctx->part_extras[i] = e;
+        for (int f = 0; f < 2; f++)
+            if (!(e & (1u << f)) && !ctx->extras_why[f]) ctx->extras_why[f] = why[f];
+        ctx->extras &= e;
+    }
+    if (ctx->extras & DV_STEP_LORA) return 0;
+    if (lora_registry_count(&ctx->loras) > 0) {
+        fprintf(stderr, "Error: --device %s: --lora: %s\n", o->device, ctx->extras_why[0]);
+        return -1;
+    }
+    lora_registry_refuse(&ctx->loras, ctx->extras_why[0]);
     return 0;
+}
+
+int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                 ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
+    if (device_place(ctx, cfg, w, mc, tp, max_seq, o) != 0) return -1;
+    return extras_check(ctx, o);
 }
 
 /* Free RAM less the CPU's share of the run (device_fit_budget). */

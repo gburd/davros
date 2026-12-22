@@ -187,6 +187,7 @@ static const DvBackendOps g_ops = {
     NULL,   /* end_ids: not on Vulkan yet (row 5-193 is CUDA first) */
     vb_seq_arm, vb_seq_settle,
     vb_part_kernels,
+    NULL,   /* step_extras: no adapter or steering on its parts yet */
 };
 
 #if defined(_WIN32)

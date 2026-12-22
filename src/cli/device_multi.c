@@ -289,7 +289,7 @@ static double step_once(const DvBackendOps *ops, DvPart *p, int rows, int pos, c
     }
     float *x = first ? NULL : (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
     if (!first && !x) return 0;
-    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL };
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
     if (ok && fd >= 0) ok = dv_fence_wait(fd) == 0;

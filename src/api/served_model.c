@@ -355,8 +355,8 @@ static int served_wait_devices(ApiContext *ctx, const char *dev, char *why, size
  * primary's (device_setup, on an ApiContext of the model's own, m->dctx),
  * for rows rows a step (given, so a MoE split keeps them). A placement
  * that leaves every layer on the CPU (ngl 0, or auto's pick) frees the
- * context: the model is a CPU one. LoRA adapters are refused once there
- * are parts (the parts' forward passes apply none). Returns 0, -1 with
+ * context: the model is a CPU one. Its parts' lack of LoRA or steering
+ * (device_setup's extras check) refuses that for the model. Returns 0, -1 with
  * why, or the seconds a retry should wait (> 0) when an unloaded model's
  * memory on the device was not back in time (served_wait_devices).
  */
@@ -411,8 +411,13 @@ static int served_place(ServedModel *m, const char *path, const ModelLoadSpec *s
         snprintf(m->device, sizeof(m->device), "cpu");
         return 0;
     }
-    lora_registry_refuse(&m->loras, "LoRA adapters run on the CPU only so far; this model "
-                         "runs on a device");
+    /* Its parts apply adapters and steering as the primary's do, or the
+     * model refuses them with the parts' reason (device_setup's check). */
+    if (!(d->extras & DV_STEP_LORA)) lora_registry_refuse(&m->loras, d->extras_why[0]);
+    if (!(d->extras & DV_STEP_STEER) && m->steer.n > 0) {
+        DLOG_WARN("[models] {}: requests to it cannot steer: {}", path, d->extras_why[1]);
+        steer_set_free(&m->steer);
+    }
     return 0;
 }
 
@@ -685,7 +690,7 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
      * them (main.c's rule for the primary). A file of another width
      * leaves the model with none; requests that steer it get a 400. */
     const ServerConfig *sc = &ctx->server_config;
-    if (sc->steer_n > 0 && !device && !mc->is_nemotron_h && !mc->has_linear_attn && !mc->has_mla &&
+    if (sc->steer_n > 0 && !mc->is_nemotron_h && !mc->has_linear_attn && !mc->has_mla &&
         !m->lm.weights.q35_is_q2_0_model &&
         steer_set_load(&m->steer, sc->steer_paths, sc->steer_scales, sc->steer_n, cfg->n_layers,
                        cfg->dim, sc->steer_l0, sc->steer_l1) != TN_OK)

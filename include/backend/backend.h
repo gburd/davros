@@ -35,9 +35,11 @@
  */
 
 #include "core/config.h"
+#include "core/lora.h"
 #include "core/moe_config.h"
 #include "core/weights.h"
 #include "transformer/encoder.h"
+#include "transformer/steering.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -101,7 +103,12 @@
 /* The ABI that added part_kernels (row 3-131): for a module of an older
  * ABI the host reports a part's kernels as unknown. */
 #define DV_ABI_PART_KERNELS 27
-#define DV_BACKEND_ABI DV_ABI_PART_KERNELS
+/* The ABI that added DvStep.extras and step_extras (row 5-93: LoRA
+ * adapters and steering on a part): a host sends extras only to a part
+ * whose step_extras applies them, and refuses adapters and steering for a
+ * model with any other part. */
+#define DV_ABI_STEP_EXTRAS 29
+#define DV_BACKEND_ABI DV_ABI_STEP_EXTRAS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -373,6 +380,20 @@ typedef struct {
     const int *ids;
 } DvMask;
 
+/* What a step's row runs beside the model's own weights (ABI
+ * DV_ABI_STEP_EXTRAS): its sequence's LoRA adapter (NULL: none) and its
+ * steering (v NULL or scale 0: none), the host's objects, valid during
+ * begin. A part keeps what it copies of them by the adapter's id (an
+ * address can be reused by other weights, an id only by the same) and by
+ * the vector's address (vectors are never freed while parts exist). */
+typedef struct {
+    const LoRAWeights *lora;
+    SteerUse           steer;
+} DvRowExtras;
+
+/* step_extras' features. */
+enum { DV_STEP_LORA = 1, DV_STEP_STEER = 2 };
+
 /* One step's rows. Exactly one of tokens (l0 == 0) and x (l0 > 0) is set. */
 typedef struct {
     int                  n;       /* rows, 1..max_rows */
@@ -392,6 +413,10 @@ typedef struct {
                                    * gives the row -1 from end_ids. Read only for
                                    * a want-2 row, which an older host never
                                    * sends. ABI DV_ABI_END_IDS */
+    const DvRowExtras   *extras;  /* [n] or NULL (no row has any): each row's
+                                   * adapter and steering, sent only to a
+                                   * part whose step_extras applies them.
+                                   * ABI DV_ABI_STEP_EXTRAS */
 } DvStep;
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
@@ -670,6 +695,12 @@ typedef struct DvBackendOps {
      *     split's expert cache, which runs the host's arithmetic.
      * ABI DV_ABI_PART_KERNELS; NULL: unknown (dv_part_kernels). */
     void (*part_kernels)(const DvPart *p, char *buf, size_t cap);
+    /* The DV_STEP_* features p applies to a step's rows from
+     * DvStep.extras; for each one it does not, why (a static string, the
+     * feature's name in it) into why[0] (LoRA) and why[1] (steering) when
+     * why is not NULL. ABI DV_ABI_STEP_EXTRAS; NULL: none
+     * (dv_part_step_extras). */
+    unsigned (*step_extras)(const DvPart *p, const char *why[2]);
 } DvBackendOps;
 
 /* DvHostFfn.stream_rows' "the device's fixed count" (row 5-259). A module
@@ -722,6 +753,18 @@ static inline void dv_part_kernels(const DvBackendOps *ops, const DvPart *p, cha
                                    size_t cap) {
     if (cap) buf[0] = '\0';
     if (dv_op_has(ops, part_kernels) && cap) ops->part_kernels(p, buf, cap);
+}
+
+/* The DV_STEP_* features part p applies (DvBackendOps.step_extras), why[]
+ * set for the others; 0 with "<module> parts do not" reasons when ops'
+ * module has no such op (an older module, the isolate proxy). */
+static inline unsigned dv_part_step_extras(const DvBackendOps *ops, const DvPart *p,
+                                           const char *why[2]) {
+    if (why) {
+        why[0] = "LoRA adapters do not run on this backend's parts";
+        why[1] = "steering does not run on this backend's parts";
+    }
+    return dv_op_has(ops, step_extras) ? ops->step_extras(p, why) : 0u;
 }
 
 /* Appends "key=value" to a part_kernels line in buf (a space before it

@@ -362,7 +362,7 @@ static void test_cpu_whole_model(void) {
         for (int r = 0; r < n; r++) st[r] = &ref[sl[r]];
         TEST_ASSERT(transformer_forward_multi_ex(tk, ps, st, n, wt, &M.config, &M.weights, &sb,
                                                  &M.moe_config, tp, want_l) == TN_OK, "reference step");
-        DvStep s = { n, tk, NULL, ps, sl, wt, NULL };
+        DvStep s = { n, tk, NULL, ps, sl, wt, NULL, NULL };
         int fd = 0;
         TEST_ASSERT(ops->begin(p, &s, &fd) == 0 && fd == -1, "CPU step runs synchronously");
         float *got = ops->end(p);
@@ -409,7 +409,7 @@ static void test_abi12_fd_step(void) {
     DvDevice *d = ops->open(0, err, sizeof(err));
     DvPart *p = d ? ops->part_create(d, NULL, NULL, NULL, err, sizeof(err)) : NULL;
     int tok = 1, pos = 0, slot = 0;
-    DvStep s = { 1, &tok, NULL, &pos, &slot, NULL, NULL };
+    DvStep s = { 1, &tok, NULL, &pos, &slot, NULL, NULL, NULL };
     DvFence f;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);

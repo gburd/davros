@@ -970,6 +970,7 @@ static const DvBackendOps g_ops = {
     NULL,                            /* end_ids: a prefill part wants no logits */
     NULL, NULL,                      /* seq_arm, seq_settle: no recurrent model */
     NULL,                            /* part_kernels: unknown */
+    NULL,                            /* step_extras: no adapter, no steering */
 };
 
 #if defined(_WIN32)

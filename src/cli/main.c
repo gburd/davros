@@ -505,6 +505,8 @@ static int one_shot_mode(CliApp *app, void *arg) {
     memset(&st, 0, sizeof(st));
     if (run_vision(app, &o->vision)) return 130;
     args_fill_gen_params(o->args, &gp);
+    /* --device --lora: the engine's slot runs the job's adapter. */
+    if (cli_app_dev(app)) gp.lora = o->s->active_lora;
     /* --device: the prompt goes through the engine's batch core, as a
      * server request does (row 5-11); its text ends as one_shot_job's. */
     const int rc = cli_app_dev(app)
@@ -642,6 +644,17 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
                                mm->src_kind == SRC_KIND_GGUF ? mm->gguf_hdr : NULL,
                                a->moe_cache_mib, a->ctx_size > 0 };
     if (device_setup(c, mm->p, mm->w, mm->mc, mm->tp, mm->s->max_seq_len, &dso) != 0) return 1;
+    /* The CLI's --lora and --control-vector, which the device's parts must
+     * apply as the CPU would (a server's adapters device_setup checked). */
+    if (mm->s->active_lora && !(c->extras & DV_STEP_LORA)) {
+        fprintf(stderr, "Error: --device %s: --lora: %s\n", a->device, c->extras_why[0]);
+        return 1;
+    }
+    if (a->steer && !(c->extras & DV_STEP_STEER)) {
+        fprintf(stderr, "Error: --device %s: --control-vector: %s\n", a->device,
+                c->extras_why[1]);
+        return 1;
+    }
     device_note_kv_types(c, mm->p, mm->mc);
     device_note_kernels(c, mm->p);
     /* The layers left on the CPU get the Q8_0 16-row form now. The parts
@@ -1541,13 +1554,13 @@ static int davros_main(int argc, char **argv) {
 
     /* ROADMAP 3.16: --control-vector files, the default steering of every
      * generation (args_fill_gen_params) and the vectors a server request
-     * may pick by name. The CPU forward pass applies them; a model that
-     * runs elsewhere would silently ignore them, so those are refused. */
+     * may pick by name. The CPU forward pass applies them, and a device's
+     * parts where they say so (place_devices checks); a model that runs
+     * elsewhere would silently ignore them, so those are refused. */
     if (args.n_cvec > 0) {
         const char *nosteer = mc.is_nemotron_h ? "nemotron_h_moe models"
                             : (mc.has_linear_attn || mc.has_mla || w.q35_is_q2_0_model) ? "this architecture"
-                            : args.remote_layers ? "--remote-layers"
-                            : (args.device && strcmp(args.device, "cpu") != 0) ? "--device" : NULL;
+                            : args.remote_layers ? "--remote-layers" : NULL;
         const char *paths[STEER_MAX_VECTORS];
         for (int i = 0; i < args.n_cvec; i++) paths[i] = args.cvec_path[i];
         if (nosteer) {

@@ -253,6 +253,14 @@ static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
         if (s->slot[r] < 0 || s->slot[r] >= p->spec.n_slots) return -1;
         p->row_state[r] = &p->slots[s->slot[r]];
     }
+    /* The rows' adapters and steering, which the forward pass reads from
+     * their RunStates (a slot's rows are one sequence's, so they agree). */
+    for (int r = 0; r < s->n; r++) {
+        RunState *rs = p->row_state[r];
+        rs->active_lora = s->extras ? s->extras[r].lora : NULL;
+        if (s->extras) rs->steer = s->extras[r].steer;
+        else memset(&rs->steer, 0, sizeof(rs->steer));
+    }
     unsigned long long t0 = now_ns();
     TernaryError e = p->abs
         ? transformer_forward_layers(s->tokens, s->x, s->pos, p->row_state, s->n, p->spec.l0,
@@ -441,6 +449,14 @@ static void cpu_part_kernels(const DvPart *p, char *buf, size_t cap) {
     dv_kernels_add(buf, cap, "cpu_copy", v);
 }
 
+/* A CPU part runs the CPU's own forward pass, which applies both where
+ * the CPU does. */
+static unsigned cpu_step_extras(const DvPart *p, const char *why[2]) {
+    (void)p;
+    (void)why;
+    return DV_STEP_LORA | DV_STEP_STEER;
+}
+
 static const DvBackendOps g_cpu_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "cpu",
     cpu_list, cpu_open, cpu_close, cpu_device_name, cpu_device_memory,
@@ -459,6 +475,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL,         /* end_ids: the host samples the CPU's logits */
     NULL, NULL,   /* seq_arm, seq_settle: the parts refuse recurrent models */
     cpu_part_kernels,
+    cpu_step_extras,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

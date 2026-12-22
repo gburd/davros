@@ -255,6 +255,7 @@ static const DvBackendOps g_ops = {
     cb_end_ids,
     cb_seq_arm, cb_seq_settle,
     cb_part_kernels,
+    NULL,   /* step_extras: no adapter or steering on its parts yet */
 };
 
 #if defined(_WIN32)

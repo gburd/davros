@@ -122,6 +122,7 @@ typedef struct {
     int       *part_slot;                  /* the slot as the route's parts number it */
     unsigned char *row_want;
     DvMask        *row_mask;      /* a want-2 row's EOS-masked ids (gen_session_greedy_mask) */
+    DvRowExtras   *row_extras;    /* each row's adapter and steering, for the parts (stage_begin) */
     const int     *ids;           /* this step's greedy ids by wanted row (end_ids), or NULL */
     /* Prompt-only rows (gp->pool_out) whose final-norm hidden state the
      * job's pooling takes, and those states, packed in row order. */
@@ -2866,11 +2867,26 @@ static void stage_collect(BatchCore *bc, int gi) {
 /* Begins part gr->stage for group gi. Returns 1 with the part's fence in
  * *f (none when the step already finished: collect at once), 0 when the
  * part failed (the rows' sessions were ended). */
+/* The step's rows' adapters and steering into gr->row_extras, from their
+ * slots' RunStates (set when the job took its slot); NULL when no row has
+ * either. A model whose parts do not all apply them refuses both before a
+ * job runs (device_setup's extras check), so every part gets the array. */
+static const DvRowExtras *step_extras(Group *gr) {
+    int any = 0;
+    for (int r = 0; r < gr->rows; r++) {
+        const RunState *s = gr->row_state[r];
+        gr->row_extras[r].lora = s->active_lora;
+        gr->row_extras[r].steer = s->steer;
+        any |= s->active_lora != NULL || (s->steer.v && s->steer.scale != 0.0f);
+    }
+    return any ? gr->row_extras : NULL;
+}
+
 static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage;
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
-                  gr->part_slot, gr->row_want, gr->row_mask };
+                  gr->part_slot, gr->row_want, gr->row_mask, step_extras(gr) };
     if (dv_part_begin(bc->opt.ops[p], bc->opt.part[p], &st, f) != 0) {
         atomic_store(&bc->holder[p], -1);
         stage_failed(bc, gi, p);
@@ -3659,7 +3675,7 @@ static void free_all(BatchCore *bc) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
         free(gr->part_slot); free(gr->row_want); free(gr->row_spec); free(gr->order); free(gr->count); free(gr->x);
-        free(gr->row_pool); free(gr->pool_x); free(gr->row_mask);
+        free(gr->row_pool); free(gr->pool_x); free(gr->row_mask); free(gr->row_extras);
         free(gr->row0); free(gr->out0);
     }
     if (bc->mu) xtc_amutex_destroy(bc->mu);
@@ -3723,6 +3739,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->part_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->row_want = (unsigned char *)malloc((size_t)rows);
     gr->row_mask = (DvMask *)calloc((size_t)rows, sizeof(DvMask));
+    gr->row_extras = (DvRowExtras *)calloc((size_t)rows, sizeof(DvRowExtras));
     gr->row_pool = (unsigned char *)calloc((size_t)rows, 1);
     gr->pool_x = (float *)malloc((size_t)rows * (size_t)bc->cfg->dim * sizeof(float));
     gr->row_spec = (unsigned char *)calloc((size_t)rows, 1);
@@ -3736,7 +3753,8 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     scale_set(&gr->scale, 1.0);
     spec_policy_init(&gr->spec);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
-           gr->row_want && gr->row_mask && gr->row_pool && gr->pool_x && gr->row_spec &&
+           gr->row_want && gr->row_mask && gr->row_extras && gr->row_pool && gr->pool_x &&
+           gr->row_spec &&
            gr->order && gr->count && gr->row0 && gr->out0 &&
            (gr->p1 - gr->p0 <= 1 || gr->x);
 }

@@ -115,8 +115,8 @@ static void test_config_reflects_defaults_and_limits(void) {
     TEST_ASSERT(strstr(j, "\"parallel\":{\"slots\":1,\"requested\":1,\"batch_tokens\":128") != NULL,
                 "parallel: sequential by default, batch size published");
     TEST_ASSERT(strstr(j, "\"device\":{\"kind\":\"cpu\",\"name\":null,\"attention\":null,"
-                          "\"gpu_layers\":0,\"kernels\":null,\"kv_type\":null,"
-                          "\"prefill\":null}") != NULL,
+                          "\"gpu_layers\":0,\"kernels\":null,\"lora\":null,\"steering\":null,"
+                          "\"kv_type\":null,\"prefill\":null}") != NULL,
                 "device: cpu by default");
     TEST_ASSERT(strstr(j, "\"placement\":{\"mode\":\"single\",\"gpu_layers\":0,"
                           "\"moe_cpu_layers\":0,\"moe_cache_mib\":0,\"moe_cache\":null,"
@@ -241,6 +241,12 @@ static void fake_kernels(const DvPart *p, char *buf, size_t cap) {
     snprintf(buf, cap, "coopmat=off:DAVROS_VK_NO_COOPMAT prompt_q8_0=q8_cm+q8mm");
 }
 
+static unsigned fake_extras(const DvPart *p, const char *why[2]) {
+    (void)p;
+    (void)why;
+    return DV_STEP_LORA | DV_STEP_STEER;
+}
+
 static void test_config_part_kernels(void) {
     ApiContext ctx; Config cfg;
     make_ctx(&ctx, &cfg);
@@ -251,6 +257,7 @@ static void test_config_part_kernels(void) {
     gpu.device_name = fake_name;
     gpu.attention = fake_attention;
     gpu.part_kernels = fake_kernels;
+    gpu.step_extras = fake_extras;
     old = gpu;
     old.size = (uint32_t)offsetof(DvBackendOps, part_kernels);   /* a module of ABI 26 */
     old.abi = DV_ABI_HOST_FFN_ROUTE;
@@ -266,6 +273,18 @@ static void test_config_part_kernels(void) {
         dv_part_kernels(ctx.part_ops[i], ctx.parts[i], ctx.part_kernels[i],
                         sizeof(ctx.part_kernels[i]));
     TEST_ASSERT(ctx.part_kernels[0][0] == '\0', "a module of ABI 26 has no part_kernels: empty");
+    /* Row 5-93: what each part applies of a request's adapter and steering (device_setup's
+     * extras check); the older module applies neither, so the model takes neither. */
+    const char *why[2];
+    ctx.extras = DV_STEP_LORA | DV_STEP_STEER;
+    for (int i = 0; i < 2; i++) {
+        ctx.part_extras[i] = dv_part_step_extras(ctx.part_ops[i], ctx.parts[i], why);
+        if (!(ctx.part_extras[i] & DV_STEP_LORA)) ctx.extras_why[0] = why[0];
+        if (!(ctx.part_extras[i] & DV_STEP_STEER)) ctx.extras_why[1] = why[1];
+        ctx.extras &= ctx.part_extras[i];
+    }
+    TEST_ASSERT(ctx.part_extras[0] == 0 && ctx.part_extras[1] == (DV_STEP_LORA | DV_STEP_STEER),
+                "step_extras: none for a module without the op, both for the GPU part");
     char *j = api_config_json(&ctx);
     TEST_ASSERT(j != NULL, "json built");
     const char *obj = "\"kernels\":{\"coopmat\":\"off:DAVROS_VK_NO_COOPMAT\","
@@ -278,6 +297,13 @@ static void test_config_part_kernels(void) {
     const char *unk = parts ? strstr(parts, "\"kernels\":\"unknown\"") : NULL;
     TEST_ASSERT(unk != NULL, "parts[0].kernels: unknown for the older module");
     TEST_ASSERT(unk && strstr(unk, obj) != NULL, "parts[1].kernels: its line as an object");
+    TEST_ASSERT(dev && strstr(dev, "\"lora\":{\"on\":false,\"why\":\"LoRA adapters do not run on "
+                                   "this backend's parts\"}") != NULL,
+                "device.lora: off, with the reason of the part that lacks it");
+    TEST_ASSERT(dev && strstr(dev, "\"steering\":{\"on\":false,") != NULL, "device.steering: off");
+    TEST_ASSERT(unk && strstr(unk, "\"lora\":false,\"steering\":false") != NULL &&
+                    strstr(unk, "\"lora\":true,\"steering\":true") != NULL,
+                "parts[i].lora and steering: what each part applies");
     free(j);
     server_config_free(&ctx.server_config);
 }

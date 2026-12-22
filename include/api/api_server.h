@@ -190,6 +190,13 @@ typedef struct {
     /* The kernels each part runs (DvBackendOps.part_kernels' line;
      * device_note_kernels): "" when its module cannot say. */
     char             part_kernels[API_MAX_PARTS][384];
+    /* The DV_STEP_* features each part applies (dv_part_step_extras), what
+     * all of them do (extras: what the model's requests may use) and, for a
+     * feature some part lacks, why (extras_why[0] LoRA, [1] steering;
+     * device_setup's extras check). */
+    unsigned         part_extras[API_MAX_PARTS];
+    unsigned         extras;
+    const char      *extras_why[2];
     int              n_parts;
     /* A --device list (ROADMAP 5.6): the parts are on several devices in
      * list order, part_l0 their layer ranges; one device thread each. */

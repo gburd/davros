@@ -526,6 +526,19 @@ static char *config_json_here(const ApiContext *ctx) {
     jb_raw(&jb, ","); jb_key(&jb, "kernels");
     if (gi >= 0) kernels_json(&jb, ctx->part_kernels[gi]);
     else jb_raw(&jb, "null");
+    /* Whether every part applies a request's adapter and steering, and
+     * why not (row 5-93): an object per feature, null with no parts. */
+    for (int f = 0; f < 2; f++) {
+        jb_raw(&jb, ","); jb_key(&jb, f ? "steering" : "lora");
+        if (!ctx || ctx->n_parts == 0) {
+            jb_raw(&jb, "null");
+            continue;
+        }
+        const int on = (ctx->extras & (1u << f)) != 0;
+        jb_raw(&jb, "{"); jb_key(&jb, "on"); jb_bool(&jb, on);
+        jb_raw(&jb, ","); jb_key(&jb, "why"); jb_str(&jb, on ? NULL : ctx->extras_why[f]);
+        jb_raw(&jb, "}");
+    }
     /* The KV cache the GPU part holds (runtime.kv_type is the CPU's). */
     jb_raw(&jb, ","); jb_key(&jb, "kv_type");
     jb_str(&jb, ctx && ctx->gpu_part && ctx->n_parts > 0 ? ctx->part_kv[ctx->n_parts - 1] : NULL);
@@ -637,6 +650,11 @@ static char *config_json_here(const ApiContext *ctx) {
             jb_int(&jb, ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1);
             jb_raw(&jb, ","); jb_key(&jb, "kv_type"); jb_str(&jb, ctx->part_kv[i]);
             jb_raw(&jb, ","); jb_key(&jb, "kernels"); kernels_json(&jb, ctx->part_kernels[i]);
+            /* What the part applies of a request's adapter and steering. */
+            jb_raw(&jb, ","); jb_key(&jb, "lora");
+            jb_bool(&jb, (ctx->part_extras[i] & DV_STEP_LORA) != 0);
+            jb_raw(&jb, ","); jb_key(&jb, "steering");
+            jb_bool(&jb, (ctx->part_extras[i] & DV_STEP_STEER) != 0);
             /* Every GPU of the part, the first being "name". */
             jb_raw(&jb, ","); jb_key(&jb, "devices"); jb_raw(&jb, "[");
             for (int r = 0; r < (ctx->part_tp[i] > 1 ? ctx->part_tp[i] : 1); r++) {
