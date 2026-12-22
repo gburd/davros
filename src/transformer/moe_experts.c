@@ -193,20 +193,10 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
     }
 }
 
-/* Software prefetch distance in rows (2026-10-21). Single-core streaming on
- * the dev host went 7.3 -> 9.3 GB/s with a ~512 B-ahead software prefetch;
- * the expert GEMVs are latency-bound per core, so each task prefetches the
- * row it will need MOE_PF_ROWS rows from now (gate + up, or down). */
-#define MOE_PF_ROWS 2
-
 /* Uses from which the activation step is spread over the pool: below it
  * (one decode row: top-k + a shared expert) a dispatch costs more than the
  * ~11K elements of work. */
 #define MOE_ACT_DISPATCH_USES 16
-
-static inline void prefetch_row(const uint8_t *p, size_t bytes) {
-    for (size_t o = 0; o < bytes; o += 64) TN_PREFETCH_T1(p + o);
-}
 
 /* Uses taken per call of the K-quant multi-vector row dots below. */
 #define MOE_KQ_CHUNK 16
@@ -261,7 +251,6 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
             /* Not gated: the up dot goes where act() reads (g). */
             for (int rr = r; rr < aend; rr++) {
                 const size_t li = (size_t)(rr - base);
-                if (rr + MOE_PF_ROWS < aend) prefetch_row(jb->w_up + (li + MOE_PF_ROWS) * ub, ub);
                 const uint8_t *urow = jb->w_up + li * ub;
                 const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
                 if (i1 - i0 > 1 && has_kq_multi(jb->up_type)) {
@@ -287,10 +276,6 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
         const size_t gb = row_bytes(jb->gate_type, m->dim);
         for (int rr = r; rr < aend; rr++) {
             const size_t li = (size_t)(rr - base);
-            if (rr + MOE_PF_ROWS < aend) {
-                prefetch_row(jb->w_gate + (li + MOE_PF_ROWS) * gb, gb);
-                prefetch_row(jb->w_up   + (li + MOE_PF_ROWS) * ub, ub);
-            }
             const uint8_t *grow = jb->w_gate + li * gb, *urow = jb->w_up + li * ub;
             const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
             if (i1 - i0 > 1 && has_kq_multi(jb->gate_type) && has_kq_multi(jb->up_type)) {
@@ -411,8 +396,6 @@ static void phase2_one_row(const MoEPlan *m, int start, int end) {
         const void *hq = m->hq + m->hq_off[us];
         const float wgt = r->weight[p];
         for (int o = start; o < end; o++) {
-            if (o + MOE_PF_ROWS < end)
-                prefetch_row(jb->w_down + (size_t)(o + MOE_PF_ROWS) * rb, rb);
             const float d = rowdot(jb->down_type, jb->w_down + (size_t)o * rb, hq,
                                    jb->hdim, m->vq4, m->vq8);
             r->out[o] += wgt * (jb->b_down ? d + jb->b_down[o] : d);
@@ -434,8 +417,6 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
         const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
         const int kq = i1 - i0 > 1 && has_kq_multi(jb->down_type);
         for (int o = start; o < end; o++) {
-            if (o + MOE_PF_ROWS < end)
-                prefetch_row(jb->w_down + (size_t)(o + MOE_PF_ROWS) * rb, rb);
             const uint8_t *row = jb->w_down + (size_t)o * rb;
             if (kq) {
                 for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {

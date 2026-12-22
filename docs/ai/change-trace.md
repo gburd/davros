@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: no software prefetch in the MoE expert kernels (wip/w9-cpumoe3, row 5-254)
+
+- What: moe_experts.c's prefetch_row (a prefetcht1 per 64-byte line of the gate and up, or down,
+  rows MOE_PF_ROWS ahead) is gone from phase 1 and phase 2.
+- Why: on thor's GPT-OSS decode profile phase1_task's own samples were nearly all its prefetch
+  loops. floki (i7-12800H, 12 threads on 6 P-cores + SMT, tg64 after pp16, 6 rounds rotated):
+  GPT-OSS-20B MXFP4 +9-12% (rounds 0-3, A/A within 2%), Qwen3-30B-A3B Q4_K +4.3% (A/A 0.996-1.004),
+  Qwen1.5-MoE Q8_0 +8% at the best rounds (NOISY host). thor (48 threads, one a core):
+  Qwen3-Coder and Qwen4, prompt and decode, within 0.5%. Same bits in every arm.
+- Tests: none; the change removes hints only (the A/B's all-logits hashes show equal bits).
+- Affected: src/transformer/moe_experts.c, CHANGELOG.md.
+
 ### 2026-12-22: Gemma 2 on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
 
 - What: Gemma 2's attention soft-cap (a score s becomes cap tanh(s / cap) after the scale and
