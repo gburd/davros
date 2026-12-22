@@ -1522,6 +1522,33 @@ static void route_v3_parts(void) {
     free(lg);
 }
 
+/* warp_sum's butterfly over 32 values, as the kernels run it: lane l adds
+ * lane l ^ o's value for o = 16 .. 1 (every lane ends with lane 0's). */
+static float warp_sum_model(const float *v0) {
+    float v[32], u[32];
+    memcpy(v, v0, sizeof(v));
+    for (int o = 16; o > 0; o >>= 1) {
+        for (int l = 0; l < 32; l++) u[l] = v[l] + v[l ^ o];
+        memcpy(v, u, sizeof(v));
+    }
+    return v[0];
+}
+
+/* cu_rmsnorm's row as its 256 threads take it: thread t sums the squares of
+ * elements t, t + 256, ... in index order (multiply-adds fused, as nvcc
+ * contracts them), then block_sum's two warp_sum rounds. */
+static void rmsnorm_model(const float *x, const float *w, float *out, int n, float eps) {
+    float t[256], ws[32] = { 0 };
+    for (int i = 0; i < 256; i++) {
+        float s = 0.0f;
+        for (int j = i; j < n; j += 256) s = fmaf(x[j], x[j], s);
+        t[i] = s;
+    }
+    for (int k = 0; k < 8; k++) ws[k] = warp_sum_model(t + 32 * k);
+    const float sc = 1.0f / sqrtf(warp_sum_model(ws) / (float)n + eps);
+    for (int j = 0; j < n; j++) out[j] = x[j] * sc * w[j];
+}
+
 /* Part 8: the F16 outputs of cu_rmsnorm_h and cu_act_mul_h. */
 static void f16_out_parts(void) {
     enum { R = 5, N = 1000, R32 = 2 };
@@ -1539,6 +1566,13 @@ static void f16_out_parts(void) {
     x[3] = 3e5f;   /* a row whose norm stays in range, and a product past F16's */
     u[N + 1] = 1e5f;
     x[N + 1] = 4.0f;
+    /* Row 4 zero but for thread 0's four elements, 1000 and three 0.17s:
+     * one at a time, each 0.17 squared falls below half an ulp of the
+     * running 1e6 and drops out; summed in pairs first, two of them do not,
+     * and the row's scale moves. */
+    for (int i = 0; i < N; i++) x[4 * N + i] = 0.0f;
+    x[4 * N] = 1000.0f;
+    x[4 * N + 256] = x[4 * N + 512] = x[4 * N + 768] = 0.17f;
     float *x_d = (float *)dev_copy(x, E * 4), *w_d = (float *)dev_copy(w, N * 4);
     float *u_d = (float *)dev_copy(u, E * 4), *o_d = (float *)dev_copy(NULL, E * 4);
     float *g_d = (float *)dev_copy(NULL, E * 4);
@@ -1558,6 +1592,16 @@ static void f16_out_parts(void) {
                     cudaMemcpy(ha, h_d, E * 2, cudaMemcpyDeviceToHost) == cudaSuccess,
                     "run the norms");
         int untouched = 1;
+        /* cu_rmsnorm sums a thread's elements in index order however many
+         * loads it has in flight (row 5-244): its rows have the bits of a
+         * one-at-a-time loop's. */
+        int model = 1;
+        for (int r = 0; r < R; r++) {
+            float m[N];
+            rmsnorm_model(x + (size_t)r * N, w, m, N, 1e-5f);
+            model &= memcmp(m, a + (size_t)r * N, sizeof(m)) == 0;
+        }
+        TEST_ASSERT(model, "cu_rmsnorm: each row has the one-at-a-time loop's bits");
         for (size_t i = (size_t)R32 * N; i < E; i++) {
             uint32_t v;
             memcpy(&v, &b[i], 4);

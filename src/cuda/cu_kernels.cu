@@ -1361,17 +1361,44 @@ extern "C" int cu_f32_to_f16(void *st, const float *x, void *dst, size_t count) 
 }
 
 /* oh (NULL: none) takes each output's F16 rounding as well (half_sat);
- * out takes rows [0, rows32) only. */
+ * out takes rows [0, rows32) only. A thread has four of its elements in
+ * flight at a time (a row is a few loads a thread, each a full memory
+ * latency when issued one by one) and sums them in index order, as a
+ * one-at-a-time loop does, so the bits are that loop's. x and out may be
+ * the same rows: a thread writes only the elements it read. */
 __global__ void rmsnorm_kernel(const float *x, const float *w, float *out, __half *oh, int n,
                                int rows32, float eps) {
     const float *xr = x + (size_t)blockIdx.x * n;
     float *o = out + (size_t)blockIdx.x * n;
-    const int f32 = (int)blockIdx.x < rows32;
+    const int f32 = (int)blockIdx.x < rows32, B = (int)blockDim.x;
     float ss = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
+    int i = threadIdx.x;
+    for (; i + 3 * B < n; i += 4 * B) {
+        const float a = xr[i], b = xr[i + B], c = xr[i + 2 * B], e = xr[i + 3 * B];
+        ss += a * a;
+        ss += b * b;
+        ss += c * c;
+        ss += e * e;
+    }
+    for (; i < n; i += B) ss += xr[i] * xr[i];
     ss = block_sum(ss);
     float sc = 1.0f / sqrtf(ss / (float)n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    i = threadIdx.x;
+    for (; i + 3 * B < n; i += 4 * B) {
+        float v[4], g[4];
+#pragma unroll
+        for (int t = 0; t < 4; t++) {
+            v[t] = xr[i + t * B];
+            g[t] = w[i + t * B];
+        }
+#pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const float y = v[t] * sc * g[t];
+            if (f32) o[i + t * B] = y;
+            if (oh) oh[(size_t)blockIdx.x * n + i + t * B] = half_sat(y);
+        }
+    }
+    for (; i < n; i += B) {
         const float v = xr[i] * sc * w[i];
         if (f32) o[i] = v;
         if (oh) oh[(size_t)blockIdx.x * n + i] = half_sat(v);
@@ -1521,7 +1548,7 @@ __global__ void rope_kernel(float *q, float *k, const int *pos, const float *fre
                             CuRope p) {
     int r = blockIdx.x, half_ = p.rot / 2, total = (nq + nk) * half_;
     float fpos = (float)pos[r];
-    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+    for (int t = blockIdx.y * blockDim.x + threadIdx.x; t < total; t += blockDim.x * gridDim.y) {
         int h = t / half_, i = t % half_;
         float th_ext = fpos * freq[i], th = p.freq_scale * th_ext, ms = p.attn_factor;
         if (p.ext_factor != 0.0f) {
@@ -1542,7 +1569,11 @@ __global__ void rope_kernel(float *q, float *k, const int *pos, const float *fre
 
 extern "C" int cu_rope(void *st, float *q, float *k, const int *pos, const float *freq, int rows, int nq, int nk,
                        int hd, const CuRope *r) {
-    rope_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(q, k, pos, freq, nq, nk, hd, *r);
+    /* A row's pairs over several blocks: one block's sines and cosines
+     * took 11.5 us a decode row on Gemma 4 31B's 48 heads (sm_120). */
+    const int total = (nq + nk) * (r->rot / 2);
+    const dim3 g((unsigned)rows, (unsigned)((total + 255) / 256));
+    rope_kernel<<<g, 256, 0, ST(st)>>>(q, k, pos, freq, nq, nk, hd, *r);
     return LAUNCHED();
 }
 
