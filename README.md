@@ -130,7 +130,8 @@ template; davros replaces it at load with the model card's.
   runs out the newest request is preempted and recomputed later (`--max-batched-tokens` and
   `--max-seqs` bound a step)
 - Sampling controls, JSON mode (`--json`), speculative decoding (`--draft-model`, which also takes
-  a Qwen4 MTP file or a DeepSeek-V3/GLM model's own nextn layer; in the server also
+  a Qwen4 MTP file, a DeepSeek-V3/GLM model's own nextn layer or, in the server on the CPU, a
+  DFlash draft; in the server also
   `--spec auto|ngram`, the same text either way), best-of-N
   (`--best-of`) and tree search (`--mcts`)
 - LoRA adapters (`--lora`), image input (`--vision`), RAG memory (`--memory-db`, dense llama-family

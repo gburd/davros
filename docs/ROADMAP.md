@@ -102,7 +102,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 | `/v1/responses`, `/v1/messages` (Anthropic) | Y | Y | Y | Y | Y | Y (`/v1/messages/count_tokens` too; no exact tool-call replay) | 3.12 |
 | Ollama's native API (`/api/*`) | N | Y | N | N | N | Y (chat, generate, embed, tags, show, ps, version) | 3.12 (row 3-98) |
 | Embeddings, rerank | Y | Y | Y | Y | N | Y (CPU, Vulkan, CUDA; including XLM-R and ModernBERT) | 5.9 |
-| Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU; Qwen4 MTP and DeepSeek-V3/GLM nextn drafts; Qwen3.5/3.6 and Qwen4 too; no EAGLE-3) | 3.7 |
+| Speculative decoding in the server | Y | Y | Y | Y | Y (DSpark, MTP) | Y (prompt lookup, draft model on the CPU; Qwen4 MTP and DeepSeek-V3/GLM nextn drafts; DFlash drafts on the CPU; Qwen3.5/3.6 and Qwen4 too; no EAGLE-3) | 3.7 |
 | Multi-LoRA per request | Y | Y | Y | P | N | Y (CPU; mixed adapters in one batch) | 3.8 |
 | Multi-model serving | N | N | N | Y (router) | N | Y (`--serve-model`, `--models-dir`, load and unload at run time; CPU) | 3.14 |
 | Tensor parallel, multi-GPU | Y | Y | Y | P | Y (CUDA, RDMA) | P (layers over up to 16 GPUs as a pipeline, one group each; tensor parallel on CUDA) | 5.6 |
@@ -185,7 +185,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
 | Gemma 2, 3n and 4 (26B and E2B/E4B), Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12, Gemma 4 31B since 2026-12-14, Qwen3.5/3.6 and Qwen4 since 2026-12-18) | 5.2 (rows 5-13, 5-243) |
 | The REPL on a GPU `--device` (the CLI's `--prompt` runs there since 2026-12-11) | 5.2 (row 5-225) |
-| EAGLE-3, DFlash and DSpark drafts (MTP and nextn drafts done 2026-12-11) | 3.7 (rows 5-200, 3-113) |
+| EAGLE-3, DFlash 2 and DSpark drafts, and DFlash beside device parts (MTP and nextn drafts done 2026-12-11, DFlash on the CPU 2026-12-21) | 3.7 (rows 5-200, 3-113) |
 | Audio endpoints (`/v1/rerank` and `/v1/systemone` done 2026-11-25) | 3.24 |
 | HTTP keep-alive; a bind address for HTTPS off-host | 3.20 |
 | OTLP traces | 3.26 |
@@ -722,6 +722,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    4), so they are opt-in and `--spec auto` drafts nothing on a CPU-only server. Open: where the
    nextn step's time goes (3-120), EAGLE-3 (not started: llama.cpp has no converter), DFlash and
    DSpark (3-113).)
+   (**2026-12-21**, row 3-113: `--draft-model` takes a DFlash draft, llama.cpp's `dflash` GGUF
+   (z-lab's Qwen3-4B-DFlash-b16 for Qwen3-4B): the server feeds it the model's hidden rows at the
+   draft's tap layers and it drafts a block per pass, on the CPU, with the `--spec off` text (an
+   arnold e2e on Qwen3-4B Q8_0 kept 105 drafts over 4 requests). Open: DFlash beside device parts
+   (the parts must hand back hidden rows, which an MTP head beside a GPU part needs too, 5-265),
+   DFlash 2 and DSpark heads (refused at load), and speed against llama.cpp's draft-dflash.)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M) (**2026-11-22**: `--engines N` built: each
