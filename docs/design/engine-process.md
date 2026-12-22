@@ -806,11 +806,11 @@ reported against report 44, with the numbers added to its draft.
 Windows stays refused because of report 50 (a Windows parent never receives a live
 child's `xtc_xproc_parent_send`), which this design does not change.
 
-A third came up in phase 2, drafted as libxtc report 57
-(`57-xproc-send-from-fiber-fails-on-full-socket.md`): `xtc_xproc_send` and
-`xtc_xproc_parent_send` from a fiber fail on a full socket instead of parking, because the wait
-registers the channel's fd, which libxtc's own reader of it has registered already. Until it is
-fixed both directions send from a blocking-pool thread, where a full socket waits in `poll(2)`.
+A third came up in phase 2, libxtc report 57: through v2026.12.18 `xtc_xproc_send` and
+`xtc_xproc_parent_send` from a fiber failed on a full socket instead of parking, because the wait
+registered the channel's fd, which libxtc's own reader of it had registered already. Since
+v2026.12.21 each side's senders write through their own `dup(2)` of the channel, so both
+directions send from their sender fiber, which parks while the socket is full.
 
 ## 11. As built (phase 2)
 

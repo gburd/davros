@@ -53,7 +53,7 @@
   EngineShared and engine_counters(); EP_CONFIG and EP_TEXT_CALL give /v1/config and /metrics
   from the child; traces count steps in the child (DV_TAIL_STEPS). Encoder jobs and pooled rows
   cross with their inputs and come back with their outputs after the EpDone (api/job_wire.c);
-  frames past 512 KiB cross as EP_CHUNK pieces, sent from the blocking pool (libxtc report 57).
+  frames past 512 KiB cross as EP_CHUNK pieces.
   --engines N run in the one child; LoRA and served-model loads and unloads are state calls
   (engine_link_state) the link replays to each new child before its first job; the server keeps
   a shell of each served model (its tokenizer and config; the engine process loads it whole)

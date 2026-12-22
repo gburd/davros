@@ -15,7 +15,6 @@
 
 #include <xtc.h>
 #include <xtc_app.h>
-#include <xtc_blocking.h>
 #include <xtc_proc.h>
 #include <xtc_recovery.h>
 #include <xtc_xproc.h>
@@ -91,22 +90,10 @@ typedef struct {
 
 static ParentLink g_parent;
 
-/* One frame onto the channel from a blocking-pool thread, where a full
- * socket is waited for in poll(2). On a fiber, libxtc 2026.12.12 fails the
- * send instead of parking (libxtc report 57: the wait registers the
- * channel's fd, which libxtc's own reader of it has registered already). */
-typedef struct { xtc_xproc_t *child; const void *frame; size_t len; } ChannelSend;
-
-static int channel_send_off_loop(void *arg) {
-    const ChannelSend *c = (const ChannelSend *)arg;
-    return c->child ? xtc_xproc_send(c->child, c->frame, c->len)
-                    : xtc_xproc_parent_send(c->frame, c->len);
-}
-
+/* One frame onto the channel from the sending fiber, which parks while
+ * the socket is full (child is NULL in the child: to the parent). */
 static int channel_send(xtc_xproc_t *child, const void *frame, size_t len) {
-    ChannelSend c = { child, frame, len };
-    int rc = XTC_E_INTERNAL;
-    if (xtc_blocking_run(channel_send_off_loop, &c, &rc) != XTC_OK) return -1;
+    int rc = child ? xtc_xproc_send(child, frame, len) : xtc_xproc_parent_send(frame, len);
     return rc == XTC_OK ? 0 : -1;
 }
 
