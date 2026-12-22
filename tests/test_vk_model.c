@@ -674,31 +674,35 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
 }
 
 /* Part 23 (row 5-13, 2026-12-21): SmolLM3's NoPE layers (every fourth layer leaves Q and K
- * unrotated), planted into the test model where the CPU reference is the wide-head attention
- * (qwen3moe_attention.c, the one that reads nope_step, as every SmolLM3 file's is). Slot 0 takes
- * an 8-row prompt step and 8 one-row steps; every row's logits against the CPU fed the same
- * tokens one at a time. A GPU that rotates a NoPE layer is far outside the bound. */
-static void part23_nope(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+ * unrotated) and Gemma 2's attention soft-cap, planted into the test model where the CPU
+ * reference is the wide-head attention (qwen3moe_attention.c, the one that reads both, as every
+ * SmolLM3 and Gemma 2 file's is). Slot 0 takes an 8-row prompt step and 8 one-row steps; every
+ * row's logits against the CPU fed the same tokens one at a time. A GPU that rotates a NoPE layer
+ * or leaves the scores uncapped is far outside the bound. */
+static void part23_nope_softcap(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
     enum { P = 16, PR = 8 };
     const Config saved = M->config;
     const int V = M->config.vocab_size;
     if (!M->moe_config.has_qk_norm) {
-        printf("  (part 23: the CPU reference does not read nope_step here; skipped)\n");
+        printf("  (part 23: the CPU reference does not read nope_step or the soft-cap here; "
+               "skipped)\n");
         return;
     }
     M->config.nope_step = 4;
+    /* Small enough to bend this model's scores. */
+    M->config.attn_softcap = 2.0f;
     float *gl = (float *)malloc((size_t)P * V * sizeof(float));
     char err[256] = "";
     VkModel *g = gl ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 64, PR,
                                       err, sizeof(err)) : NULL;
-    TEST_ASSERT(g != NULL, "upload the model with NoPE layers");
+    TEST_ASSERT(g != NULL, "upload the model with NoPE layers and the soft-cap");
     int seq[P], ps[P], sl[P];
     unsigned char wt[P];
     for (int p = 0; p < P; p++) { seq[p] = toks[p % 8]; ps[p] = p; sl[p] = 0; wt[p] = 1; }
     int ok = g && vk_model_forward(g, seq, ps, sl, wt, PR, gl) == 0;
     for (int p = PR; ok && p < P; p++)
         ok = vk_model_forward(g, &seq[p], &ps[p], &sl[p], &wt[p], 1, gl + (size_t)p * V) == 0;
-    TEST_ASSERT(ok, "gpu steps (NoPE layers)");
+    TEST_ASSERT(ok, "gpu steps (NoPE layers, soft-cap)");
     double worst = 0;
     int same_top = 1;
     M->state->current_pos = 0;
@@ -712,10 +716,11 @@ static void part23_nope(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *to
             same_top = 0;
     }
     double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
-    printf("  SmolLM3's NoPE layers: 8-row step and 8 one-row steps, worst relative L2 %.2e "
-           "(bound %.0e), argmax %s\n", worst, bound, same_top ? "same" : "differs");
+    printf("  SmolLM3's NoPE layers and Gemma 2's soft-cap: 8-row step and 8 one-row steps, "
+           "worst relative L2 %.2e (bound %.0e), argmax %s\n", worst, bound,
+           same_top ? "same" : "differs");
     TEST_ASSERT(ok && worst < bound && same_top,
-                "NoPE layers: logits match the CPU at every position");
+                "NoPE layers and the soft-cap: logits match the CPU at every position");
     vk_model_free(g);
     M->config = saved;
     free(gl);
@@ -1513,6 +1518,10 @@ static void supported_refusals(void) {
     cn.nope_step = 4;
     TEST_ASSERT(vk_model_supported(&cn, &w0, &mc) == NULL,
                 "vk_model_supported takes SmolLM3's NoPE layers");
+    Config cc2 = c0;   /* Gemma 2's attention soft-cap (row 5-13, 2026-12-21) */
+    cc2.attn_softcap = 50.0f;
+    TEST_ASSERT(vk_model_supported(&cc2, &w0, &mc) == NULL,
+                "vk_model_supported takes Gemma 2's attention soft-cap");
     /* Row 5-09 (2026-12-09): sliding windows, partial and LongRoPE (Phi-3), attention sinks
      * and the output bias (GPT-OSS). */
     Config cs = c0;
@@ -1661,8 +1670,7 @@ static void supported_refusals(void) {
     /* Gemma 4 31B (row 5-221): a final soft-cap, the V norm, the sliding layers' own head
      * width and the global layers' own KV head count, V from K (no attn_v) and
      * layer_output_scale; 26B-A4B's experts (row 5-243 stage 2) and E2B's and E4B's
-     * per-layer embeddings, shared KV and FFN widths (stage 3). Gemma 2's attention soft-cap
-     * stays refused (cases below). */
+     * per-layer embeddings, shared KV and FFN widths (stage 3). */
     {
         Config cg = c0;
         TransformerWeights wg = w0;
@@ -1763,7 +1771,7 @@ static void supported_refusals(void) {
     TEST_ASSERT(vk_model_supported(&c0, &wt, &mc) == NULL,
                 "vk_model_supported takes ternary projections with sub-norms (BitNet)");
     static const char *const what[] = {
-        "-", "-", "an attention soft-cap", "-",
+        "-", "-", "-", "-",   /* Gemma 2's attention soft-cap (row 5-13): part 23 */
         "-", "-", "-", "-",
         "Llama 4 NoPE layers' temperature", "Llama 4 chunked attention",
         "Llama 4 QK L2 norm", "-", "-",
@@ -3149,11 +3157,12 @@ int main(void) {
         vk_close(vk8);
     }
 
-    /* A model that needs its MoEConfig is refused without one: experts, or a head width of its
-     * own (Qwen3). Phi-3's wide-head flag at dim / heads needs nothing the GPU reads. */
-    if (M.moe_config.is_moe ||
-        (M.moe_config.has_qk_norm &&
-         M.moe_config.attn_head_dim != M.config.dim / M.config.n_heads)) {
+    /* A model whose weights show it needs its MoEConfig is refused without one: experts, or a
+     * per-head QK norm (Qwen3). A head width of its own with no QK norm (Gemma 2) does not
+     * show in the weights, so DvPartSpec.mc's contract alone covers it: without its MoEConfig
+     * the upload would size the projections as dim / heads and read past them. */
+    if (M.weights.moe_gate_w ||
+        (M.weights.qwen3moe_attn_q_norm && M.weights.qwen3moe_attn_q_norm[0])) {
         VkModel *nm = vk_model_create(vk, &M.config, &M.weights, NULL, 1, 64, 1, err, sizeof(err));
         TEST_ASSERT(nm == NULL, "a MoE or Qwen3 model without its MoEConfig is refused");
         vk_model_free(nm);
@@ -3263,7 +3272,7 @@ int main(void) {
         part13_kv8(vk, &M, tp, toks);
         part14_yarn(vk, &M, tp, toks);
         part17_window_sinks(vk, &M, tp, toks);
-        part23_nope(vk, &M, tp, toks);
+        part23_nope_softcap(vk, &M, tp, toks);
         part19_kv_io(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part15_moe_boundary(&M);

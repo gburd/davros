@@ -27,6 +27,9 @@ layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint G = 1;
 layout(constant_id = 2) const uint KVT = KV_F32;   // KV cache elements (common.glsl)
 layout(constant_id = 3) const uint HD = 64;        // head width (== HD): the K loop unrolls
+// Gemma 2's attention soft-cap (2026-12-21): a score s becomes CAP tanh(s / CAP) after the scale,
+// qwen3moe_attention.c's order; CAP 0 (the default) leaves scores as they are.
+layout(constant_id = 4) const float CAP = 0.0;
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, slot, out_;
     // window: a sliding layer's, the last `window` positions (0 = all), in the head
@@ -97,7 +100,7 @@ void main() {
             float s = 0.0;
             [[unroll]] for (uint d = 0; d < h4; d++)
                 s += dot(qv[g][d], kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT));
-            sc[g][t] = s;
+            sc[g][t] = CAP > 0.0 ? CAP * tanh(s / CAP) : s;   // s already scaled (qv)
         }
         barrier();
         // per head: tile max, rescale, exponentiate, sum

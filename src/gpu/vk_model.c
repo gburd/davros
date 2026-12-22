@@ -1009,10 +1009,11 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
     if (w->rope_freq_swa && cfg->rope_dim > 0 && cfg->rope_dim < hd)
         return "sliding layers' own RoPE base with a partial rotary width is not on the GPU path "
                "yet";
-    /* Gemma's embedding and query scales and its final soft-cap (Gemma 4) run; the attention
-     * soft-cap (Gemma 2) does not. */
-    if (cfg->attn_softcap != 0.0f)
-        return "Gemma 2's attention soft-cap is not on the GPU path yet";
+    /* Gemma's embedding and query scales, its final soft-cap (Gemma 4) and its attention
+     * soft-cap (Gemma 2, the attention pipelines' CAP) run; Qwen4's sparse attention
+     * (attn_sel.comp) takes no soft-cap. */
+    if (cfg->attn_softcap != 0.0f && (cfg->attn_softcap < 0.0f || w->q4))
+        return "an attention soft-cap beside Qwen4's sparse attention is not on the GPU path";
     /* SmolLM3's NoPE layers (nope_step, every fourth) leave Q and K unrotated; Llama 4's own
      * NoPE layers also scale Q by a temperature, and its chunked attention and QK L2 norm
      * are not here. */
@@ -2450,22 +2451,26 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     if (kv == VK_KV_Q8 && m->kvt != VK_KV_Q8)
         fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 "
                 "(this model: %d): F16 KV\n", ps.q8_hd);
-    const uint32_t kv_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0 };
+    /* Gemma 2's attention soft-cap as the attention pipelines' CAP (its float's bits). */
+    uint32_t cap = 0;
+    memcpy(&cap, &cfg->attn_softcap, sizeof(cap));
+    const uint32_t kv_spec[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0, cap };
     m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, (uint32_t)sizeof(PKv), kv_spec,
                               2);
-    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec, 3);
+    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec, 4);
     /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
      * pipeline (vk_model_set_attention refuses them). */
     const uint32_t gqa_g = m->nq / nk0 <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / nk0) : 1u;
-    const uint32_t gqa_spec[4] = { LOCAL, gqa_g, (uint32_t)m->kvt, (uint32_t)hd0 };
-    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn), gqa_spec, 4);
+    const uint32_t gqa_spec[5] = { LOCAL, gqa_g, (uint32_t)m->kvt, (uint32_t)hd0, cap };
+    m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn),
+                                gqa_spec, 5);
     if (hd1) {
-        const uint32_t spec_s[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd1 };
+        const uint32_t spec_s[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd1, cap };
         const uint32_t g1 = m->nq / nk1 <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / nk1) : 1u;
-        const uint32_t gqa_s[4] = { LOCAL, g1, (uint32_t)m->kvt, (uint32_t)hd1 };
-        m->p_attn_s = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), spec_s, 3);
+        const uint32_t gqa_s[5] = { LOCAL, g1, (uint32_t)m->kvt, (uint32_t)hd1, cap };
+        m->p_attn_s = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), spec_s, 4);
         m->p_attn_gqa_s = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn),
-                                      gqa_s, 4);
+                                      gqa_s, 5);
         vk_pipe_set_name(m->p_attn_s, "attn_s");
         vk_pipe_set_name(m->p_attn_gqa_s, "attn_gqa_s");
         if (!m->p_attn_s || !m->p_attn_gqa_s) FAIL("could not create the compute pipelines");
@@ -2477,8 +2482,9 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                              : vk_dev_tune(vk_vendor_id(vk), vk_device_id(vk)).attn_rows_min;
     /* attn_rows takes one shape: a part with two has none (its prompt rows take attn). */
     if ((m->hd == 64 || m->hd == 128) && !ps.mixed) {
-        const uint32_t rows_spec[3] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd };
-        m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn), rows_spec, 3);
+        const uint32_t rows_spec[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd, cap };
+        m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn),
+                                     rows_spec, 4);
         vk_pipe_set_name(m->p_attn_rows, "attn_rows");
         if (!m->p_attn_rows) FAIL("could not create the compute pipelines");
         /* Split-K partials for long prompt runs, when the context can reach the split; without
