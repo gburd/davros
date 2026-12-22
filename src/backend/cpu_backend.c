@@ -5,6 +5,7 @@
 #include "backend/cpu_backend.h"
 
 #include "core/run_state.h"
+#include "kv_cache/kv_pool.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "math/kernel_copies.h"
@@ -45,7 +46,12 @@ struct DvPart {
     TransformerWeights        w;
     DvPartSpec                spec;
     int                       last;       /* l1 == the model's n_layers: runs the head */
-    RunState                 *slots;      /* [n_slots], KV for the range's layers */
+    RunState                 *slots;      /* [n_slots], KV for the range's layers (paged: none) */
+    /* Paged (spec.kv_blocks > 0): the range's KV in the host's block ids;
+     * each step attaches its rows' states to their tables. Its refcounts
+     * and prefix cache go unused: the host's pool owns the ids. */
+    KvPool                    pool;
+    int                       paged;
     RunState                **row_state;  /* [max_rows] */
     SpecBatchScratch          sb;
     float                    *logits;     /* [max_rows][vocab], last part only */
@@ -161,12 +167,29 @@ static void cpu_part_free(DvPart *p) {
     for (int i = 0; p->slots && i < p->spec.n_slots; i++)
         run_state_free_model(&p->slots[i], &p->cfg, &p->mc);
     free(p->slots);
+    if (p->paged) kv_pool_free(&p->pool);
     free(p->row_state);
     spec_batch_scratch_free(&p->sb);
     tn_aligned_free(p->logits);
     free(p->tap_out);
     free(p->all_rows);
     free(p);
+}
+
+/* The paged part's pool (spec->kv_blocks > 0): blocks of DV_KV_BLOCK
+ * positions over the range's layers, in the layout its slots' states had
+ * (p->cfg's layers for the generic cache, which hold the range or, for a
+ * Mixtral part, layers 0 .. l1 - 1; a wide-head part's every layer at its
+ * absolute index, as the batch core's pool). Only F32 and the --kv-type
+ * the generic cache would use. */
+static TernaryError cpu_pool_create(DvPart *p, const DvPartSpec *spec) {
+    KvPoolSpec ps = { 0, spec->kv_blocks, DV_KV_BLOCK, p->wide ? KV_TYPE_F32 : kv_strategy_kv_type(),
+                      NULL, 0 };
+    KvPoolShape shape = { 0, 0, 0, 0 };
+    if (p->wide) kv_pool_shape_for(&p->cfg, &p->mc, &ps, &shape);
+    TernaryError e = kv_pool_create_shaped(&p->pool, &p->cfg, &ps, &shape);
+    p->paged = e == TN_OK;
+    return e;
 }
 
 static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
@@ -213,13 +236,16 @@ static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const Transformer
     p->slots = (RunState *)calloc((size_t)spec->n_slots, sizeof(RunState));
     p->row_state = (RunState **)calloc((size_t)spec->max_rows, sizeof(RunState *));
     if (!p->slots || !p->row_state) goto oom;
+    if (spec->kv_blocks > 0) {
+        if (cpu_pool_create(p, spec) != TN_OK) goto oom;
+    }
     for (int i = 0; i < spec->n_slots; i++) {
         RunState *s = &p->slots[i];
-        TernaryError e = p->wide ? run_state_alloc_ex(s, &p->cfg, spec->max_seq, true)
-                                 : run_state_alloc(s, &p->cfg, spec->max_seq);
+        TernaryError e = p->wide || p->paged ? run_state_alloc_ex(s, &p->cfg, spec->max_seq, true)
+                                             : run_state_alloc(s, &p->cfg, spec->max_seq);
         if (e == TN_OK && p->wide)
             e = qwen3moe_run_state_alloc_layers(s, &p->cfg, &p->mc, spec->max_seq, spec->l0,
-                                                spec->l1);
+                                                p->paged ? spec->l0 : spec->l1);
         if (e != TN_OK) goto oom;
     }
 
@@ -233,8 +259,9 @@ static DvPart *cpu_part_create(DvDevice *d, const Config *cfg, const Transformer
         p->bytes += n * sizeof(float);
     }
     /* The slots' KV, as cpu_kv_bytes_per_pos counts it. */
-    p->bytes += (size_t)spec->n_slots * (size_t)spec->max_seq *
-                cpu_kv_bytes_per_pos(d, cfg, spec->mc, spec->l0, spec->l1);
+    const size_t kv_pos = p->paged ? (size_t)spec->kv_blocks * DV_KV_BLOCK
+                                   : (size_t)spec->n_slots * (size_t)spec->max_seq;
+    p->bytes += kv_pos * cpu_kv_bytes_per_pos(d, cfg, spec->mc, spec->l0, spec->l1);
     return p;
 oom:
     set_err(err, err_cap, "out of memory for the CPU part's KV cache or scratch");
@@ -260,6 +287,11 @@ static int cpu_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     for (int r = 0; r < s->n; r++) {
         if (s->slot[r] < 0 || s->slot[r] >= p->spec.n_slots) return -1;
         p->row_state[r] = &p->slots[s->slot[r]];
+        /* Paged: the row's state reads its sequence's blocks. */
+        if (p->paged) {
+            if (!s->table || !s->table[r]) return -1;
+            kv_pool_attach(&p->pool, p->row_state[r], s->table[r]);
+        }
     }
     /* The rows' adapters and steering, which the forward pass reads from
      * their RunStates (a slot's rows are one sequence's, so they agree). */
@@ -359,7 +391,8 @@ static size_t cpu_device_free(const DvDevice *d) {
  * floats in a position's row (the widest layer's shape is the one
  * reported; a model of one shape fills the documented layout exactly). */
 static int cpu_kv_io_info(const DvPart *p, DvKvIo *info) {
-    if (!p || !info || p->spec.n_slots < 1) return -1;
+    /* A paged part's slots name no KV (the host's tables do). */
+    if (!p || !info || p->spec.n_slots < 1 || p->paged) return -1;
     if (p->wide) {
         memset(info, 0, sizeof(*info));
         info->type = DV_KV_F32;
@@ -503,6 +536,17 @@ static const float *cpu_end_taps(DvPart *p) {
 }
 
 /* The CPU's parts run the kernel copy every CPU forward pass runs. */
+static int cpu_kv_blocks(const DvPart *p) { return p && p->paged ? p->pool.n_blocks : 0; }
+
+/* The whole block: its rows past n are written before anything reads them. */
+static int cpu_kv_block_copy(DvPart *p, int src, int dst, int n) {
+    if (!p || !p->paged || src < 0 || dst < 0 || src >= p->pool.n_blocks ||
+        dst >= p->pool.n_blocks || src == dst || n < 1 || n > DV_KV_BLOCK)
+        return -1;
+    kv_pool_copy_block(&p->pool, src, dst);
+    return 0;
+}
+
 static void cpu_part_kernels(const DvPart *p, char *buf, size_t cap) {
     (void)p;
     char v[24];
@@ -541,8 +585,8 @@ static const DvBackendOps g_cpu_ops = {
     cpu_step_extras,
     cpu_set_taps, cpu_end_taps,
     NULL, NULL, NULL,   /* draft_*: a CPU part's draft runs in the batch core */
-    NULL,   /* kv_blocks */
-    NULL,   /* kv_block_copy */
+    cpu_kv_blocks,
+    cpu_kv_block_copy,
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

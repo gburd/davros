@@ -107,7 +107,14 @@ typedef struct {
     DvDevice           *dev[2];
     DvPart             *part[2];
     int                 n;
+    int                 kv_blocks;   /* the parts' DvPartSpec.kv_blocks (0: the fixed table) */
 } Placement;
+
+/* A paged placement's block tables: slots 0 and 1, out of id order, so a
+ * block read through the wrong row or as the slot's fixed block shows. */
+static const int TBL0[8] = { 5, 2, 7, 1, 9, 11, 13, 15 }, TBL1[8] = { 0, 6, 3, 4, 8, 10, 12, 14 };
+static const int *const TBLS[2] = { TBL0, TBL1 };
+enum { PAGED_BLOCKS = 16 };
 
 static void placement_free(Placement *pl) {
     for (int i = pl->n - 1; i >= 0; i--) {
@@ -130,7 +137,8 @@ static int place_n(Placement *pl, const DvBackendOps *ops, int l0, int l1, int s
     DvDevice *d = ops->open(dev_index(ops), err, sizeof(err));
     if (!d) { printf("  (%s: %s)\n", ops->name, err); return -1; }
     const char *why = ops->supported(d, &M.config, &M.weights, &M.moe_config);
-    DvPartSpec spec = { l0, l1, slots, SEQ, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD, NULL, 0 };
+    DvPartSpec spec = { l0, l1, slots, SEQ, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD, NULL,
+                        pl->kv_blocks };
     DvPart *p = why ? NULL : ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     if (!p) {
         printf("  (%s layers %d-%d: %s)\n", ops->name, l0, l1 - 1, why ? why : err);
@@ -199,7 +207,9 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
     static const int tk[9] = { 1, 504, 3458, 314, 260, 3575, 1, 9690, 314 };
     static const int ps[9] = { 0, 1, 2, 3, 4, 5, 0, 1, 2 }, sl[9] = { 0, 0, 0, 0, 0, 0, 1, 1, 1 };
     static const unsigned char wt[9] = { 0, 0, 0, 0, 0, 1, 0, 0, 1 };
-    DvStep s = { 9, tk, NULL, ps, sl, wt, NULL, NULL };
+    const int *rt[9];
+    for (int r = 0; r < 9; r++) rt[r] = TBLS[sl[r]];
+    DvStep s = { 9, tk, NULL, ps, sl, wt, NULL, NULL, pl->kv_blocks ? rt : NULL };
     float *l = run(pl, &s);
     if (!l) return t;
     memcpy(t.prefill, l, (size_t)2 * V * sizeof(float));
@@ -207,7 +217,8 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
     int tok[2] = { argmax(fp, V), argmax(fp + V, V) };
     for (int i = 0; i < DECODE; i++) {
         int pos[2] = { 6 + i, 3 + i }, slot[2] = { 0, 1 };
-        DvStep d = { both ? 2 : 1, tok, NULL, pos, slot, NULL, NULL, NULL };
+        DvStep d = { both ? 2 : 1, tok, NULL, pos, slot, NULL, NULL, NULL,
+                     pl->kv_blocks ? TBLS : NULL };
         l = run(pl, &d);
         if (!l) return t;
         memcpy(t.decode + (size_t)i * V, l, (size_t)V * sizeof(float));
@@ -316,6 +327,40 @@ static void test_cpu_split(int k) {
     }
     placement_free(&whole);
     placement_free(&split);
+}
+
+/* ops' split at k with paged parts (blocks taken out of id order, slot 1's
+ * interleaved with slot 0's) against the same split with the fixed table:
+ * the same logits, bit for bit, and the parts report their blocks. */
+static void test_paged_split(const DvBackendOps *ops, int k, const char *what) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    Placement fixed = { 0 }, paged = { 0 };
+    paged.kv_blocks = PAGED_BLOCKS;
+    int n = M.config.n_layers;
+    if (place(&fixed, cpu, 0, k) != 0 || place(&fixed, ops, k, n) != 0 ||
+        place(&paged, cpu, 0, k) != 0 || place(&paged, ops, k, n) != 0) {
+        TEST_ASSERT(0, "paged split: parts made");
+    } else {
+        for (int i = 0; i < 2; i++)
+            TEST_ASSERT(dv_op_has(paged.ops[i], kv_blocks) &&
+                        paged.ops[i]->kv_blocks(paged.part[i]) == PAGED_BLOCKS &&
+                        fixed.ops[i]->kv_blocks(fixed.part[i]) == 0,
+                        "paged split: kv_blocks reports the blocks (0 for the fixed table)");
+        Trace a = trace_rows(&fixed, 1, NULL), b = trace_rows(&paged, 1, NULL);
+        TEST_ASSERT(a.ok && b.ok, "paged split: both placements ran");
+        if (a.ok && b.ok) {
+            printf("  %s paged split at %d\n", what, k);
+            TEST_ASSERT(memcmp(a.prefill, b.prefill, (size_t)2 * V * sizeof(float)) == 0,
+                        "paged split: prefill logits bit-identical to the fixed table");
+            TEST_ASSERT(memcmp(a.decode, b.decode, (size_t)DECODE * V * sizeof(float)) == 0 &&
+                        memcmp(a.decode1, b.decode1, (size_t)DECODE * V * sizeof(float)) == 0,
+                        "paged split: 32 two-row decode steps' logits bit-identical");
+        }
+        trace_free(&a);
+        trace_free(&b);
+    }
+    placement_free(&fixed);
+    placement_free(&paged);
 }
 
 static void test_gpu_split(const DvBackendOps *vk, int k) {
@@ -1215,6 +1260,7 @@ int main(void) {
                                                       &M.moe_config) == NULL;
         if (parts) {
             test_cpu_split(k);
+            test_paged_split(dv_backend_cpu(), k, "CPU + CPU");
             test_kv_bytes(dv_backend_cpu(), 0, k, "--kv-type");
             test_kv_bytes(dv_backend_cpu(), k, M.config.n_layers, "--kv-type");
             test_kv_io(dv_backend_cpu(), k, 0.0, "CPU");
@@ -1258,6 +1304,7 @@ int main(void) {
         printf("  (Gemma 4's per-layer embeddings: no part past layer 0) split skipped\n");
     } else {
         test_cpu_split(k);
+        test_paged_split(dv_backend_cpu(), k, "CPU + CPU");
         test_kv_bytes(dv_backend_cpu(), 0, k, "--kv-type");
         test_kv_io(dv_backend_cpu(), k, 0.0, "CPU");
         test_kv_io_layout();

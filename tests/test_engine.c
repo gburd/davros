@@ -1353,6 +1353,116 @@ static void data_prefix_test(DvPart *part[2], PrefixCache *pc) {
     prefix_cache_free(pc);
 }
 
+/* cow_prefix_test's one request: n of ids (use_cache, max_tokens; filler: a job of other ids
+ * added first, which takes the lowest free slot), run to the end. Returns its cached
+ * positions; text gets its reply. */
+static int cow_run(BatchCore *bc, const int *ids, int n, int use_cache, int max_tokens,
+                   int filler, char *text, size_t cap) {
+    static int other[20];
+    static BatchCoreJob job[2];
+    static GenerationParams gp[2];
+    static GenerationStats st;
+    static atomic_int ab[2];
+    for (int i = 0; i < 20; i++) other[i] = 1500 + 3 * i;
+    for (int j = filler ? 0 : 1; j < 2; j++) {
+        core_job(&job[j], &gp[j], &ab[j], 0);
+        job[j].prompt = NULL;
+        job[j].use_cache = use_cache;
+        gp[j].prompt_ids = j ? ids : other;
+        gp[j].n_prompt_ids = j ? n : 20;
+    }
+    memset(&st, 0, sizeof(st));
+    gp[1].stats = &st;
+    gp[1].max_tokens = max_tokens;
+    if (filler) batch_core_add(bc, &job[0]);
+    batch_core_add(bc, &job[1]);
+    (void)drive(bc, -1, 4000);
+    while (batch_core_take_done(bc)) {}
+    snprintf(text, cap, "%.*s", (int)job[1].out_len, job[1].out ? job[1].out : "");
+    for (int j = filler ? 0 : 1; j < 2; j++) free(job[j].out);
+    return st.cached_tokens;
+}
+
+/* Row 3-13, copy-on-write: one route over two paged CPU parts (kv_block_copy), three
+ * slots; a paged core puts a job on the lowest free slot. A prompt of 33 ids leaves its
+ * last two rows, so a repeat's match ends inside cached block 1: on another slot (behind a
+ * filler) and on the first one, each reuses 31 positions, 15 of them a copy of block 1's
+ * rows, and gives the cold text. 34 ids reuse 32, two whole blocks. A prompt that extends
+ * the slot's last one (33 ids, one token generated, so its KV ends one row into block 2,
+ * the slot's own) by four ids takes that block back: 33 reused. A last repeat of the 33
+ * ids still gives the cold text: no copy wrote the cached block. */
+static void cow_prefix_test(PrefixCache *pc) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    const DvBackendOps *ops[2] = { cpu, cpu };
+    static const int device[2] = { 0, 0 };
+    DvDevice *dev[2] = { NULL, NULL };
+    DvPart *part[2] = { NULL, NULL };
+    const int n = M.config.n_layers, k = n / 2, blocks = 3 * 256 / DV_KV_BLOCK;
+    char err[256] = "";
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec spec = { i == 0 ? 0 : k, i == 0 ? k : n, 3, 256, 64, NULL, NULL,
+                            DV_ATTN_HEAD, NULL, blocks };
+        dev[i] = cpu->open(0, err, sizeof(err));
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+    }
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = 3; o.max_batch_rows = 64; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 1;
+    const int seq_len = M.config.seq_len;
+    M.config.seq_len = 256;
+    BatchCore *bc = part[0] && part[1] ? batch_core_create(&M.config, &M.weights, M.state, pc,
+                                                           NULL, &M.moe_config, &T, TP, &o)
+                                       : NULL;
+    TEST_ASSERT(bc != NULL && batch_core_kv_block(bc) == DV_KV_BLOCK,
+                "copy-on-write: a paged core on two CPU parts");
+    static int ids[3][40];
+    for (int i = 0; i < 40; i++) {
+        ids[0][i] = 300 + 7 * i;
+        ids[1][i] = 900 + 5 * i;
+        ids[2][i] = 2100 + 3 * i;
+    }
+    static const int len[2] = { 33, 34 };
+    char cold[256], cold33[256], t[256];
+    int ok = bc != NULL;
+    for (int c = 0; ok && c < 2; c++) {
+        const int want = len[c] - 2;
+        (void)cow_run(bc, ids[c], len[c], 0, MAX_TOK, 0, cold, sizeof(cold));
+        if (c == 0) memcpy(cold33, cold, sizeof(cold));
+        (void)cow_run(bc, ids[c], len[c], 1, MAX_TOK, 0, t, sizeof(t));   /* caches it */
+        const int a = cow_run(bc, ids[c], len[c], 1, MAX_TOK, 1, t, sizeof(t));
+        int same = strcmp(t, cold) == 0;
+        const int b = cow_run(bc, ids[c], len[c], 1, MAX_TOK, 0, t, sizeof(t));
+        same &= strcmp(t, cold) == 0;
+        printf("  copy-on-write, %d ids: reused %d on another slot, %d on the first (want %d)\n",
+               len[c], a, b, want);
+        TEST_ASSERT(a == want && b == want,
+                    "copy-on-write: a repeat reuses all but its two-row tail, on any slot");
+        TEST_ASSERT(same, "copy-on-write: each repeat gives the cold text");
+    }
+    if (ok) {
+        (void)cow_run(bc, ids[2], 37, 0, MAX_TOK, 0, cold, sizeof(cold));
+        (void)cow_run(bc, ids[2], 33, 1, 1, 0, t, sizeof(t));
+        const int own = cow_run(bc, ids[2], 37, 1, MAX_TOK, 0, t, sizeof(t));
+        printf("  copy-on-write, its own last block: reused %d of 37 (want 33)\n", own);
+        TEST_ASSERT(own == 33 && strcmp(t, cold) == 0,
+                    "copy-on-write: a prompt extending the slot's last one takes its block back");
+        const int last = cow_run(bc, ids[0], 33, 1, MAX_TOK, 1, t, sizeof(t));
+        TEST_ASSERT(last == 31 && strcmp(t, cold33) == 0,
+                    "copy-on-write: the cached block is as its first run left it");
+    }
+    TEST_ASSERT(bc && batch_core_cached_writes(bc) == 0,
+                "copy-on-write: no step row wrote a cached block");
+    batch_core_destroy(bc);
+    M.config.seq_len = seq_len;
+    prefix_cache_free(pc);
+    for (int i = 0; i < 2; i++) {
+        if (part[i]) cpu->part_free(part[i]);
+        if (dev[i]) (cpu->close)(dev[i]);
+    }
+}
+
 /* ── KV I/O queued at an engine restart (review w8-api8c-3 F9) ─────────── */
 
 /* What kvio_reset_driver needs: the pipeline's two CPU parts, a prefix
@@ -1707,6 +1817,72 @@ static void kvio_reset_test(DvPart *part[2], PrefixCache *pc) {
 
 /* The model as two CPU parts (layers [0, k) and [k, n)), each on its own
  * device thread; run 0 with one group, run 1 with the pipeline's two. */
+/* Row 3-13: the two-part pipeline with paged parts. The parts hold kv_blocks blocks over
+ * their layers and the core's pool hands out those ids (batch_core_paged), so the 8
+ * requests' KV is in blocks the parts share; with blocks for fewer than the 8 requests
+ * (each takes about 4), admission holds some back until others finish (or preempts).
+ * Greedy text must equal one group's (fixed table) for every request. blocks: the parts'
+ * count. */
+static void paged_pipeline_test(ThreadPool *tp1, PrefixCache *pc, int blocks, const char *what) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    const DvBackendOps *ops[2] = { cpu, cpu };
+    DvDevice *dev[2] = { NULL, NULL };
+    DvPart *part[2] = { NULL, NULL };
+    int device[2] = { 0, 1 }, n = M.config.n_layers, k = n / 2;
+    char err[256] = "";
+    for (int i = 0; i < 2; i++) {
+        DvPartSpec spec = { i == 0 ? 0 : k, i == 0 ? k : n, N_PIPE, 256, N_PIPE * 8, NULL, NULL,
+                            DV_ATTN_HEAD, NULL, blocks };
+        cpu_backend_set_pool(i == 0 ? TP : tp1);
+        dev[i] = cpu->open(0, err, sizeof(err));
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+    }
+    TEST_ASSERT(part[0] && part[1] && cpu->kv_blocks(part[0]) == blocks &&
+                cpu->kv_blocks(part[1]) == blocks, "paged pipeline: two paged CPU parts");
+    prefix_cache_init(pc, M.state->max_seq_len);
+    BatchCoreOptions o;
+    memset(&o, 0, sizeof(o));
+    o.n_slots = N_PIPE; o.max_batch_rows = N_PIPE * 8; o.ops = ops; o.part = part; o.n_parts = 2;
+    o.device = device; o.groups = 2;
+    TEST_ASSERT(batch_core_paged(&M.moe_config, &o), "paged pipeline: the core pages");
+    /* The parts hold 256 positions a sequence, as device_setup's cfg->seq_len says. */
+    const int seq_len = M.config.seq_len;
+    M.config.seq_len = 256;
+    memset(&SH, 0, sizeof(SH));
+    SH.cfg = &M.config; SH.w = &M.weights; SH.mc = &M.moe_config; SH.tok = &T; SH.tp = TP;
+    SH.slot0 = M.state; SH.slot0_cache = pc;
+    SH.core = part[0] && part[1] ? batch_core_create(&M.config, &M.weights, M.state, pc, NULL,
+                                                     &M.moe_config, &T, TP, &o) : NULL;
+    SH.capacity = N_PIPE;
+    SH.max_waiting = 16;
+    SH.queue_timeout_s = 120;
+    SH.run_exclusive = fake_exclusive;
+    SH.device[0] = device_worker_start("cpu0");
+    SH.device[1] = device_worker_start("gpu0");
+    TEST_ASSERT(SH.core != NULL, "paged pipeline: batch core");
+    if (SH.core) {
+        TEST_ASSERT(batch_core_kv_block(SH.core) == DV_KV_BLOCK, "paged pipeline: 16-position blocks");
+        g_pipe_run = 2;
+        g_phase_rc = 2;
+        run_app();
+        int same_text = 1;
+        for (int i = 0; i < N_PIPE; i++) same_text &= strcmp(g_pipe_text[0][i], g_pipe_text[2][i]) == 0;
+        const long long pre = batch_core_preemptions(SH.core);
+        printf("  paged pipeline, %s: %s, %lld preempted\n", what,
+               same_text ? "same text" : "text differs", pre);
+        TEST_ASSERT(same_text, "paged pipeline: greedy text == one group's, every request");
+    }
+    for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);
+    engine_shared_fini(&SH);
+    batch_core_destroy(SH.core);
+    M.config.seq_len = seq_len;
+    prefix_cache_free(pc);
+    for (int i = 1; i >= 0; i--) {
+        if (part[i]) cpu->part_free(part[i]);
+        if (dev[i]) (cpu->close)(dev[i]);
+    }
+}
+
 static void pipeline_phase(PrefixCache *pc) {
     const DvBackendOps *cpu = dv_backend_cpu();
     const DvBackendOps *ops[2] = { cpu, cpu };
@@ -1780,6 +1956,9 @@ static void pipeline_phase(PrefixCache *pc) {
         if (part[i]) cpu->part_free(part[i]);
         if (dev[i]) (cpu->close)(dev[i]);
     }
+    paged_pipeline_test(tp1, pc, N_PIPE * 256 / DV_KV_BLOCK, "every context's blocks");
+    paged_pipeline_test(tp1, pc, 256 / DV_KV_BLOCK, "one context's blocks");
+    cow_prefix_test(pc);
 
     /* Data mode: two whole-model parts, each a route with N_PIPE slots on
      * its own device thread; route 1 probed 3x slower than route 0. */
