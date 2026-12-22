@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: the engine link on libxtc v2026.12.21 (wip/w9-xtc21-ob, libxtc reports 57, 44, 56)
+
+- What: engine_child.c's channel_send calls xtc_xproc_send / xtc_xproc_parent_send from the
+  sender fiber, which parks while the socket is full, instead of running each send on the
+  blocking pool (report 57's interim). engine-process.md section 3 says why the link does not
+  use xtc_xproc_child_body (a recv_to router beside the supervised body; report 59 drafted),
+  and section 10 what v2026.12.21 changed for reports 56 and 44.
+- Tests: e2e_engine_process 49/49 (bigframe: 300 kB to 3 MB requests); with libxtc's 57 fix
+  reverted, bigframe fails (503s, the server exits 70). Delivery delay on a c7i: every frame
+  within 2 ms with libxtc's 44 fix, about half at c1 waiting 15-20 ms without it; tok/s and
+  TPOT within the A/A spread; the restart path unchanged (about 0.8 s to /ready).
+- Affected: src/api/engine_child.c, src/engine/engine_link.c, src/runtime/rt_stats.c,
+  docs/design/engine-process.md.
+
 ### 2026-12-22: xtc_batch re-checked against libxtc v2026.12.21 (wip/w9-xtc21p2, libxtc report 47)
 
 - What: docs/design/libxtc-architecture.md section 3.3(c) says what v2026.12.21 answers of

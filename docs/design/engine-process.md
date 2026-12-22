@@ -149,8 +149,8 @@ step); the parent link coalesces whatever is in its mailbox into one `EP_PIECES`
 before it sends, so one step of 16 jobs is one frame, not 16. A single send writes the
 frame with one `sendmsg(2)`; the cost per step is one frame each way at most, off the
 device's path (the next step is already submitted while the frame goes out). The frame's
-way into the parent is not free of waits, though: it is relayed by libxtc's shadow proc,
-which can hold it for up to 20 ms (libxtc report 44, section 10).
+way into the parent is relayed by libxtc's shadow proc, which before v2026.12.21 could hold
+it for up to 20 ms (libxtc report 44, section 10).
 
 **Bulk data** goes in shared memory, as `XTC_XPROC_MSG_MAX` (1 MiB) intends: each engine
 child has one shared region (a memfd on Linux, `SHM_ANON` on FreeBSD, as
@@ -225,13 +225,22 @@ mailbox was lost). To a request proc the link *is* the engine: `engine_admit()`,
 `engine_call()` and `engine_wait_restart()` find it by name, and its DOWN is the engine's
 DOWN, which request procs already follow.
 
-libxtc's supervised process child (`xtc_xproc_sup_t`) almost fits, and I would rather use it:
-it is the same spawn, monitor and exit-with-the-child's-reason, already written. It does not
-fit because its `recv_to` proc, the one long-lived proc that could route frames, gets the
-child's messages but not its DOWN (the body monitors the child), so the router cannot know
-that it has seen the child's last frame. Section 10 drafts that report. Until libxtc has it,
-the link calls the same three primitives the body calls, as isolate.c's `relay_main()` does
-today; switching to the body later changes only the link's start.
+libxtc's supervised process child (`xtc_xproc_sup_t`, run by `xtc_xproc_child_body`) is the
+same spawn, monitor and exit-with-the-child's-reason, but its shape does not fit a link that
+both sends requests and answers them. The body is the supervised child, so the proc that gets
+the child's frames is a separate `recv_to` that outlives every incarnation, and work reaches
+the child only by an `xtc_send` to the body, which forwards it (`forward`). Built that way,
+the link would be a long-lived router beside a restarting body, and three things davros
+relies on would change: a child's death would no longer end the proc that request procs and
+`engine_call()` callers monitor, so they would not see the DOWN they follow a restart by
+(`on_child_death()` drops the open calls for that reason); each frame to the child would take
+a hop and a copy through the body's mailbox, where a full mailbox refuses the send instead of
+parking the sender; and the app's drain would reach the body and the router separately.
+libxtc v2026.12.21 added `notify_down` (report 56), so `recv_to` now learns that it has seen a
+dead incarnation's last frame, but it still cannot learn the next incarnation's pid before
+that incarnation's frames arrive (report 59). So the link keeps one incarnation per child and
+calls the body's three primitives itself (`xtc_xproc_spawn_entry`, `xtc_xproc_recv_from`,
+`xtc_xproc_monitor`) plus an exit hook that destroys the child.
 
 **A child that dies.** The DOWN reaches the link after every frame the child sent (section
 2), so the link's table is complete when it acts:
@@ -778,30 +787,24 @@ procs find the engine link by the engine's name and follow its restarts with
 for the child's histograms. Fibers park on a full channel rather than block the loop, so the
 only sender toward the child never stalls other procs.
 
-Two things in libxtc stand in the way. The first is missing, drafted as
-libxtc report 56 (draft, `56-xproc-sup-recv-to-never-sees-the-down.md`): the
-supervised process child (`xtc_xproc_sup_t`) sends its frames to `recv_to` but monitors the
-child in its body, so the long-lived proc that receives the frames never learns that it has
-seen a dead incarnation's last one. The engine link needs exactly that fact (section 3), so
-until libxtc adds it the link spawns, receives and monitors the child itself, as isolate.c's
-relay does today, and gives up the body's exit hook and drain forwarding, which it repeats
-in a few lines each. The report asks for a `notify_down` field that copies the child's DOWN
-to `recv_to` after the frames.
+Two things in libxtc stood in the way. The first, libxtc report 56: the supervised process
+child (`xtc_xproc_sup_t`) sent its frames to `recv_to` but monitored the child in its body,
+so the long-lived proc that receives the frames never learned that it had seen a dead
+incarnation's last one. v2026.12.21 adds `notify_down`, which gives `recv_to` that DOWN after
+the frames. The link still does not use the body, for the reasons in section 3.
 
-The second dependency is a defect already filed, report 44 (open on libxtc main `084bf3b2` and
-the vendored `c71819c4`): the parent's shadow proc for an `xtc_xproc` child alternates a 20 ms
-read of the channel with a 20 ms wait for the child's exit that does not watch the channel
-(`__shadow_relay_step()`, orc/xproc.c), so a frame that arrives during the exit wait waits for
-the rest of that slice. No step crosses under this design, but every `EP_PIECES` frame does,
-child to parent, through that shadow: a client's tokens can arrive up to 20 ms late whenever
-the child has been quiet for a slice, which is the first token after an idle gap at c1 and
-any step longer than about 20 ms (the MoE split's 30 ms decode steps, long prefill chunks).
-davros does not work around it (no keepalive frames, no polling). Phase 2 measures it as a
-per-token delivery delay: the parent link stamps each `EP_PIECES` frame with its send time
-and the engine link records its receive time, both on `CLOCK_MONOTONIC` (`xtc_clock_mono()`,
-one clock for both processes on one host), into a histogram, over a c1 and a c16 run on the
-MoE split and on Qwen3.5-0.8B. If the delay costs more than the A/A noise, the result is
-reported against report 44, with the numbers added to its draft.
+The second was report 44: the parent's shadow proc for an `xtc_xproc` child alternated a 20 ms
+read of the channel with a 20 ms wait for the child's exit that did not watch the channel, so a
+frame that arrived during the exit wait waited for the rest of that slice. Every `EP_PIECES`
+frame crosses child to parent through that shadow. v2026.12.21's relay waits on the channel
+only and checks the exit after every read. The parent link stamps each frame with its send
+time and the engine link records its receive time, both on `CLOCK_MONOTONIC`, in
+`davros_engine_delivery_seconds`. On a c7i.4xlarge (SmolLM2-1.7B Q8_0, 8 threads, 256 in / 64
+out, 6 rounds, the fix against the same tree with it reverted): with the fix every frame
+arrives within 2 ms at c1, c4 and c16 (40%, 59% and 82% within 0.5 ms); with it reverted about
+half the frames at c1 and a quarter at c16 wait 15 to 20 ms. Throughput and median TPOT move
+by under 1% either way (the A/A spread), so the old slice showed as per-token jitter, not as
+lost throughput.
 
 Windows stays refused because of report 50 (a Windows parent never receives a live
 child's `xtc_xproc_parent_send`), which this design does not change.

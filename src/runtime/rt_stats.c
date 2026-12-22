@@ -24,7 +24,8 @@ static const double WAIT_BOUNDS_NS[] = { 1e3, 2.5e3, 5e3, 1e4, 2.5e4, 5e4, 1e5, 
 static const double GAP_BOUNDS[] = { 0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001,
                                        0.0025, 0.005, 0.01, 0.025, 0.05, 0.1 };
 /* --isolate-engine's delivery delay: fine steps to 50 ms, so a delay that
- * waits out libxtc's 20 ms relay slice (libxtc report 44) shows as such. */
+ * waits out a 20 ms relay slice (libxtc before v2026.12.21, report 44)
+ * shows as such. */
 static const double DELIVERY_BOUNDS[] = { 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.003,
                                           0.005, 0.0075, 0.01, 0.0125, 0.015, 0.0175, 0.02, 0.0225,
                                           0.025, 0.03, 0.04, 0.05, 0.1 };

@@ -722,8 +722,8 @@ typedef struct { EngineLink *l; int hello; int64_t sent_ns, pieces; } RecCtx;
 static void on_pieces(EngineLinkState *s, EngineJob *job, const unsigned char *p, size_t n);
 
 /* A frame of pieces arrived: its delay from the child's send, in the
- * server's davros_engine_delivery_seconds (the libxtc shadow's relay,
- * libxtc report 44, is most of it). */
+ * server's davros_engine_delivery_seconds (mostly the libxtc shadow's
+ * relay; see libxtc report 44). */
 static void delivery_record(const RecCtx *c) {
     if (!c->sent_ns || !c->pieces) return;
     int64_t d = xtc_clock_mono() - c->sent_ns;
