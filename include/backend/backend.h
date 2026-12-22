@@ -107,7 +107,7 @@
  * adapters and steering on a part): a host sends extras only to a part
  * whose step_extras applies them, and refuses adapters and steering for a
  * model with any other part. */
-#define DV_ABI_STEP_EXTRAS 29
+#define DV_ABI_STEP_EXTRAS 28
 #define DV_BACKEND_ABI DV_ABI_STEP_EXTRAS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
