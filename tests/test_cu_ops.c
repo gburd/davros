@@ -1261,6 +1261,37 @@ static void moe_parts(void) {
         TEST_ASSERT(worst < 1e-5, "cu_moe_gemv matches the double reference");
         TEST_ASSERT(same == total, "cu_moe_gemv: an entry's bits do not depend on the step's rows");
     }
+    /* cu_moe_gemm (row 5-276: several 16-row weight tiles a block, MD = 72
+     * ending inside one) gives each entry the bits of cu_kq_gemm on that
+     * entry's row and expert alone. */
+    if (ok && cu_kq_gemm_usable()) {
+        uint16_t *xh = (uint16_t *)malloc((size_t)MR * MN * 2);
+        void *xh_d = NULL;
+        int st = xh != NULL, same = 0;
+        for (int i = 0; st && i < MR * MN; i++) xh[i] = dv_float_to_half(x[i]);
+        st = st && (xh_d = dev_copy(xh, (size_t)MR * MN * 2)) != NULL &&
+             cu_moe_route(NULL, lg_d, NULL, NULL, pick_d, wgt_d, MR, ME, MK, 0, 1, 0.0f, NULL, 0,
+                          0) == 0 &&
+             cu_moe_sort(NULL, pick_d, eid_d, er_d, ofs_d, MR * MK, ME) == 0 &&
+             cu_moe_gemm(NULL, w_d, one, CU_WT_Q4K, xh_d, out_d, ofs_d, er_d, MN, MD, ME, MK, MR,
+                         1, 1) == 0 &&
+             cudaMemcpy(all, out_d, (size_t)MR * MK * MD * 4, cudaMemcpyDeviceToHost) ==
+                 cudaSuccess &&
+             cudaMemcpy(pick, pick_d, sizeof(pick), cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int i = 0; st && i < MR * MK; i++) {
+            st = cu_kq_gemm(NULL, (const unsigned char *)w_d + (size_t)pick[i] * one, CU_WT_Q4K,
+                            (const uint16_t *)xh_d + (size_t)(i / MK) * MN, out_d, MN, MD, 1,
+                            0) == 0 &&
+                 cudaMemcpy(out, out_d, MD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            same += st && memcmp(out, all + (size_t)i * MD, MD * 4) == 0;
+        }
+        printf("  routed experts on tensor cores: %d/%d entries bit-identical to cu_kq_gemm's "
+               "row\n", same, MR * MK);
+        TEST_ASSERT(st, "cu_moe_gemm and cu_kq_gemm steps");
+        TEST_ASSERT(same == MR * MK, "cu_moe_gemm: each entry has cu_kq_gemm's bits");
+        cudaFree(xh_d);
+        free(xh);
+    }
     cudaFree(w_d); cudaFree(x_d); cudaFree(lg_d); cudaFree(out_d); cudaFree(wgt_d);
     cudaFree(pick_d); cudaFree(eid_d); cudaFree(er_d); cudaFree(ofs_d);
     free(wf); free(x); free(lg); free(out); free(all); free(wgt); free(wq);

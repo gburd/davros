@@ -2710,6 +2710,7 @@ extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const
  * block, never a row's own sums.
  */
 #define KQ_WARPS 4
+#define KQ_EXPERT_WR 2     /* cu_moe_gemm's 16-row weight tiles a block */
 #define KQ_K 32            /* k elements a warp stages a step */
 #define KQ_LD (KQ_K + 8)   /* halves a staged row: rows start in different banks, 16-byte aligned */
 
@@ -2744,7 +2745,12 @@ struct KqPlain {
     __device__ int out_entry(int i) const { return i; }
 };
 
-template <int NT, class W>
+/* WR > 1: a block owns WR tiles of 16 weight rows, each warp decoding all
+ * of them for its K range, so the staged activations serve 16 WR rows
+ * (row 5-276: a 16-row block reread every expert entry's activations
+ * from L2 once per 16 weight rows). A tile's MMAs, their order and the
+ * warps' meeting order are WR = 1's, so the bits are too. */
+template <int NT, class W, int WR = 1>
 __global__ void __launch_bounds__(KQ_WARPS * 32)
 kq_gemm_kernel(W src, const __half *__restrict__ xh, float *__restrict__ out, int n, int d,
                int rows, int dout, int acc) {
@@ -2753,74 +2759,110 @@ kq_gemm_kernel(W src, const __half *__restrict__ xh, float *__restrict__ out, in
     cu_trap();   /* HIP: cu_kq_gemm_usable is 0 */
 #else
     constexpr int BN = 8 * (NT < 2 ? 2 : NT);   /* staged rows: an x4 ldmatrix takes two n tiles */
-    __shared__ __align__(16) __half as[KQ_WARPS][16][KQ_LD];
+    __shared__ __align__(16) __half as[KQ_WARPS][16 * WR][KQ_LD];
     __shared__ __align__(16) __half bs[KQ_WARPS][BN][KQ_LD];
     __shared__ float red[KQ_WARPS][16][8 * NT];
     __shared__ float wsm[W::SMEM];
     src.prepare(wsm);
     __syncthreads();
     int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
-    int j0 = blockIdx.x * 16, r0 = blockIdx.y * 8 * NT;
+    int j0 = blockIdx.x * 16 * WR, r0 = blockIdx.y * 8 * NT;
     /* KqExpert: block z is expert z, its rows the entries ofs[z] .. ofs[z + 1]. */
     const int i0 = W::ENTRIES ? src.first(blockIdx.z) : 0;
     if (W::ENTRIES) rows = src.first(blockIdx.z + 1) - i0;
     if (r0 >= rows) return;   /* block-uniform: no barrier is skipped by part of a block */
     int steps = n / KQ_K, per = (steps + KQ_WARPS - 1) / KQ_WARPS;
     int s0 = wi * per, s1 = min(steps, s0 + per);
-    float v[NT][4];
+    float v[WR][NT][4];
 #pragma unroll
-    for (int t = 0; t < NT; t++) v[t][0] = v[t][1] = v[t][2] = v[t][3] = 0.0f;
+    for (int w = 0; w < WR; w++)
+#pragma unroll
+        for (int t = 0; t < NT; t++) v[w][t][0] = v[w][t][1] = v[w][t][2] = v[w][t][3] = 0.0f;
+    /* Lane l stages 16 elements of weight row l / 2 of each tile and XE
+     * 16-byte pieces of the input rows (NULL: zeros past rows) a step. A
+     * step's loads go out before the previous step's MMAs (a register
+     * double buffer), so their latency overlaps the tensor cores. */
+    constexpr int XE = BN * 4 / 32;
+    const int jr = lane >> 1;
+    const __half *xp[XE];
+#pragma unroll
+    for (int i = 0; i < XE; i++) {
+        const int e = lane + 32 * i, rr = e >> 2, r = r0 + rr;
+        xp[i] = NULL;
+        if (rr < 8 * NT && r < rows) {
+            const size_t xr = W::ENTRIES ? (size_t)src.in_row(i0 + r) : (size_t)r;
+            xp[i] = xh + xr * n + (e & 3) * 8;
+        }
+    }
+    float4 f[WR][4];
+    uint4 xs[XE];
+    auto fetch = [&](int s) {
+#pragma unroll
+        for (int w = 0; w < WR; w++)
+            src.load(n, min(j0 + 16 * w + jr, d - 1), s * 2 + (lane & 1), f[w], wsm);
+#pragma unroll
+        for (int i = 0; i < XE; i++)
+            xs[i] = xp[i] ? __ldg((const uint4 *)(xp[i] + (size_t)s * KQ_K))
+                          : make_uint4(0, 0, 0, 0);
+    };
+    if (s0 < s1) fetch(s0);
     for (int s = s0; s < s1; s++) {
-        /* Lane l decodes 16 elements of weight row l / 2. */
-        float4 f[4];
-        int jr = lane >> 1;
-        src.load(n, min(j0 + jr, d - 1), s * 2 + (lane & 1), f, wsm);
-        uint4 *dst = (uint4 *)&as[wi][jr][(lane & 1) * 16];
-        dst[0] = make_uint4(pack_h2(f[0].x, f[0].y), pack_h2(f[0].z, f[0].w),
-                            pack_h2(f[1].x, f[1].y), pack_h2(f[1].z, f[1].w));
-        dst[1] = make_uint4(pack_h2(f[2].x, f[2].y), pack_h2(f[2].z, f[2].w),
-                            pack_h2(f[3].x, f[3].y), pack_h2(f[3].z, f[3].w));
-        /* The input rows' 32 halves, four 16-byte pieces a row (zeros past rows). */
-        for (int e = lane; e < BN * 4; e += 32) {
-            int rr = e >> 2, c = e & 3, r = r0 + rr;
-            uint4 x = make_uint4(0, 0, 0, 0);
-            if (rr < 8 * NT && r < rows) {
-                const size_t xr = W::ENTRIES ? (size_t)src.in_row(i0 + r) : (size_t)r;
-                x = __ldg((const uint4 *)(xh + xr * n + (size_t)s * KQ_K + c * 8));
-            }
-            *(uint4 *)&bs[wi][rr][c * 8] = x;
+#pragma unroll
+        for (int w = 0; w < WR; w++) {
+            uint4 *dst = (uint4 *)&as[wi][16 * w + jr][(lane & 1) * 16];
+            dst[0] = make_uint4(pack_h2(f[w][0].x, f[w][0].y), pack_h2(f[w][0].z, f[w][0].w),
+                                pack_h2(f[w][1].x, f[w][1].y), pack_h2(f[w][1].z, f[w][1].w));
+            dst[1] = make_uint4(pack_h2(f[w][2].x, f[w][2].y), pack_h2(f[w][2].z, f[w][2].w),
+                                pack_h2(f[w][3].x, f[w][3].y), pack_h2(f[w][3].z, f[w][3].w));
+        }
+#pragma unroll
+        for (int i = 0; i < XE; i++) {
+            const int e = lane + 32 * i;
+            *(uint4 *)&bs[wi][e >> 2][(e & 3) * 8] = xs[i];
         }
         __syncwarp();
+        if (s + 1 < s1) fetch(s + 1);
 #pragma unroll
         for (int kk = 0; kk < KQ_K; kk += 16) {
-            uint32_t a[4];
-            ldsm_x4(a, &as[wi][(lane & 7) + ((lane >> 3) & 1) * 8][kk + (lane >> 4) * 8]);
+            uint32_t a[WR][4];
+#pragma unroll
+            for (int w = 0; w < WR; w++)
+                ldsm_x4(a[w], &as[wi][16 * w + (lane & 7) + ((lane >> 3) & 1) * 8]
+                                 [kk + (lane >> 4) * 8]);
 #pragma unroll
             for (int t = 0; t < NT; t += 2) {
                 uint32_t b[4];
                 int br = t * 8 + (lane & 7) + (lane >> 4) * 8;
                 ldsm_x4(b, &bs[wi][br][kk + ((lane >> 3) & 1) * 8]);
-                mma16816(v[t], a, b[0], b[1]);
-                if (t + 1 < NT) mma16816(v[t + 1], a, b[2], b[3]);
+#pragma unroll
+                for (int w = 0; w < WR; w++) {
+                    mma16816(v[w][t], a[w], b[0], b[1]);
+                    if (t + 1 < NT) mma16816(v[w][t + 1], a[w], b[2], b[3]);
+                }
             }
         }
         __syncwarp();   /* the next step overwrites as and bs */
     }
+    /* The warps' partials meet one tile at a time, through red. */
 #pragma unroll
-    for (int t = 0; t < NT; t++) {
-        red[wi][g][t * 8 + 2 * q] = v[t][0];
-        red[wi][g][t * 8 + 2 * q + 1] = v[t][1];
-        red[wi][g + 8][t * 8 + 2 * q] = v[t][2];
-        red[wi][g + 8][t * 8 + 2 * q + 1] = v[t][3];
-    }
-    __syncthreads();
-    for (int e = threadIdx.x; e < 16 * 8 * NT; e += blockDim.x) {
-        int jr = e % 16, rc = e / 16, j = j0 + jr, r = r0 + rc;
-        if (j >= d || r >= rows) continue;
-        float x = (red[0][jr][rc] + red[1][jr][rc]) + (red[2][jr][rc] + red[3][jr][rc]);
-        const size_t orow = W::ENTRIES ? (size_t)src.out_entry(i0 + r) : (size_t)r;
-        float *o = out + orow * dout + src.out_row(j);
-        *o = acc ? *o + x : x;
+    for (int w = 0; w < WR; w++) {
+        if (w) __syncthreads();   /* the previous tile's sums have read red */
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+            red[wi][g][t * 8 + 2 * q] = v[w][t][0];
+            red[wi][g][t * 8 + 2 * q + 1] = v[w][t][1];
+            red[wi][g + 8][t * 8 + 2 * q] = v[w][t][2];
+            red[wi][g + 8][t * 8 + 2 * q + 1] = v[w][t][3];
+        }
+        __syncthreads();
+        for (int e = threadIdx.x; e < 16 * 8 * NT; e += blockDim.x) {
+            int jr = e % 16, rc = e / 16, j = j0 + 16 * w + jr, r = r0 + rc;
+            if (j >= d || r >= rows) continue;
+            float x = (red[0][jr][rc] + red[1][jr][rc]) + (red[2][jr][rc] + red[3][jr][rc]);
+            const size_t orow = W::ENTRIES ? (size_t)src.out_entry(i0 + r) : (size_t)r;
+            float *o = out + orow * dout + src.out_row(j);
+            *o = acc ? *o + x : x;
+        }
     }
 #endif
 }
@@ -2852,11 +2894,14 @@ extern "C" int cu_moe_gemm(void *st, const void *w, size_t stride, int wt, const
     if (max_entries <= 0) return 0;
     if (n % KQ_K) return -1;
     /* Each expert's entries in tiles of 32: the grid covers the most an
-     * expert can hold (every row picks it), blocks past its count return. */
-    dim3 g((unsigned)((d + 15) / 16), (unsigned)((max_entries + 31) / 32), (unsigned)ne);
+     * expert can hold (every row picks it), blocks past its count return.
+     * A block takes KQ_EXPERT_WR tiles of 16 weight rows. */
+    dim3 g((unsigned)((d + 16 * KQ_EXPERT_WR - 1) / (16 * KQ_EXPERT_WR)),
+           (unsigned)((max_entries + 31) / 32), (unsigned)ne);
     dim3 b(KQ_WARPS * 32);
     const KqExpert src = { (const uint8_t *)w, stride, wt, d, k, gather, scatter, ofs, er };
-    kq_gemm_kernel<4><<<g, b, 0, ST(st)>>>(src, (const __half *)xh, out, n, d, 0, d, 0);
+    kq_gemm_kernel<4, KqExpert, KQ_EXPERT_WR>
+        <<<g, b, 0, ST(st)>>>(src, (const __half *)xh, out, n, d, 0, d, 0);
     return LAUNCHED();
 }
 
