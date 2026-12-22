@@ -1,6 +1,6 @@
 #version 450
 // Causal attention, GQA-grouped: one workgroup per (row, KV head) over
-// positions 0..pos of the row's slot. The G = nq / nk query heads that
+// positions 0..pos of the row's sequence. The G = nq / nk query heads that
 // share the KV head are done together, so each K and V vector is loaded
 // once for all of them instead of once per query head (attn.comp). Online
 // softmax over tiles of TILE positions. Scores: one thread per (position,
@@ -31,7 +31,7 @@ layout(constant_id = 3) const uint HD = 64;        // head width (== HD): the K 
 // qwen3moe_attention.c's order; CAP 0 (the default) leaves scores as they are.
 layout(constant_id = 4) const float CAP = 0.0;
 layout(push_constant, scalar) uniform P {
-    uint64_t q, kc, vc, pos, slot, out_;
+    uint64_t q, kc, vc, pos, tbl, out_;   // tbl: the step's block tables (common.glsl)
     // window: a sliding layer's, the last `window` positions (0 = all), in the head
     // width's slot (the width is HD), so the block stays within 128 bytes
     uint rows, nq, nk, window, max_seq, kv_ofs, pos_elems;
@@ -55,13 +55,10 @@ shared vec4 part[LOCAL];
 void main() {
     uint r = gl_WorkGroupID.x, kvh = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
     if (r >= p.rows || kvh >= p.nk) return;
-    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
-    uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);
+    I32Buf POS = I32Buf(p.pos);
+    uint n_ctx = uint(POS.v[r]) + 1;
     const uint h4 = HD / 4u;
-    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs + kvh * HD) * p.max_seq;
     uint64_t esz = kv_esz(KVT);
-    uint64_t kb = p.kc + base * esz, vb = p.vc + base * esz;
-    uint64_t ksb = p.kcs + base / 16u, vsb = p.vcs + base / 16u;
     uint qo = r * p.nq * HD + kvh * G * HD;   // first query head of the group
     V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
     for (uint i = lid; i < G * h4; i += LOCAL) qv[i / h4][i % h4] = Q.v[i] * p.scale;
@@ -98,8 +95,10 @@ void main() {
         for (uint i = lid; i < nt * G; i += LOCAL) {
             uint t = i / G, g = i % G;
             float s = 0.0;
+            uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems, p.kv_ofs, kvh, HD);
+            uint64_t kb = p.kc + base * esz, ksb = p.kcs + base / 16u;
             [[unroll]] for (uint d = 0; d < h4; d++)
-                s += dot(qv[g][d], kv_k4(kb, ksb, d, t0 + t, p.max_seq, KVT));
+                s += dot(qv[g][d], kv_k4(kb, ksb, d, (t0 + t) % KV_BS, KV_BS, KVT));
             sc[g][t] = CAP > 0.0 ? CAP * tanh(s / CAP) : s;   // s already scaled (qv)
         }
         barrier();
@@ -119,7 +118,8 @@ void main() {
         barrier();
         if (team < nteam)
             for (uint t = team; t < nt; t += nteam) {
-                vec4 vv = kv_v4(vb, vsb, dl, t0 + t, h4, KVT);
+                uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems, p.kv_ofs, kvh, HD);
+                vec4 vv = kv_v4(p.vc + base * esz, p.vcs + base / 16u, dl, (t0 + t) % KV_BS, h4, KVT);
                 [[unroll]] for (uint g = 0; g < G; g++) acc[g] += sc[g][t] * vv;
             }
         barrier();

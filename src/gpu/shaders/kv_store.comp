@@ -1,8 +1,9 @@
 #version 450
-// Writes each row's k and v [nk*hd] into its slot's cache at its position.
-// Cache layout per slot: [layer][kv_head][...], elements of kind KVT
-// (common.glsl: F32, F16 or Q8). A slot holds pos_elems elements per
-// position (every layer's heads x width); layer's block starts kv_ofs of
+// Writes each row's k and v [nk*hd] into its sequence's KV block at its
+// position (common.glsl kv_block: the block from the row's table, 16
+// positions a block). Block layout: [layer][kv_head][...], elements of
+// kind KVT (common.glsl: F32, F16 or Q8). A block holds pos_elems elements
+// per position (every layer's heads x width); layer's part starts kv_ofs of
 // them in, so a layer may have its own head count and width (Gemma 4). V per head is
 // [pos][hd]; K per head is [hd / 4][pos][4] (2026-11-15), so attention
 // threads that each take one position read consecutive addresses. Q8
@@ -14,7 +15,7 @@
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint KVT = KV_F32;
 layout(push_constant, scalar) uniform P {
-    uint64_t k, v, kc, vc, pos, slot;
+    uint64_t k, v, kc, vc, pos, tbl;   // tbl: the step's block tables (common.glsl kv_block)
     uint rows, nk, hd, max_seq, kv_ofs, pos_elems;
     uint64_t kcs, vcs;        // Q8: the scale buffers
 } p;
@@ -45,14 +46,14 @@ void main() {
     uint r = gl_WorkGroupID.x;
     if (r >= p.rows) return;
     F32Buf K = F32Buf(p.k), V = F32Buf(p.v);
-    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
-    uint pos = uint(POS.v[r]), sl = uint(SL.v[r]);
-    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs) * p.max_seq;
+    I32Buf POS = I32Buf(p.pos);
+    uint t_seq = uint(POS.v[r]), pos = t_seq % KV_BS;
+    uint64_t base = kv_head_base(kv_block(p.tbl, r, t_seq), p.pos_elems, p.kv_ofs, 0u, 0u);
     uint64_t esz = kv_esz(KVT);
     uint total = p.nk * p.hd;
     if (KVT == KV_Q8) {
-        // Per head h, block b of 32 dims: K words at (h, 8b + g) x max_seq +
-        // pos, scale at (h, b) x max_seq + pos; V words at (h, pos) x hd / 4 +
+        // Per head h, block b of 32 dims: K words at (h, 8b + g) x KV_BS +
+        // pos, scale at (h, b) x KV_BS + pos; V words at (h, pos) x hd / 4 +
         // 8b + g, scale at (h, pos) x hd / 32 + b.
         uint nb = p.hd / 32u, h4 = p.hd / 4u;
         U32Buf KC = U32Buf(p.kc + base), VC = U32Buf(p.vc + base);
@@ -61,18 +62,18 @@ void main() {
             uint h = t / nb, b = t % nb;
             uint w[8];
             float sk = quant32(K, r * total + h * p.hd + 32u * b, w);
-            for (uint g = 0; g < 8u; g++) KC.v[(h * h4 + 8u * b + g) * p.max_seq + pos] = w[g];
-            KS.v[(h * nb + b) * p.max_seq + pos] = float16_t(min(sk, 65504.0));
+            for (uint g = 0; g < 8u; g++) KC.v[(h * h4 + 8u * b + g) * KV_BS + pos] = w[g];
+            KS.v[(h * nb + b) * KV_BS + pos] = float16_t(min(sk, 65504.0));
             float sv = quant32(V, r * total + h * p.hd + 32u * b, w);
-            for (uint g = 0; g < 8u; g++) VC.v[(h * p.max_seq + pos) * h4 + 8u * b + g] = w[g];
-            VS.v[(h * p.max_seq + pos) * nb + b] = float16_t(min(sv, 65504.0));
+            for (uint g = 0; g < 8u; g++) VC.v[(h * KV_BS + pos) * h4 + 8u * b + g] = w[g];
+            VS.v[(h * KV_BS + pos) * nb + b] = float16_t(min(sv, 65504.0));
         }
         return;
     }
     for (uint t = gl_LocalInvocationID.x; t < total; t += LOCAL) {
         uint h = t / p.hd, d = t % p.hd;
-        uint ov = (h * p.max_seq + pos) * p.hd + d;
-        uint ok = ((h * (p.hd / 4u) + d / 4u) * p.max_seq + pos) * 4u + d % 4u;
+        uint ov = (h * KV_BS + pos) * p.hd + d;
+        uint ok = ((h * (p.hd / 4u) + d / 4u) * KV_BS + pos) * 4u + d % 4u;
         float kv = K.v[r * total + t], vv = V.v[r * total + t];
         if (KVT == KV_F16) {
             // Saturate: an element past the F16 range would store inf and

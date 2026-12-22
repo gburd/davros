@@ -55,6 +55,13 @@ static int attn_request(const DvPartSpec *spec) {
     return spec->attention == DV_ATTN_GQA ? VK_ATTN_GQA : VK_ATTN_HEAD;
 }
 
+/* The blocks the spec asks for (DvPartSpec.kv_blocks, a host of ABI
+ * DV_ABI_PAGED_KV or later); 0: the fixed table. */
+static int paged_request(const DvPartSpec *spec) {
+    const DvHost *h = vk_model_host();
+    return h && h->abi >= DV_ABI_PAGED_KV && spec->kv_blocks > 0 ? spec->kv_blocks : 0;
+}
+
 static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
                               const DvPartSpec *spec, char *err, size_t err_cap) {
     if (!spec) {
@@ -64,7 +71,8 @@ static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     return (DvPart *)(void *)vk_model_create_split(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
                                                    spec->n_slots, spec->max_seq, spec->max_rows,
                                                    kv_request(), attn_request(spec),
-                                                   spec->host_ffn, err, err_cap);
+                                                   paged_request(spec), spec->host_ffn, err,
+                                                   err_cap);
 }
 
 /* Every routed-expert layer's FFN on the host (the MoE split). */
@@ -103,6 +111,10 @@ static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
     if (!s) return -1;
     if (vk_model_set_extras(model(p), s->extras, s->n) != 0) return -1;
+    /* The host sends tables only to a paged part (kv_blocks), and only a host of
+     * DV_ABI_PAGED_KV has the field. */
+    const DvHost *h = vk_model_host();
+    vk_model_set_tables(model(p), h && h->abi >= DV_ABI_PAGED_KV ? s->table : NULL);
     return vk_model_forward_begin_x(model(p), s->tokens, s->x, s->pos, s->slot, s->want, s->n, fence_fd);
 }
 
@@ -149,6 +161,11 @@ static int vb_seq_settle(DvPart *p, int slot, int keep) {
 }
 
 /* KV by position (ABI DV_ABI_KV_IO): vk_model_kv_read's canonical layout. */
+static int vb_kv_blocks(const DvPart *p) { return vk_model_kv_blocks(model(p)); }
+static int vb_kv_block_copy(DvPart *p, int src, int dst, int n) {
+    return vk_model_kv_block_copy(model(p), src, dst, n);
+}
+
 static int vb_kv_io_info(const DvPart *p, DvKvIo *info) {
     const VkModel *m = model(p);
     int type;
@@ -201,8 +218,8 @@ static const DvBackendOps g_ops = {
     vb_step_extras,
     vb_set_taps, vb_end_taps,
     NULL, NULL, NULL,   /* draft_*: the device draft is CUDA's only so far (row 3-134) */
-    NULL,   /* kv_blocks */
-    NULL,   /* kv_block_copy */
+    vb_kv_blocks,
+    vb_kv_block_copy,
 };
 
 #if defined(_WIN32)

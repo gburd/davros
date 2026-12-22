@@ -2140,7 +2140,7 @@ static void part_count_check(VkCtx *vk, LoadedModel *M) {
         const int l0 = cases[c][0], seq = cases[c][1], rows = cases[c][2], attn = cases[c][3];
         char err[256] = "";
         VkModel *g = vk_model_create_split(vk, cfg, &M->weights, &M->moe_config, l0, n, 1, seq,
-                                           rows, VK_KV_DEFAULT, attn, NULL, err, sizeof(err));
+                                           rows, VK_KV_DEFAULT, attn, 0, NULL, err, sizeof(err));
         if (!g) {
             printf("  part %d-%d at %d rows: %s (count not checked)\n", l0, n - 1, rows, err);
             /* Gemma 4's per-layer embeddings come from the tokens: a part past layer 0
@@ -2436,6 +2436,91 @@ static void part16_gqa_ctx(VkCtx *vk, LoadedModel *M) {
         TEST_ASSERT(same, "GQA attention's bits do not depend on the part's context");
     }
     free(out[0]); free(out[1]);
+}
+
+/* Part 23 (row 3-13): a model made with its KV in blocks the host names (kv_blocks, the
+ * tables out of id order and slot 1's blocks between slot 0's) against the fixed table:
+ * the same rows (a 40-row prompt chunk of slot 0 crossing three blocks beside slot 1's
+ * first row, then two-row decode steps) give the same logits, bit for bit, with each
+ * attention kernel. */
+static void part23_paged(VkCtx *vk, LoadedModel *M) {
+    static const int T0[8] = { 9, 2, 14, 5, 11, 0, 7, 3 }, T1[8] = { 4, 12, 1, 15, 6, 10, 13, 8 };
+    const int *const tbl1[2] = { T0, T1 };
+    const int V = M->config.vocab_size, R = 48;
+    float *out[2] = { (float *)malloc((size_t)2 * V * sizeof(float)),
+                      (float *)malloc((size_t)2 * V * sizeof(float)) };
+    for (int kind = VK_ATTN_HEAD; kind <= VK_ATTN_GQA && out[0] && out[1]; kind++) {
+        VkModel *g[2] = { NULL, NULL };
+        char err[256] = "";
+        for (int k = 0; k < 2; k++)
+            g[k] = vk_model_create_split(vk, &M->config, &M->weights, &M->moe_config, 0,
+                                         M->config.n_layers, 2, 128, R, VK_KV_DEFAULT, kind,
+                                         k ? 16 : 0, NULL, err, sizeof(err));
+        if (!g[0] || !g[1]) {
+            printf("  (paged KV, attention %d: %s) skipped\n", kind, err);
+            vk_model_free(g[0]);
+            vk_model_free(g[1]);
+            continue;
+        }
+        TEST_ASSERT(vk_model_kv_blocks(g[0]) == 0 && vk_model_kv_blocks(g[1]) == 16,
+                    "paged KV: the model reports its blocks");
+        int same = 1, ok = 1;
+        for (int s = 0; s < 9 && ok; s++) {
+            int tk[48], ps[48], sl[48], n = 0;
+            unsigned char wt[48];
+            const int *tb[48];
+            if (s == 0) {   /* slot 0's prompt, then slot 1's first token */
+                for (int i = 0; i < 40; i++, n++) { tk[n] = 100 + i; ps[n] = i; sl[n] = 0; }
+                tk[n] = 7; ps[n] = 0; sl[n] = 1; n++;
+            } else {
+                tk[0] = 200 + s; ps[0] = 39 + s; sl[0] = 0;
+                tk[1] = 300 + s; ps[1] = s; sl[1] = 1; n = 2;
+            }
+            for (int i = 0; i < n; i++) {
+                wt[i] = (unsigned char)(s > 0 || i >= 39);
+                tb[i] = tbl1[sl[i]];
+            }
+            for (int k = 0; k < 2 && ok; k++) {
+                vk_model_set_tables(g[k], k ? tb : NULL);
+                ok = vk_model_forward(g[k], tk, ps, sl, wt, n, out[k]) == 0;
+            }
+            if (ok) same &= memcmp(out[0], out[1], (size_t)2 * V * sizeof(float)) == 0;
+        }
+        TEST_ASSERT(ok, "paged KV: both models ran");
+        printf("  paged KV, attention %s: %s\n", kind ? "gqa" : "head", same ? "same bits" : "differ");
+        TEST_ASSERT(same, "paged KV: logits bit-identical to the fixed table");
+        /* The blocks are the table's, not the slot's: slot 1's row with slot 0's table (a
+         * shared prefix) gives slot 0's next logits. */
+        int tk1 = 999, ps1 = 48, s0 = 0, s1 = 1;
+        unsigned char w1 = 1;
+        const int *tb0[1] = { T0 };
+        ok = ok && vk_model_forward(g[0], &tk1, &ps1, &s0, &w1, 1, out[0]) == 0;
+        vk_model_set_tables(g[1], tb0);
+        ok = ok && vk_model_forward(g[1], &tk1, &ps1, &s1, &w1, 1, out[1]) == 0;
+        TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
+                    "paged KV: a row reads its table's blocks, whatever its slot");
+        /* Copy-on-write (vk_model_kv_block_copy): positions 32-35 of slot 0's block T0[2]
+         * copied into block T1[1] (never written), then a row at position 36 on the table
+         * { T0[0], T0[1], T1[1] } reads them from the copy: the logits of slot 0's own row at
+         * 36, bit for bit. */
+        const int cw[3] = { T0[0], T0[1], T1[1] };
+        const int *tbc[1] = { cw };
+        int tk36 = 136, ps36 = 36;
+        TEST_ASSERT(vk_model_kv_block_copy(g[1], T0[2], T0[2], 4) != 0 &&
+                        vk_model_kv_block_copy(g[1], T0[2], T1[1], 17) != 0 &&
+                        vk_model_kv_block_copy(g[0], T0[2], T1[1], 4) != 0,
+                    "paged KV: a copy onto itself, of a block's worth plus one, or unpaged fails");
+        ok = ok && vk_model_kv_block_copy(g[1], T0[2], T1[1], 4) == 0;
+        ok = ok && vk_model_forward(g[0], &tk36, &ps36, &s0, &w1, 1, out[0]) == 0;
+        vk_model_set_tables(g[1], tbc);
+        ok = ok && vk_model_forward(g[1], &tk36, &ps36, &s1, &w1, 1, out[1]) == 0;
+        TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
+                    "paged KV: a block's first rows copied, a row after them reads the copy");
+        vk_model_free(g[0]);
+        vk_model_free(g[1]);
+    }
+    free(out[0]);
+    free(out[1]);
 }
 
 /* Part 18 (2026-12-10, row 5-205): a prompt step of R rows (every row wanting logits, two
@@ -3835,6 +3920,7 @@ int main(void) {
         part12b_wide_drafts(&M, 0);
         part12b_wide_drafts(&M, 1);
         part16_gqa_ctx(vk, &M);
+        part23_paged(vk, &M);
         part18_submit_cuts(vk, &M);
         part20_recurrent_slots(vk, &M, tp);
         part21_draft_undo(vk, &M);

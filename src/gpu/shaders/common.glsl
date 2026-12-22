@@ -65,6 +65,22 @@ vec4 kv_v4(uint64_t vb, uint64_t vsb, uint d4, uint pos, uint h4, uint kvt) {
 
 layout(constant_id = 0) const uint LOCAL = 256;
 
+// KV blocks (docs/design/gpu-paged-kv.md): position t of a row's sequence
+// is in block kv_block(tbl, r, t), at t % KV_BS inside it. A head's region
+// of a block starts at element kv_head_base(...): K inside it is
+// [hd / 4][KV_BS][4], V [KV_BS][hd], so kv_k4 and kv_v4 take KV_BS as
+// the region's length. tbl: the step's tables (vk_model.c stage_tables):
+// int r holds row r's offset to its entries, relative to r.
+#define KV_BS 16u
+#define KV_BS_SHIFT 4u
+uint kv_block(uint64_t tbl, uint r, uint t) {
+    I32Buf T = I32Buf(tbl);
+    return uint(T.v[r + uint(T.v[r]) + (t >> KV_BS_SHIFT)]);
+}
+uint64_t kv_head_base(uint blk, uint pos_elems, uint kv_ofs, uint h, uint hd) {
+    return (uint64_t(blk) * pos_elems + kv_ofs + h * hd) * KV_BS;
+}
+
 // Workgroup-wide sum / max of v (every invocation gets the result). One
 // partial per subgroup goes to shared memory; every invocation then adds
 // all partials (gl_NumSubgroups <= 64: a 256-wide group with subgroups of 4

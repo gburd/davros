@@ -1383,23 +1383,52 @@ static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
     test_matmul_kq_cm(vk, pq);
 }
 
-/* kv_ofs: the layer's first element of a slot's position; pos_elems: a position's elements
- * over every layer (vk_model.c's Layer.kv_ofs and pos_elems). */
-typedef struct { uint64_t k, v, kc, vc, pos, slot; uint32_t rows, nk, hd, max_seq, kv_ofs,
+/* kv_ofs: the layer's first element of a block's position; pos_elems: a position's elements
+ * over every layer (vk_model.c's Layer.kv_ofs and pos_elems); tbl: the step's block tables
+ * (kv_tables). */
+typedef struct { uint64_t k, v, kc, vc, pos, tbl; uint32_t rows, nk, hd, max_seq, kv_ofs,
                  pos_elems; uint64_t kcs, vcs; } PKv;
-typedef struct { uint64_t q, kc, vc, pos, slot, out; uint32_t rows, nq, nk, window, max_seq,
+typedef struct { uint64_t q, kc, vc, pos, tbl, out; uint32_t rows, nq, nk, window, max_seq,
                  kv_ofs, pos_elems; float scale; uint32_t chunk, n_split; uint64_t part, map;
                  uint64_t kcs, vcs, sinks; } PAttn;
 
+/* A step's block tables in vk_model.c stage_tables' format (common.glsl kv_block) for n rows
+ * of one sequence, whose block i is ids[i] (nb of them): int r holds row r's offset from r to
+ * the entries, which follow the n row ints. */
+static VkBuf *kv_tables(VkCtx *vk, int n, const int *ids, int nb) {
+    const size_t bytes = (size_t)(n + nb) * sizeof(int);
+    int *t = (int *)malloc(bytes);
+    VkBuf *b = t ? vk_buf_new(vk, bytes, 0) : NULL;
+    if (b) {
+        for (int r = 0; r < n; r++) t[r] = n - r;
+        memcpy(t + n, ids, (size_t)nb * sizeof(int));
+        vk_upload(vk, b, 0, t, bytes);
+    }
+    free(t);
+    return b;
+}
+
+/* The first element of KV head h's region in block blk (common.glsl kv_head_base): K inside
+ * it is [hd / 4][DV_KV_BLOCK][4], V [DV_KV_BLOCK][hd]; an 8-bit cache's scales start at the
+ * region's element / 32 in f16s. */
+static size_t kv_head_at(int blk, uint32_t pos_elems, uint32_t kv_ofs, int h, int hd) {
+    return ((size_t)blk * pos_elems + kv_ofs + (size_t)h * (size_t)hd) * DV_KV_BLOCK;
+}
+
+/* test_kv_q8's and kv_q8_attend's sequence: its blocks 0 and 1 in blocks 2 and 0 of a cache
+ * of KVQ8_BLOCKS (block 1 unused), so a lookup that ignores the table reads another block. */
+enum { KVQ8_BLOCKS = 3 };
+static const int kvq8_ids[2] = { 2, 0 };
+
 /* attn.comp (one head a workgroup) and attn_gqa.comp over the 8-bit cache kv_store wrote (pk's
  * buffers; codes and sc its host copies): one query row of 4 query heads (2 a KV head) at
- * position p1 of the same slot and layer, whose positions 0..p1 hold every element, against an
- * f64 attention over the dequantized codes. Positions kv_store did not write are filled first,
- * through the same pipeline. */
+ * position p1 of the same sequence (kvq8_ids) and layer, whose positions 0..p1 hold every
+ * element, against an f64 attention over the dequantized codes. Positions kv_store did not
+ * write are filled first, through the same pipeline. */
 static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1) {
-    enum { NQ = 4 };
-    const int nk = (int)pk->nk, hd = (int)pk->hd, ms = (int)pk->max_seq, np = p1 + 1, nb = hd / 32;
-    const size_t elems = (size_t)2 * pk->pos_elems * ms, row = (size_t)np * nk * hd;
+    enum { NQ = 4, BS = DV_KV_BLOCK };
+    const int nk = (int)pk->nk, hd = (int)pk->hd, np = p1 + 1, nb = hd / 32;
+    const size_t elems = (size_t)KVQ8_BLOCKS * pk->pos_elems * BS, row = (size_t)np * nk * hd;
     const uint32_t kspec[3] = { 64, 2, (uint32_t)hd }, aspec[3] = { 128, 2, (uint32_t)hd };
     const uint32_t gspec[4] = { 128, NQ / 2, 2, (uint32_t)hd };
     VkPipe *ps = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, sizeof(PKv), kspec, 3);
@@ -1408,31 +1437,30 @@ static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1
     TEST_ASSERT(ps && pa && pg, "kv_store and attention pipelines (8-bit KV)");
     float *kx = (float *)malloc(row * 4), *vx = (float *)malloc(row * 4);
     float q[NQ * 128], o[2][NQ * 128];
-    int pos[16], sl[16];
+    int pos[2 * BS];
     for (size_t i = 0; i < row; i++) {
         const int b = (int)(i % (size_t)hd) / 32;
         const float r = b == 1 ? 1e-4f : b == 2 ? 30.0f : 1.0f;
         kx[i] = frand() * r; vx[i] = frand() * r;
     }
     for (int i = 0; i < NQ * hd; i++) q[i] = frand() * 0.2f;
-    for (int i = 0; i < np; i++) { pos[i] = i; sl[i] = 1; }
+    for (int i = 0; i < np; i++) pos[i] = i;
     VkBuf *bk = vk_buf_new(vk, row * 4, 0), *bv = vk_buf_new(vk, row * 4, 0);
-    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bs = vk_buf_new(vk, sizeof(sl), 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bt = kv_tables(vk, np, kvq8_ids, 2);
     VkBuf *bq = vk_buf_new(vk, sizeof(q), 0), *bo = vk_buf_new(vk, sizeof(o[0]), 0);
     vk_upload(vk, bk, 0, kx, row * 4);
     vk_upload(vk, bv, 0, vx, row * 4);
     vk_upload(vk, bp, 0, pos, sizeof(pos));
-    vk_upload(vk, bs, 0, sl, sizeof(sl));
     vk_upload(vk, bq, 0, q, sizeof(q));
-    /* Positions 0..p1 of slot 1, layer pk->layer, through kv_store; then one query row at p1
-     * (pos[p1], slot 1) through each attention kernel. */
+    /* Positions 0..p1, layer pk->layer, through kv_store; then one query row at p1 (pos[p1],
+     * row 0 of the same tables) through each attention kernel. */
     PKv w = *pk;
-    w.k = vk_buf_addr(bk); w.v = vk_buf_addr(bv); w.pos = vk_buf_addr(bp); w.slot = vk_buf_addr(bs);
+    w.k = vk_buf_addr(bk); w.v = vk_buf_addr(bv); w.pos = vk_buf_addr(bp); w.tbl = vk_buf_addr(bt);
     w.rows = (uint32_t)np;
     const float scale = 1.0f / sqrtf((float)hd);
     PAttn a = { vk_buf_addr(bq), pk->kc, pk->vc, vk_buf_addr(bp) + (uint64_t)p1 * 4,
-                vk_buf_addr(bs), vk_buf_addr(bo), 1, NQ, (uint32_t)nk, 0, (uint32_t)ms, pk->kv_ofs,
-                pk->pos_elems, scale, 0, 0, 0, 0, pk->kcs, pk->vcs, 0 };
+                vk_buf_addr(bt), vk_buf_addr(bo), 1, NQ, (uint32_t)nk, 0, pk->max_seq,
+                pk->kv_ofs, pk->pos_elems, scale, 0, 0, 0, 0, pk->kcs, pk->vcs, 0 };
     for (int k = 0; ps && pa && pg && k < 2; k++) {
         vk_begin(vk);
         if (k == 0) {
@@ -1456,25 +1484,27 @@ static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1
         vk_download(vk, cache[3], 0, vs, elems / 16) == 0) {
         for (int qh = 0; qh < NQ; qh++) {
             const int h = qh / (NQ / nk);
-            const size_t head = ((size_t)1 * pk->pos_elems + pk->kv_ofs + (size_t)h * hd) *
-                                (size_t)ms;
-            double sc[16], mx = -1e300, den = 0, out[128] = { 0 };
+            double sc[2 * BS], mx = -1e300, den = 0, out[128] = { 0 };
             for (int t = 0; t < np; t++) {
+                const size_t head = kv_head_at(kvq8_ids[t / BS], pk->pos_elems, pk->kv_ofs, h,
+                                               hd);
                 double d = 0;
                 for (int e = 0; e < hd; e++) {
-                    const size_t ci = head + ((size_t)(e / 4) * ms + t) * 4 + e % 4;
-                    const size_t si = head / 32 + (size_t)(e / 32) * ms + t;
+                    const size_t ci = head + ((size_t)(e / 4) * BS + t % BS) * 4 + e % 4;
+                    const size_t si = head / 32 + (size_t)(e / 32) * BS + t % BS;
                     d += (double)q[qh * hd + e] * kc[ci] * tn_f16_to_f32(ks[si]);
                 }
                 sc[t] = d * scale;
                 if (sc[t] > mx) mx = sc[t];
             }
             for (int t = 0; t < np; t++) {
+                const size_t head = kv_head_at(kvq8_ids[t / BS], pk->pos_elems, pk->kv_ofs, h,
+                                               hd);
                 const double wt = exp(sc[t] - mx);
                 den += wt;
                 for (int e = 0; e < hd; e++) {
-                    const size_t ci = head + (size_t)t * hd + e;
-                    const size_t si = head / 32 + (size_t)t * nb + e / 32;
+                    const size_t ci = head + (size_t)(t % BS) * hd + e;
+                    const size_t si = head / 32 + (size_t)(t % BS) * nb + e / 32;
                     out[e] += wt * vc[ci] * tn_f16_to_f32(vs[si]);
                 }
             }
@@ -1498,21 +1528,23 @@ static void kv_q8_attend(VkCtx *vk, const PKv *pk, VkBuf *const cache[4], int p1
     printf("  8-bit KV attention, head width %d: attn %.1e, attn_gqa %.1e\n", hd, worst[0],
            worst[1]);
     free(kx); free(vx); free(kc); free(vc); free(ks); free(vs);
-    VkBuf *bb[] = { bk, bv, bp, bs, bq, bo };
+    VkBuf *bb[] = { bk, bv, bp, bt, bq, bo };
     for (size_t i = 0; i < sizeof(bb) / sizeof(bb[0]); i++) vk_buf_free(vk, bb[i]);
     vk_pipe_free(vk, ps); vk_pipe_free(vk, pa); vk_pipe_free(vk, pg);
 }
 
 /* Sliding windows and attention sinks (row 5-09, 2026-12-09) in attn.comp, attn_gqa.comp (with
  * and without split-K) and attn_rows.comp, over an F32 cache written in kv_store's layout (K
- * [hd / 4][pos][4], V [pos][hd] per slot, layer and KV head): a 40-row prompt run at positions
- * 260..299 of one slot, 4 query heads on 2 KV heads of width 64, window 100 (so row 0 reads from
+ * [hd / 4][KV_BS][4], V [KV_BS][hd] per block, layer and KV head; the sequence's blocks in a
+ * shuffled order): a 40-row prompt run at positions 260..299 of one sequence, 4 query heads
+ * on 2 KV heads of width 64, window 100 (so row 0 reads from
  * position 161, a tile boundary of neither kernel) and a sink logit per head, against an f64
  * softmax over positions (p - window, p] plus exp(sink) in its sum. Every row of attn and
  * attn_gqa, the run's three blocks through attn_rows, and each kernel's split-K through
  * attn_reduce must match within 1e-5 relative L2. */
 static void test_attn_window_sinks(VkCtx *vk) {
     enum { NQ = 4, NK = 2, HD = 64, MS = 320, P0 = 260, N = 40, WIN = 100, SPLIT = 5 };
+    enum { BS = DV_KV_BLOCK, NBK = MS / BS };
     typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; uint64_t blocks; } PRed;
     const uint32_t aspec[3] = { 128, 0, HD }, gspec[4] = { 128, NQ / NK, 0, HD };
     const uint32_t rspec[3] = { 256, 0, HD }, lspec[1] = { 128 };
@@ -1525,45 +1557,49 @@ static void test_attn_window_sinks(VkCtx *vk) {
     float *kc = (float *)calloc(kv, 4), *vc = (float *)calloc(kv, 4), *q = (float *)malloc(qn * 4);
     float *o = (float *)malloc(qn * 4), sinks[NQ] = { 0.5f, -1.0f, 2.0f, 0.0f };
     double *ref = (double *)malloc(qn * sizeof(double));
-    int pos[N], sl[N], blocks[2 * 3] = { 0, 16, 16, 16, 32, 8 };
-    for (int i = 0; i < N; i++) { pos[i] = P0 + i; sl[i] = 0; }
+    int pos[N], ids[NBK], blocks[2 * 3] = { 0, 16, 16, 16, 32, 8 };
+    for (int i = 0; i < N; i++) pos[i] = P0 + i;
+    /* Block i of the sequence is block 7i + 3 mod NBK: neighbours apart, none in place. */
+    for (int i = 0; i < NBK; i++) ids[i] = (7 * i + 3) % NBK;
     for (int h = 0; h < NK; h++)
         for (int t = 0; t < MS; t++)
             for (int e = 0; e < HD; e++) {
-                const size_t b = (size_t)h * MS * HD;
-                kc[b + ((size_t)(e / 4) * MS + t) * 4 + e % 4] = frand();
-                vc[b + (size_t)t * HD + e] = frand();
+                const size_t b = kv_head_at(ids[t / BS], NK * HD, 0, h, HD);
+                kc[b + ((size_t)(e / 4) * BS + t % BS) * 4 + e % 4] = frand();
+                vc[b + (size_t)(t % BS) * HD + e] = frand();
             }
     for (size_t i = 0; i < qn; i++) q[i] = frand() * 0.5f;
     const float scale = 1.0f / sqrtf((float)HD);
     for (int r = 0; r < N; r++)
         for (int qh = 0; qh < NQ; qh++) {
-            const size_t b = (size_t)(qh / (NQ / NK)) * MS * HD;
+            const int h = qh / (NQ / NK);
             const int p = pos[r], t0 = p + 1 > WIN ? p + 1 - WIN : 0;
             double sc[MS], mx = sinks[qh], den = 0, acc[HD] = { 0 };
             for (int t = t0; t <= p; t++) {
+                const size_t b = kv_head_at(ids[t / BS], NK * HD, 0, h, HD);
                 double d = 0;
                 for (int e = 0; e < HD; e++)
                     d += (double)q[((size_t)r * NQ + qh) * HD + e] *
-                         kc[b + ((size_t)(e / 4) * MS + t) * 4 + e % 4];
+                         kc[b + ((size_t)(e / 4) * BS + t % BS) * 4 + e % 4];
                 sc[t] = d * scale;
                 if (sc[t] > mx) mx = sc[t];
             }
             den = exp(sinks[qh] - mx);
             for (int t = t0; t <= p; t++) {
+                const size_t b = kv_head_at(ids[t / BS], NK * HD, 0, h, HD);
                 const double wt = exp(sc[t] - mx);
                 den += wt;
-                for (int e = 0; e < HD; e++) acc[e] += wt * vc[b + (size_t)t * HD + e];
+                for (int e = 0; e < HD; e++) acc[e] += wt * vc[b + (size_t)(t % BS) * HD + e];
             }
             for (int e = 0; e < HD; e++) ref[((size_t)r * NQ + qh) * HD + e] = acc[e] / den;
         }
     VkBuf *bk = vk_buf_new(vk, kv * 4, 0), *bv = vk_buf_new(vk, kv * 4, 0);
     VkBuf *bq = vk_buf_new(vk, qn * 4, 0), *bo = vk_buf_new(vk, qn * 4, 0);
-    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bs = vk_buf_new(vk, sizeof(sl), 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bt = kv_tables(vk, N, ids, NBK);
     VkBuf *bb = vk_buf_new(vk, sizeof(blocks), 0), *bk2 = vk_buf_new(vk, sizeof(sinks), 0);
     VkBuf *bpart = vk_buf_new(vk, (size_t)N * NQ * SPLIT * (HD + 2) * 4, 0);
     const int ok = pa && pg && pr && pd && kc && vc && q && o && ref && bk && bv && bq && bo &&
-                   bp && bs && bb && bk2 && bpart;
+                   bp && bt && bb && bk2 && bpart;
     static const char *const name[5] = { "attn", "attn_gqa", "attn_gqa split-K", "attn_rows",
                                          "attn_rows split-K" };
     double worst[5] = { 0, 0, 0, 0, 0 };
@@ -1572,11 +1608,10 @@ static void test_attn_window_sinks(VkCtx *vk) {
         vk_upload(vk, bv, 0, vc, kv * 4);
         vk_upload(vk, bq, 0, q, qn * 4);
         vk_upload(vk, bp, 0, pos, sizeof(pos));
-        vk_upload(vk, bs, 0, sl, sizeof(sl));
         vk_upload(vk, bb, 0, blocks, sizeof(blocks));
         vk_upload(vk, bk2, 0, sinks, sizeof(sinks));
         PAttn a = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bv), vk_buf_addr(bp),
-                    vk_buf_addr(bs), vk_buf_addr(bo), N, NQ, NK, WIN, MS, 0, NK * HD, scale, 0, 0,
+                    vk_buf_addr(bt), vk_buf_addr(bo), N, NQ, NK, WIN, MS, 0, NK * HD, scale, 0, 0,
                     0, 0,
                     0, 0, vk_buf_addr(bk2) };
         vk_begin(vk);
@@ -1626,43 +1661,42 @@ static void test_attn_window_sinks(VkCtx *vk) {
         TEST_ASSERT(ok && worst[k] < 1e-5, what);
     }
     free(kc); free(vc); free(q); free(o); free(ref);
-    VkBuf *bf[] = { bk, bv, bq, bo, bp, bs, bb, bk2, bpart };
+    VkBuf *bf[] = { bk, bv, bq, bo, bp, bt, bb, bk2, bpart };
     for (size_t i = 0; i < sizeof(bf) / sizeof(bf[0]); i++) vk_buf_free(vk, bf[i]);
     vk_pipe_free(vk, pa); vk_pipe_free(vk, pg); vk_pipe_free(vk, pr); vk_pipe_free(vk, pd);
 }
 
 /* kv_store.comp into the 8-bit KV cache (row 5-144): two steps' K and V rows (2 KV heads of
- * head width 128 at layer 1 of 2, slot 1, positions 3 and 6), each head row's 32-element blocks
- * of very different ranges (a block of values near 1e-4, whose amax / 127 is below f16's
- * normal range, beside blocks near 1 and 30). Read back in the layout common.glsl documents,
- * every block's codes and scale must be that block's own quantization (scale amax / 127 as f16,
- * raised to 2^-14 where it is below: Mesa ANV stores f16 subnormals as 0; codes round-to-even
- * of x / scale): the codes exactly, the dequantized block within half a code of its own
- * scale. */
+ * head width 128 at layer 1 of 2, positions 3 and 20 of a sequence whose blocks are kvq8_ids),
+ * each head row's 32-element blocks of very different ranges (a block of values near 1e-4,
+ * whose amax / 127 is below f16's normal range, beside blocks near 1 and 30). Read back in the
+ * layout common.glsl documents, every block's codes and scale must be that block's own
+ * quantization (scale amax / 127 as f16, raised to 2^-14 where it is below: Mesa ANV stores
+ * f16 subnormals as 0; codes round-to-even of x / scale): the codes exactly, the dequantized
+ * block within half a code of its own scale. */
 static void test_kv_q8(VkCtx *vk, const int HD) {
-    enum { NK = 2, MAXHD = 128, MS = 8, NL = 2, LAYER = 1, SLOT = 1, ROWS = 2 };
+    enum { NK = 2, MAXHD = 128, NL = 2, LAYER = 1, ROWS = 2, BS = DV_KV_BLOCK };
     const int NB = HD / 32;
     static const float range[MAXHD / 32] = { 1.0f, 1e-4f, 30.0f, 0.25f };
     const uint32_t spec[3] = { 64, 2, (uint32_t)HD };   /* LOCAL, KVT = KV_Q8, HD */
     VkPipe *pk = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, sizeof(PKv), spec, 3);
     TEST_ASSERT(pk != NULL, "kv_store pipeline (8-bit KV)");
     if (!pk) return;
-    const size_t elems = (size_t)2 * NL * NK * MS * HD;   /* 2 slots */
+    const size_t elems = (size_t)KVQ8_BLOCKS * NL * NK * BS * HD;
     float x[2][ROWS * NK * MAXHD];
     for (int kv = 0; kv < 2; kv++)
         for (int i = 0; i < ROWS * NK * HD; i++) x[kv][i] = frand() * range[(i % HD) / 32];
-    const int pos[ROWS] = { 3, 6 }, slot[ROWS] = { SLOT, SLOT };
+    const int pos[ROWS] = { 3, 20 };
     VkBuf *bk = vk_buf_new(vk, sizeof(x[0]), 0), *bv = vk_buf_new(vk, sizeof(x[1]), 0);
     VkBuf *bkc = vk_buf_new(vk, elems, 0), *bvc = vk_buf_new(vk, elems, 0);
     VkBuf *bks = vk_buf_new(vk, elems / 16, 0), *bvs = vk_buf_new(vk, elems / 16, 0);
-    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bs = vk_buf_new(vk, sizeof(slot), 0);
+    VkBuf *bp = vk_buf_new(vk, sizeof(pos), 0), *bt = kv_tables(vk, ROWS, kvq8_ids, 2);
     vk_upload(vk, bk, 0, x[0], sizeof(x[0]));
     vk_upload(vk, bv, 0, x[1], sizeof(x[1]));
     vk_upload(vk, bp, 0, pos, sizeof(pos));
-    vk_upload(vk, bs, 0, slot, sizeof(slot));
     PKv p = { vk_buf_addr(bk), vk_buf_addr(bv), vk_buf_addr(bkc), vk_buf_addr(bvc), vk_buf_addr(bp),
-              vk_buf_addr(bs), ROWS, NK, HD, MS, LAYER * NK * HD, NL * NK * HD, vk_buf_addr(bks),
-              vk_buf_addr(bvs) };
+              vk_buf_addr(bt), ROWS, NK, HD, 2 * BS, LAYER * NK * HD, NL * NK * HD,
+              vk_buf_addr(bks), vk_buf_addr(bvs) };
     vk_begin(vk);
     vk_dispatch(vk, pk, &p, ROWS, 1, 1);
     vk_submit_wait(vk);
@@ -1672,8 +1706,9 @@ static void test_kv_q8(VkCtx *vk, const int HD) {
     vk_download(vk, bvc, 0, codes[1], elems);
     vk_download(vk, bks, 0, sc[0], elems / 16);
     vk_download(vk, bvs, 0, sc[1], elems / 16);
-    /* common.glsl: per (slot, layer, KV head), K codes [hd / 4][pos] groups of four and K scales
-     * [hd / 32][pos]; V codes [pos][hd / 4] groups of four and V scales [pos][hd / 32]. */
+    /* common.glsl: per (block, layer, KV head), K codes [hd / 4][KV_BS] groups of four and K
+     * scales [hd / 32][KV_BS]; V codes [KV_BS][hd / 4] groups of four and V scales
+     * [KV_BS][hd / 32]. */
     int bad_codes = 0, bad_scale = 0;
     double bad_s = 0, bad_t = 0;   /* the first scale that differs: stored, wanted */
     double worst = 0;
@@ -1681,9 +1716,11 @@ static void test_kv_q8(VkCtx *vk, const int HD) {
         for (int r = 0; r < ROWS; r++)
             for (int h = 0; h < NK; h++)
                 for (int b = 0; b < NB; b++) {
-                    const size_t head = ((size_t)SLOT * NL * NK + (size_t)LAYER * NK + h) * MS * HD;
-                    const size_t si = head / 32 + (kv == 0 ? (size_t)b * MS + pos[r]
-                                                           : (size_t)pos[r] * NB + b);
+                    const size_t head = kv_head_at(kvq8_ids[pos[r] / BS], p.pos_elems, p.kv_ofs,
+                                                   h, HD);
+                    const int pb = pos[r] % BS;
+                    const size_t si = head / 32 + (kv == 0 ? (size_t)b * BS + pb
+                                                           : (size_t)pb * NB + b);
                     const float *xb = &x[kv][(r * NK + h) * HD + b * 32];
                     float am = 0;
                     for (int i = 0; i < 32; i++) am = fmaxf(am, fabsf(xb[i]));
@@ -1697,8 +1734,8 @@ static void test_kv_q8(VkCtx *vk, const int HD) {
                     for (int i = 0; i < 32; i++) {
                         const int d = b * 32 + i;
                         const size_t ci =
-                            head + (kv == 0 ? ((size_t)(d / 4) * MS + pos[r]) * 4 + d % 4
-                                            : (size_t)pos[r] * HD + d);
+                            head + (kv == 0 ? ((size_t)(d / 4) * BS + pb) * 4 + d % 4
+                                            : (size_t)pb * HD + d);
                         /* Round to nearest, ties to even, of x / t in f64. */
                         const int want = (int)nearbyint((double)xb[i] / t);
                         bad_codes += codes[kv][ci] != want;
@@ -1725,7 +1762,7 @@ static void test_kv_q8(VkCtx *vk, const int HD) {
     VkBuf *const cache[4] = { bkc, bvc, bks, bvs };
     kv_q8_attend(vk, &p, cache, pos[ROWS - 1]);
     for (int kv = 0; kv < 2; kv++) { free(codes[kv]); free(sc[kv]); }
-    VkBuf *bufs[] = { bk, bv, bkc, bvc, bks, bvs, bp, bs };
+    VkBuf *bufs[] = { bk, bv, bkc, bvc, bks, bvs, bp, bt };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) vk_buf_free(vk, bufs[i]);
     vk_pipe_free(vk, pk);
 }

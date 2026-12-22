@@ -34,6 +34,7 @@
 #define ATTN_GQA_MAXG 8   /* MAXG in attn_gqa.comp */
 #define QSA_SEL_MAX 4096 /* attn_sel.comp's SMAX: a row's picked cells (16 KiB of scores) */
 #define ATTN_MAX_SPLIT 32 /* split-K chunks per row (partials buffer size) */
+#define VK_KV_BS 16       /* positions a KV block holds: DV_KV_BLOCK, common.glsl KV_BS */
 #define MOE_MV_ENTRIES 16 /* moe_mv.comp up to this many entries (2 rows at top-8), moe_mm past */
 /* attn_rows split-K (2026-12-02): a block step whose context reaches ROWS_SPLIT_CTX positions
  * cuts it into chunks of ROWS_CHUNK positions, at most ROWS_MAX_SPLIT (a fixed chunk, so a
@@ -125,7 +126,7 @@ typedef struct {
 /* kv_ofs: the layer's first element of a slot's position (the earlier layers' heads x
  * widths, Layer.kv_ofs); pos_elems: every layer's of the part (VkModel.pos_elems). */
 typedef struct {
-    uint64_t k, v, kc, vc, pos, slot;
+    uint64_t k, v, kc, vc, pos, tbl;
     uint32_t rows, nk, hd, max_seq, kv_ofs, pos_elems;
     uint64_t kcs, vcs;
 } PKv;
@@ -133,7 +134,7 @@ typedef struct {
  * head width's place (the shaders take it as HD), so the block stays within the 128 bytes
  * every Vulkan device takes; sinks: the layer's [nq] sink logits (0: none). */
 typedef struct {
-    uint64_t q, kc, vc, pos, slot, out;
+    uint64_t q, kc, vc, pos, tbl, out;   /* tbl: the rows' block tables (stage_tables) */
     uint32_t rows, nq, nk, window, max_seq, kv_ofs, pos_elems;
     float scale;
     uint32_t chunk, n_split;
@@ -141,7 +142,7 @@ typedef struct {
 } PAttn;
 /* attn_mla.comp and mla_row.comp (record_mla). */
 typedef struct {
-    uint64_t q, kc, pos, slot, out;
+    uint64_t q, kc, pos, tbl, out;
     uint32_t rows, nq, w, lora, max_seq, kv_ofs, pos_elems;
     float scale;
 } PAttnMla;
@@ -256,7 +257,7 @@ typedef struct {
     uint32_t rows, nh, d, ratio, n_top, max_seq, stride;
 } PQsaPick;
 typedef struct {
-    uint64_t q, kc, vc, slot, sel, nsel, out, kcs, vcs;
+    uint64_t q, kc, vc, tbl, sel, nsel, out, kcs, vcs;
     uint32_t rows, nq, nk, max_seq, kv_ofs, pos_elems, stride;
     float scale;
 } PAttnSel;
@@ -510,6 +511,12 @@ struct VkModel {
     const Config *cfg;
     const TransformerWeights *w;
     int n_slots, max_seq, max_rows;
+    /* KV in blocks of VK_KV_BS positions (docs/design/gpu-paged-kv.md): n_kv_blocks in all,
+     * max_blocks a sequence. paged: the host's tables name them (DvPartSpec.kv_blocks); else
+     * the fixed table, slot s's position p in block s x max_blocks + p / VK_KV_BS. */
+    int n_kv_blocks, max_blocks, paged;
+    size_t tbl_off;                       /* the step's tables in meta (stage_tables) */
+    const int *const *step_table;         /* the next begin's host tables (vk_model_set_tables) */
     int dim, hidden, nq, nk, hd, kv_dim, vocab;
     int qd;                               /* nq * hd: dim, or wider (Qwen3's independent head width) */
     /* With per-layer shapes (Gemma 4) nk, hd, qd and kv_dim are the widest layer's, which size
@@ -2226,7 +2233,7 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
                                int l0, int l1, int n_slots, int max_seq, int max_rows, int kv,
                                char *err, size_t err_cap) {
     return vk_model_create_split(vk, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, kv,
-                                 VK_ATTN_HEAD, NULL, err, err_cap);
+                                 VK_ATTN_HEAD, 0, NULL, err, err_cap);
 }
 
 /* The candidate shapes {LOCAL, WM, WN, TM, TN, KB} for Q4_K's prompt matmul (2026-12-03, row
@@ -2436,8 +2443,8 @@ static void kq_cs_probe(VkModel *m) {
 
 VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                               int max_rows, int kv, int attn, const DvHostFfn *host,
-                               char *err, size_t err_cap) {
+                               int max_rows, int kv, int attn, int kv_blocks,
+                               const DvHostFfn *host, char *err, size_t err_cap) {
     if (!vk || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers ||
         (host && (!host->layers || !host->run))) {
         if (err && err_cap) snprintf(err, err_cap, "bad layer range %d-%d", l0, l1 - 1);
@@ -2468,6 +2475,9 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     if (!m) return NULL;
     m->vk = vk; m->cfg = cfg; m->w = w; m->host = host;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
+    m->max_blocks = (max_seq + VK_KV_BS - 1) / VK_KV_BS;
+    m->paged = kv_blocks > 0;
+    m->n_kv_blocks = m->paged ? kv_blocks : n_slots * m->max_blocks;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->kv_dim = m->hd * m->nk; m->vocab = cfg->vocab_size;
     m->qd = m->nq * m->hd;
@@ -3172,7 +3182,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->mla_corr[0] = start < 0.0f ? 0.0f : start > rdf - 1.0f ? rdf - 1.0f : start;
         m->mla_corr[1] = end < 0.0f ? 0.0f : end > rdf - 1.0f ? rdf - 1.0f : end;
     }
-    size_t kv_elems = (size_t)n_slots * (size_t)m->pos_elems * (size_t)max_seq;
+    size_t kv_elems = (size_t)m->n_kv_blocks * (size_t)m->pos_elems * VK_KV_BS;
     size_t kv_bytes = kv_elems * (m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1);
     m->kc = scratch(m, kv_bytes);
     /* Absorbed MLA keeps one row a position, K and V at once: no V cache. */
@@ -3366,10 +3376,14 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     /* The MoE split reads each host layer's rows back here too. */
     if (!m->last || m->host) m->hidden_host = vk_buf_new(vk, R * (size_t)dim * 4, VK_BUF_READBACK);
     /* x rows, then pos, slot, attn_rows blocks (2 per row at most) and
-     * attn's row map, R ints each but blocks. */
-    m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 5 * R * 4, VK_BUF_UPLOAD);
-    if (!m->freq || !m->kc || (!m->vc && !m->mla) || !m->x || !m->xb || !m->q || !m->k ||
-        !m->v || !m->att ||
+     * attn's row map, R ints each but blocks; then the rows' block tables
+     * (stage_tables): R offsets, and max_blocks entries for each slot a step
+     * may hold. */
+    m->tbl_off = R * (size_t)dim * 4 + 5 * R * 4;
+    const size_t tbl_seqs = (size_t)(n_slots < max_rows ? n_slots : max_rows);
+    m->meta = vk_buf_new(vk, m->tbl_off + (R + tbl_seqs * (size_t)m->max_blocks) * 4,
+                         VK_BUF_UPLOAD);
+    if (!m->freq || !m->kc || (!m->vc && !m->mla) || !m->x || !m->xb || !m->q || !m->k || !m->v || !m->att ||
         !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
         ((!m->last || m->host) && !m->hidden_host) || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
@@ -3733,7 +3747,10 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
     /* Step 4: the logits on the device and the step's upload buffer, and
      * the readbacks where host memory is the device's (host_bufs). */
     if (last) total += (R < LOGIT_ROWS ? R : LOGIT_ROWS) * V * 4;
-    total += R * dim * 4 + 5 * R * 4;
+    /* The block tables after them (vk_model_create_split's meta). */
+    const size_t tbl_seqs = (size_t)n_slots < R ? (size_t)n_slots : R;
+    const size_t max_blocks = ((size_t)max_seq + VK_KV_BS - 1) / VK_KV_BS;
+    total += R * dim * 4 + 5 * R * 4 + (R + tbl_seqs * max_blocks) * 4;
     if (host_bufs) {
         if (last) total += R * V * 4;
         if (!last || host) total += R * dim * 4;
@@ -4083,6 +4100,14 @@ static void mmw(VkModel *m, const Layer *y, int i, VkBuf *w, int wt, VkBuf *x, V
 
 /* A KV scale buffer's address, 0 without one (F16 and F32 KV). */
 static uint64_t kv_addr(const VkBuf *b) { return b ? vk_buf_addr(b) : 0; }
+
+/* The block tables of the rows from slot_addr's (stage_tables): the same row offset into the
+ * tables' row offsets, so a segment's rows (forward_groups' r0) find their own. */
+static uint64_t tbl_addr(const VkModel *m, uint64_t slot_addr) {
+    const uint64_t slot0 = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * (uint64_t)m->dim * 4 +
+                           (uint64_t)m->max_rows * 4;
+    return vk_buf_addr(m->meta) + m->tbl_off + (slot_addr - slot0);
+}
 
 static void add_bias(VkModel *m, VkBuf *x, VkBuf *b, int rows, int width) {
     PAdd p = { vk_buf_addr(x), vk_buf_addr(b), (uint32_t)(rows * width), (uint32_t)width };
@@ -4580,7 +4605,7 @@ static void record_mla(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     vk_barrier(m->vk);
     /* Step 3: the cache row [c | k_pe] at each row's position. */
     PKv pk = { vk_buf_addr(m->mla_in), vk_buf_addr(m->mla_in), vk_buf_addr(m->kc), 0,
-               pos_addr, slot_addr, (uint32_t)n, 1u, (uint32_t)kw,
+               pos_addr, tbl_addr(m, slot_addr), (uint32_t)n, 1u, (uint32_t)kw,
                (uint32_t)m->max_seq, (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, 0, 0 };
     vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
     /* Step 4: q_abs = k_b[h] . q_nope[h] into each entry's first lora of mqa_s, and q_pe
@@ -4603,7 +4628,7 @@ static void record_mla(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     vk_dispatch(m->vk, m->p_mla_row, &pa_, (uint32_t)(n * nq), 1, 1);
     vk_barrier(m->vk);
     /* Step 5: the attention, a workgroup per (row, head), into each entry's latent sum. */
-    PAttnMla pa = { vk_buf_addr(m->mqa_s), vk_buf_addr(m->kc), pos_addr, slot_addr,
+    PAttnMla pa = { vk_buf_addr(m->mqa_s), vk_buf_addr(m->kc), pos_addr, tbl_addr(m, slot_addr),
                     vk_buf_addr(m->mlat), (uint32_t)n, (uint32_t)nq, (uint32_t)kw,
                     (uint32_t)lora, (uint32_t)m->max_seq, (uint32_t)y->kv_ofs,
                     (uint32_t)m->pos_elems, m->mla_scale };
@@ -4663,7 +4688,8 @@ static void record_qsa(VkModel *m, const Layer *y, int n, float scale, uint64_t 
                     (uint32_t)m->qsa_top, (uint32_t)m->max_seq, (uint32_t)m->qsa_stride };
     vk_dispatch(m->vk, m->p_qsa_pick, &pk, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
-    PAttnSel pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), slot_addr,
+    PAttnSel pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc),
+                    tbl_addr(m, slot_addr),
                     vk_buf_addr(m->qsa_sel), vk_buf_addr(m->qsa_nsel), vk_buf_addr(m->att),
                     kv_addr(m->kcs), kv_addr(m->vcs), (uint32_t)n, (uint32_t)m->nq,
                     (uint32_t)y->nk, (uint32_t)m->max_seq, (uint32_t)y->kv_ofs,
@@ -4991,13 +5017,14 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
     }
     if (own_kv) {
         PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc),
-                   pos_addr, slot_addr, (uint32_t)n, (uint32_t)nk, (uint32_t)hd,
+                   pos_addr, tbl_addr(m, slot_addr), (uint32_t)n, (uint32_t)nk, (uint32_t)hd,
                    (uint32_t)m->max_seq, (uint32_t)kv_ofs, (uint32_t)m->pos_elems,
                    kv_addr(m->kcs), kv_addr(m->vcs) };
         vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
     }
-    PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr, slot_addr,
+    PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr,
+                 tbl_addr(m, slot_addr),
                  vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq, (uint32_t)nk,
                  swa ? (uint32_t)cfg->swa_window : 0u,
                  (uint32_t)m->max_seq, (uint32_t)kv_ofs, (uint32_t)m->pos_elems, scale, 0, 0,
@@ -5443,6 +5470,43 @@ static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int
  * no runs, attn takes every row in order, as it did before blocks) and
  * m->n_rest. The step's recording depends on the split, so a step with
  * blocks is not kept in the command-buffer cache. */
+/* Writes the step's block tables into meta at tbl_off (common.glsl kv_block): R ints, row r's
+ * offset from r to its entries, then each sequence's entries for blocks 0 .. its last row's
+ * pos / VK_KV_BS. Rows of one sequence share entries: a run of rows with the same slot (and
+ * table) reuses the run's, as plan_attn_rows' blocks do. table NULL: the fixed table, slot s's
+ * block i being s x max_blocks + i. Returns -1 for a position or block id out of range. */
+static int stage_tables(VkModel *m, int n, const int *pos, const int *slot,
+                        const int *const *table) {
+    int *t = (int *)(void *)((char *)vk_buf_map(m->meta) + m->tbl_off);
+    const int R = m->max_rows, cap = (m->n_slots < R ? m->n_slots : R) * m->max_blocks;
+    int used = 0;   /* entries handed out, from int R of the region */
+    for (int r = 0; r < n; r++) {
+        const int nb = pos[r] / VK_KV_BS + 1;
+        if (pos[r] < 0 || nb > m->max_blocks) return -1;
+        /* A row after one of its sequence's rows shares (and may extend) their entries; the
+         * rows before it in its run wrote blocks up to theirs already. */
+        int share = -1;
+        for (int q = r - 1; q >= 0 && share < 0; q--)
+            if (slot[q] == slot[r] && (!table || table[q] == table[r])) share = q;
+        int first, i0 = 0;
+        if (share >= 0) {
+            first = t[share] + share;
+            if (share == r - 1) i0 = pos[r - 1] / VK_KV_BS + 1;
+        } else {
+            if (used + m->max_blocks > cap) return -1;
+            first = R + used;
+            used += m->max_blocks;
+        }
+        for (int i = i0; i < nb; i++) {
+            const int b = table ? table[r][i] : slot[r] * m->max_blocks + i;
+            if (b < 0 || b >= m->n_kv_blocks) return -1;
+            t[first + i] = b;
+        }
+        t[r] = first - r;
+    }
+    return 0;
+}
+
 static void plan_attn_rows(VkModel *m, const int *pos, const int *slot, const unsigned char *want, int n,
                            int *map) {
     int *rest = map + 2 * m->max_rows;
@@ -6302,6 +6366,15 @@ static double probe_step(VkModel *m, int n, int cut) {
         posb[r] = 0;
         slotb[r] = r;
     }
+    /* Position 0 of slot r: block r (the fixed table's slot r block 0 is r x max_blocks,
+     * past a paged part's blocks). overlap_probe's steps hold at most 64 rows. */
+    const int *probe_tbl[64];
+    int probe_ids[64];
+    for (int r = 0; r < n && r < 64; r++) {
+        probe_ids[r] = r % m->n_kv_blocks;
+        probe_tbl[r] = &probe_ids[r];
+    }
+    if (n > 64 || stage_tables(m, n, posb, slotb, m->paged ? probe_tbl : NULL) != 0) return 0;
     probe_rows_fill((float *)meta, n, m->dim);
     m->n_blocks = m->n_rest = 0;
     int fd = -1;
@@ -6400,6 +6473,34 @@ static int overlap_setup(VkModel *m) {
     return r;
 }
 
+void vk_model_set_tables(VkModel *m, const int *const *table) {
+    if (m) m->step_table = table;
+}
+
+int vk_model_kv_blocks(const VkModel *m) { return m && m->paged ? m->n_kv_blocks : 0; }
+
+/* The whole block, one region a buffer (a block is pos_elems x VK_KV_BS contiguous
+ * elements; K's [hd / 4][pos][4] would need a region per 4 dims for the first n
+ * positions alone): its rows past n are written before anything reads them. One submit,
+ * waited on, before the part's next step. */
+int vk_model_kv_block_copy(VkModel *m, int src, int dst, int n) {
+    if (!m || !m->paged || m->pending_nw > 0 || src < 0 || dst < 0 || src >= m->n_kv_blocks ||
+        dst >= m->n_kv_blocks || src == dst || n < 1 || n > VK_KV_BS)
+        return -1;
+    const size_t elems = (size_t)m->pos_elems * VK_KV_BS;
+    const size_t es = m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1;
+    VkBuf *const buf[4] = { m->kc, m->vc, m->kvt == VK_KV_Q8 ? m->kcs : NULL,
+                            m->kvt == VK_KV_Q8 ? m->vcs : NULL };
+    if (vk_begin(m->vk) != 0) return -1;
+    for (int i = 0; i < 4; i++) {
+        if (!buf[i]) continue;   /* MLA's one row is K; F16 has no scales */
+        /* Codes es bytes an element; scales one f16 per 32 elements. */
+        const size_t bytes = i < 2 ? elems * es : elems / 16;
+        vk_copy(m->vk, buf[i], (size_t)src * bytes, buf[i], (size_t)dst * bytes, bytes);
+    }
+    return vk_submit_wait(m->vk);
+}
+
 static int forward_begin(VkModel *m, const int *tokens, const float *x, const int *pos,
                          const int *slot, const unsigned char *want, int n, int *fence_fd);
 
@@ -6454,6 +6555,12 @@ static int forward_begin(VkModel *m, const int *tokens, const float *x, const in
     }
     uint64_t pos_addr = vk_buf_addr(m->meta) + (uint64_t)m->max_rows * dim * 4;
     uint64_t slot_addr = pos_addr + (uint64_t)m->max_rows * 4;
+    /* A paged model reads the host's tables, which a step must carry. */
+    const int *const *tbl = m->step_table;
+    m->step_table = NULL;
+    for (int r = 0; r < n; r++)
+        if (slot[r] < 0 || slot[r] >= m->n_slots) return -1;
+    if ((m->paged && !tbl) || stage_tables(m, n, pos, slot, m->paged ? tbl : NULL) != 0) return -1;
     plan_attn_rows(m, pos, slot, want, n, slotb + m->max_rows);
 
     /* GQA split-K: auto, each row cut into chunks by its own context
@@ -6710,12 +6817,12 @@ static size_t k_at(int seq, int d, int pos) {
     return ((size_t)(d / 4) * (size_t)seq + (size_t)pos) * 4u + (size_t)(d % 4);
 }
 
-/* Head region h of layer l of slot sl: the element offset in kc / vc (record_step's
- * kv_ofs and pos_elems, as kv_store.comp's base). */
-static size_t head_base(const VkModel *m, int sl, int l, int h) {
+/* Head h of layer l in block blk: the element offset in kc / vc of its VK_KV_BS positions
+ * (common.glsl kv_head_base). */
+static size_t head_base(const VkModel *m, int blk, int l, int h) {
     const Layer *y = &m->L[l];
-    return ((size_t)sl * (size_t)m->pos_elems + (size_t)y->kv_ofs + (size_t)h * (size_t)y->hd) *
-           (size_t)m->max_seq;
+    return ((size_t)blk * (size_t)m->pos_elems + (size_t)y->kv_ofs + (size_t)h * (size_t)y->hd) *
+           VK_KV_BS;
 }
 
 /* The canonical bytes of n elements of the cache's type. */
@@ -6725,8 +6832,8 @@ static size_t kv_row_bytes(const VkModel *m, size_t n) {
 
 int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos) {
     /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. MLA's one row
-     * (K = V) has no export form yet. */
-    if (!m || m->q35 || m->mla) return -1;
+     * (K = V) has no export form yet. A paged model's slots name no KV. */
+    if (!m || m->q35 || m->mla || m->paged) return -1;
     *type = m->kvt;
     *bytes_per_pos = 2u * kv_row_bytes(m, (size_t)m->pos_elems);
     return 0;
@@ -6782,31 +6889,36 @@ static void kv_row_copy(const VkModel *m, const KvHead *r, int pos, unsigned cha
  * them packed in that order: each head's K codes as [hd / 4][n][4], V's
  * as [n][hd], K's scales as [hd / 32][n], V's as [n][hd / 32]. */
 static size_t kv_runs(const VkModel *m, int what, int sl, int p0, int p1, VkRun *runs) {
-    const size_t es = kv_code_bytes(m->kvt), n = (size_t)(p1 - p0);
-    const size_t ms = (size_t)m->max_seq, q0 = (size_t)p0;
+    const size_t es = kv_code_bytes(m->kvt), bs = VK_KV_BS;
     size_t c = 0;
     for (int l = 0; l < m->n_layers; l++)
         for (int h = 0; m->L[l].kvd > 0 && h < m->L[l].nk; h++) {   /* kvd 0: no KV */
             const size_t hd = (size_t)m->L[l].hd;
-            /* In elements; the head's scales start at base / 16 bytes. */
-            const size_t base = head_base(m, sl, l, h);
-            if (what == 0) {
-                for (size_t g = 0; g < hd / 4; g++, c++) {
-                    runs[c].off = (base + (g * ms + q0) * 4u) * es;
-                    runs[c].bytes = n * 4u * es;
+            /* K's codes and scales: per group, the positions of each block in turn (the
+             * host keeps them consecutive); V's: each block's positions, all dims. */
+            const size_t groups = what == 0 ? hd / 4 : what == 2 ? hd / 32 : 1;
+            for (size_t g = 0; g < groups; g++)
+                for (int a = p0; a < p1;) {
+                    const int blk = sl * m->max_blocks + a / VK_KV_BS, q = a % VK_KV_BS;
+                    const int b = p1 - a < VK_KV_BS - q ? p1 : a + (VK_KV_BS - q);
+                    const size_t n = (size_t)(b - a), base = head_base(m, blk, l, h);
+                    /* In elements; the head's scales start at base / 16 bytes. */
+                    if (what == 0) {
+                        runs[c].off = (base + (g * bs + (size_t)q) * 4u) * es;
+                        runs[c].bytes = n * 4u * es;
+                    } else if (what == 1) {
+                        runs[c].off = (base + (size_t)q * hd) * es;
+                        runs[c].bytes = n * hd * es;
+                    } else if (what == 2) {
+                        runs[c].off = base / 16u + (g * bs + (size_t)q) * 2u;
+                        runs[c].bytes = n * 2u;
+                    } else {
+                        runs[c].off = base / 16u + (size_t)q * (hd / 32) * 2u;
+                        runs[c].bytes = n * (hd / 32) * 2u;
+                    }
+                    c++;
+                    a = b;
                 }
-            } else if (what == 1) {
-                runs[c].off = (base + q0 * hd) * es;
-                runs[c++].bytes = n * hd * es;
-            } else if (what == 2) {
-                for (size_t b = 0; b < hd / 32; b++, c++) {
-                    runs[c].off = base / 16u + (b * ms + q0) * 2u;
-                    runs[c].bytes = n * 2u;
-                }
-            } else {
-                runs[c].off = base / 16u + q0 * (hd / 32) * 2u;
-                runs[c++].bytes = n * (hd / 32) * 2u;
-            }
         }
     return c;
 }
@@ -6837,8 +6949,9 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
                  const unsigned char *in) {
     int type;
     size_t bpp;
-    if (vk_model_kv_info(m, &type, &bpp) != 0 || slot < 0 || slot >= m->n_slots || p0 < 0 ||
-        p1 <= p0 || p1 > m->max_seq || (!out && !in))
+    /* A paged model's slots name no KV (the host's tables do). */
+    if (m->paged || vk_model_kv_info(m, &type, &bpp) != 0 || slot < 0 || slot >= m->n_slots ||
+        p0 < 0 || p1 <= p0 || p1 > m->max_seq || (!out && !in))
         return -1;
     /* Step 1: the packed regions, every head's in order (each layer's heads of its own
      * width), and the runs. */
@@ -6849,7 +6962,9 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
     unsigned char *vc = (unsigned char *)malloc(elems * es);
     uint16_t *ks = q8 ? (uint16_t *)malloc(elems / 32u * 2u) : NULL;
     uint16_t *vs = q8 ? (uint16_t *)malloc(elems / 32u * 2u) : NULL;
-    VkRun *runs = (VkRun *)malloc(heads * (hd / 4 > 0 ? hd / 4 : 1) * sizeof(VkRun));
+    /* kv_runs: a run per head, group and block the positions touch. */
+    const size_t pieces = (size_t)((p1 - 1) / VK_KV_BS - p0 / VK_KV_BS + 1);
+    VkRun *runs = (VkRun *)malloc(heads * (hd / 4 > 0 ? hd / 4 : 1) * pieces * sizeof(VkRun));
     int rc = kc && vc && runs && (!q8 || (ks && vs)) ? 0 : -1;
     VkBuf *buf[4] = { m->kc, m->vc, m->kcs, m->vcs };
     void *host[4] = { kc, vc, ks, vs };

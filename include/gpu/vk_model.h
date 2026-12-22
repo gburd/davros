@@ -147,12 +147,24 @@ VkModel *vk_model_create_range(VkCtx *vk, const Config *cfg, const TransformerWe
  * router and experts are not uploaded. host (NULL: none) must outlive the
  * model. attn: the attention kernel from create (VK_ATTN_HEAD or
  * VK_ATTN_GQA, its partials made here; DAVROS_VK_ATTN=gqa asks for GQA
- * too); a model past ATTN_GQA_MAXG query heads per KV head keeps head. */
+ * too); a model past ATTN_GQA_MAXG query heads per KV head keeps head.
+ * kv_blocks > 0: the KV in that many blocks the host's tables name
+ * (DvPartSpec.kv_blocks; vk_model_forward_begin_x's table); 0: the fixed
+ * table, as many blocks as n_slots whole contexts. */
 VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                               int max_rows, int kv, int attn, const DvHostFfn *host,
-                               char *err, size_t err_cap);
+                               int max_rows, int kv, int attn, int kv_blocks,
+                               const DvHostFfn *host, char *err, size_t err_cap);
 void vk_model_free(VkModel *m);
+/* The block tables the next vk_model_forward_begin_x reads (DvStep.table: [n] pointers,
+ * row r's sequence's block ids), for a model made with kv_blocks > 0; NULL: the fixed
+ * table. Used by that begin only. */
+void vk_model_set_tables(VkModel *m, const int *const *table);
+/* The blocks a model made with kv_blocks > 0 holds; 0 for the fixed table. */
+int vk_model_kv_blocks(const VkModel *m);
+/* Copies block src's rows into block dst of a paged model (DvBackendOps kv_block_copy,
+ * the first n positions of which a copy-on-write reads), blocking. 0 or -1. */
+int vk_model_kv_block_copy(VkModel *m, int src, int dst, int n);
 
 /* One step. tokens/pos/slot have n entries; want[i] != 0 for rows whose
  * logits are returned, packed in order into logits [n_want x vocab].

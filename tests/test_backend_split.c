@@ -1165,7 +1165,10 @@ static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *w
     size_t per = ops->kv_bytes_per_pos(d, &M.config, &M.moe_config, l0, l1);
     printf("  %s %s, layers %d-%d: %zu KV bytes per position, part %zu -> %zu bytes\n", ops->name, what,
            l0, l1 - 1, per, mem[0], mem[1]);
-    TEST_ASSERT(per > 0 && mem[0] > 0 && mem[1] - mem[0] == (size_t)2 * SEQ * per,
+    /* A GPU part's step tables hold an int per block of each slot (part_fixed_bytes counts
+     * them): 2 slots of SEQ / DV_KV_BLOCK more blocks. */
+    const size_t tables = ops == dv_backend_cpu() ? 0 : (size_t)2 * (SEQ / DV_KV_BLOCK) * 4;
+    TEST_ASSERT(per > 0 && mem[0] > 0 && mem[1] - mem[0] == (size_t)2 * SEQ * per + tables,
                 "kv_bytes_per_pos matches the KV the part allocates");
     (ops->close)(d);
 }
