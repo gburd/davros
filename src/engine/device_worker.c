@@ -30,7 +30,7 @@ typedef struct {
     void               *arg;
     uint64_t            tag;
     int64_t             t_submit;   /* xtc_clock_mono at submit: davros_device_handoff_seconds */
-    xtc_sim_external_t      *ext;        /* xtc_sim_external_begin's token: NULL outside a simulation run */
+    xtc_sim_external_t *ext;        /* xtc_sim_external_begin's token: NULL outside a simulation */
     xtc_future_t       *prev_done;  /* the previous completion fiber's future, consumed by this one's */
 } DeviceJob;
 

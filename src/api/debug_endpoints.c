@@ -513,8 +513,9 @@ char *debug_runtime_json(void) {
     jb_raw(&jb, ","); jb_key(&jb, "count"); jb_int(&jb, t.n);
     jb_raw(&jb, ","); jb_key(&jb, "checked"); jb_bool(&jb, captured);
     jb_raw(&jb, ","); jb_key(&jb, "source");
-    jb_str(&jb, "libxtc xtc_runtime_tuning_visit(): read-only host probes (CPU governor, intel_pstate, "
-                "transparent hugepages, vm.swappiness, sched autogroup, io_uring under seccomp); "
+    jb_str(&jb, "libxtc xtc_runtime_tuning_visit(): read-only host probes (CPU governor, "
+                "intel_pstate, transparent hugepages, vm.swappiness, sched autogroup, io_uring "
+                "under seccomp); "
                 "an empty list means the host is tuned or the probes do not apply");
     jb_raw(&jb, ","); jb_key(&jb, "libxtc"); jb_str(&jb, xtc_version_string());
     jb_raw(&jb, "}");

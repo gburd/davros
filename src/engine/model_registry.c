@@ -152,7 +152,8 @@ int model_registry_init(ModelRegistry *r, const ModelLoaderOps *ops, size_t budg
     r->ops = *ops;
     r->budget_bytes = budget_bytes;
     ModelTable *t = table_new(0);
-    if (!t || xtc_amutex_create(&r->wmu) != XTC_OK || xtc_notify_create(NULL, &r->freed_note) != XTC_OK ||
+    if (!t || xtc_amutex_create(&r->wmu) != XTC_OK ||
+        xtc_notify_create(NULL, &r->freed_note) != XTC_OK ||
         xtc_rcu_domain_create(&r->rcu) != XTC_OK) {
         if (r->wmu) xtc_amutex_destroy(r->wmu);
         if (r->freed_note) xtc_notify_destroy(r->freed_note);

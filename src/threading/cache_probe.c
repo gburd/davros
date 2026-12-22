@@ -184,7 +184,8 @@ static void *cpuid_walk_main(void *arg) {
     CpuidWalk *w = (CpuidWalk *)arg;
     xtc_topology_cpu_t first = XTC_TOPOLOGY_CPU_INIT;
     int n = xtc_topology(&first, 1);
-    xtc_topology_cpu_t *cpus = n > 0 ? (xtc_topology_cpu_t *)calloc((size_t)n, sizeof(*cpus)) : NULL;
+    xtc_topology_cpu_t *cpus =
+        n > 0 ? (xtc_topology_cpu_t *)calloc((size_t)n, sizeof(*cpus)) : NULL;
     if (cpus) {
         cpus[0].size = sizeof(cpus[0]);
         int got = xtc_topology(cpus, n);   /* a CPU that came online since counts, unlisted */
