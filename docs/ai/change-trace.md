@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: GPU test bounds from each device's own error (wip/w9-tests4, rows 1-69, 1-71, 1-72, 1-52, 1-54, 5-267)
+
+- What: test_vk_model part 8 skips the logit bound at a CPU router near tie (MoERouteFix RECORD's
+  new margin array, route_margin()); part 17 runs on the matvec; test_cu_model part 23's
+  reference runs the kept rows in as many rows as the armed step (bit for bit); TP's 8-bit
+  prefill is held to the F16-cache part; kq_invariance's values to a one-row GEMV part;
+  e2e_parallel's recurrent device leg runs its servers on Vulkan's matvec.
+- Why: each failure was a router near tie, an f16-input step, or a reference that ran other
+  kernels; the device-measured numbers are in each commit.
+- Affected: include/transformer/moe_router.h, src/transformer/moe_router.c, tests/test_moe.c,
+  tests/test_vk_model.c, tests/test_cu_model.c, tests/e2e_parallel.sh.
+
 ### 2026-12-21: the MoE split's bound from the CPU's whole model (wip/w9-tests4, row 1-49)
 
 - What: slot_match's median bound is per slot: 2e-2, or the CPU's whole model's median row
