@@ -464,6 +464,15 @@ static char *config_json_here(const ApiContext *ctx) {
      * and the tokens per step (--spec-tokens). */
     /* Why the batched engine drafts nothing whatever --spec says, or null. */
     const char *spec_no = ctx ? batch_core_spec_note(ctx->engine.core) : NULL;
+    /* A hidden-state draft beside a GPU part: requests draft nothing unless
+     * they ask, so spec is off and the note says how to ask. */
+    static char ask[224];
+    if (!spec_no && ctx && batch_core_drafts_on_request(ctx->engine.core)) {
+        snprintf(ask, sizeof(ask), "the %s draft drafts on request (\"speculative\": true); "
+                 "slower than no drafting beside a GPU until the draft runs on the device "
+                 "(row 3-134)", batch_core_drafts_dflash(ctx->engine.core) ? "DFlash" : "MTP");
+        spec_no = ask;
+    }
     jb_raw(&jb, ","); jb_key(&jb, "spec");
     jb_str(&jb, spec_no ? "off"
                 : ctx && ctx->spec_draft

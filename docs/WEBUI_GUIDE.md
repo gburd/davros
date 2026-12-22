@@ -567,8 +567,10 @@ hidden state, and `/v1/config` reports `"spec": "mtp"`.
 `convert_hf_to_gguf.py <draft> --target-model-dir <model>`, e.g. z-lab's Qwen3-4B-DFlash-b16 for
 Qwen3-4B): it reads the model's hidden states at a few of its layers and drafts a block of tokens
 in one pass (`/v1/config` reports `"spec": "dflash"`). Both kinds draft on the CPU's threads,
-also beside a model held whole by one GPU, which hands them the hidden states; over a layer split
-or the MoE split speculative decoding is off with the reason in `spec_note`. A
+also beside a model held whole by one GPU, which hands them the hidden states; there they are
+slower than no drafting, so only a request that sends `"speculative": true` drafts, and
+`/v1/config` reports `"spec": "off"` with that note in `spec_note`. Over a layer split or the MoE
+split speculative decoding is off with the reason in `spec_note`. A
 request whose prompt the prompt store restored drafts nothing with a DFlash draft; DFlash 2 and
 DSpark drafts are refused.
 Settings → Server defaults shows how many requests the server answers at once (and why fewer, for

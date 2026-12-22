@@ -1878,10 +1878,16 @@ static int dfc_run(BatchCore *bc, int spec) {
 }
 
 /* The CPU module with each step's begin and end noting the draft pool's
- * dispatches (g_ov_tp): g_ov_gap counts those between a step's end and the
- * next step's begin, g_ov_in those while a step is on the part. */
+ * dispatches (g_ov_tp): g_ov_gap counts those between a decode step's end
+ * and the next step's begin, g_ov_pgap those after a step with prompt rows,
+ * g_ov_in those while a step is on the part; g_ov_taps the end_taps calls,
+ * g_ov_set the set_taps calls that give the part taps once the core runs
+ * (g_ov_live: from the first dfc_run, after create's probe), g_ov_kept the
+ * steps after which the part held taps (asked of the module itself). */
 static ThreadPool *g_ov_tp;
-static long long g_ov_mark = -1, g_ov_gap, g_ov_in;
+static long long g_ov_mark = -1, g_ov_gap, g_ov_pgap, g_ov_in, g_ov_taps, g_ov_set, g_ov_kept;
+static int g_ov_live;
+static int g_ov_prompt;   /* the last step begun had a row that wants no logits */
 
 static long long ov_dispatches(void) {
     long long busy, barrier, n;
@@ -1891,14 +1897,27 @@ static long long ov_dispatches(void) {
 
 static int ov_begin(DvPart *p, const DvStep *st, int *fence_fd) {
     const long long n = ov_dispatches();
-    if (g_ov_mark >= 0) g_ov_gap += n - g_ov_mark;
+    if (g_ov_mark >= 0) *(g_ov_prompt ? &g_ov_pgap : &g_ov_gap) += n - g_ov_mark;
     g_ov_mark = n;
+    g_ov_prompt = 0;
+    for (int r = 0; st->want && r < st->n; r++) g_ov_prompt |= !st->want[r];
     return dv_backend_cpu()->begin(p, st, fence_fd);
+}
+
+static int ov_set_taps(DvPart *p, const int *tap, int n) {
+    g_ov_set += n > 0 && g_ov_live;
+    return dv_backend_cpu()->set_taps(p, tap, n);
+}
+
+static const float *ov_end_taps(DvPart *p) {
+    g_ov_taps++;
+    return dv_backend_cpu()->end_taps(p);
 }
 
 static float *ov_end(DvPart *p) {
     g_ov_in += ov_dispatches() - g_ov_mark;
     float *out = dv_backend_cpu()->end(p);
+    g_ov_kept += dv_backend_cpu()->end_taps(p) != NULL;
     g_ov_mark = ov_dispatches();
     return out;
 }
@@ -1951,7 +1970,8 @@ static void dflash_beside_a_part(int slow) {
     GGUFHeader *dh = build_dflash();
     g_df_ff = DFFF;
     if (slow) {
-        GGUFTensor *tn = find_mut(th, "output_norm.weight"), *dn = find_mut(dh, "output_norm.weight");
+        GGUFTensor *tn = find_mut(th, "output_norm.weight");
+        GGUFTensor *dn = find_mut(dh, "output_norm.weight");
         memset((float *)tn->data, 0, tn->size_bytes);
         memset((float *)dn->data, 0, dn->size_bytes);
     }
@@ -2024,31 +2044,42 @@ static void dflash_beside_a_part(int slow) {
     no_taps.end_taps = NULL;
     noted.begin = ov_begin;
     noted.end = ov_end;
+    noted.end_taps = ov_end_taps;
+    noted.set_taps = ov_set_taps;
     g_ov_tp = threadpool_create(2);
-    for (int run = slow; part && run < (slow ? 2 : 4); run++) {
+    for (int run = slow; part && run < (slow ? 2 : 5); run++) {
         /* Run 0 without drafts, 1 with the draft, 2 with the draft on a part
-         * whose module lacks end_taps; slow: run 1 only. Run 3: the draft
-         * on a pool of its own beside a part that notes its dispatches, the
-         * requests not drafting (no proposals): the draft's context pass of
-         * a step's rows runs while the next step is on the part. */
+         * whose module lacks end_taps; slow: run 1 only. Runs 3 and 4: the
+         * draft on a pool of its own beside a part that notes its
+         * dispatches and its end_taps calls. Run 3's requests may draft
+         * but the core proposes nothing (spec_tokens 0): the draft's
+         * context pass of a decode step's rows runs while the next step is
+         * on the part, and a prompt step's before the next step begins (it
+         * would weigh on a decode step the policy learns from). Run 4's
+         * requests do not draft (a request beside a GPU part that did not
+         * ask): the draft costs nothing, no taps read and no
+         * pass. */
         static PrefixCache pc;
         prefix_cache_init(&pc, M.state->max_seq_len);
-        const DvBackendOps *ops[1] = { run == 2 ? &no_taps : run == 3 ? &noted : cpu };
+        const DvBackendOps *ops[1] = { run == 2 ? &no_taps : run >= 3 ? &noted : cpu };
         DvPart *const parts[1] = { part };
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
         o.n_slots = DFCN; o.max_batch_rows = 16; o.groups = 1;
         o.ops = ops; o.part = parts; o.n_parts = 1;
-        o.spec_tokens = run ? DFB - 1 : 0;
+        o.spec_tokens = run == 3 ? 0 : run ? DFB - 1 : 0;
         if (run) { o.draft_cfg = &Dm.config; o.draft_w = &Dm.weights; o.draft_mc = &Dm.moe_config; }
-        if (run == 3) o.draft_tp = g_ov_tp;
+        if (run >= 3) o.draft_tp = g_ov_tp;
+        g_ov_live = 0;
         BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL,
                                           &M.moe_config, &tok, tp, &o);
         TEST_ASSERT(bc != NULL, "a batch core over the part");
         if (!bc) { prefix_cache_free(&pc); continue; }
         g_ov_mark = -1;
-        g_ov_gap = g_ov_in = 0;
-        const int fin = dfc_run(bc, run == 1 || run == 2 ? DFB - 1 : 0);
+        g_ov_gap = g_ov_pgap = g_ov_in = g_ov_taps = g_ov_set = g_ov_kept = 0;
+        g_ov_live = 1;
+        g_ov_prompt = 0;
+        const int fin = dfc_run(bc, run == 4 ? 0 : run ? DFB - 1 : 0);
         const long long prop = batch_core_spec_proposed(bc), acc = batch_core_spec_accepted(bc);
         const char *why = batch_core_spec_note(bc);
         int same = 1;
@@ -2069,10 +2100,21 @@ static void dflash_beside_a_part(int slow) {
             TEST_ASSERT(same && prop == 0 && why && strstr(why, "does not hand back"),
                         "a part without end_taps: no drafts, the reason, the same text");
         if (run == 3) {
-            printf("    the draft's context pass: %lld dispatches during steps, %lld between\n",
-                   g_ov_in, g_ov_gap);
+            printf("    the draft's context pass: %lld dispatches during steps, %lld after a "
+                   "decode step, %lld after a prompt step\n", g_ov_in, g_ov_gap, g_ov_pgap);
             TEST_ASSERT(same && g_ov_in > 0 && g_ov_gap == 0,
-                        "the draft's context pass runs while the next step is on the part");
+                        "a decode step's context pass runs while the next step is on the part");
+            TEST_ASSERT(g_ov_pgap > 0, "a prompt step's context pass runs before the next step");
+            TEST_ASSERT(g_ov_set == 1, "the part gets the draft's taps once, at the first step");
+        }
+        if (run == 4) {
+            printf("    requests that do not draft: %lld taps set, %lld steps kept taps, %lld "
+                   "end_taps, %lld draft dispatches\n", g_ov_set, g_ov_kept, g_ov_taps,
+                   g_ov_in + g_ov_gap + g_ov_pgap);
+            TEST_ASSERT(same && prop == 0 && g_ov_taps == 0 && g_ov_in + g_ov_gap + g_ov_pgap == 0,
+                        "requests that do not draft: the draft reads no taps and runs no pass");
+            TEST_ASSERT(g_ov_set == 0 && g_ov_kept == 0,
+                        "requests that do not draft: the part records no taps");
         }
         batch_core_destroy(bc);
         prefix_cache_free(&pc);

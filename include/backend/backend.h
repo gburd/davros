@@ -707,7 +707,7 @@ typedef struct DvBackendOps {
      * (dv_part_step_extras). */
     unsigned (*step_extras)(const DvPart *p, const char *why[2]);
     /* A draft's hidden rows (ABI DV_ABI_HIDDEN_ROWS; NULL where the backend
-     * has none). set_taps, before the part's first step: from then on each
+     * has none). set_taps, between steps (none in flight): from then on each
      * step also keeps, for every row, the part's hidden state at each of
      * tap[0..n): the input of layer tap[j] (l0 <= tap[j] < l1; Qwen4: the
      * mean of its hc streams there), or DV_TAP_HC_OUT / DV_TAP_NORM_OUT on

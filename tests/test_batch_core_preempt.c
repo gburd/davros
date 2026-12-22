@@ -407,10 +407,12 @@ static void test_preempted_ahead_of_staged(void) {
 }
 
 /* seq_arm and seq_settle that do nothing: what batch_core_spec_refusal looks for. */
-/* set_taps of a fake part: records the taps asked for. */
+/* set_taps of a fake part: records the last taps asked for (n 0, the taps
+ * dropped again, keeps them). */
 static int g_taps[8], g_taps_n;
 static int fake_set_taps(DvPart *p, const int *tap, int n) {
     (void)p;
+    if (n == 0) return 0;
     g_taps_n = n;
     for (int j = 0; j < n && j < 8; j++) g_taps[j] = tap[j];
     return 0;

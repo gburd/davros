@@ -6,23 +6,32 @@
 
 ### 2026-12-22: A device part's hidden rows for DFlash and MTP drafts (wip/w9-dflash, rows 3-113, 5-265)
 
-- What: DvBackendOps set_taps and end_taps (ABI DV_ABI_HIDDEN_ROWS): before the first step the host
+- What: DvBackendOps set_taps and end_taps (ABI DV_ABI_HIDDEN_ROWS): between steps the host
   names the hidden rows a draft reads (layer-input indices; DV_TAP_HC_OUT, Qwen4's streams after the
   last layer; DV_TAP_NORM_OUT, the final-normed hidden), and after each step end_taps gives every row's
   taps side by side in step order. CPU parts (forward_taps, row_hidden), CUDA (record_tap in
   record_step, graph-captured: set_taps drops the graphs; cu_hc_mean for Qwen4's layer taps;
   a gather to step order, one D2H copy) and Vulkan (record_tap's vk_copy regions into a host-visible
   buffer, hc_elem's new mean mode; set_taps takes a new command-cache generation). batch_core's
-  part_taps asks the one part at create (refused over a layer split, routes, the MoE split);
-  stage_collect hands end_taps to df_process or mtp_process (part_hidden_rows).
+  part_taps probes the one part at create (refused over a layer split, routes, the MoE split);
+  part_taps_on sets the taps before the first step with a drafting job; stage_collect hands
+  end_taps to df_process or mtp_process (part_hidden_rows), whose CPU pass ctx_flush runs while
+  the next step is on the device. Beside a GPU part such a draft drafts only for a request with
+  "speculative": true (batch_core_drafts_on_request; /v1/config spec off with the note). The spec
+  policy times a device step from before plan (Group.t_spec), where the draft's passes run.
 - Why: a DFlash draft (3-113) and an MTP layer (5-265) read the model's hidden states, which only a
-  CPU step handed back; on a GPU part they drafted nothing.
+  CPU step handed back; on a GPU part they drafted nothing. With the draft on the CPU, drafting
+  beside a GPU is slower than none in every cell on thor (opt-in 0.72-0.91x of --spec off), so it
+  is opt-in until the draft runs on the device (row 3-134); the defaults match --spec off.
 - Tests: test_vk_model part 23 and test_cu_model taps_check: two layer taps and the head's tap on the
   device vs the CPU batched forward's (llvmpipe 1.16e-06, RTX Vulkan 1.29e-03, CUDA 6.08e-04 at F32
   activations; CUDA graphed == eager bit for bit), a tap outside the part refused, none set none kept.
   test_batch_core_preempt: an MTP draft on a part with set_taps drafts (its taps the nextn pairing),
-  without it or over two parts is refused with the reason. e2e_gpu_spec's E2E_HIDDEN_DRAFT leg: on
-  floki's RTX, Qwen3-4B with z-lab's DFlash gives the --spec off text on cuda and vulkan, drafts kept.
+  without it or over two parts is refused with the reason. test_gguf_loader_checks:
+  dflash_beside_a_part (runs 3 and 4: the pass during the next step, a prompt step's before it,
+  no taps or pass for requests that do not draft) and test_dflash_slow_draft_beside_a_part (the
+  policy settles at depth 0). e2e_gpu_spec's E2E_HIDDEN_DRAFT leg: default requests spec off with
+  the note and the --spec off text; "speculative": true the --spec off text with drafts kept.
 - Affected: include/backend/backend.h, src/backend/cpu_backend.c,
   src/cuda/{cu_backend.c,cu_kernels.cu,cu_model.c}, include/cuda/{cu_kernels.h,cu_model.h},
   src/gpu/{vk_backend.c,vk_model.c,shaders/hc_elem.comp}, include/gpu/vk_model.h,

@@ -67,10 +67,12 @@ start_server() {   # extra args...
 
 # Each case: non-streamed content, then the streamed deltas joined, one
 # request at a time. Written as raw bytes (hex) so a bad byte cannot hide.
+# RUN_BODY: JSON fields every request adds (e.g. {"speculative": true}).
 run_cases() {   # out-file
-    python3 - "$PORT" > "$1" <<'EOF'
+    python3 - "$PORT" "${RUN_BODY:-{\}}" > "$1" <<'EOF'
 import http.client, json, sys
 port = int(sys.argv[1])
+every = json.loads(sys.argv[2])
 LIST = "Repeat this list five times exactly: alpha, beta, gamma, delta, alpha, beta, gamma, delta."
 CJK = "请把下面这句话重复五遍：我喜欢吃苹果和香蕉。🍎🍌 我喜欢吃苹果和香蕉。🍎🍌"
 PEN = {"temperature": 0, "repetition_penalty": 1.3, "presence_penalty": 0.8, "frequency_penalty": 0.5}
@@ -79,7 +81,8 @@ cases = [("list-penalties", LIST, PEN), ("cjk-greedy", CJK, {"temperature": 0}),
          ("cjk-seeded", CJK, {"temperature": 0.9, "top_p": 0.9, "seed": 7}), ("cjk-nothink", CJK, NOTHINK)]
 for name, prompt, extra in cases:
     for stream in (False, True):
-        body = dict({"messages": [{"role": "user", "content": prompt}], "max_tokens": 120, "stream": stream}, **extra)
+        body = dict({"messages": [{"role": "user", "content": prompt}], "max_tokens": 120,
+                     "stream": stream}, **extra, **every)
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
         c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         raw = c.getresponse().read()
@@ -163,26 +166,43 @@ fi
 
 # A draft that reads the GPU part's hidden rows (rows 3-113, 5-265:
 # DvBackendOps set_taps and end_taps), E2E_HIDDEN_DRAFT: a DFlash draft made
-# for MODEL, or MODEL's MTP sidecar (Qwen4's mtp-*.gguf): /v1/config names its
-# kind, the text is --spec off's and drafts are kept.
+# for MODEL, or MODEL's MTP sidecar (Qwen4's mtp-*.gguf). It drafts only for a
+# request that asks: by default /v1/config says spec off with the note and
+# nothing drafts; with "speculative": true the text is --spec off's and drafts
+# are kept.
 if [ -n "${E2E_HIDDEN_DRAFT:-}" ]; then
+    hn=$(basename "$E2E_HIDDEN_DRAFT")
     start_server --draft-model "$E2E_HIDDEN_DRAFT" --spec-tokens 8 || exit 1
     hk=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
          python3 -c 'import json,sys
 p = json.load(sys.stdin)["features"]["parallel"]
-print(p["spec"], p.get("spec_note"))')
-    run_cases "$TMP/hidden.txt"
+note = p.get("spec_note") or ""
+print(p["spec"], "on-request" if "on request" in note else note or None)')
+    run_cases "$TMP/hidden-default.txt"
+    hprop=$(curl -s "http://127.0.0.1:$PORT/metrics" |
+            awk '/^davros_spec_proposed_total /{print $2}')
+    stop_server
+    # A fresh server: a prompt another request cached without drafting gives
+    # the draft no context (it drafts nothing), and a cache hit runs the
+    # prompt's last row alone, with other bits on Vulkan than --spec off's run.
+    start_server --draft-model "$E2E_HIDDEN_DRAFT" --spec-tokens 8 || exit 1
+    RUN_BODY='{"speculative": true}' run_cases "$TMP/hidden.txt"
     hkept=$(curl -s "http://127.0.0.1:$PORT/metrics" |
             awk '/^davros_spec_accepted_total /{print $2}')
     stop_server
-    case "$hk" in dflash\ None|mtp\ None) hk_ok=1;; *) hk_ok=0;; esac
-    if [ "$hk_ok" = 1 ] && [ "${hkept:-0}" -gt 0 ] 2>/dev/null &&
-       cmp -s "$TMP/off.txt" "$TMP/hidden.txt"; then
-        hn=$(basename "$E2E_HIDDEN_DRAFT")
-        pass "$hn beside the GPU (${hk% *}): the --spec off text, $hkept kept"
+    if [ "$hk" = "off on-request" ] && [ "${hprop:-1}" = 0 ] &&
+       cmp -s "$TMP/off.txt" "$TMP/hidden-default.txt"; then
+        pass "$hn beside the GPU, default requests: spec off with the on-request note, no drafts,\
+ the --spec off text"
     else
-        fail "$(basename "$E2E_HIDDEN_DRAFT") beside the GPU: /v1/config '$hk', kept '${hkept:-}',\
- text $(cmp -s "$TMP/off.txt" "$TMP/hidden.txt" && echo same || echo differs)"
+        fail "$hn beside the GPU, default requests: /v1/config '$hk', drafts '${hprop:-}', text\
+ $(cmp -s "$TMP/off.txt" "$TMP/hidden-default.txt" && echo same || echo differs)"
+    fi
+    if [ "${hkept:-0}" -gt 0 ] 2>/dev/null && cmp -s "$TMP/off.txt" "$TMP/hidden.txt"; then
+        pass "$hn beside the GPU, \"speculative\": true: the --spec off text, $hkept kept"
+    else
+        fail "$hn beside the GPU, \"speculative\": true: kept '${hkept:-}', text\
+ $(cmp -s "$TMP/off.txt" "$TMP/hidden.txt" && echo same || echo differs)"
     fi
 fi
 

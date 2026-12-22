@@ -5585,9 +5585,8 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
      * on the device; row 5-93). */
     const uint64_t ids = m->n_greedy > 0, all = m->n_greedy > 0 && m->n_greedy == nw;
     const uint64_t masked = m->n_mask > 0, armed = m->rb_on != 0;
-    /* Taps are set before the first step and never change after it (set_taps'
-     * contract), so they need no key bit: every graph of a part with taps
-     * records them. */
+    /* Taps need no key bit: set_taps drops every graph, so each graph
+     * recorded since records the taps set now. */
     const uint64_t lora = m->lora_on != 0, steer = m->steer_on != 0;
     uint64_t key = ((uint64_t)n << 50) | ((uint64_t)(unsigned)m->n_gr << 40) |
                    ((uint64_t)(unsigned)m->n_dec << 30) | ((uint64_t)(unsigned)m->n_blocks << 20) |

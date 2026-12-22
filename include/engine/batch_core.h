@@ -395,6 +395,11 @@ const char *batch_core_spec_note(const BatchCore *bc);
 int  batch_core_drafts_mtp(const BatchCore *bc);
 /* 1 when that draft is a DFlash block draft (transformer/dflash.h). */
 int  batch_core_drafts_dflash(const BatchCore *bc);
+/* 1 when that draft reads the model's hidden rows (an MTP layer or a DFlash
+ * draft) from a device part: it drafts only for a request that asks
+ * ("speculative": true), since on the CPU's threads beside a GPU's step it
+ * is slower than no drafting (thor, 2026-12-22). */
+int  batch_core_drafts_on_request(const BatchCore *bc);
 
 /* 1 while any job is queued, staged or running. */
 int batch_core_busy(const BatchCore *bc);

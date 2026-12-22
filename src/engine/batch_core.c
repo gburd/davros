@@ -314,6 +314,10 @@ struct BatchCore {
      * so the CPU's pass overlaps the GPU's, and before anything reads the
      * draft's KV or reuses those arrays. 0: none. */
     int        ctx_n;
+    /* The taps the one part keeps for the draft (part_taps), set on it by
+     * part_taps_on() before the first step a job drafts in: n_taps of
+     * them, taps_on once the part has them. */
+    int        taps[DFLASH_MAX_TAPS], n_taps, taps_on;
     /* A DFlash draft (MTP_DFLASH, transformer/dflash.h): its weights with the
      * target's embedding and head (dflash_bind), the step's taps
      * [max_batch_rows][n_taps * dim] (sb.tap_out), and a block pass's
@@ -368,19 +372,22 @@ const char *batch_core_spec_note(const BatchCore *bc) {
  * taps), asked of the parts at create: NULL when there is no such draft or
  * the parts keep them (set_taps), else why speculative decoding is off.
  * One part only, which holds every layer: the rows of a layer split would
- * come back in pieces. Taps set here stay set for the parts' life. */
-static const char *part_taps(const BatchCoreOptions *opt) {
+ * come back in pieces. The part takes the taps here and drops them again:
+ * part_taps_on() sets them before the first step a job drafts in, so a
+ * server whose requests never draft records none. The taps go to
+ * tap[DFLASH_MAX_TAPS] and *n_out (0: no such draft). */
+static const char *part_taps(const BatchCoreOptions *opt, int *tap, int *n_out) {
     const TransformerWeights *dw = opt->draft_cfg ? opt->draft_w : NULL;
-    int tap[DFLASH_MAX_TAPS], n = 0;
+    int n = 0;
     if (dw && dw->dflash) {
         for (n = 0; n < dw->dflash->n_taps; n++) tap[n] = dw->dflash->tap_layer[n];
     } else if (dw && dw->nextn) {
         tap[n++] = DV_TAP_NORM_OUT;
     } else if (dw && dw->q4 && dw->q4->mtp_eh) {
         tap[n++] = DV_TAP_HC_OUT;
-    } else {
-        return NULL;
     }
+    *n_out = n;
+    if (n == 0) return NULL;
     const char *what = dw->dflash ? "a DFlash draft reads the model's hidden states at its layers"
                                   : "an MTP draft reads the model's hidden streams";
     static char why[192];
@@ -390,7 +397,8 @@ static const char *part_taps(const BatchCoreOptions *opt) {
         return why;
     }
     if (!opt->ops || !dv_op_has(opt->ops[0], set_taps) || !dv_op_has(opt->ops[0], end_taps) ||
-        opt->ops[0]->set_taps(opt->part[0], tap, n) != 0) {
+        opt->ops[0]->set_taps(opt->part[0], tap, n) != 0 ||
+        opt->ops[0]->set_taps(opt->part[0], NULL, 0) != 0) {
         snprintf(why, sizeof(why), "speculative decoding is off: %s, which this device (or "
                  "the MoE split) does not hand back", what);
         return why;
@@ -407,7 +415,8 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
     if (!opt || opt->n_parts == 0) return NULL;
     /* An MTP or DFlash draft reads the model's hidden rows, which a part
      * hands back through set_taps and end_taps (part_taps). */
-    const char *tw = part_taps(opt);
+    int tap[DFLASH_MAX_TAPS], n;
+    const char *tw = part_taps(opt, tap, &n);
     if (tw) return tw;
     if (!moe_is_recurrent(mc)) return NULL;
     if (opt->n_parts > 1 || opt->routes > 1)
@@ -2494,14 +2503,19 @@ static int plan(BatchCore *bc, int gi) {
     return gr->n_order;
 }
 
+/* 1 when every row of group gr's step wants logits: a decode step, the
+ * only kind whose time the spec policy learns from (a prompt chunk's time
+ * says nothing about drafting). */
+static int decode_step(const Group *gr) {
+    for (int r = 0; r < gr->rows; r++) if (!gr->row_want[r]) return 0;
+    return 1;
+}
+
 /* After group gr's step was consumed: its time (secs, from before its plan:
  * a draft's passes run there) and each slot's drafts go to the group's
  * policy (the boundary's thread, after every task). */
 static void spec_learn(BatchCore *bc, Group *gr, double secs) {
-    if (!bc->opt.spec_tokens) return;
-    /* Decode steps only (every row wants logits): a prompt chunk's time
-     * says nothing about drafting. */
-    for (int r = 0; r < gr->rows; r++) if (!gr->row_want[r]) return;
+    if (!bc->opt.spec_tokens || !decode_step(gr)) return;
     int tokens = 0, drafts = 0;
     for (int o = 0, r = 0; o < gr->n_order; o++) {
         const int idx = gr->order[o];
@@ -2858,7 +2872,10 @@ static void stage_failed(BatchCore *bc, int gi, int p) {
  * group's), or, after the last part, the logits, sampled in place. */
 /* After a device step with a hidden-state draft: the part's rows (end_taps)
  * where a CPU step's go, then the draft's processing, as step_cpu runs
- * it, except that its pass waits for the next step's begin (ctx_flush). */
+ * it, except that after a decode step its pass waits for the next step's
+ * begin (ctx_flush). A prompt chunk's pass (as many rows as the chunk)
+ * runs here: deferred, it would land in the next step, a decode step whose
+ * time the spec policy learns from. */
 static void part_hidden_rows(BatchCore *bc, Group *gr, const float *taps) {
     ctx_flush(bc);
     const size_t wide = bc->mtp == MTP_DFLASH ? (size_t)bc->df_w.dflash->n_taps * bc->cfg->dim
@@ -2867,6 +2884,18 @@ static void part_hidden_rows(BatchCore *bc, Group *gr, const float *taps) {
            (size_t)gr->rows * wide * sizeof(float));
     if (bc->mtp == MTP_DFLASH) df_process(bc, gr);
     else mtp_process(bc, gr);
+    if (!decode_step(gr)) ctx_flush(bc);
+}
+
+/* 1 when a job of group gr's step drafts (its request's spec_tokens): only
+ * then does a hidden-state draft need the step's rows. Before consume,
+ * which may end the jobs. */
+static int step_drafts(const BatchCore *bc, const Group *gr) {
+    for (int o = 0; o < gr->n_order; o++) {
+        const BatchCoreJob *j = bc->slots[gr->order[o]].job;
+        if (j && j->g.gp->spec_tokens > 0) return 1;
+    }
+    return 0;
 }
 
 static void stage_collect(BatchCore *bc, int gi) {
@@ -2894,8 +2923,9 @@ static void stage_collect(BatchCore *bc, int gi) {
         }
         double t1 = g_st.on ? now_s() : 0;
         gr->ids = out && dv_op_has(ops, end_ids) ? ops->end_ids(bc->opt.part[p]) : NULL;
-        const float *taps = err == TN_OK && bc->mtp && bc->spec_ok ? ops->end_taps(bc->opt.part[p])
-                                                                   : NULL;
+        const float *taps = err == TN_OK && bc->mtp && bc->spec_ok && bc->taps_on &&
+                                    step_drafts(bc, gr)
+                                ? ops->end_taps(bc->opt.part[p]) : NULL;
         consume(bc, gr, err, NULL, out);
         gr->ids = NULL;
         if (bc->recurrent && bc->part_undo) part_settle_rollbacks(bc, gr, err);
@@ -2949,9 +2979,24 @@ static const DvRowExtras *step_extras(Group *gr) {
     return any ? gr->row_extras : NULL;
 }
 
+/* Before a step of the one part with a job that drafts: the part keeps
+ * the draft's taps from then on (set_taps between steps; a part drops its
+ * recorded steps, which lack them). A part that refuses them now turns
+ * drafting off for the core. */
+static void part_taps_on(BatchCore *bc, const Group *gr) {
+    if (bc->taps_on || bc->n_taps == 0 || !bc->spec_ok || !step_drafts(bc, gr)) return;
+    if (bc->opt.ops[0]->set_taps(bc->opt.part[0], bc->taps, bc->n_taps) != 0) {
+        DLOG_ERROR("[spec] the part refused the draft's taps: no drafts from now on");
+        bc->spec_ok = 0;
+        return;
+    }
+    bc->taps_on = 1;
+}
+
 static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     Group *gr = &bc->grp[gi];
     int p = gr->stage;
+    part_taps_on(bc, gr);
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
                   gr->part_slot, gr->row_want, gr->row_mask, step_extras(gr) };
     if (dv_part_begin(bc->opt.ops[p], bc->opt.part[p], &st, f) != 0) {
@@ -3265,6 +3310,9 @@ int batch_core_drafts_mtp(const BatchCore *bc) {
 }
 int batch_core_drafts_dflash(const BatchCore *bc) {
     return batch_core_drafts(bc) && bc->mtp == MTP_DFLASH;
+}
+int batch_core_drafts_on_request(const BatchCore *bc) {
+    return batch_core_drafts(bc) && bc->mtp && bc->opt.n_parts > 0 && bc->spec_ok;
 }
 
 void batch_core_add(BatchCore *bc, BatchCoreJob *job) {
@@ -4024,6 +4072,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->logits = (float *)malloc((size_t)n * (size_t)(1 + depth) * (size_t)cfg->vocab_size * sizeof(float));
     if (opt->n_parts) bc->pstore = NULL;   /* snapshots copy host KV; the parts hold their own */
     bc->spec_why = batch_core_spec_refusal(mc, opt);
+    if (!bc->spec_why && opt->n_parts > 0) (void)part_taps(opt, bc->taps, &bc->n_taps);
     bc->spec_ok = transformer_spec_rollback(mc) && !bc->spec_why;
     bc->part_undo = bc->spec_ok && opt->n_parts > 0 && moe_is_recurrent(mc);
     bc->paged = batch_core_paged(mc, opt);
@@ -4107,5 +4156,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
 }
 
 void batch_core_destroy(BatchCore *bc) {
-    if (bc) free_all(bc);
+    if (!bc) return;
+    /* The part outlives the core (an engine restart makes a new one over it). */
+    if (bc->taps_on) (void)bc->opt.ops[0]->set_taps(bc->opt.part[0], NULL, 0);
+    free_all(bc);
 }

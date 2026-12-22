@@ -2535,9 +2535,12 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     job->prompt_tokens = prompt_token_estimate(job);
 
     /* ROADMAP 3.7: prompt-lookup drafts (batched jobs only), as --spec
-     * says unless the request's "speculative" does. */
+     * says unless the request's "speculative" does. A draft that reads a
+     * GPU part's hidden rows (it replaces prompt lookup) drafts only when
+     * the request asks. */
+    const int on_request = !cj->mref && batch_core_drafts_on_request(ctx->engine.core);
     int spec = (req->set_mask & CHAT_SET_SPECULATIVE) ? req->speculative
-             : ctx->server_config.spec_ngram || (ctx->spec_draft && !cj->mref);
+             : !on_request && (ctx->server_config.spec_ngram || (ctx->spec_draft && !cj->mref));
     job->gp.spec_tokens = spec && job->kind == ENGINE_JOB_BATCHED ? ctx->server_config.spec_tokens : 0;
 
     /* Phase 21.5: reuse the KV prefix unless disabled server-wide
