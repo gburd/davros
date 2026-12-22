@@ -590,7 +590,11 @@ static void part14_yarn(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *to
  * wide-head attention (qwen3moe_attention.c, the one that reads them), a sink logit per head,
  * planted into the test model. Slot 0 takes a 24-row prompt step (attn_rows) and 16 one-row
  * steps (attn), slot 1 the same 40 tokens one row a step on the GQA kernel; every wanted row's
- * logits against the CPU fed the same tokens one at a time. */
+ * logits against the CPU fed the same tokens one at a time. The steps keep to the matvec, as
+ * part 20's do: past 4 rows cooperative matrices take f16 inputs, and on TinyMixtral with the
+ * planted bias that flips the CPU router's pick at position 11 (a top-k margin of 1.1e-5 of
+ * the scores' range, the others 2.4e-3 and up), whose KV every later row reads (an A10G: 1.04
+ * at position 31, 3.1e-6 on the matvec; row 1-71). */
 static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
     enum { P = 40, PR = 24, WIN = 20 };
     const Config saved = M->config;
@@ -634,8 +638,13 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
         if (sinks) ws[i]->attn_sinks = as;
     }
     char err[256] = "";
+    const char *old_mv = getenv("DAVROS_VK_MV_ROWS");
+    char keep_mv[32] = "";
+    if (old_mv) snprintf(keep_mv, sizeof(keep_mv), "%s", old_mv);
+    setenv("DAVROS_VK_MV_ROWS", "24", 1);
     VkModel *g = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 64, PR, err,
                                  sizeof(err));
+    setenv("DAVROS_VK_MV_ROWS", old_mv ? keep_mv : "4", 1);   /* as part 20 restores it */
     TEST_ASSERT(g != NULL, "upload the model with a sliding window, sinks and an output bias");
     int seq[P], ps[P], sl[P];
     unsigned char wt[P];
