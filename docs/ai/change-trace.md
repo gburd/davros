@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: E2E_KEEP_LOGS, and e2e_models counts a crash request's deaths (wip/w9-small5, row 1-79)
+
+- What: tests/e2e_keep.sh (sourced by e2e_server_io and e2e_models) copies $TMP/server.log to
+  $E2E_KEEP_LOGS at each failing check. An engine process that arms DAVROS_TEST_FAULT from a
+  job's messages logs "test fault armed by job <id>" (flushed: the fault ends the process).
+  e2e_models' isolated crash() counts the deaths its request caused: 1, or 2 when the log shows
+  the second child armed by the same job; any other second death fails the restart checks.
+- Why: a crash request whose child dies before the parent saw it start is re-admitted to the
+  next child (engine-process.md section 3), whose copy of the marked messages arms the fault
+  again: two deaths for one request. arnold with 12 busy threads: 2 of 24 crash requests;
+  without load 0 of 24. That was the g5 and arnold "restarts 3" (the kept log shows three
+  aborts for two requests). e2e_server_io's one failure did not recur in 6 runs.
+- Tests: arnold, isolated e2e_models with 8 busy threads: 4 rounds 37/0; the plant (no "armed
+  by job" line) fails both crash checks, 35/2. f1 (master's test, 6 rounds): one 36/1 "restarts
+  3" with its log kept: three aborts for two crash requests.
+- Affected: tests/e2e_keep.sh, tests/e2e_models.sh, tests/e2e_server_io.sh,
+  src/api/http_server.c.
+
 ### 2026-12-22: TEST_TIMEOUT 3600 on x86 hosts without AVX2 (wip/w9-small5, row 1-78)
 
 - What: the Makefile's TEST_TIMEOUT default is 3600 s where /proc/cpuinfo on an x86_64 host has

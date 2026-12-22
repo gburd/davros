@@ -38,6 +38,8 @@ SECOND="${2:?usage: e2e_models.sh <model.gguf> <second.gguf>}"
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
 . "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
+# shellcheck source=tests/e2e_keep.sh
+. "$(dirname "$0")/e2e_keep.sh"   # E2E_KEEP_LOGS=<dir>: a failing check's server log
 PORT="${E2E_PORT:-8099}"
 URL="http://127.0.0.1:$PORT"
 PY="${PYTHON:-python3}"
@@ -45,7 +47,7 @@ PY="${PYTHON:-python3}"
 n_pass=0
 n_fail=0
 pass() { echo "  [PASS] $*"; n_pass=$((n_pass + 1)); }
-fail() { echo "  [FAIL] $*"; n_fail=$((n_fail + 1)); }
+fail() { echo "  [FAIL] $*"; n_fail=$((n_fail + 1)); e2e_keep "$*"; }
 skip() { echo "  [SKIP] $1"; }
 
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)" >&2; exit 1; }
@@ -984,16 +986,31 @@ print(json.load(sys.stdin)["data"][0]["id"])')
 print(json.load(sys.stdin)["features"]["isolate_engine"]["restarts"])'
     }
     # The marker on the primary, named: with served models a request
-    # without a model is a 404.
+    # without a model is a 404. One crash request ends one engine process,
+    # or two: a child that dies before the parent saw the job start leaves it
+    # unstarted, the next child is given it again (engine-process.md section
+    # 3), and that child arms the fault from the job's messages too (arnold
+    # under load: 2 of 24). A second death counts only when the log shows the
+    # next child armed by the same job ("test fault armed by job <id>");
+    # CRASH_DEATHS is 1, 2 for that case, or 0 when the deaths do not add up.
     crash() {
+        local r0 a0; r0=$(isorestarts)
+        a0=$(grep -c 'test fault armed by job ' "$TMP/server.log")
         local body="{\"model\":\"$PID0\",\"max_tokens\":4,"
         body+='"messages":[{"role":"user","content":"hi @@davros-crash-engine@@"}]}'
         curl -s -o /dev/null --max-time 60 "$URL/v1/chat/completions" \
             -H "Content-Type: application/json" -d "$body"
         for _ in $(seq 1 240); do
-            [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/ready")" = 200 ] && return
+            [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/ready")" = 200 ] && break
             sleep 0.25
         done
+        local d ids; d=$(( $(isorestarts) - r0 ))
+        ids=$(grep 'test fault armed by job ' "$TMP/server.log" | tail -n +"$((a0 + 1))" |
+              sed 's/.*armed by job //' | sort -u | wc -l)
+        CRASH_DEATHS=0
+        { [ "$d" = 1 ] || [ "$d" = 2 ]; } && [ "$ids" = 1 ] &&
+            [ "$(grep -c 'test fault armed by job ' "$TMP/server.log")" = $((a0 + d)) ] &&
+            CRASH_DEATHS=$d
     }
     lc=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/load" \
          -d '{"name":"third"}')
@@ -1008,7 +1025,8 @@ print(" ".join(m["id"] for m in json.load(sys.stdin)["features"]["models"]["serv
     crash
     after=$(run 2 '[["second",1],["third",1]]')
     restarts=$(isorestarts)
-    [ "$lc" = 200 ] && [ "$restarts" = 1 ] && [ "$after" = "$before" ] &&
+    [ "$lc" = 200 ] && [ "$CRASH_DEATHS" -ge 1 ] && [ "$restarts" = "$CRASH_DEATHS" ] &&
+        [ "$after" = "$before" ] &&
         [ "${before#*HTTP}" = "$before" ] \
         && pass "--isolate-engine: after an engine-process crash both served models answer," \
                 "same text" \
@@ -1021,7 +1039,8 @@ print(" ".join(m["id"] for m in json.load(sys.stdin)["features"]["models"]["serv
 print(" ".join(m["id"] for m in json.load(sys.stdin)["data"][1:]))')
     again=$(run 1 '[["second",1]]')
     r2=$(isorestarts)
-    [ "$u" = 200 ] && [ "$r2" = 2 ] && [ "${listed/second/}" = "$listed" ] &&
+    [ "$u" = 200 ] && [ "$CRASH_DEATHS" -ge 1 ] && [ "$r2" = $((restarts + CRASH_DEATHS)) ] &&
+        [ "${listed/second/}" = "$listed" ] &&
         [ "${again#*second::}" != "$again" ] \
         && pass "--isolate-engine: an unloaded --serve-model model stays out after a crash;" \
                 "a load by name brings it back" \

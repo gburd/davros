@@ -17,11 +17,13 @@ MODEL="${1:?usage: e2e_server_io.sh <model.gguf>}"
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
 . "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
+# shellcheck source=tests/e2e_keep.sh
+. "$(dirname "$0")/e2e_keep.sh"   # E2E_KEEP_LOGS=<dir>: a failing check's server log
 PORT=$((20000 + $$ % 10000))
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
-fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
+fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); e2e_keep "$1"; }
 SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT

@@ -1721,7 +1721,7 @@ static void chat_job_free(EngineJob *job) {
 
 static ModelView primary_view(ApiContext *ctx);
 static ChatJob *chat_job_new(ApiContext *ctx, int completions, const char *owner);
-static void api_test_fault_arm_if_marked(const char *body);
+static int api_test_fault_arm_if_marked(const char *body);
 
 /* ── --isolate-engine: a job across the process boundary ─────────────
  * A job's JobSpec carries what the engine reads besides the
@@ -1888,16 +1888,22 @@ EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec, Jo
         p += strlen(p) + 1;
     }
     /* DAVROS_TEST_FAULT's marker reaches the engine process in the
-     * request's messages: armed here as the parent arms it from the body. */
-    for (int i = 0; i < cj->req.num_messages; i++)
+     * request's messages: armed here as the parent arms it from the body.
+     * The line names the job, so a test can tell a re-admitted crash request
+     * (a second death on the same job) from any other death. */
+    int marked = 0;
+    for (int i = 0; i < cj->req.num_messages && !marked; i++)
         if (cj->req.messages[i].content &&
             (strstr(cj->req.messages[i].content, "@@davros-crash-engine@@") ||
              strstr(cj->req.messages[i].content, "@@davros-stall@@"))) {
-            api_test_fault_arm_if_marked(cj->req.messages[i].content);
-            break;
+            marked = api_test_fault_arm_if_marked(cj->req.messages[i].content);
         }
     EngineJob *job = &cj->job;
     *job = *spec;   /* its pointers point into rd, which the child keeps with the job */
+    if (marked) {
+        DLOG_INFO("[API] test fault armed by job {}", job->public_id);
+        davros_log_flush();   /* the fault ends the process before the next drain */
+    }
     job->request = NULL;
     job->gp.stats = &job->stats;
     if (rd->lora_name) {
@@ -3382,10 +3388,18 @@ static void test_retire_cb(const char *name, void *user) {
     (void)xtc_thrd_sleep_ns((int64_t)g_retire_ms * 1000000LL);
 }
 
-static void api_test_fault_arm_if_marked(const char *body) {
-    if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@"))
+/* Arms the test fault (or stall) when body holds its marker; 1 when it armed one. */
+static int api_test_fault_arm_if_marked(const char *body) {
+    int armed = 0;
+    if (g_fault_ctx && body && strstr(body, "@@davros-crash-engine@@")) {
         atomic_store(&g_fault_armed, 1);
-    if (g_stall_ms > 0 && body && strstr(body, "@@davros-stall@@")) atomic_store(&g_stall_armed, 1);
+        armed = 1;
+    }
+    if (g_stall_ms > 0 && body && strstr(body, "@@davros-stall@@")) {
+        atomic_store(&g_stall_armed, 1);
+        armed = 1;
+    }
+    return armed;
 }
 
 /* Returns 0, or -1 with *why set (400 naming "prompt"). Token-id prompts'
@@ -3803,7 +3817,7 @@ static void handle_chat_completions(Conn *c, const char *body_start, size_t body
     o->n = 1;
     TernaryError prc = chat_job_parse(cj, body, body_len);
     if (prc == TN_ERR_BUSY) { (void)pool_busy(c, extra_headers); return; }
-    api_test_fault_arm_if_marked(body);
+    (void)api_test_fault_arm_if_marked(body);
     const char *prompt_why = NULL;
     int prompt_bad = 0;
     o->n_prompts = 1;
