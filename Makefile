@@ -970,8 +970,12 @@ test: check-contract
 
 # Each test binary runs under timeout(1) for TEST_TIMEOUT seconds (0: no limit), so one that
 # stalls on a loaded host fails the run, named, instead of holding it for hours. Where
-# timeout(1) is missing (stock macOS) the binaries run without a limit.
-TEST_TIMEOUT ?= 1200
+# timeout(1) is missing (stock macOS) the binaries run without a limit. An x86 host without
+# AVX2 runs the scalar and AVX kernels, several times slower under ASan (meh's Xeon E5-2697 v2:
+# test_prefill_dev 1176 s at load 1, past 1200 s at load 16), so its default is 3600 s.
+TEST_TIMEOUT_AVX_ONLY := $(and $(filter x86_64,$(UNAME_M)),$(wildcard /proc/cpuinfo),\
+                         $(shell grep -m1 -wq avx2 /proc/cpuinfo || echo 1))
+TEST_TIMEOUT ?= $(if $(TEST_TIMEOUT_AVX_ONLY),3600,1200)
 TEST_RUN := $(if $(filter-out 0,$(TEST_TIMEOUT)),\
                 $(if $(shell command -v timeout),timeout $(TEST_TIMEOUT)))
 # test_run <command>: runs it under TEST_RUN; a timeout (status 124) names the command.

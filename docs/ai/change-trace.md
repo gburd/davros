@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: TEST_TIMEOUT 3600 on x86 hosts without AVX2 (wip/w9-small5, row 1-78)
+
+- What: the Makefile's TEST_TIMEOUT default is 3600 s where /proc/cpuinfo on an x86_64 host has
+  no avx2 flag, 1200 s elsewhere; a TEST_TIMEOUT given on the command line still wins.
+- Why: meh (Xeon E5-2697 v2, AVX only) runs the scalar and AVX kernels under ASan:
+  test_prefill_dev 1176 s alone at load 1 (w9-engproc: 1215 s, and a timeout at load 16).
+  check-eval is not a test binary (matrix.sh's own 1800 s timeout covers it): meh needs 224 s
+  and 1748 s for the two SmolLM2 fixtures, which the matrix's single 1800 s call cannot hold.
+- Tests: `make -p` on werk and arnold (AVX2) gives 1200, on meh 3600, and TEST_TIMEOUT=0
+  overrides it.
+- Affected: Makefile, CHANGELOG.md.
+
 ### 2026-12-22: kl_divergence steps a device part as the server does (wip/w9-small5, row 1-74)
 
 - What: without --rows, tools/kl_divergence's device part takes 512-row steps
