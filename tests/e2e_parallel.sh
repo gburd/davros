@@ -674,7 +674,12 @@ print(sys.argv[2], repr(c["message"].get("content")), lp)' \
         # The device's text, one request at a time, is the reference: its f32 activations part
         # from the CPU's 8-bit ones at near ties, so the CPU's text is not. A context of 4096:
         # at Qwen3.5's own 262144 the KV of 4 slots is one 6.4 GB buffer, past llvmpipe's and
-        # many GPUs' largest allocation, which nothing clamps the context to yet.
+        # many GPUs' largest allocation, which nothing clamps the context to yet. Both device
+        # servers keep Vulkan's steps on the matvec, whose rows do not depend on the step's
+        # other rows: with cooperative matrices a step past 4 rows takes f16 inputs, and which
+        # prompt rows meet in one step follows how the N requests arrive, which moved an A10G's
+        # logprobs 2e-2 to 1.4e-1 from the one-at-a-time run, texts equal (row 5-267).
+        export DAVROS_VK_MV_ROWS=256 DAVROS_VK_MV_Q8_ROWS=256
         # shellcheck disable=SC2086  # a flag list
         start_server "$RECURRENT_MODEL" --parallel 1 --queue-size 8 --spec off --ctx-size 4096 \
             $E2E_RECURRENT_ARGS || exit 1
@@ -689,6 +694,7 @@ print(p["spec"], "note" if p.get("spec_note") else "none")')
         rq dev
         read -r prop acc <<< "$(drafts)"
         stop_server
+        unset DAVROS_VK_MV_ROWS DAVROS_VK_MV_Q8_ROWS
         # The same text; logprobs within 1e-3: on a GPU a row's last bits follow the kernels
         # its step's row count picks (vk_model_same_kernel_rows), as for any model.
         k=0
