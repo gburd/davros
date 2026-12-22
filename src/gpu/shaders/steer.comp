@@ -1,0 +1,32 @@
+#version 450
+// Activation steering after a layer (row 5-93, steering.c's steer_apply) for
+// row r with a vector: y += scale * d (mode 0) or y -= scale * d * dot(d, y) /
+// dot(d, d) (mode 1), d the vector's row at this model layer. A row whose
+// entry has no vector, a layer outside its range or without a direction is
+// left untouched. One workgroup per row.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+// tab: per row two uvec4, {v lo, v hi, scale bits, mode} and {l0, l1, meta lo,
+// meta hi}; v [n_layers][dim], meta [n_layers] {has, 1 / dot(d, d) bits}.
+layout(push_constant, scalar) uniform P { uint64_t x, tab; uint dim, rows, layer; } p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.rows) return;
+    U4Buf T = U4Buf(p.tab);
+    uvec4 e = T.v[2 * r], f = T.v[2 * r + 1];
+    if ((e.x == 0u && e.y == 0u) || p.layer < f.x || p.layer > f.y) return;
+    uvec2 mt = U2Buf(packUint2x32(f.zw)).v[p.layer];
+    if (mt.x == 0u) return;
+    F32Buf D = F32Buf(packUint2x32(e.xy) + uint64_t(p.layer) * p.dim * 4ul);
+    F32Buf X = F32Buf(p.x + uint64_t(r) * p.dim * 4ul);
+    float scale = uintBitsToFloat(e.z);
+    if (e.w == 0u) {
+        for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) X.v[i] += scale * D.v[i];
+        return;
+    }
+    float dot = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) dot += D.v[i] * X.v[i];
+    dot = wg_sum(dot);
+    float c = scale * dot * uintBitsToFloat(mt.y);
+    for (uint i = gl_LocalInvocationID.x; i < p.dim; i += LOCAL) X.v[i] -= c * D.v[i];
+}

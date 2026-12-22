@@ -1,0 +1,30 @@
+#version 450
+// LoRA's expand (row 5-93): an invocation per (row r, output i of the group's targets in
+// turn): y_j[r][i] += scale * sum_k B^T[k][i] t[r][j][k], B transposed ([rank][d], f16) so
+// neighbouring invocations read neighbouring weights. tab[j][n_slots + slot[r]]: B, rank and
+// scale; slot -1 or rank 0: row r is not written.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t slot, tab0, tab1, tab2, y0, y1, y2, t;
+    uint d0, d1, d2, nt, n_slots;
+} p;
+const uint KMAX = 256u;
+void main() {
+    uint r = gl_WorkGroupID.y, i = gl_GlobalInvocationID.x, j = 0u;
+    int s = I32Buf(p.slot).v[r];
+    if (s < 0) return;
+    if (i >= p.d0) { i -= p.d0; j = 1u; if (i >= p.d1) { i -= p.d1; j = 2u; } }
+    uint d = j == 0u ? p.d0 : j == 1u ? p.d1 : p.d2;
+    if (j >= p.nt || i >= d) return;
+    U4Buf T = U4Buf(j == 0u ? p.tab0 : j == 1u ? p.tab1 : p.tab2);
+    uvec4 eb = T.v[p.n_slots + uint(s)];
+    uint rank = eb.z;
+    if (rank == 0u) return;
+    F16Buf BT = F16Buf(packUint2x32(eb.xy));
+    F32Buf R = F32Buf(p.t + (uint64_t(r) * 3ul + j) * KMAX * 4ul);
+    float acc = 0.0;
+    for (uint k = 0u; k < rank; k++) acc += float(BT.v[k * d + i]) * R.v[k];
+    F32Buf Y = F32Buf((j == 0u ? p.y0 : j == 1u ? p.y1 : p.y2) + uint64_t(r) * d * 4ul);
+    Y.v[i] += uintBitsToFloat(eb.w) * acc;
+}

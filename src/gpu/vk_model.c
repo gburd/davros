@@ -145,6 +145,16 @@ typedef struct { uint64_t g, u; uint32_t n, act, w, us; } PSilu;
 typedef struct { uint64_t q, k, qn, kn; uint32_t rows, nq, nk, hd; float eps; uint32_t nv;
                  uint64_t v; } PQkNorm;
 typedef struct { uint64_t x; uint32_t n, op; float s; } PScale;   /* scale.comp */
+typedef struct {   /* lora_a.comp */
+    uint64_t x, slot, tab[3], t;
+    uint32_t n, n_slots;
+} PLoraA;
+typedef struct {   /* lora_b.comp */
+    uint64_t slot, tab[3], y[3], t;
+    uint32_t d[3], nt, n_slots;
+} PLoraB;
+typedef struct { uint64_t x, tab; uint32_t dim, rows, layer; } PSteer;   /* steer.comp */
+typedef char plora_fits_check[sizeof(PLoraB) <= 128 && sizeof(PLoraA) <= 128 ? 1 : -1];
 typedef struct {
     uint64_t logits, pick, wgt;
     uint32_t rows, ne, k, gating, norm;   /* gating: 0 softmax, 1 sigmoid, 2 softmax of picks */
@@ -456,6 +466,18 @@ typedef struct {
     int    txk, txq;
 } Layer;
 
+/* A part's device copy of a LoRA adapter, and of a control vector (row 5-93). */
+typedef struct VkLoraDev {
+    unsigned long long id;     /* LoRAWeights.id; 0: empty */
+    unsigned long long used;   /* ex_clock at its last step */
+    VkBuf *buf;                /* every layer's and target's A then B, f16 */
+} VkLoraDev;
+
+typedef struct VkSteerDev {
+    const SteerVec *v;
+    VkBuf *buf;                /* [n_layers][dim] f32, then [n_layers] {has, inv_norm2} */
+} VkSteerDev;
+
 struct VkModel {
     VkCtx *vk;
     const Config *cfg;
@@ -651,6 +673,24 @@ struct VkModel {
     int qsa_layers, qsa_d, qsa_h, qsa_ratio, qsa_top, qsa_stride, qsa_rot;
     VkBuf *qsa_raw, *qsa_pool, *qsa_kr, *qsa_q, *qsa_score, *qsa_sel, *qsa_nsel;
     VkPipe *p_qsa_store, *p_qsa_pick, *p_attn_sel;
+    /* LoRA adapters and steering (row 5-93), set for the next step by
+     * vk_model_set_extras. lora_dev[] holds device copies of the adapters
+     * recent steps ran (n_slots entries at most, by LoRAWeights.id: an id
+     * names one file's bits): each its layers' A and B as f16 in one
+     * buffer. ex_tab (host visible) holds every entry's A and B addresses,
+     * rank and scale, [layer][target][2][n_slots] uvec4 (rank 0: no such
+     * target); ex_row each step row's entry (-1: none); ex_t the shrink's
+     * output [max_rows][3][VK_LORA_KMAX]. steer_dev[] the vectors
+     * steps met, by address (each [model layers][dim] f32, then [model
+     * layers] {has, 1 / dot(d, d)}); ex_steer each step row's {vector,
+     * scale, mode} and {l0, l1, meta}, two uvec4 (address 0: none). */
+    VkLoraDev *lora_dev;
+    unsigned long long ex_clock;
+    VkBuf *ex_tab, *ex_row, *ex_steer, *ex_t;
+    VkSteerDev *steer_dev;
+    int n_steer_dev;
+    int lora_on, steer_on;                /* the next step's (vk_model_set_extras) */
+    VkPipe *p_lora_a, *p_lora_b, *p_steer;
 };
 
 /* The host's model-format helpers (vk_model_set_host): the module links
@@ -1895,8 +1935,15 @@ void vk_model_free(VkModel *m) {
                      m->p_moe_bias, m->p_tr_rht, m->p_tr_mv, m->p_tr_dq, m->p_matmul_q8,
                      m->p_rms_q8, m->p_matmul_kq_cm[0], m->p_matmul_kq_cm[1],
                      m->p_matmul_kq_cm[2], m->p_matmul_kq_cm[3], m->p_q35_conv,
-                     m->p_q35_delta, m->p_q35_gate };
+                     m->p_q35_delta, m->p_q35_gate, m->p_lora_a, m->p_lora_b,
+                     m->p_steer };
     for (size_t i = 0; i < sizeof(ps) / sizeof(*ps); i++) vk_pipe_free(c, ps[i]);
+    for (int k = 0; m->lora_dev && k < m->n_slots; k++) vk_buf_free(c, m->lora_dev[k].buf);
+    for (int k = 0; k < m->n_steer_dev; k++) vk_buf_free(c, m->steer_dev[k].buf);
+    free(m->lora_dev);
+    free(m->steer_dev);
+    VkBuf *ex[] = { m->ex_tab, m->ex_row, m->ex_steer, m->ex_t };
+    for (size_t i = 0; i < sizeof(ex) / sizeof(*ex); i++) vk_buf_free(c, ex[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_q8[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq[i]);
     for (int i = 0; i < MVQ_N; i++) vk_pipe_free(c, m->p_matvec_kq5[i]);
@@ -2584,6 +2631,11 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
     m->p_scale  = vk_pipe_new(vk, VKS_SCALE, VKS_SCALE_LEN, (uint32_t)sizeof(PScale), local, 1);
     vk_pipe_set_name(m->p_scale, "scale");
+    m->p_lora_a = vk_pipe_new(vk, VKS_LORA_A, VKS_LORA_A_LEN, (uint32_t)sizeof(PLoraA), local, 1);
+    m->p_lora_b = vk_pipe_new(vk, VKS_LORA_B, VKS_LORA_B_LEN, (uint32_t)sizeof(PLoraB), local, 1);
+    m->p_steer  = vk_pipe_new(vk, VKS_STEER, VKS_STEER_LEN, (uint32_t)sizeof(PSteer), local, 1);
+    vk_pipe_set_name(m->p_lora_a, "lora_a"); vk_pipe_set_name(m->p_lora_b, "lora_b");
+    vk_pipe_set_name(m->p_steer, "steer");
     for (int l = l0; l < l1; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
@@ -2622,7 +2674,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     vk_pipe_set_name(m->p_attn, "attn"); vk_pipe_set_name(m->p_silu, "silu_mul");
     vk_pipe_set_name(m->p_add, "add");
     if (!m->p_matvec || !m->p_matmul || !m->p_rms || !m->p_qk_norm || !m->p_rope || !m->p_kv ||
-        !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add || !m->p_scale)
+        !m->p_attn || !m->p_attn_gqa || !m->p_attn_reduce || !m->p_silu || !m->p_add ||
+        !m->p_scale || !m->p_lora_a || !m->p_lora_b || !m->p_steer)
         FAIL("could not create the compute pipelines");
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
     for (int i = 0, nl = 0, nx = 0; i < m->n_layers; i++) {
@@ -4158,6 +4211,259 @@ static void record_qsa(VkModel *m, const Layer *y, int n, float scale, uint64_t 
     vk_dispatch(m->vk, m->p_attn_sel, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
 }
 
+/* ── LoRA adapters and steering on the part (row 5-93) ─────────────────────────
+ *
+ * vk_model_set_extras (before begin) uploads what the step's rows need and
+ * fills the host-visible tables the recording reads by address; the
+ * recording depends only on whether the step has adapters and steering
+ * (step_key's bits), so a replay reads the next step's tables. lora_a.comp
+ * and lora_b.comp follow lora_matmul.c: t = A x in f32 from the projection's
+ * f32 input, then y += scale * B t, a row without an adapter never written;
+ * one shrink and one expand for the targets that share an input. Ranks past
+ * VK_LORA_KMAX are refused. */
+#define VK_LORA_KMAX 256       /* lora_a.comp's and lora_b.comp's KMAX: ex_t's row stride */
+#define VK_LORA_TARGETS 7
+
+/* The input width n and output width d of target t at part layer y. */
+static void lora_shape(const VkModel *m, const Layer *y, int t, int *n, int *d) {
+    static const int in_dim[VK_LORA_TARGETS] = { 1, 1, 1, 0, 1, 1, 0 };
+    const int w[VK_LORA_TARGETS] = { y->qd, y->kvd, y->kvd, m->dim, y->hid, y->hid, m->dim };
+    *n = in_dim[t] ? m->dim : t == LORA_TARGET_O ? y->qd : y->hid;
+    *d = w[t];
+}
+
+/* The adapter's bytes on the device: every module's A [rank][n] and B
+ * [d][rank] as f16, for the part's layers. */
+static size_t lora_dev_bytes(const VkModel *m, const LoRAWeights *l) {
+    size_t b = 0;
+    for (int i = 0; i < m->n_layers; i++)
+        for (int t = 0; t < VK_LORA_TARGETS; t++) {
+            const LoRAModule *mo = lora_target(l, (LoRaTargetBit)t, m->l0 + i);
+            int n, d;
+            lora_shape(m, &m->L[i], t, &n, &d);
+            if (mo && mo->rank > 0) b += (size_t)mo->rank * (size_t)(n + d) * 2;
+        }
+    return b;
+}
+
+static void lora_dev_free(VkModel *m, VkLoraDev *e) {
+    if (e->buf) m->device_bytes -= vk_buf_size(e->buf);
+    vk_buf_free(m->vk, e->buf);
+    memset(e, 0, sizeof(*e));
+}
+
+/* Entry k: l's A and B uploaded (the f32 arrays hold f16 values, so the
+ * cast is exact), their addresses into ex_tab's entry k for every layer
+ * and target. Returns 0, or -1 out of device memory. */
+static int lora_dev_load(VkModel *m, int k, const LoRAWeights *l) {
+    VkLoraDev *e = &m->lora_dev[k];
+    const size_t bytes = lora_dev_bytes(m, l);
+    uint16_t *h = (uint16_t *)malloc(bytes ? bytes : 2);
+    VkBuf *b = h ? vk_buf_new(m->vk, bytes ? bytes : 2, 0) : NULL;
+    if (!b) {
+        free(h);
+        return -1;
+    }
+    size_t at = 0;
+    uint32_t *tab = (uint32_t *)vk_buf_map(m->ex_tab);
+    for (int i = 0; i < m->n_layers; i++)
+        for (int t = 0; t < VK_LORA_TARGETS; t++) {
+            const LoRAModule *mo = lora_target(l, (LoRaTargetBit)t, m->l0 + i);
+            uint32_t *ea = tab + (((size_t)i * VK_LORA_TARGETS + t) * 2 * m->n_slots + k) * 4;
+            uint32_t *eb = ea + (size_t)m->n_slots * 4;
+            memset(ea, 0, 16);
+            memset(eb, 0, 16);
+            if (!mo || mo->rank <= 0) continue;
+            int n, d;
+            lora_shape(m, &m->L[i], t, &n, &d);
+            const size_t na = (size_t)mo->rank * n, nb = (size_t)d * mo->rank;
+            const uint64_t a = vk_buf_addr(b) + at * 2, bb = a + na * 2;
+            for (size_t j = 0; j < na; j++) h[at + j] = float_to_half(mo->A[j]);
+            /* B [d][rank] goes in transposed, [rank][d] (lora_b.comp reads it by output). */
+            for (int o = 0; o < d; o++)
+                for (int k = 0; k < mo->rank; k++)
+                    h[at + na + (size_t)k * d + o] =
+                        float_to_half(mo->B[(size_t)o * mo->rank + k]);
+            at += na + nb;
+            uint32_t sc;
+            memcpy(&sc, &mo->scale, 4);
+            const uint32_t va[4] = { (uint32_t)a, (uint32_t)(a >> 32), (uint32_t)mo->rank, 0 };
+            const uint32_t vb[4] = { (uint32_t)bb, (uint32_t)(bb >> 32), (uint32_t)mo->rank, sc };
+            memcpy(ea, va, 16);
+            memcpy(eb, vb, 16);
+        }
+    const int rc = bytes ? vk_upload(m->vk, b, 0, h, bytes) : 0;
+    free(h);
+    if (rc != 0) {
+        vk_buf_free(m->vk, b);
+        return -1;
+    }
+    e->id = l->id;
+    e->buf = b;
+    m->device_bytes += vk_buf_size(b);
+    return 0;
+}
+
+/* The entry holding l, loading it into the least recently used entry no
+ * row of this step took yet (used < ex_clock) when none does; -1 out of
+ * memory. A step's rows have at most n_slots adapters. */
+static int lora_dev_find(VkModel *m, const LoRAWeights *l) {
+    int victim = -1;
+    for (int k = 0; k < m->n_slots; k++) {
+        if (m->lora_dev[k].id == l->id) return k;
+        if (m->lora_dev[k].used == m->ex_clock) continue;
+        if (victim < 0 || m->lora_dev[k].used < m->lora_dev[victim].used) victim = k;
+    }
+    if (victim < 0) return -1;
+    lora_dev_free(m, &m->lora_dev[victim]);
+    return lora_dev_load(m, victim, l) == 0 ? victim : -1;
+}
+
+/* The step's tables, made at the first step with extras: ex_tab
+ * [layer][target][A, B][n_slots] uvec4, ex_row [max_rows], ex_steer
+ * [max_rows][2] uvec4 (host visible). */
+static int extras_alloc(VkModel *m) {
+    if (m->ex_tab) return 0;
+    const size_t tab = (size_t)m->n_layers * VK_LORA_TARGETS * 2 * m->n_slots * 16;
+    m->lora_dev = (VkLoraDev *)calloc((size_t)m->n_slots, sizeof(VkLoraDev));
+    m->steer_dev = (VkSteerDev *)calloc(STEER_MAX_VECTORS + 1, sizeof(VkSteerDev));
+    m->ex_tab = vk_buf_new(m->vk, tab, VK_BUF_UPLOAD);
+    m->ex_row = vk_buf_new(m->vk, (size_t)m->max_rows * 4, VK_BUF_UPLOAD);
+    m->ex_steer = vk_buf_new(m->vk, (size_t)m->max_rows * 32, VK_BUF_UPLOAD);
+    m->ex_t = vk_buf_new(m->vk, (size_t)m->max_rows * 3 * VK_LORA_KMAX * 4, 0);
+    if (!m->lora_dev || !m->steer_dev || !m->ex_tab || !m->ex_row || !m->ex_steer || !m->ex_t)
+        return -1;
+    memset(vk_buf_map(m->ex_tab), 0, tab);
+    return 0;
+}
+
+/* The device copy of v ([n_layers][dim] then {has, inv_norm2} per layer),
+ * kept for the part's life: vectors are never freed while parts exist. */
+static const VkSteerDev *steer_dev_find(VkModel *m, const SteerVec *v) {
+    for (int i = 0; i < m->n_steer_dev; i++)
+        if (m->steer_dev[i].v == v) return &m->steer_dev[i];
+    if (m->n_steer_dev >= STEER_MAX_VECTORS + 1 || v->dim != m->dim) return NULL;
+    const size_t nl = (size_t)v->n_layers, bytes = nl * (size_t)v->dim * 4 + nl * 8;
+    unsigned char *h = (unsigned char *)malloc(bytes);
+    VkBuf *b = h ? vk_buf_new(m->vk, bytes, 0) : NULL;
+    if (!b) {
+        free(h);
+        return NULL;
+    }
+    memcpy(h, v->v, nl * (size_t)v->dim * 4);
+    uint32_t *meta = (uint32_t *)(h + nl * (size_t)v->dim * 4);
+    for (size_t l = 0; l < nl; l++) {
+        meta[2 * l] = v->has[l];
+        memcpy(&meta[2 * l + 1], &v->inv_norm2[l], 4);
+    }
+    const int rc = vk_upload(m->vk, b, 0, h, bytes);
+    free(h);
+    if (rc != 0) {
+        vk_buf_free(m->vk, b);
+        return NULL;
+    }
+    VkSteerDev *e = &m->steer_dev[m->n_steer_dev++];
+    e->v = v;
+    e->buf = b;
+    m->device_bytes += vk_buf_size(b);
+    return e;
+}
+
+int vk_model_set_extras(VkModel *m, const DvRowExtras *ex, int n) {
+    if (!m) return -1;
+    m->lora_on = m->steer_on = 0;
+    if (!ex) return 0;
+    if (n > m->max_rows || !vk_model_extras(m, NULL) || extras_alloc(m) != 0) return -1;
+    int *row = (int *)vk_buf_map(m->ex_row);
+    uint32_t *st = (uint32_t *)vk_buf_map(m->ex_steer);
+    m->ex_clock++;
+    for (int r = 0; r < n; r++) {
+        row[r] = -1;
+        memset(st + (size_t)r * 8, 0, 32);
+        const LoRAWeights *l = ex[r].lora;
+        if (l) {
+            if (l->rank > VK_LORA_KMAX) {
+                fprintf(stderr, "[vulkan] a LoRA adapter of rank %d: a part takes rank %d at "
+                        "most\n", l->rank, VK_LORA_KMAX);
+                return -1;
+            }
+            const int k = lora_dev_find(m, l);
+            if (k < 0) return -1;
+            m->lora_dev[k].used = m->ex_clock;
+            row[r] = k;
+            m->lora_on = 1;
+        }
+        /* steer_apply's rule: nothing for a scale of 0 or an empty range. */
+        const SteerUse *u = &ex[r].steer;
+        if (!u->v || u->scale == 0.0f || u->l1 < 0 || u->l1 < u->l0) continue;
+        const VkSteerDev *d = steer_dev_find(m, u->v);
+        if (!d) return -1;
+        const uint64_t a = vk_buf_addr(d->buf), meta = a + (uint64_t)u->v->n_layers * u->v->dim * 4;
+        uint32_t sc;
+        memcpy(&sc, &u->scale, 4);
+        const uint32_t e[8] = { (uint32_t)a, (uint32_t)(a >> 32), sc, (uint32_t)u->mode,
+                                (uint32_t)(u->l0 < 0 ? 0 : u->l0), (uint32_t)u->l1,
+                                (uint32_t)meta, (uint32_t)(meta >> 32) };
+        memcpy(st + (size_t)r * 8, e, 32);
+        m->steer_on = 1;
+    }
+    return 0;
+}
+
+unsigned vk_model_extras(const VkModel *m, const char *why[2]) {
+    /* Each reason names both features, so one string serves both. */
+    const char *no = !m ? "no Vulkan part"
+                   : m->host ? "LoRA adapters and steering do not run on a Vulkan MoE split "
+                               "part (host FFN) yet"
+                   : m->q4 || m->q35 ? "LoRA adapters and steering do not run on Qwen3.5 or "
+                                       "Qwen4 (nor on the CPU)"
+                   : m->g4_pw > 0 || m->w->g4 ? "LoRA adapters and steering do not run on a "
+                                                "Vulkan Gemma 4 part yet"
+                   : NULL;
+    if (why) why[0] = why[1] = no;
+    return no ? 0u : (unsigned)(DV_STEP_LORA | DV_STEP_STEER);
+}
+
+/* LoRA for targets ts[0..nt) of part layer i, all reading x (rows rows), into ys[]: the
+ * shrink (lora_a.comp) into ex_t, a barrier, the expand (lora_b.comp). A barrier first too:
+ * the expand adds into what the projections just wrote. None after (the caller's next one
+ * orders it). */
+static void lora_group(VkModel *m, int i, const int *ts, int nt, const VkBuf *x, VkBuf *const *ys,
+                       int rows) {
+    PLoraA a;
+    PLoraB b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    a.x = vk_buf_addr(x);
+    a.slot = b.slot = vk_buf_addr(m->ex_row);
+    a.t = b.t = vk_buf_addr(m->ex_t);
+    a.n_slots = b.n_slots = (uint32_t)m->n_slots;
+    int n = 0, d = 0;
+    uint32_t dsum = 0;
+    for (int j = 0; j < nt; j++) {
+        lora_shape(m, &m->L[i], ts[j], &n, &d);
+        a.tab[j] = b.tab[j] = vk_buf_addr(m->ex_tab) +
+                              ((uint64_t)i * VK_LORA_TARGETS + ts[j]) * 2 * m->n_slots * 16;
+        b.y[j] = vk_buf_addr(ys[j]);
+        b.d[j] = (uint32_t)d;
+        dsum += (uint32_t)d;
+    }
+    a.n = (uint32_t)n;
+    b.nt = (uint32_t)nt;
+    vk_barrier(m->vk);
+    vk_dispatch(m->vk, m->p_lora_a, &a, (uint32_t)rows, 8u * (uint32_t)nt, 1);
+    vk_barrier(m->vk);
+    vk_dispatch(m->vk, m->p_lora_b, &b, (dsum + LOCAL - 1) / LOCAL, (uint32_t)rows, 1);
+}
+
+/* Steering after part layer i for rows rows of x; a barrier after. */
+static void record_steer(VkModel *m, int i, int rows) {
+    PSteer p = { vk_buf_addr(m->x), vk_buf_addr(m->ex_steer), (uint32_t)m->dim, (uint32_t)rows,
+                 (uint32_t)(m->l0 + i) };
+    vk_dispatch(m->vk, m->p_steer, &p, (uint32_t)rows, 1, 1);
+    vk_barrier(m->vk);
+}
+
 static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int chunk,
                         uint64_t pos_addr, uint64_t slot_addr) {
     const Config *cfg = m->cfg;
@@ -4177,6 +4483,12 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
     mmw(m, y, 0, y->wq, y->tq, m->xb, m->q35 ? m->qg : m->q, dim, m->q35 ? 2 * qd : qd, n, 0);
     if (own_kv) mmw(m, y, 1, y->wk, y->tk, m->xb, m->k, dim, kvd, n, 0);
     if (y->wv) mmw(m, y, 2, y->wv, y->tv, m->xb, m->v, dim, kvd, n, 0);
+    /* LoRA's q, k and v deltas, before the biases, norms and RoPE (attention.c's order). */
+    if (m->lora_on) {
+        static const int T_QKV[3] = { LORA_TARGET_Q, LORA_TARGET_K, LORA_TARGET_V };
+        VkBuf *ys[3] = { m->q, m->k, m->v };
+        lora_group(m, l, T_QKV, 3, m->xb, ys, n);
+    }
     vk_barrier(m->vk);
     if (m->q35) q35_gate(m, y, n, 0);
     /* A layer without attn_v (Gemma 4's global ones) takes V from K's projection, before
@@ -4283,15 +4595,19 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
     if (y->sub_att) sub_norm(m, m->att, y->sub_att, qd, n);
     quant_x(m, m->att, qd, n, reads_xq(m, y->to, n));
     tr_rotate(m, y, O, 1, m->att, qd, n);
+    /* LoRA's o delta goes where wo's product does, before the bias (and Gemma's norm). */
+    static const int T_O[1] = { LORA_TARGET_O };
     if (y->post_att) {
         /* Gemma: x += rmsnorm(wo . att + bo), qwen3moe_attention.c's order. */
         mmw(m, y, 3, y->wo, y->to, m->att, m->xb, qd, dim, n, 0);
+        if (m->lora_on) lora_group(m, l, T_O, 1, m->att, &m->xb, n);
         vk_barrier(m->vk);
         if (y->bo) { add_bias(m, m->xb, y->bo, n, dim); vk_barrier(m->vk); }
         sub_norm(m, m->xb, y->post_att, dim, n);
         add_rows(m, m->x, m->xb, n * dim);
     } else {
         mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
+        if (m->lora_on) lora_group(m, l, T_O, 1, m->att, &m->x, n);
         vk_barrier(m->vk);
         if (y->bo) { add_bias(m, m->x, y->bo, n, dim); vk_barrier(m->vk); }
     }
@@ -4499,12 +4815,19 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (m->ne > 0) {
             record_moe(m, y, n);
             if (m->q4) record_q4_post(m, n);
+            if (m->steer_on) record_steer(m, l, n);
             continue;
         }
         const int hid = y->hid;   /* Gemma 4's FFN widths differ by layer */
         tr_rotate(m, y, GU, 2, m->xb, dim, n);
         mmw(m, y, 4, y->w1, y->t1, m->xb, m->hb, dim, hid, n, 0);
         mmw(m, y, 6, y->w3, y->t3, m->xb, m->hb2, dim, hid, n, 0);
+        /* LoRA's gate and up deltas, before the activation (ffn.c's order). */
+        if (m->lora_on) {
+            static const int T_GU[2] = { LORA_TARGET_GATE, LORA_TARGET_UP };
+            VkBuf *ys[2] = { m->hb, m->hb2 };
+            lora_group(m, l, T_GU, 2, m->xb, ys, n);
+        }
         vk_barrier(m->vk);
         PSilu ps = { vk_buf_addr(m->hb), vk_buf_addr(m->hb2), (uint32_t)(n * hid),
                      (uint32_t)cfg->act_type, 0, 0 };
@@ -4513,20 +4836,24 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (y->sub_ffn) sub_norm(m, m->hb, y->sub_ffn, hid, n);
         quant_x(m, m->hb, hid, n, reads_xq(m, y->t2, n));
         tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
+        static const int T_DOWN[1] = { LORA_TARGET_DOWN };
         if (y->post_ffn) {
             /* Gemma: x += rmsnorm(w2 . h), ffn.c's order. */
             mmw(m, y, 5, y->w2, y->t2, m->hb, m->xb, hid, dim, n, 0);
+            if (m->lora_on) lora_group(m, l, T_DOWN, 1, m->hb, &m->xb, n);
             vk_barrier(m->vk);
             sub_norm(m, m->xb, y->post_ffn, dim, n);
             add_rows(m, m->x, m->xb, n * dim);
         } else {
             mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
+            if (m->lora_on) lora_group(m, l, T_DOWN, 1, m->hb, &m->x, n);
             vk_barrier(m->vk);
         }
         /* Gemma 4: the per-layer embedding's tail, then x *= layer_output_scale after the
          * FFN's residual (gemma4_layer_tail). */
         if (y->pg) record_g4_tail(m, y, l, n);
         if (y->out_scale != 0.0f) scale_rows(m, m->x, n * dim, 0, y->out_scale);
+        if (m->steer_on) record_steer(m, l, n);
     }
     /* A part that does not end the model: its rows' hidden states out. */
     if (!m->last) {
@@ -4583,7 +4910,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
 }
 
 /* The command-buffer cache key of a step (vk_begin_cached): the model,
- * rows, attention kind and split. 0 (record, do not keep) unless every row
+ * rows, attention kind and split, and whether it runs adapters and
+ * steering (their tables are data the recording reads). 0 (record, do not keep) unless every row
  * wants logits, since the logits gather depends on the want pattern, and
  * with a split-K count set by DAVROS_VK_ATTN_SPLIT, whose chunk length
  * follows the context (push constant) and so changes every step; the
@@ -4593,6 +4921,7 @@ static uint64_t step_key(const VkModel *m, int n, const unsigned char *want, int
     for (int r = 0; m->last && want && r < n; r++)
         if (!want[r]) return 0;
     return (1ull << 63) | ((uint64_t)(m->attn_kind == VK_ATTN_GQA) << 62) |
+           ((uint64_t)(m->lora_on != 0) << 61) | ((uint64_t)(m->steer_on != 0) << 60) |
            ((uint64_t)(m->gen & 0xffffffu) << 24) | ((uint64_t)split << 16) | (uint64_t)n;
 }
 
@@ -5564,8 +5893,20 @@ static int overlap_setup(VkModel *m) {
     return r;
 }
 
+static int forward_begin(VkModel *m, const int *tokens, const float *x, const int *pos,
+                         const int *slot, const unsigned char *want, int n, int *fence_fd);
+
+/* forward_begin, after which the next step runs no adapter or steering
+ * unless vk_model_set_extras says so again. */
 int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
                              const int *slot, const unsigned char *want, int n, int *fence_fd) {
+    const int rc = forward_begin(m, tokens, x, pos, slot, want, n, fence_fd);
+    if (m) m->lora_on = m->steer_on = 0;
+    return rc;
+}
+
+static int forward_begin(VkModel *m, const int *tokens, const float *x, const int *pos,
+                         const int *slot, const unsigned char *want, int n, int *fence_fd) {
     *fence_fd = -1;
     if (!m || n <= 0 || n > m->max_rows || (m->first ? !tokens : !x)) return -1;
     m->pending_nw = 0;

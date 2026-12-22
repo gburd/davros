@@ -102,6 +102,7 @@ static size_t vb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const Tr
 static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
     *fence_fd = -1;
     if (!s) return -1;
+    if (vk_model_set_extras(model(p), s->extras, s->n) != 0) return -1;
     return vk_model_forward_begin_x(model(p), s->tokens, s->x, s->pos, s->slot, s->want, s->n, fence_fd);
 }
 
@@ -169,6 +170,10 @@ static void vb_part_kernels(const DvPart *p, char *buf, size_t cap) {
     vk_model_kernels(model(p), buf, cap);
 }
 
+static unsigned vb_step_extras(const DvPart *p, const char *why[2]) {
+    return vk_model_extras(model(p), why);
+}
+
 static const DvBackendOps g_ops = {
     sizeof(DvBackendOps), DV_BACKEND_ABI, "vulkan",
     vb_list, vb_open, vb_close, vb_device_name, vb_device_memory,
@@ -187,7 +192,7 @@ static const DvBackendOps g_ops = {
     NULL,   /* end_ids: not on Vulkan yet (row 5-193 is CUDA first) */
     vb_seq_arm, vb_seq_settle,
     vb_part_kernels,
-    NULL,   /* step_extras: no adapter or steering on its parts yet */
+    vb_step_extras,
 };
 
 #if defined(_WIN32)

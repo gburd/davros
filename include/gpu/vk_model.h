@@ -176,6 +176,17 @@ int vk_model_forward_end(VkModel *m, float *logits);
  * ([n][dim] hidden states from the part before). want: the rows whose
  * logits the step returns (the part that ends the model) and whose
  * attention always takes attn.comp (every part); NULL: every row. */
+/* The next step's rows' LoRA adapters and steering (row 5-93; ex NULL:
+ * none), n rows as the step's: what that step's begin applies (only that
+ * one: every begin clears them). Between steps, none in flight. Uploads an
+ * adapter or vector the part has not met (it keeps n_slots adapters by id
+ * and every vector it met). Returns 0, or -1 (out of device memory, an
+ * adapter rank past 256, or a part that runs neither: vk_model_extras):
+ * the step must not run. */
+int vk_model_set_extras(VkModel *m, const DvRowExtras *ex, int n);
+/* The DV_STEP_* features m's steps apply, and for the others why into
+ * why[0] (LoRA) and why[1] (steering) when why is not NULL. */
+unsigned vk_model_extras(const VkModel *m, const char *why[2]);
 int vk_model_forward_begin_x(VkModel *m, const int *tokens, const float *x, const int *pos,
                              const int *slot, const unsigned char *want, int n, int *fence_fd);
 /* end without the copy (2026-11-15): the step's logits rows in place, in the
