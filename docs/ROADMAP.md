@@ -191,7 +191,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | OTLP traces | 3.26 |
 | `davros eval` (capability regression harness); context-length speed sweep | 1.8, 1.9 |
 | A routing-fixed MoE measurement; MoE priors fitted per model (`--fit-measure` and MoE in `--fit` done 2026-11-26) | 5.17 |
-| `--isolate-engine` beside other placements (it implies `--placement single`) and on Windows (libxtc report 50) | 2.14, rows 2-19, 2-17 |
+| `--isolate-engine` on Windows (libxtc report 50) | 2.14, row 2-17 |
 | Encrypted inference (FHE): requests, activations and answers the server cannot read | Stage 6 |
 | Image generation; prefill/decode disaggregation across machines; TPUs; expert parallel | not planned |
 
@@ -514,6 +514,20 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     requests the cost varies run to run. Since 2026-12-03 the step buffers have no name at any
     time (a memfd on Linux), passed to the child with libxtc 2026.12.03's fd passing, which
     answered libxtc reports 26-28.)
+    (**2026-12-22**, option B (owner, 2026-12-18; docs/design/engine-process.md): the whole
+    engine runs in the child, the engine process: the model and its devices, the batch core,
+    sampling, the KV and prefix caches, the prompt and disk KV stores, adapters and served
+    models; the server keeps HTTP, the API dialects and output parsing, and holds requests over
+    a restart. The device proxy (`backend/isolate.c`, `cpu-isolated`) is removed. Every placement
+    runs under it (single, data, layers, auto, the MoE split, `--tensor-parallel`,
+    `--expert-stream`), and CPU models; `--engines N` run in the one child; served models and
+    run-time adapters load in the child and again in each new one. On floki's RTX 3070 Ti it
+    served within 1-3% of the in-process server (Qwen3.5-0.8B, SmolLM2-1.7B and the Qwen3-30B-A3B
+    split, c1/c4/c16, measured on the stack of 2026-12-20), where the proxy cost 9-16% on
+    Qwen3.5-0.8B; on a c7i CPU 0.990-0.997. Open: Windows (row 2-17, libxtc report 50); the
+    server maps the primary's weights too (about 400 MB of repacked rows a second time for
+    SmolLM2-1.7B: row 2-20); the frames' sends run on the blocking pool until libxtc
+    v2026.12.21's report-57 fix is adopted.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
@@ -1796,7 +1810,7 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | Jina encoders and rerankers (rows 3-35, 5-88) | Not planned (v2 is CC-BY-NC and the converter refuses v1). NeoBERT and EuroBERT stay in 5.13. |
 | 5.14's "on every backend" (row 5-93) | Vulkan and CUDA (HIP inherits CUDA's code). Done per feature when a GPU part runs it with greedy text equal to the CPU's on one model and the refusal is gone. |
 | The ds4 comparison (row 5-60) | Follows 5.9's ds4 families (DeepSeek-V3.2 and V4) and lands after them. |
-| `--isolate-engine` with other placements (row 2-19) | For Stages 1-5, `--isolate-engine` implies `--placement single`. Isolation under the split, data and MoE placements is later work. |
+| `--isolate-engine` with other placements (row 2-19) | Reversed by the owner on 2026-12-18: the whole engine runs in the child (option B, done 2026-12-22), and every placement runs under isolation as in process. |
 | macOS CI (row 4-18) | No standing macOS runner: nothing depends on one being up. macOS is built and tested on an EC2 Mac instance (`mac-m4.metal`, `mac1.metal` for x86-64) when a change needs it. |
 
 Settled by the owner, 2026-12-09 (v1 scope):
