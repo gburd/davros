@@ -18,12 +18,15 @@
  * holding every layer.
  *
  * Usage:
- *   build/tools/kl_divergence <model> [--device cpu|cuda|...] [--threads T]
+ *   build/tools/kl_divergence <model> [--device cpu|host|cuda|...] [--threads T]
  *       [--ctx 512] [--chunks 40] [--rows R] [--n-cpu-moe N]
  *       (--text <file> --save <base>)   write a base from this run's logits
  *     | (--base <base> [--kl-out <f>])  score this run against a base; --kl-out
  *                                       writes each scored row's KL (f32), for
  *                                       tools/kl_bootstrap.py
+ * --device host: the batched forward on the loaded model's state, without a
+ * part (the CPU part refuses Qwen3.5 and Qwen4); a step's kernels are the
+ * CPU server's.
  * --n-cpu-moe N: the MoE split, as the server's: the routed experts of the
  * first N layers on the host (engine/host_ffn), the rest of the part on
  * the device; the device's streamed prompt steps measure where they start.
@@ -40,6 +43,8 @@
 #include "math/simd_dispatch.h"
 #include "runtime/xtc_rt.h"
 #include "threading/thread_pool.h"
+#include "transformer/forward.h"
+#include "speculative/spec_scratch.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_gguf.h"
 
@@ -67,6 +72,13 @@ typedef struct {
     DvDevice *d;
     DvPart *p;
     HostFfn h;     /* --n-cpu-moe: the host's experts (h.layers NULL: no split) */
+    /* --device host: the batched forward on the model's own state, no part
+     * (so models the CPU part refuses, Qwen3.5 and Qwen4, run too). */
+    LoadedModel *host;
+    SpecBatchScratch sb;
+    ThreadPool *tp;
+    RunState **host_st;   /* [rows] the model's state, each row */
+    float *host_logits;   /* [rows][vocab] a step's wanted rows */
 } KlDev;
 
 static int parse_args(int argc, char **argv, KlArgs *a) {
@@ -230,10 +242,30 @@ static int text_tokens(const char *path, Tokenizer *t, int bos, int **out) {
 
 /* One part with every layer of M on the device, one slot of n_ctx
  * positions, steps of up to rows rows. Returns 0, or -1 with a message. */
+static void dev_close(KlDev *k);
+
 static int dev_open(KlDev *k, const char *name, LoadedModel *M, int n_ctx, int rows,
                     int cpu_moe, ThreadPool *tp) {
     char err[512] = "";
     memset(k, 0, sizeof(*k));
+    if (!strcmp(name, "host")) {
+        if (cpu_moe > 0 || !transformer_forward_multi_supported(&M->weights, &M->moe_config) ||
+            spec_batch_scratch_alloc(&k->sb, &M->config, rows) != TN_OK) {
+            fprintf(stderr, "kl_divergence: --device host cannot run this model\n");
+            return -1;
+        }
+        run_state_kv_reserve(M->state, &M->config, n_ctx);
+        k->host_st = (RunState **)malloc((size_t)rows * sizeof(RunState *));
+        k->host_logits = (float *)malloc((size_t)rows * (size_t)M->config.vocab_size *
+                                         sizeof(float));
+        if (!k->host_st || !k->host_logits) {
+            dev_close(k);
+            return -1;
+        }
+        k->host = M;
+        k->tp = tp;
+        return 0;
+    }
     if (!strcmp(name, "cpu")) cpu_backend_set_pool(tp);
     k->ops = dv_backend_load(name, err, sizeof(err));
     if (k->ops) k->d = k->ops->open(-1, err, sizeof(err));
@@ -267,6 +299,12 @@ static int dev_open(KlDev *k, const char *name, LoadedModel *M, int n_ctx, int r
 }
 
 static void dev_close(KlDev *k) {
+    if (k->host || k->host_st || k->host_logits) {
+        spec_batch_scratch_free(&k->sb);
+        free(k->host_st);
+        free(k->host_logits);
+        return;
+    }
     if (k->p) k->ops->part_free(k->p);
     if (k->d) k->ops->close(k->d);
     if (k->h.layers) host_ffn_free(&k->h);
@@ -290,6 +328,25 @@ static int run_chunk(KlDev *k, const int *tok, int n_ctx, int rows, int vocab, f
         const int n = j0 + rows <= n_ctx ? rows : n_ctx - j0;
         int nw = 0;
         for (int j = j0; j < j0 + n; j++) nw += want[j];
+        if (k->host) {
+            /* Rows from position 0 restart the state, as a part's slot does. */
+            const LoadedModel *M = k->host;
+            RunState **sts = k->host_st;
+            for (int j = 0; j < n; j++) sts[j] = M->state;
+            if (j0 == 0) sw_init(&M->state->sw, M->state->max_seq_len, 0);
+            if (transformer_forward_multi_ex(tok + j0, pos + j0, sts, n, want + j0, &M->config,
+                                             &M->weights, &k->sb, &M->moe_config, k->tp,
+                                             k->host_logits) != TN_OK) {
+                rc = -1;
+                break;
+            }
+            if (nw) {
+                const int r0 = j0 > first ? j0 - first : 0;
+                memcpy(out + (size_t)r0 * vocab, k->host_logits,
+                       (size_t)nw * vocab * sizeof(float));
+            }
+            continue;
+        }
         DvStep st = { n, tok + j0, NULL, pos + j0, slot + j0, want + j0, NULL };
         int fd = -1;
         if (k->ops->begin(k->p, &st, &fd) != 0 || (fd >= 0 && dv_fence_wait(fd) != 0)) {
