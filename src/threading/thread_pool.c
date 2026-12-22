@@ -48,7 +48,8 @@
  * Overridable with DAVROS_POOL_SPIN_US (A/B aid). */
 #define TP_SPIN_US 300
 /* The contended window's length. Overridable with DAVROS_POOL_CONTENDED_MS
- * (A/B aid; 0 turns it off). */
+ * (A/B aid), which takes xtc_par's meaning of contended_ns: below 0 the
+ * window is off, 0 is libxtc's default (a 50 ms lease), above 0 the length. */
 #define TP_CONTENDED_MS 1000
 
 /* A positive integer from the environment, else `def`. */
@@ -85,7 +86,8 @@ ThreadPool *threadpool_create_ex(int n, const int *cpus) {
     o.spin_ns = n >= tn_cpu_physical_cores() * 2
                     ? 0 : (int64_t)env_int("DAVROS_POOL_SPIN_US", TP_SPIN_US) * 1000;
     o.chunks_per_worker = tp_chunks_per_thread();
-    o.contended_ns = (int64_t)env_int("DAVROS_POOL_CONTENDED_MS", TP_CONTENDED_MS) * 1000000;
+    const char *ce = getenv("DAVROS_POOL_CONTENDED_MS");
+    o.contended_ns = (int64_t)(ce && *ce ? atoi(ce) : TP_CONTENDED_MS) * 1000000;
     o.name = "simd";
     if (xtc_par_create(&o, &tp->par) != XTC_OK) {
         free(tp);

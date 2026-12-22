@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: DAVROS_POOL_CONTENDED_MS can turn the contended window off (lead)
+
+- What: the SIMD pool passes DAVROS_POOL_CONTENDED_MS to xtc_par's contended_ns as written (ms):
+  below 0 off, 0 libxtc's default (a 50 ms lease), above 0 the lease's length. It used to go
+  through env_int(), which maps a negative value to davros's default (1000 ms).
+- Why: libxtc's report 43 bisect (p177) found that its window-off arms had run at 1 s: since
+  libxtc 2.7, 0 means the default lease, so this A/B aid had no way to turn the window off.
+- Caveats: the A/B aid only; the default (unset) is unchanged at 1000 ms.
+- Affected: src/threading/thread_pool.c.
+
 ### 2026-12-22: Vulkan's cooperative-matrix matmul saturates its f16 inputs (wip/w9-gpufam6)
 
 - What: matmul_cm.comp clamps each activation to +-65504 before its f16 conversion, as the CUDA
