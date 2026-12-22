@@ -427,12 +427,17 @@ fi
 
 # The two-group decision is cached (5-124): a second start with the same
 # host shape reads it instead of probing again (Vulkan: CUDA has no probe).
+# These starts give --ctx-size: the part holds every slot's KV in one buffer,
+# and at a model's full context 4 slots pass the 4 GiB maxBufferSize of
+# llvmpipe, the UHD 630 and NVK (Qwen3-0.9B: 2.35 GB a slot at 40960), so
+# the start fails there whatever the free memory.
 if [ "$KIND" = vulkan ]; then
     export DAVROS_CACHE_DIR="$TMP/gcache"
-    if start_server --device "$DEV" --cpu-moe --parallel 4; then
+    p4=(--cpu-moe --parallel 4 --ctx-size 4096)
+    if start_server --device "$DEV" "${p4[@]}"; then
         stop_server
         probed=$(grep -c '^\[moe-split\] a step, ms in one group / two:' "$TMP/server.log")
-        if start_server --device "$DEV" --cpu-moe --parallel 4; then
+        if start_server --device "$DEV" "${p4[@]}"; then
             got=$(ask)
             stop_server
             if [ "$probed" = 1 ] && [ -n "$got" ] &&
@@ -448,15 +453,15 @@ if [ "$KIND" = vulkan ]; then
             fail "the second --cpu-moe server never became ready"
         fi
     else
-        fail "the --cpu-moe --parallel 4 server never became ready"
+        fail "the --cpu-moe --parallel 4 server never became ready: $(tail -2 "$TMP/server.log")"
     fi
     # A tuning override is not a measurement (review w8-place-3, F18): a
     # start under DAVROS_VK_MOE_GROUPS=0 caches nothing, so the next plain
     # start probes.
     export DAVROS_CACHE_DIR="$TMP/gcache-env"
-    if DAVROS_VK_MOE_GROUPS=0 start_server --device "$DEV" --cpu-moe --parallel 4; then
+    if DAVROS_VK_MOE_GROUPS=0 start_server --device "$DEV" "${p4[@]}"; then
         stop_server
-        if start_server --device "$DEV" --cpu-moe --parallel 4; then
+        if start_server --device "$DEV" "${p4[@]}"; then
             stop_server
             if grep -q '^\[moe-split\] a step, ms in one group / two:' "$TMP/server.log" &&
                ! grep -q '^\[moe-split\] two row groups from the cache' "$TMP/server.log"; then
@@ -469,7 +474,8 @@ if [ "$KIND" = vulkan ]; then
             fail "the plain start after DAVROS_VK_MOE_GROUPS=0 never became ready"
         fi
     else
-        fail "the DAVROS_VK_MOE_GROUPS=0 --cpu-moe server never became ready"
+        fail "the DAVROS_VK_MOE_GROUPS=0 --cpu-moe server never became ready:\
+ $(tail -2 "$TMP/server.log")"
     fi
     unset DAVROS_CACHE_DIR
 fi

@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: e2e_moe_split's --parallel 4 starts give a context (wip/w9-small5, row 1-75)
+
+- What: the two-group cache checks start their --cpu-moe --parallel 4 servers with --ctx-size
+  4096, and the two "never became ready" failures print the server's last lines.
+- Why: on llvmpipe the Qwen3-0.9B server at --parallel 4 and the model's full 40960 positions
+  exited at start with "out of device memory (KV cache or scratch)": the part's K and V are one
+  buffer each, 28 x 1024 x 40960 x 2 B = 2.35 GB a slot, past the 4 GiB maxBufferSize that
+  llvmpipe, the UHD 630 and NVK report, though 60 GB was free. Not a slow start, not a hang.
+  The fit that ignores the limit is row 5-283.
+- Tests: arnold llvmpipe, master 90860d351's build: Qwen3-0.9B 26/2 with the old test, 28/0
+  with this one; TinyMixtral 34/0.
+- Affected: tests/e2e_moe_split.sh.
+
 ### 2026-12-22: MLA and DeepSeek-V3 routing on Vulkan and CUDA (wip/w9-gpufam6, rows 5-13, 5-10)
 
 - What: absorbed MLA attention on the GPU (record_mla in both modules; attn_mla.comp,
