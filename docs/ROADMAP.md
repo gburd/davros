@@ -182,7 +182,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | Zamba2, RWKV, LFM2 | 5.9 (B17, B18) |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
-| LoRA, steering, MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
+| MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
 | Gemma 2, 3n and 4 (26B and E2B/E4B), Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12, Gemma 4 31B since 2026-12-14, Qwen3.5/3.6 and Qwen4 since 2026-12-18) | 5.2 (rows 5-13, 5-243) |
 | The REPL on a GPU `--device` (the CLI's `--prompt` runs there since 2026-12-11) | 5.2 (row 5-225) |
 | EAGLE-3, DFlash 2 and DSpark drafts, and DFlash beside device parts (MTP and nextn drafts done 2026-12-11, DFlash on the CPU 2026-12-21) | 3.7 (rows 5-200, 3-113) |

@@ -134,8 +134,8 @@ template; davros replaces it at load with the model card's.
   DFlash draft; in the server also
   `--spec auto|ngram`, the same text either way), best-of-N
   (`--best-of`) and tree search (`--mcts`)
-- LoRA adapters (`--lora`), image input (`--vision`), RAG memory (`--memory-db`, dense llama-family
-  models only), a tool-use agent
+- LoRA adapters (`--lora`; on the CPU and on Vulkan and CUDA GPUs), image input (`--vision`),
+  RAG memory (`--memory-db`, dense llama-family models only), a tool-use agent
   (`/agent` in the terminal chat), watermarking (`--watermark`)
 - KV cache in f32, int8 or int4 (`--kv-type`), on disk when RAM runs out (`--kv-offload`), with
   prompt caching (`--prompt-cache`)
@@ -222,8 +222,8 @@ template; davros replaces it at load with the model card's.
 - Operations: `timings` in every response, `GET /load` for load balancers, request `priority`,
   `cache_salt` to keep tenants' cached prompts apart, and `davros batch in.jsonl out.jsonl` for
   OpenAI batch files
-- Activation steering on the CPU: llama.cpp control vectors (`--control-vector`) and a
-  per-request `steering` field
+- Activation steering: llama.cpp control vectors (`--control-vector`) and a per-request
+  `steering` field, on the CPU and on Vulkan and CUDA GPUs
 - Thinking models: the `<think>` block (GPT-OSS: its analysis channel) comes back as
   `reasoning_content` (`--reasoning-format deepseek`, the default; `none` leaves it in
   `content`), and
