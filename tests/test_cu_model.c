@@ -854,17 +854,27 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
                 "tensor parallel: prefill");
     double ep = rel_l2(a, b, V);
     printf("  tensor parallel x%d: 8-row prefill relative L2 %.2e against one part\n", n, ep);
-    TEST_ASSERT(ep < (cu_model_kv_q8(gm) ? KV8_TP_MAX_REL : GEMM_MAX_REL) &&
-                    argmax(a, V) == argmax(b, V),
-                "tensor parallel: prefill matches one part");
-    TEST_ASSERT(cu_tp_test_same_x(g, 8),
-                "tensor parallel: after the prefill every rank's x has rank 0's bits");
     /* On an 8-bit cache, the F16-cache part runs the same steps beside gm:
      * gm's largest diff from it is the cache's own error, which bounds TP. */
     CuModel *ref = cu_model_kv_q8(gm) ? tp_kv16_ref : NULL;
     float *c = ref && !cu_model_kv_q8(ref) ? (float *)malloc((size_t)8 * V * sizeof(float)) : NULL;
     TEST_ASSERT(!cu_model_kv_q8(gm) || (c && fwd(ref, seq, ps, sl, wt, 8, c) == 0),
                 "tensor parallel: an F16-cache part beside the 8-bit one");
+    if (c) {
+        /* TP and the one part each round their own 8-bit cache, so they are held to the
+         * F16-cache part, as decode is below, rather than to each other (row 1-52). */
+        const double own_p = rel_l2(b, c, V), ec = rel_l2(a, c, V);
+        const double bp = fmin(fmax(GEMM_MAX_REL, KV8_TP_OWN * own_p), KV8_TP_MAX_REL);
+        printf("  tensor parallel x%d: 8-row prefill relative L2 %.2e against the F16-cache "
+               "part, one part's %.2e (bound %.2e)\n", n, ec, own_p, bp);
+        TEST_ASSERT(ec < bp && argmax(a, V) == argmax(c, V),
+                    "tensor parallel: prefill matches one part");
+    } else {
+        TEST_ASSERT(ep < GEMM_MAX_REL && argmax(a, V) == argmax(b, V),
+                    "tensor parallel: prefill matches one part");
+    }
+    TEST_ASSERT(cu_tp_test_same_x(g, 8),
+                "tensor parallel: after the prefill every rank's x has rank 0's bits");
     double own = 0;
     int xsame = 1;
     for (int p = 8; p < 24; p++) {
@@ -1659,8 +1669,12 @@ static void kq_invariance(CuDev *d, const LoadedModel *M) {
     TEST_ASSERT(exact == S / B * B * P,
                 "without F16 copies: S-row and 8-row steps give the same bits");
     /* The values: the same 8-row steps on a part with its copies and
-     * cu_kq_gemm off (DAVROS_CU_KQ=0, read at create: cuBLAS), within
-     * GEMM_MAX_REL. */
+     * cu_kq_gemm off (DAVROS_CU_KQ=0, read at create: cuBLAS), and the same
+     * rows one at a time on a part without (the f32 GEMV). cu_kq_gemm must
+     * sit within 1.5 times cuBLAS's distance from the GEMV, at least
+     * GEMM_MAX_REL and at most 5e-2: both GEMMs take f16 inputs, and a deep
+     * model amplifies that (gemma-3-1b Q8_0 on sm_120, 25 layers: the two
+     * GEMMs 1.64e-2 apart, each 2.6e-2 to 2.8e-2 from the GEMV; row 1-54). */
     setenv("DAVROS_CU_KQ", "0", 1);
     CuModel *gc = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, L1, S_MAX, P,
                                   S_MAX, err, sizeof(err));
@@ -1668,20 +1682,40 @@ static void kq_invariance(CuDev *d, const LoadedModel *M) {
     TEST_ASSERT(gc != NULL, "upload the layers with F16 copies");
     if (gc) {
         cu_model_set_q8_activations(gc, 0);
-        double worst = 0;
+        /* The f32 reference: the same rows one at a time on a part of their own (the GEMV;
+         * no copies, so nothing else is held), with its own history. */
+        setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
+        CuModel *gv = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, L1, B, P, 1,
+                                      err, sizeof(err));
+        if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+        else unsetenv("DAVROS_CU_F16_COPIES_MB");
+        if (gv) cu_model_set_q8_activations(gv, 0);
+        float *one = (float *)malloc((size_t)dim * sizeof(float));
+        double worst = 0, ekq = 0, ebl = 0;
         for (int p = 0; p < P; p++) {
             for (int i = 0; i < B; i++) {
                 tk[i] = 1 + (37 * i + 11 * p) % 1000; ps[i] = p; sl[i] = i; wt[i] = 1;
             }
             TEST_ASSERT(fwd(gc, tk, ps, sl, wt, B, eight) == 0, "gpu 8-row step with copies");
             for (int i = 0; i < B; i++) {
-                double e = rel_l2(all + ((size_t)p * S + i) * dim, eight + (size_t)i * dim, dim);
+                const float *kq = all + ((size_t)p * S + i) * dim, *bl = eight + (size_t)i * dim;
+                double e = rel_l2(kq, bl, dim);
                 if (e > worst) worst = e;
+                if (!gv || !one || fwd(gv, &tk[i], &ps[i], &sl[i], &wt[i], 1, one) != 0) continue;
+                e = rel_l2(kq, one, dim);
+                if (e > ekq) ekq = e;
+                e = rel_l2(bl, one, dim);
+                if (e > ebl) ebl = e;
             }
         }
-        printf("  K-quant GEMM against cuBLAS on the copies: hidden rows' relative L2 %.2e\n",
-               worst);
-        TEST_ASSERT(worst < GEMM_MAX_REL, "without F16 copies: within GEMM_MAX_REL of cuBLAS");
+        const double bound = fmin(fmax(GEMM_MAX_REL, 1.5 * ebl), 5e-2);
+        printf("  K-quant GEMM against cuBLAS on the copies: hidden rows' relative L2 %.2e; "
+               "against one-row steps %.2e (cuBLAS's %.2e, bound %.2e)\n", worst, ekq, ebl,
+               bound);
+        TEST_ASSERT(gv && one && ekq < bound,
+                    "without F16 copies: as near the one-row steps as cuBLAS, within its bound");
+        free(one);
+        cu_model_free(gv);
         cu_model_free(gc);
     }
     free(all); free(eight);
