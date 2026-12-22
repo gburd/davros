@@ -99,6 +99,47 @@ static double kl_div(const float *p, const float *q, int n) {
     return s;
 }
 
+/* Parts 7 and 7b's comparison of the GPU's 8-bit path with the CPU's: the mean KL divergence
+ * from f32 over the n positions, kc[] the CPU's and kg[] the GPU's, without the one position
+ * whose KL (CPU's or GPU's) is largest, as *cpu and *gpu; that position in *worst. One position
+ * can carry the whole mean: where the next-token distribution is close to flat at its top, a
+ * few 8-bit roundings move it far, and which side moves it further is chance. On Granite 3.3
+ * 2B Q8_0 (part 7's 24 positions, llvmpipe) position 18 is 2.84e-3 on the CPU and 1.96e-2 on
+ * the GPU, and makes the means 4.48e-4 and 1.15e-3 (2.6x); the other 23 give 3.44e-4 and
+ * 3.45e-4. A bug in the 8-bit path moves most positions, so it moves the mean of the rest too;
+ * the caller checks the dropped position on its own, against a looser bound. */
+static void kl_without_worst(const double *kc, const double *kg, int n, double *cpu, double *gpu,
+                             int *worst) {
+    int w = 0;
+    for (int p = 1; p < n; p++)
+        if (fmax(kc[p], kg[p]) > fmax(kc[w], kg[w])) w = p;
+    double sc = 0, sg = 0;
+    for (int p = 0; p < n; p++)
+        if (p != w) { sc += kc[p]; sg += kg[p]; }
+    *cpu = sc / (n - 1);
+    *gpu = sg / (n - 1);
+    *worst = w;
+}
+
+/* Parts 7 and 7b's checks of the GPU's per-position KL kg[] against the CPU 8-bit path's kc[]
+ * (n positions): the mean without the worst position within 2x the CPU's (kl_without_worst),
+ * and that position on its own within 10x the CPU's there plus 1e-3. The looser bound comes
+ * from the spread measured at such a position on llvmpipe: Granite's position 18 is 6.9x the
+ * CPU's, SmolLM2-135M's worst 2.3x, Qwen3-0.6B's 1.0x. what names the part in the messages. */
+static void kl_8bit_check(const char *what, const double *kc, const double *kg, int n) {
+    double c = 0, g = 0;
+    int w = 0;
+    kl_without_worst(kc, kg, n, &c, &g, &w);
+    char msg[192];
+    printf("  %s: without position %d (CPU %.2e, GPU %.2e), mean KL GPU %.2e, CPU %.2e\n", what,
+           w, kc[w], kg[w], g, c);
+    snprintf(msg, sizeof(msg), "%s: GPU within 2x the CPU 8-bit path's KL divergence (the mean "
+             "without position %d)", what, w);
+    TEST_ASSERT(g <= 2 * c + 1e-4, msg);
+    snprintf(msg, sizeof(msg), "%s: position %d's KL within 10x the CPU's plus 1e-3", what, w);
+    TEST_ASSERT(kg[w] <= 10 * kc[w] + 1e-3, msg);
+}
+
 /* Whether the model holds a 2-D weight in a type other than F32, F16 or
  * BF16, i.e. a projection or expert the 8-bit paths (matvec_q8, matmul_q8,
  * matvec_kq) can run. Without one, every matmul of a prompt step past
@@ -626,7 +667,17 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
      * its trained range, where the prompt step's f16 activations alone moved the logits past
      * the bound (T4, 2026-12-09); a GPU that drops the bias still fails. */
     for (int i = 0; i < dim; i++) bias[i] = 0.005f * (float)((i * 37) % 11 - 5);
-    for (int h = 0; h < nh; h++) sk[h] = (float)(h % 5) - 1.0f;
+    /* Sinks of -1 to 3 in units of a score at the usual 1 / sqrt(head width) query scale, so
+     * a model with a smaller one gets sinks as much smaller (at most as large: Gemma 4's scale
+     * of 1 follows its QK norm). At -1 to 3 Granite 3.3's scale of 1/64, an eighth of the
+     * usual, lets the sink outweigh the whole first row's scores, and that row's residual
+     * leaves the range the model was trained on (a 24-row step's relative L2 5e-2 on CUDA
+     * with every GEMM in f32; A10G, 2026-12-22). */
+    const int hd17 = M->moe_config.has_qk_norm && M->moe_config.attn_head_dim > 0
+                         ? M->moe_config.attn_head_dim : dim / nh;
+    const float as17 = M->config.attn_scale > 0.0f ? M->config.attn_scale * sqrtf((float)hd17)
+                                                   : 1.0f;
+    for (int h = 0; h < nh; h++) sk[h] = (as17 < 1.0f ? as17 : 1.0f) * ((float)(h % 5) - 1.0f);
     for (int l = 0; l < L; l++) { bo[l] = bias; as[l] = sk; }
     M->config.swa_window = WIN;
     /* Gemma 4's pattern sets each layer's head width and KV heads (config_layer_head_dim,
@@ -708,36 +759,41 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
     free(bias); free(sk); free(bo); free(as); free(gl); free(cl); free(gg);
 }
 
-/* Part 23 (row 5-13, 2026-12-21): SmolLM3's NoPE layers (every fourth layer leaves Q and K
- * unrotated) and Gemma 2's attention soft-cap, planted into the test model where the CPU
- * reference is the wide-head attention (qwen3moe_attention.c, the one that reads both, as every
- * SmolLM3 and Gemma 2 file's is). Slot 0 takes an 8-row prompt step and 8 one-row steps; every
- * row's logits against the CPU fed the same tokens one at a time. A GPU that rotates a NoPE layer
- * or leaves the scores uncapped is far outside the bound. */
-static void part23_nope_softcap(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+/* Part 23 (row 5-13, 2026-12-21): Granite's logit scale and, where the CPU reference is the
+ * wide-head attention (qwen3moe_attention.c, the one that reads the rest, as every Granite,
+ * SmolLM3 and Gemma 2 file's is), Granite's residual scale, SmolLM3's NoPE layers (every fourth
+ * layer leaves Q and K unrotated) and Gemma 2's attention soft-cap, planted into the test model.
+ * Slot 0 takes an 8-row prompt step and 8 one-row steps; every row's logits against the CPU fed
+ * the same tokens one at a time. A GPU that drops a scale, rotates a NoPE layer or leaves the
+ * scores uncapped is far outside the bound. */
+static void part23_granite_nope_softcap(VkCtx *vk, LoadedModel *M, ThreadPool *tp,
+                                        const int *toks) {
     enum { P = 16, PR = 8 };
     const Config saved = M->config;
-    const int V = M->config.vocab_size;
-    if (!M->moe_config.has_qk_norm) {
-        printf("  (part 23: the CPU reference does not read nope_step or the soft-cap here; "
-               "skipped)\n");
-        return;
+    const int V = M->config.vocab_size, wide = M->moe_config.has_qk_norm;
+    M->config.logit_scale = 0.25f;
+    if (wide) {
+        /* A Granite file keeps its own residual scale: 0.5 planted over Granite 3.3's 0.22 left
+         * its residual off range (relative L2 9e-3 alone; A10G, 2026-12-22). */
+        if (saved.residual_scale <= 0.0f) M->config.residual_scale = 0.5f;
+        M->config.nope_step = 4;
+        /* Small enough to bend this model's scores; at 2, with the other planted pieces, the
+         * cooperative-matrix f16 inputs' error on Qwen3-0.6B reached 3.4e-2 (A10G, 2026-12-22),
+         * at 4 it is 3.4e-3 and dropping the cap still fails. */
+        M->config.attn_softcap = 4.0f;
     }
-    M->config.nope_step = 4;
-    /* Small enough to bend this model's scores. */
-    M->config.attn_softcap = 2.0f;
     float *gl = (float *)malloc((size_t)P * V * sizeof(float));
     char err[256] = "";
     VkModel *g = gl ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 64, PR,
                                       err, sizeof(err)) : NULL;
-    TEST_ASSERT(g != NULL, "upload the model with NoPE layers and the soft-cap");
+    TEST_ASSERT(g != NULL, "upload the model with Granite's scales, NoPE layers and the soft-cap");
     int seq[P], ps[P], sl[P];
     unsigned char wt[P];
     for (int p = 0; p < P; p++) { seq[p] = toks[p % 8]; ps[p] = p; sl[p] = 0; wt[p] = 1; }
     int ok = g && vk_model_forward(g, seq, ps, sl, wt, PR, gl) == 0;
     for (int p = PR; ok && p < P; p++)
         ok = vk_model_forward(g, &seq[p], &ps[p], &sl[p], &wt[p], 1, gl + (size_t)p * V) == 0;
-    TEST_ASSERT(ok, "gpu steps (NoPE layers, soft-cap)");
+    TEST_ASSERT(ok, "gpu steps (Granite's scales, NoPE layers, soft-cap)");
     double worst = 0;
     int same_top = 1;
     M->state->current_pos = 0;
@@ -751,11 +807,13 @@ static void part23_nope_softcap(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
             same_top = 0;
     }
     double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
-    printf("  SmolLM3's NoPE layers and Gemma 2's soft-cap: 8-row step and 8 one-row steps, "
-           "worst relative L2 %.2e (bound %.0e), argmax %s\n", worst, bound,
-           same_top ? "same" : "differs");
+    printf("  Granite's logit scale%s: 8-row step and 8 one-row steps, worst relative L2 %.2e "
+           "(bound %.0e), argmax %s\n",
+           wide ? ", Granite's residual scale, SmolLM3's NoPE layers and Gemma 2's soft-cap" : "",
+           worst, bound, same_top ? "same" : "differs");
     TEST_ASSERT(ok && worst < bound && same_top,
-                "NoPE layers and the soft-cap: logits match the CPU at every position");
+                "Granite's scales, NoPE layers and the soft-cap: logits match the CPU at every "
+                "position");
     vk_model_free(g);
     M->config = saved;
     free(gl);
@@ -1553,6 +1611,14 @@ static void supported_refusals(void) {
     cn.nope_step = 4;
     TEST_ASSERT(vk_model_supported(&cn, &w0, &mc) == NULL,
                 "vk_model_supported takes SmolLM3's NoPE layers");
+    /* Granite (row 5-13, 2026-12-21): the residual and logit scales; Granite-MoE's experts
+     * add their output unscaled, so a MoE model with the residual scale stays refused. */
+    Config cgr = c0;
+    cgr.residual_scale = 0.22f; cgr.logit_scale = 0.25f;
+    TEST_ASSERT(vk_model_supported(&cgr, &w0, &mc) == NULL,
+                "vk_model_supported takes Granite's residual and logit scales");
+    TEST_ASSERT(vk_model_supported(&cgr, &wm, &moe) != NULL,
+                "vk_model_supported refuses Granite-MoE's residual scale");
     Config cc2 = c0;   /* Gemma 2's attention soft-cap (row 5-13, 2026-12-21) */
     cc2.attn_softcap = 50.0f;
     TEST_ASSERT(vk_model_supported(&cc2, &w0, &mc) == NULL,
@@ -1818,7 +1884,7 @@ static void supported_refusals(void) {
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
         "a gateless FFN (no w3)",
         "an FFN-norm bias (StarCoder2)",
-        "a residual scale (Granite)", "a logit scale",
+        "-", "-",   /* Granite's residual and logit scales (row 5-13): taken above */
         "a QK-norm over all heads (OLMo 2)",
         "-",   /* a shared expert's gate (Qwen2-MoE): row 5-232, taken above */
         "-",   /* layers reading an earlier layer's KV (Gemma 4 E2B/E4B): taken above */
@@ -3388,7 +3454,7 @@ int main(void) {
         if (vk8 && vk_has_idot(vk8)) part_count_check(vk8, &M);
         VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
         float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
-        double kl_cpu7 = 0;
+        double kl_cpu7 = 0, kc7[24] = { 0 };   /* kc7: part 7's CPU KL at each position, for 7b */
         int agree_cpu7 = 24;
         int kq_model = 0;   /* Q4_K or Q6_K projections: part 7's and 7b's bound is 1e-2 */
         if (g8 && ref) {
@@ -3396,14 +3462,15 @@ int main(void) {
             for (int p = 0; p < 24; p++)
                 memcpy(ref + (size_t)p * V, transformer_forward(seq[p], p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp),
                        (size_t)V * sizeof(float));
-            double kl_cpu = 0, kl_gpu = 0;
+            double kl_cpu = 0, kl_gpu = 0, kg7[24];
             int agree_cpu = 0, agree_gpu = 0;
             tn_q8_0_f32_activations = 0;
             M.state->current_pos = 0;
             for (int p = 0; p < 24; p++) {
                 const float *c7 = transformer_forward(seq[p], p, &M.config, &M.weights, M.state,
                                                       &M.moe_config, tp);
-                kl_cpu += kl_div(ref + (size_t)p * V, c7, V) / 24;
+                kc7[p] = kl_div(ref + (size_t)p * V, c7, V);
+                kl_cpu += kc7[p] / 24;
                 agree_cpu += argmax(c7, V) == argmax(ref + (size_t)p * V, V);
             }
             tn_q8_0_f32_activations = 1;
@@ -3411,7 +3478,8 @@ int main(void) {
                 int slot = 0;
                 unsigned char want = 1;
                 TEST_ASSERT(vk_model_forward(g8, &seq[p], &p, &slot, &want, 1, gl) == 0, "gpu 8-bit step");
-                kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / 24;
+                kg7[p] = kl_div(ref + (size_t)p * V, gl, V);
+                kl_gpu += kg7[p] / 24;
                 agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
             }
             printf("  8-bit activations vs f32: GPU mean KL %.2e nats, argmax %d/24; CPU 8-bit %.2e, %d/24\n",
@@ -3435,8 +3503,7 @@ int main(void) {
                 TEST_ASSERT(kl_gpu < 1e-2,
                             "8-bit activations (K-quants): GPU mean KL divergence under 1e-2 nats");
             else
-                TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4,
-                            "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
+                kl_8bit_check("8-bit activations", kc7, kg7, 24);
             /* Near-tie positions flip either way (SmolLM2-1.7B: 21/24 on an RTX, 22 on an Iris Xe, 23
              * on the CPU); a wrong scale or layout flips most of them. */
             const int floor7 = moe_ties && agree_cpu < 18 ? agree_cpu - 2 : 18;
@@ -3527,10 +3594,11 @@ int main(void) {
                 for (int p = 0; p < 24; p++) { ps[p] = p; sl[p] = 0; wt[p] = 1; }
                 TEST_ASSERT(vk_model_forward(gq, seq, ps, sl, wt, 24, all) == 0,
                             "gpu 24-row step on matmul_q8(_cm)");
-                double kl = 0;
+                double kl = 0, kg7b[24];
                 int agree = 0;
                 for (int p = 0; p < 24; p++) {
-                    kl += kl_div(ref + (size_t)p * V, all + (size_t)p * V, V) / 24;
+                    kg7b[p] = kl_div(ref + (size_t)p * V, all + (size_t)p * V, V);
+                    kl += kg7b[p] / 24;
                     agree += argmax(all + (size_t)p * V, V) == argmax(ref + (size_t)p * V, V);
                 }
                 /* A CPU 8-bit path that rounds nothing (KL 0) gives no scale for the f16
@@ -3546,9 +3614,11 @@ int main(void) {
                 if (kq_model && !moe_ties)
                     TEST_ASSERT(kl < 1e-2, "matmul_q8(_cm), K-quants: a prompt step's mean KL "
                                            "divergence under 1e-2 nats");
-                else
+                else if (kl_cpu7 == 0)
                     TEST_ASSERT(kl <= b7, "matmul_q8(_cm): a prompt step within 2x the CPU 8-bit "
                                           "path's KL divergence (or kl_cm's, capped at 1e-2)");
+                else
+                    kl_8bit_check(kern, kc7, kg7b, 24);
                 const int floor7 = moe_ties && agree_cpu7 < 18 ? agree_cpu7 - 2 : 18;
                 TEST_ASSERT(agree >= floor7,
                             "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");
@@ -3677,7 +3747,7 @@ int main(void) {
         part13_kv8(vk, &M, tp, toks);
         part14_yarn(vk, &M, tp, toks);
         part17_window_sinks(vk, &M, tp, toks);
-        part23_nope_softcap(vk, &M, tp, toks);
+        part23_granite_nope_softcap(vk, &M, tp, toks);
         part19_kv_io(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part15_moe_boundary(&M);

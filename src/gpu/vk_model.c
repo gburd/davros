@@ -1080,8 +1080,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
                "yet";
     if (w->final_norm_b || w->wcls_b)
         return "final-norm and classifier biases (Phi-2) are not on the GPU path yet";
-    if (cfg->residual_scale != 0.0f || cfg->logit_scale != 0.0f)
-        return "residual and logit scales (Granite) are not on the GPU path yet";
+    /* Granite's residual scale runs on the attention's and the dense FFN's outputs; routed
+     * experts (Granite-MoE) add theirs to the residual in moe_combine.comp, unscaled. */
+    if (cfg->residual_scale != 0.0f && mc && mc->is_moe)
+        return "Granite-MoE's residual scale is not on the GPU path yet";
     if (cfg->qk_norm_full)
         return "a QK-norm over all heads (OLMo 2) is not on the GPU path yet";
     /* Gemma 4: the V norm, per-layer head widths and KV head counts, V from K,
@@ -4613,13 +4615,15 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
     tr_rotate(m, y, O, 1, m->att, qd, n);
     /* LoRA's o delta goes where wo's product does, before the bias (and Gemma's norm). */
     static const int T_O[1] = { LORA_TARGET_O };
-    if (y->post_att) {
-        /* Gemma: x += rmsnorm(wo . att + bo), qwen3moe_attention.c's order. */
+    if (y->post_att || cfg->residual_scale > 0.0f) {
+        /* Gemma: x += rmsnorm(wo . att + bo); Granite: x += residual_scale * (wo . att + bo);
+         * qwen3moe_attention.c's order. */
         mmw(m, y, 3, y->wo, y->to, m->att, m->xb, qd, dim, n, 0);
         if (m->lora_on) lora_group(m, l, T_O, 1, m->att, &m->xb, n);
         vk_barrier(m->vk);
         if (y->bo) { add_bias(m, m->xb, y->bo, n, dim); vk_barrier(m->vk); }
-        sub_norm(m, m->xb, y->post_att, dim, n);
+        if (y->post_att) sub_norm(m, m->xb, y->post_att, dim, n);
+        if (cfg->residual_scale > 0.0f) scale_rows(m, m->xb, n * dim, 0, cfg->residual_scale);
         add_rows(m, m->x, m->xb, n * dim);
     } else {
         mmw(m, y, 3, y->wo, y->to, m->att, m->x, qd, dim, n, 1);    /* x += wo . att */
@@ -4887,12 +4891,15 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         quant_x(m, m->hb, hid, n, reads_xq(m, y->t2, n));
         tr_rotate(m, y, DOWN, 1, m->hb, hid, n);
         static const int T_DOWN[1] = { LORA_TARGET_DOWN };
-        if (y->post_ffn) {
-            /* Gemma: x += rmsnorm(w2 . h), ffn.c's order. */
+        if (y->post_ffn || cfg->residual_scale > 0.0f) {
+            /* Gemma: x += rmsnorm(w2 . h); Granite: x += residual_scale * (w2 . h); ffn.c's
+             * order. */
             mmw(m, y, 5, y->w2, y->t2, m->hb, m->xb, hid, dim, n, 0);
             if (m->lora_on) lora_group(m, l, T_DOWN, 1, m->hb, &m->xb, n);
             vk_barrier(m->vk);
-            sub_norm(m, m->xb, y->post_ffn, dim, n);
+            if (y->post_ffn) sub_norm(m, m->xb, y->post_ffn, dim, n);
+            if (cfg->residual_scale > 0.0f)
+                scale_rows(m, m->xb, n * dim, 0, cfg->residual_scale);
             add_rows(m, m->x, m->xb, n * dim);
         } else {
             mmw(m, y, 5, y->w2, y->t2, m->hb, m->x, hid, dim, n, 1);     /* x += w2 . h */
@@ -4952,7 +4959,8 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         quant_x(m, m->xb, dim, pn, reads_xq(m, m->tcls, wanted));
         mm(m, m->wcls, m->tcls, m->xb, m->logits, dim, m->vocab, pn, wanted, 0);
         vk_barrier(m->vk);
-        /* Gemma's final soft-cap, forward.c's logits_softcap. */
+        /* Granite's logit scale, then Gemma's final soft-cap (forward.c's logits_finish). */
+        if (cfg->logit_scale > 0.0f) scale_rows(m, m->logits, pn * m->vocab, 0, cfg->logit_scale);
         if (cfg->final_softcap > 0.0f)
             scale_rows(m, m->logits, pn * m->vocab, 1, cfg->final_softcap);
         vk_copy(m->vk, m->logits, 0, m->logits_host, (size_t)nw * m->vocab * 4,
