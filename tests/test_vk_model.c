@@ -673,6 +673,54 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
     free(bias); free(sk); free(bo); free(as); free(gl); free(cl); free(gg);
 }
 
+/* Part 23 (row 5-13, 2026-12-21): SmolLM3's NoPE layers (every fourth layer leaves Q and K
+ * unrotated), planted into the test model where the CPU reference is the wide-head attention
+ * (qwen3moe_attention.c, the one that reads nope_step, as every SmolLM3 file's is). Slot 0 takes
+ * an 8-row prompt step and 8 one-row steps; every row's logits against the CPU fed the same
+ * tokens one at a time. A GPU that rotates a NoPE layer is far outside the bound. */
+static void part23_nope(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    enum { P = 16, PR = 8 };
+    const Config saved = M->config;
+    const int V = M->config.vocab_size;
+    if (!M->moe_config.has_qk_norm) {
+        printf("  (part 23: the CPU reference does not read nope_step here; skipped)\n");
+        return;
+    }
+    M->config.nope_step = 4;
+    float *gl = (float *)malloc((size_t)P * V * sizeof(float));
+    char err[256] = "";
+    VkModel *g = gl ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 64, PR,
+                                      err, sizeof(err)) : NULL;
+    TEST_ASSERT(g != NULL, "upload the model with NoPE layers");
+    int seq[P], ps[P], sl[P];
+    unsigned char wt[P];
+    for (int p = 0; p < P; p++) { seq[p] = toks[p % 8]; ps[p] = p; sl[p] = 0; wt[p] = 1; }
+    int ok = g && vk_model_forward(g, seq, ps, sl, wt, PR, gl) == 0;
+    for (int p = PR; ok && p < P; p++)
+        ok = vk_model_forward(g, &seq[p], &ps[p], &sl[p], &wt[p], 1, gl + (size_t)p * V) == 0;
+    TEST_ASSERT(ok, "gpu steps (NoPE layers)");
+    double worst = 0;
+    int same_top = 1;
+    M->state->current_pos = 0;
+    for (int p = 0; ok && p < P; p++) {
+        const float *cl = transformer_forward(seq[p], p, &M->config, cpu_weights(M), M->state,
+                                              &M->moe_config, tp);
+        double e = rel_l2(gl + (size_t)p * V, cl, V);
+        if (isnan(e) || e > worst) worst = isnan(worst) ? worst : e;
+        if (argmax(gl + (size_t)p * V, V) != argmax(cl, V) &&
+            !near_tie(cl, V, argmax(cl, V), argmax(gl + (size_t)p * V, V)))
+            same_top = 0;
+    }
+    double bound = vk_has_coopmat(vk) ? 1e-2 : 1e-3;
+    printf("  SmolLM3's NoPE layers: 8-row step and 8 one-row steps, worst relative L2 %.2e "
+           "(bound %.0e), argmax %s\n", worst, bound, same_top ? "same" : "differs");
+    TEST_ASSERT(ok && worst < bound && same_top,
+                "NoPE layers: logits match the CPU at every position");
+    vk_model_free(g);
+    M->config = saved;
+    free(gl);
+}
+
 /* Part 19 (row 5-221, 2026-12-12): the KV export through every layer's own shape. Slot 0
  * steps the 8 prompt tokens; vk_model_kv_read's canonical rows (per position, per layer, K
  * then V of that layer's heads x width) equal the CPU's cache, which the CPU's own steps over
@@ -1461,6 +1509,10 @@ static void supported_refusals(void) {
     Config cy = c0;   /* YaRN (rope.comp, 2026-12-02), with its amplitude */
     cy.rope_yarn_ext_factor = 1.0f; cy.rope_freq_scale = 0.25f; cy.rope_yarn_attn_factor = 1.19f;
     TEST_ASSERT(vk_model_supported(&cy, &w0, &mc) == NULL, "vk_model_supported takes YaRN RoPE");
+    Config cn = c0;   /* SmolLM3's NoPE layers (row 5-13, 2026-12-21) */
+    cn.nope_step = 4;
+    TEST_ASSERT(vk_model_supported(&cn, &w0, &mc) == NULL,
+                "vk_model_supported takes SmolLM3's NoPE layers");
     /* Row 5-09 (2026-12-09): sliding windows, partial and LongRoPE (Phi-3), attention sinks
      * and the output bias (GPT-OSS). */
     Config cs = c0;
@@ -1713,7 +1765,7 @@ static void supported_refusals(void) {
     static const char *const what[] = {
         "-", "-", "an attention soft-cap", "-",
         "-", "-", "-", "-",
-        "Llama 4 NoPE layers", "Llama 4 chunked attention",
+        "Llama 4 NoPE layers' temperature", "Llama 4 chunked attention",
         "Llama 4 QK L2 norm", "-", "-",
         "-", "-", "-",
         "an encoder", "-", "Llama 4's gating",
@@ -1751,7 +1803,7 @@ static void supported_refusals(void) {
         case 2: c.attn_softcap = 50.0f; break;
         case 3: c.final_softcap = 30.0f; break;
         case 4: c.attn_scale = 0.125f; break;
-        case 8: c.nope_step = 4; break;
+        case 8: c.nope_step = 4; c.attn_temp_floor = 8192; break;
         case 9: c.attn_chunk = 8192; break;
         case 10: c.qk_l2_norm = 1; break;
         case 11: w.rms_post_att_weight = sr_norms; break;
@@ -3211,6 +3263,7 @@ int main(void) {
         part13_kv8(vk, &M, tp, toks);
         part14_yarn(vk, &M, tp, toks);
         part17_window_sinks(vk, &M, tp, toks);
+        part23_nope(vk, &M, tp, toks);
         part19_kv_io(vk, &M, tp, toks);
         part9_batch_invariance(&M);
         part15_moe_boundary(&M);

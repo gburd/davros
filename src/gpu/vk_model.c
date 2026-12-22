@@ -1013,7 +1013,10 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
      * soft-cap (Gemma 2) does not. */
     if (cfg->attn_softcap != 0.0f)
         return "Gemma 2's attention soft-cap is not on the GPU path yet";
-    if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
+    /* SmolLM3's NoPE layers (nope_step, every fourth) leave Q and K unrotated; Llama 4's own
+     * NoPE layers also scale Q by a temperature, and its chunked attention and QK L2 norm
+     * are not here. */
+    if (cfg->attn_temp_floor > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
         return "Llama 4's chunked and NoPE attention is not on the GPU path yet";
     /* act_type 2 is Gemma's GeGLU (silu_mul.comp), in a dense FFN and in Gemma 4's experts;
      * act_type 3 (GPT-OSS's clamped SwiGLU) is the experts' alone: a model with it has no
@@ -4201,8 +4204,11 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
                  plain ? 0.0f : cfg->rope_yarn_ext_factor,
                  plain ? 1.0f : cfg->rope_yarn_attn_factor, m->yarn_corr[0],
                  m->yarn_corr[1], (uint32_t)(own ? hd : m->rot) };
-    vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
-    vk_barrier(m->vk);
+    /* SmolLM3's NoPE layers leave Q and K unrotated (qwen3moe_attention.c's q3_rope). */
+    if (!config_layer_is_nope(cfg, m->l0 + l)) {
+        vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
+        vk_barrier(m->vk);
+    }
     if (own_kv) {
         PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc),
                    pos_addr, slot_addr, (uint32_t)n, (uint32_t)nk, (uint32_t)hd,
