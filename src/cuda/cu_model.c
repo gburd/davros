@@ -1219,9 +1219,11 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
           mc->moe_layer_step <= 1))
         return "only SiLU, ReLU^2 and GeGLU gates (and GPT-OSS's experts' clamped SwiGLU) run on "
                CU_API;
-    if (cfg->nope_step > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
-        return "NoPE layers and chunked attention (Llama 4, SmolLM3) are not on the " CU_API
-               " path yet";
+    /* SmolLM3's NoPE layers (nope_step, every fourth) leave Q and K unrotated; Llama 4's own
+     * NoPE layers also scale Q by a temperature, and its chunked attention and QK L2 norm
+     * are not here. */
+    if (cfg->attn_temp_floor > 0 || cfg->attn_chunk > 0 || cfg->qk_l2_norm)
+        return "Llama 4's chunked and NoPE attention is not on the " CU_API " path yet";
     if (cfg->layer_norm || cfg->parallel_ffn)
         return "LayerNorm and the parallel attention + FFN block (Phi-2) are not on the " CU_API
                " path yet";
@@ -3971,8 +3973,10 @@ static void record_attn(CuModel *m, int l, int n) {
         CHK(cu_qk_norm(st, m->q, m->k, m->v, y->qn, y->kn, n, m->nq, nk,
                        cfg->v_norm && own_kv ? nk : 0, hd, eps));
     const int own = m->freq_swa && config_layer_is_swa(cfg, m->l0 + l);
-    CHK(cu_rope(st, m->q, m->k, pos, own ? m->freq_swa : m->freq, n, m->nq, nk, hd,
-                own ? &m->rope_swa : &m->rope));
+    /* SmolLM3's NoPE layers leave Q and K unrotated (qwen3moe_attention.c's q3_rope). */
+    if (!config_layer_is_nope(cfg, m->l0 + l))
+        CHK(cu_rope(st, m->q, m->k, pos, own ? m->freq_swa : m->freq, n, m->nq, nk, hd,
+                    own ? &m->rope_swa : &m->rope));
     const CuAttnOpt ao = { config_layer_is_swa(cfg, m->l0 + l) ? cfg->swa_window : 0, y->sinks };
     const CuKvScales *ksc = m->kv_q8 ? &m->kv_sc : NULL;
     if (own_kv)

@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: SmolLM3 on Vulkan and CUDA (wip/w9-gpufam6, row 5-13)
+
+- What: SmolLM3's NoPE layers (nope_step, every fourth) skip the RoPE dispatch in Vulkan's
+  record_attn and CUDA's attention step (config_layer_is_nope, as qwen3moe_attention.c's
+  q3_rope), and both *_supported functions take nope_step.
+- Why: SmolLM3 was refused at start (5-13's list); it is the fourth-most downloaded refused
+  family (HF top 1000, 2026-12-21).
+- Caveats: Llama 4's NoPE layers (temperature, chunked attention, QK L2 norm) stay refused.
+- Affected: src/gpu/vk_model.c, src/cuda/cu_model.c, tests/test_vk_model.c (part 23),
+  tests/test_cu_model.c (nope_layers).
+
 ### 2026-12-22: CUDA meta block's float rows 16-byte aligned (wip/w9-tests4-5272, row 5-272)
 
 - What: meta_ints_bytes() rounds the meta block's int section (7 ints a row) up to 16 bytes;

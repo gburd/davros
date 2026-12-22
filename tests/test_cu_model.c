@@ -2127,6 +2127,53 @@ static void window_sinks(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *to
     free(bias); free(sk); free(bo); free(as); free(gl);
 }
 
+/* Row 5-13 (2026-12-21): SmolLM3's NoPE layers (every fourth layer leaves Q and K unrotated),
+ * planted into the test model where the CPU reference is the wide-head attention
+ * (qwen3moe_attention.c, the one that reads nope_step, as every SmolLM3 file's is). An 8-row
+ * prompt step and 8 one-row steps against the CPU fed the same tokens one at a time; a device
+ * that rotates a NoPE layer is far outside the bound. */
+static void nope_layers(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
+    enum { P = 16, PR = 8 };
+    const Config saved = M->config;
+    const int V = M->config.vocab_size;
+    if (!M->moe_config.has_qk_norm) {
+        printf("  (NoPE layers: the CPU reference does not read nope_step here; skipped)\n");
+        return;
+    }
+    M->config.nope_step = 4;
+    float *gl = (float *)malloc((size_t)P * V * sizeof(float));
+    char err[256] = "";
+    CuModel *g = gl ? cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                      M->config.n_layers, 1, 64, PR, err, sizeof(err)) : NULL;
+    TEST_ASSERT(g != NULL, "upload the model with NoPE layers");
+    if (g) cu_model_set_q8_activations(g, 0);   /* the f32 path, as parts 1-6 */
+    int seq[P], ps[P], sl[P];
+    unsigned char wt[P];
+    for (int p = 0; p < P; p++) { seq[p] = toks[p % 8]; ps[p] = p; sl[p] = 0; wt[p] = 1; }
+    int ok = g && fwd(g, seq, ps, sl, wt, PR, gl) == 0;
+    for (int p = PR; ok && p < P; p++)
+        ok = fwd(g, &seq[p], &ps[p], &sl[p], &wt[p], 1, gl + (size_t)p * V) == 0;
+    TEST_ASSERT(ok, "gpu steps (NoPE layers)");
+    double worst = 0;
+    int same_top = 1;
+    M->state->current_pos = 0;
+    for (int p = 0; ok && p < P; p++) {
+        const float *c = cpu_step(M, tp, seq[p], p), *a = gl + (size_t)p * V;
+        double e = rel_l2(a, c, V);
+        if (isnan(e) || e > worst) worst = isnan(worst) ? worst : e;
+        if (argmax(a, V) != argmax(c, V) && !near_tie(c, V, argmax(c, V), argmax(a, V)))
+            same_top = 0;
+    }
+    printf("  SmolLM3's NoPE layers: 8-row step and 8 one-row steps, worst relative L2 %.2e "
+           "(bound %.0e), argmax %s\n", worst, GEMM_MAX_REL,
+           same_top ? "same or a near tie" : "differs");
+    TEST_ASSERT(ok && worst < GEMM_MAX_REL && same_top,
+                "NoPE layers: logits match the CPU at every position");
+    cu_model_free(g);
+    M->config = saved;
+    free(gl);
+}
+
 /* Part 14: the MoE split's part, every routed-expert layer's FFN on the
  * host (engine/host_ffn, the CPU's own experts). d may be NULL (no
  * device): only the count is checked. */
@@ -3051,6 +3098,10 @@ static void supported_refusals(void) {
                     "cu_model_supported refuses an expert selection bias (DeepSeek-V3)");
         TEST_ASSERT(cu_model_supported(&c, &w0, &mc) != NULL,
                     "cu_model_supported refuses the clamped SwiGLU in a dense model");
+        Config cn = c0;   /* SmolLM3's NoPE layers (row 5-13, 2026-12-21) */
+        cn.nope_step = 4;
+        TEST_ASSERT(cu_model_supported(&cn, &w0, &mc) == NULL,
+                    "cu_model_supported takes SmolLM3's NoPE layers");
         /* A file-kept Q8_0 table with a Q8_0 head runs; with no head it can upload it does
          * not. */
         TransformerWeights we = w0;
@@ -3251,7 +3302,7 @@ static void supported_refusals(void) {
     static const char *const what[] = {
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
-        "a gateless FFN (no w3)", "NoPE layers (SmolLM3)",
+        "a gateless FFN (no w3)", "NoPE layers' temperature (Llama 4)",
         "an FFN-norm bias (StarCoder2)",
         "a residual scale (Granite)", "a logit scale",
         "a QK-norm over all heads (OLMo 2)",
@@ -3284,7 +3335,7 @@ static void supported_refusals(void) {
         case 5: w.final_norm_b = sr_bias; break;
         case 6: w.wcls_b = sr_bias; break;
         case 7: w.w3 = sr_none_w; break;
-        case 8: c.nope_step = 4; break;
+        case 8: c.nope_step = 4; c.attn_temp_floor = 8192; break;
         case 9: w.ffn_norm_b = sr_biases; break;
         case 10: c.residual_scale = 0.22f; break;
         case 11: c.logit_scale = 0.25f; break;
@@ -3484,6 +3535,7 @@ int main(void) {
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
         if (room_for_copy(gm, "prompt chunks")) prompt_chunks(d, &M);
         if (room_for_copy(gm, "sliding window and sinks")) window_sinks(d, &M, tp, toks);
+        if (room_for_copy(gm, "NoPE layers")) nope_layers(d, &M, tp, toks);
         if (room_for_copy(gm, "KV export")) kv_io_check(d, &M, tp, toks);
         if (room_for_copy(gm, "recurrent slots")) recurrent_slots(d, &M, tp);
         if (room_for_copy(gm, "draft undo")) draft_undo(d, &M);
