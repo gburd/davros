@@ -99,7 +99,7 @@ size_t device_part_bytes(const DvBackendOps *ops, DvDevice *gd, const Config *cf
     const int n = cfg->n_layers;
     if (dv_op_has(ops, part_fixed_bytes)) {
         DvPartSpec s = { ps->l0, ps->l1, ps->slots > 0 ? ps->slots : 1, ps->max_seq, ps->rows,
-                         mc, NULL, dv_spec_attention(ops, ps->attention), ps->draft };
+                         mc, NULL, dv_spec_attention(ops, ps->attention), ps->draft, 0 };
         size_t b = ops->part_fixed_bytes(gd, cfg, w, &s);
         if (b > 0 && ps->draft && dv_op_has(ops, draft_bytes)) b += ops->draft_bytes(gd, &s);
         if (b > 0) return b;
@@ -402,7 +402,7 @@ static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
         x = (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
         if (!x) return 0;
     }
-    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL };
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL, NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
     if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -696,7 +696,7 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
                      PlacementEntry *e, int *cut) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
     char err[256] = "";
-    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc, NULL, DV_ATTN_HEAD, NULL };
+    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc, NULL, DV_ATTN_HEAD, NULL, 0 };
     DvPart *cp = cpu->part_create(cd, cfg, w, &spec, err, sizeof(err));
     PlacementFit f[PLACEMENT_PROBE_MAX];
     double g[PLACEMENT_PROBE_MAX][2], c[PLACEMENT_PROBE_MAX][2];
@@ -872,7 +872,7 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
         cpu->close(cd);
         return -1;
     }
-    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc, NULL, DV_ATTN_HEAD, NULL };
+    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc, NULL, DV_ATTN_HEAD, NULL, 0 };
     if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) return -1;
     if (fit < ctx_len) {
         cfg->seq_len = fit;
@@ -986,8 +986,8 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
     if (target >= 2) sizes[np++] = (target + 1) / 2;
     sizes[np++] = target;
     for (int i = 0; i < 2; i++) {
-        DvPartSpec gs = { n - len[i], n, 1, 64, rows, pp->mc, NULL, pp->attention, NULL };
-        DvPartSpec cs = { 0, n - len[i], 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD, NULL };
+        DvPartSpec gs = { n - len[i], n, 1, 64, rows, pp->mc, NULL, pp->attention, NULL, 0 };
+        DvPartSpec cs = { 0, n - len[i], 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD, NULL, 0 };
         DvPart *gp = ops->part_create(pp->gd, cfg, w, &gs, err, err_cap);
         DvPart *cp = cpu->part_create(pp->cd, cfg, w, &cs, err, err_cap);
         /* Largest first: an idle GPU clocks up on it (probe_parts). */
@@ -1027,7 +1027,7 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
 static double probe_cpu_all(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
                             const TransformerWeights *w, int rows) {
     char err[256] = "";
-    DvPartSpec cs = { 0, cfg->n_layers, 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD, NULL };
+    DvPartSpec cs = { 0, cfg->n_layers, 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD, NULL, 0 };
     DvPart *cp = cpu->part_create(pp->cd, cfg, w, &cs, err, sizeof(err));
     if (!cp) return 0;
     double t = probe_best(cpu, cp, 1, rows, cfg, 1);
@@ -1243,7 +1243,7 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         ctx_len = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots);
         if (ps.draft) {
             const DvPartSpec ds = { ps.l0, ps.l1, o->slots, ctx_len, o->rows, mc, NULL,
-                                    dv_spec_attention(ops, ps.attention), ps.draft };
+                                    dv_spec_attention(ops, ps.attention), ps.draft, 0 };
             ctx->draft_room = ops->draft_bytes(gd, &ds);
             printf("[GPU] the DFlash draft goes on the device: %.2f GB of its memory (weights and "
                    "KV)\n", (double)ctx->draft_room / 1e9);
@@ -1307,14 +1307,15 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
 
     /* Step 2: the parts, in layer order. */
     if (cd && !pp.auto_fit) {
-        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc, NULL, DV_ATTN_HEAD, NULL };
+        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc, NULL, DV_ATTN_HEAD, NULL,
+                          0 };
         if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
             ops->close(gd);
             return -1;
         }
     }
     DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows, mc, NULL,
-                      pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL };
+                      pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL, 0 };
     if (add_draft_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
         device_teardown(ctx);
         return -1;
@@ -1651,7 +1652,7 @@ static double probe_prompt_rows(const DvBackendOps *cpu, DvPart *cp, const Confi
         pos[r] = r;
     }
     for (int k = 0; tok && pos && sl && k < 4; k++) {
-        DvStep st = { rows, tok, NULL, pos, sl, NULL, NULL, NULL };
+        DvStep st = { rows, tok, NULL, pos, sl, NULL, NULL, NULL, NULL };
         double t0 = secs_now();
         int fd = -1, ok = cpu->begin(cp, &st, &fd) == 0;
         if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -1680,7 +1681,7 @@ static int probe_prompt_line(const Config *cfg, const TransformerWeights *w, con
     DvDevice *cd = cpu->open(0, err, sizeof(err));
     if (!cd) return -1;
     DvPartSpec cs = { 0, cfg->n_layers, 1, PREFILL_PROBE_ROWS[1], PREFILL_PROBE_ROWS[1], mc, NULL,
-                      DV_ATTN_HEAD, NULL };
+                      DV_ATTN_HEAD, NULL, 0 };
     DvPart *cp = cpu->part_create(cd, cfg, w, &cs, err, sizeof(err));
     double t[2] = { 0, 0 };
     for (int i = 0; cp && i < 2; i++) t[i] = probe_prompt_rows(cpu, cp, cfg, PREFILL_PROBE_ROWS[i]);
@@ -1725,7 +1726,7 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
      * (review F4): past the cap, a prompt's later chunks run on the CPU. */
     const double wb = (double)file_bytes(o->model_path);
     int past = prefill_graph_past(cfg, wb, o->rows, max_seq);
-    DvPartSpec spec = { 0, cfg->n_layers, 1, past, o->rows, mc, NULL, DV_ATTN_HEAD, NULL };
+    DvPartSpec spec = { 0, cfg->n_layers, 1, past, o->rows, mc, NULL, DV_ATTN_HEAD, NULL, 0 };
     DvPart *p = ops->part_create(d, cfg, w, &spec, err, sizeof(err));
     if (!p) {
         fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(d), err);
@@ -1833,7 +1834,8 @@ static double moe_split_fixed(const DvBackendOps *ops, DvDevice *gd, const Confi
         return 0;
     }
     if (h.stream_rows != 0) h.stream_rows = 1;   /* the buffers, not the measurement */
-    DvPartSpec spec = { 0, n, 1, 256, rows, mc, &h.ffn, dv_spec_attention(ops, attention), NULL };
+    DvPartSpec spec = { 0, n, 1, 256, rows, mc, &h.ffn, dv_spec_attention(ops, attention), NULL,
+                        0 };
     size_t free0 = dv_device_free(ops, gd);
     DvPart *p = ops->part_create(gd, cfg, w, &spec, err, err_cap);
     size_t free1 = dv_device_free(ops, gd);
@@ -2182,7 +2184,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
                                           o->slots, max_seq, least);
         if (ctx_len > 0) {
             DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn,
-                              dv_spec_attention(ops, attention), NULL };
+                              dv_spec_attention(ops, attention), NULL, 0 };
             p = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
         } else {
             snprintf(err, sizeof(err), "the model less the experts of %d layer%s, with its step "
@@ -2207,7 +2209,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn,
-                      dv_spec_attention(ops, attention), NULL };
+                      dv_spec_attention(ops, attention), NULL, 0 };
     /* auto's fitted split with GPU expert layers, one request a slot: the
      * shape with every layer's experts on the host instead, if faster. */
     if (grow && !mask && ctx->moe_split_n < n && o->slots <= MOE_HOST_ALL_SLOTS &&

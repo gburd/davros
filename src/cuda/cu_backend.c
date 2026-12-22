@@ -299,6 +299,8 @@ static const DvBackendOps g_ops = {
     cb_step_extras,
     cb_set_taps, cb_end_taps,
     cb_draft_bytes, cb_draft_ctx, cb_draft_block,
+    NULL,   /* kv_blocks */
+    NULL,   /* kv_block_copy */
 };
 
 #if defined(_WIN32)

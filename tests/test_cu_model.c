@@ -606,7 +606,7 @@ static int room_for_copy(const CuModel *gm, const char *what) {
 }
 
 static int fwd(CuModel *g, const int *tk, const int *ps, const int *sl, const unsigned char *wt, int n, float *out) {
-    DvStep s = { n, tk, NULL, ps, sl, wt, NULL, NULL };
+    DvStep s = { n, tk, NULL, ps, sl, wt, NULL, NULL, NULL };
     return cu_model_forward(g, &s, out);
 }
 
@@ -755,9 +755,9 @@ static void two_parts(CuDev *d, LoadedModel *M, CuModel *gm, const int *seq) {
     wt[15] = 1;
     if (same) {
         /* every part gets the step's want mask */
-        DvStep s1 = { 16, seq, NULL, ps, sl, wt, NULL, NULL };
+        DvStep s1 = { 16, seq, NULL, ps, sl, wt, NULL, NULL, NULL };
         TEST_ASSERT(cu_model_forward(a, &s1, hid) == 0, "first part's step");
-        DvStep s2 = { 16, NULL, hid, ps, sl, wt, NULL, NULL };
+        DvStep s2 = { 16, NULL, hid, ps, sl, wt, NULL, NULL, NULL };
         TEST_ASSERT(cu_model_forward(b, &s2, l2) == 0, "second part's step");
         TEST_ASSERT(fwd(gm, seq, ps, sl1, wt, 16, l1) == 0, "whole-model step");
         same = memcmp(l1, l2, (size_t)V * sizeof(float)) == 0;
@@ -963,7 +963,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     int ps[8], sl[8];
     unsigned char wt[8];
     for (int i = 0; i < 8; i++) { ps[i] = i; sl[i] = 1; wt[i] = i == 7; }
-    DvStep s8 = { 8, seq, NULL, ps, sl, wt, NULL, NULL };
+    DvStep s8 = { 8, seq, NULL, ps, sl, wt, NULL, NULL, NULL };
     TEST_ASSERT(cu_tp_forward(g, &s8, a) == 0 && fwd(gm, seq, ps, sl, wt, 8, b) == 0,
                 "tensor parallel: prefill");
     double ep = rel_l2(a, b, V);
@@ -994,7 +994,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     for (int p = 8; p < 24; p++) {
         int slot = 1, tk = seq[p];
         unsigned char want = 1;
-        DvStep s1 = { 1, &tk, NULL, &p, &slot, &want, NULL, NULL };
+        DvStep s1 = { 1, &tk, NULL, &p, &slot, &want, NULL, NULL, NULL };
         TEST_ASSERT(cu_tp_forward(g, &s1, a) == 0 && fwd(gm, &tk, &p, &slot, &want, 1, b) == 0,
                     "tensor parallel: decode step");
         double e = max_diff(a, b, V);
@@ -1020,7 +1020,7 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     /* Position 23 again: replayed (every rank's graph), then direct. */
     int p = 23, slot = 1, tk = seq[23];
     unsigned char want = 1;
-    DvStep s1 = { 1, &tk, NULL, &p, &slot, &want, NULL, NULL };
+    DvStep s1 = { 1, &tk, NULL, &p, &slot, &want, NULL, NULL, NULL };
     unsigned long long rep, cap;
     cu_model_graph_stats(cu_tp_rank(g, n - 1), &rep, &cap);
     TEST_ASSERT(rep >= 10, "tensor parallel: decode steps replay every rank's graph");
@@ -1135,7 +1135,7 @@ static int single_rows(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *t
         int slot = 0;
         unsigned char want = 1;
         if (p == 0) {
-            DvStep s = { 1, &toks[0], NULL, &p, &slot, &want, NULL, NULL };
+            DvStep s = { 1, &toks[0], NULL, &p, &slot, &want, NULL, NULL, NULL };
             DvBackendOps ops;
             memset(&ops, 0, sizeof(ops));
             ops.begin = part7_begin;
@@ -1224,7 +1224,7 @@ static int greedy(CuModel *gm, LoadedModel *M, ThreadPool *tp, const int *toks, 
     cu_model_wait_stats(gm, &q0, &r0);
     int waited = 1;
     for (int k = 0; k < 8; k++) {
-        DvStep s = { 1, &tk, NULL, &p, &slot, &want, NULL, NULL };
+        DvStep s = { 1, &tk, NULL, &p, &slot, &want, NULL, NULL, NULL };
         DvFence f;
         waited &= dv_part_begin(&ops, (DvPart *)(void *)gm, &s, &f) == 0 && f.fn != NULL;
         waited &= dv_fence_wait_any(&f, 60000) == 0;
@@ -1351,7 +1351,7 @@ static void tp_invariance(CuTp *g, const int *seq, int V, int n) {
             sl[s] = s;
             wt[s] = 1;
         }
-        DvStep st = { S, tk, NULL, ps, sl, wt, NULL, NULL };
+        DvStep st = { S, tk, NULL, ps, sl, wt, NULL, NULL, NULL };
         ok &= cu_tp_forward(g, &st, all + (size_t)p * S * V) == 0;
     }
     int exact = 0;
@@ -1359,7 +1359,7 @@ static void tp_invariance(CuTp *g, const int *seq, int V, int n) {
         for (int p = 0; p < P; p++) {
             int t = seq[(3 * s + p) % 24], pos = p, slot = s;
             unsigned char w1 = 1;
-            DvStep st = { 1, &t, NULL, &pos, &slot, &w1, NULL, NULL };
+            DvStep st = { 1, &t, NULL, &pos, &slot, &w1, NULL, NULL, NULL };
             ok &= cu_tp_forward(g, &st, one) == 0;
             const float *ref = all + ((size_t)p * S + s) * V;
             exact += ok && memcmp(one, ref, (size_t)V * sizeof(float)) == 0;
@@ -1671,7 +1671,7 @@ static void greedy_ids(CuDev *d, const LoadedModel *M) {
                 mk[r].n = 0;
                 mk[r].ids = mid[r];
             }
-            DvStep st1 = { n, tk, NULL, ps, sl, w1, NULL, NULL };
+            DvStep st1 = { n, tk, NULL, ps, sl, w1, NULL, NULL, NULL };
             ok &= cu_model_forward(g, &st1, ref) == 0;
             ok &= cu_model_end_ids(g) == NULL;
             for (int r = 0; mode == 2 && r < n; r++) {
@@ -1683,7 +1683,7 @@ static void greedy_ids(CuDev *d, const LoadedModel *M) {
             }
             for (int r = 0; r < n; r++) sl[r] = S + r;   /* the same rows, fresh slots */
             int fd = -1;
-            DvStep st2 = { n, tk, NULL, ps, sl, w2, mode == 2 ? mk : NULL, NULL };
+            DvStep st2 = { n, tk, NULL, ps, sl, w2, mode == 2 ? mk : NULL, NULL, NULL };
             ok &= cu_model_begin(g, &st2, &fd) == 0;
             if (fd >= 0) close(fd);
             const float *lg = cu_model_end(g);

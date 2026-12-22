@@ -3036,7 +3036,7 @@ static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     int p = gr->stage;
     part_taps_on(bc, gr);
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
-                  gr->part_slot, gr->row_want, gr->row_mask, step_extras(gr) };
+                  gr->part_slot, gr->row_want, gr->row_mask, step_extras(gr), NULL };
     if (dv_part_begin(bc->opt.ops[p], bc->opt.part[p], &st, f) != 0) {
         atomic_store(&bc->holder[p], -1);
         stage_failed(bc, gi, p);

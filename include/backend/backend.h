@@ -117,7 +117,12 @@
  * draft_block (row 3-134: a DFlash draft on its target's device part). The
  * lead renumbers ABIs in merge order: code names this constant only. */
 #define DV_ABI_DEVICE_DRAFT 30
-#define DV_BACKEND_ABI DV_ABI_DEVICE_DRAFT
+/* The ABI that added DvPartSpec.kv_blocks, DvStep.table and the kv_blocks
+ * op (row 3-13, docs/design/gpu-paged-kv.md): a part's KV in blocks of
+ * DV_KV_BLOCK positions, named by the host's block tables. A module reads
+ * the two fields only from a host of this ABI or later (DvHost.abi). */
+#define DV_ABI_PAGED_KV 31
+#define DV_BACKEND_ABI DV_ABI_PAGED_KV
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -384,7 +389,18 @@ typedef struct {
      * cannot (the host then makes the part without it); draft_bytes counts
      * it. Must outlive the part. */
     const struct DvDraft *draft;
+    /* The blocks of DV_KV_BLOCK positions the part's slots share (ABI
+     * DV_ABI_PAGED_KV), position p of a step row's sequence in block
+     * DvStep.table[r][p / DV_KV_BLOCK]; 0: the fixed table, slot s's
+     * position p in block s x ceil(max_seq / DV_KV_BLOCK) + p / DV_KV_BLOCK
+     * (today's capacity). A part that cannot page keeps the fixed table
+     * (the kv_blocks op says which). */
+    int kv_blocks;
 } DvPartSpec;
+
+/* Positions a KV block holds (DvPartSpec.kv_blocks; the host's KvPool
+ * block size whenever there are parts). */
+#define DV_KV_BLOCK 16
 
 /* A DvPartSpec's DFlash draft: its Config, its weights with the model's
  * embedding and head bound (dflash_bind), its MoEConfig. */
@@ -440,6 +456,12 @@ typedef struct {
                                    * adapter and steering, sent only to a
                                    * part whose step_extras applies them.
                                    * ABI DV_ABI_STEP_EXTRAS */
+    const int *const    *table;   /* [n] or NULL: row r's sequence's block ids,
+                                   * valid up to pos[r] / DV_KV_BLOCK; rows of
+                                   * one sequence share the pointer. Read during
+                                   * begin only. Set only for a part whose
+                                   * kv_blocks op is non-zero; NULL: the fixed
+                                   * table of slot[r]. ABI DV_ABI_PAGED_KV */
 } DvStep;
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
@@ -752,6 +774,19 @@ typedef struct DvBackendOps {
     int (*draft_ctx)(DvPart *p, const int *rows, const int *pos, const int *slot, int n);
     int (*draft_block)(DvPart *p, const int *anchor, const int *pos0, const int *slot,
                        const int *want, int nb, int *ids);
+    /* The blocks of DV_KV_BLOCK positions part p holds over its layers
+     * when it pages (DvPartSpec.kv_blocks > 0 and the part took it), 0
+     * when it keeps the fixed table (DvStep.table). ABI DV_ABI_PAGED_KV;
+     * NULL: 0. */
+    int (*kv_blocks)(const DvPart *p);
+    /* Copies positions [0, n) of block src into block dst (n at most
+     * DV_KV_BLOCK), every layer's K and V (an MLA part's one row), on the
+     * part's device, in order before the part's next step: a cache hit
+     * whose match ends inside a registered block takes a private copy of
+     * its first n rows and writes past them. The part must not be in a
+     * step (the caller holds it). 0, or -1 (src or dst out of range, or a
+     * failed copy). ABI DV_ABI_PAGED_KV; NULL: no such hit. */
+    int (*kv_block_copy)(DvPart *p, int src, int dst, int n);
 } DvBackendOps;
 
 /* DvBackendOps.set_taps' ids beside a layer-input index: Qwen4's hc streams
