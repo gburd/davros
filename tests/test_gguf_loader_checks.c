@@ -1877,6 +1877,32 @@ static int dfc_run(BatchCore *bc, int spec) {
     return finished;
 }
 
+/* The CPU module with each step's begin and end noting the draft pool's
+ * dispatches (g_ov_tp): g_ov_gap counts those between a step's end and the
+ * next step's begin, g_ov_in those while a step is on the part. */
+static ThreadPool *g_ov_tp;
+static long long g_ov_mark = -1, g_ov_gap, g_ov_in;
+
+static long long ov_dispatches(void) {
+    long long busy, barrier, n;
+    threadpool_load(g_ov_tp, &busy, &barrier, &n);
+    return n;
+}
+
+static int ov_begin(DvPart *p, const DvStep *st, int *fence_fd) {
+    const long long n = ov_dispatches();
+    if (g_ov_mark >= 0) g_ov_gap += n - g_ov_mark;
+    g_ov_mark = n;
+    return dv_backend_cpu()->begin(p, st, fence_fd);
+}
+
+static float *ov_end(DvPart *p) {
+    g_ov_in += ov_dispatches() - g_ov_mark;
+    float *out = dv_backend_cpu()->end(p);
+    g_ov_mark = ov_dispatches();
+    return out;
+}
+
 /* With every draft kept, a drafting step still loses to a depth-0 step once
  * it pays for the block pass: depth 0 has the best rate where both requests
  * drafted (2 drafting: bucket 1). */
@@ -1994,14 +2020,20 @@ static void dflash_beside_a_part(int slow) {
     tok.vocab_size = DFV;
     tok.bos_token_id = tok.eos_token_id = -1;
     static char plain[DFCN][DFCT * 4];
-    DvBackendOps no_taps = *cpu;
+    DvBackendOps no_taps = *cpu, noted = *cpu;
     no_taps.end_taps = NULL;
-    for (int run = slow; part && run < (slow ? 2 : 3); run++) {
+    noted.begin = ov_begin;
+    noted.end = ov_end;
+    g_ov_tp = threadpool_create(2);
+    for (int run = slow; part && run < (slow ? 2 : 4); run++) {
         /* Run 0 without drafts, 1 with the draft, 2 with the draft on a part
-         * whose module lacks end_taps; slow: run 1 only. */
+         * whose module lacks end_taps; slow: run 1 only. Run 3: the draft
+         * on a pool of its own beside a part that notes its dispatches, the
+         * requests not drafting (no proposals): the draft's context pass of
+         * a step's rows runs while the next step is on the part. */
         static PrefixCache pc;
         prefix_cache_init(&pc, M.state->max_seq_len);
-        const DvBackendOps *ops[1] = { run == 2 ? &no_taps : cpu };
+        const DvBackendOps *ops[1] = { run == 2 ? &no_taps : run == 3 ? &noted : cpu };
         DvPart *const parts[1] = { part };
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
@@ -2009,11 +2041,14 @@ static void dflash_beside_a_part(int slow) {
         o.ops = ops; o.part = parts; o.n_parts = 1;
         o.spec_tokens = run ? DFB - 1 : 0;
         if (run) { o.draft_cfg = &Dm.config; o.draft_w = &Dm.weights; o.draft_mc = &Dm.moe_config; }
+        if (run == 3) o.draft_tp = g_ov_tp;
         BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL,
                                           &M.moe_config, &tok, tp, &o);
         TEST_ASSERT(bc != NULL, "a batch core over the part");
         if (!bc) { prefix_cache_free(&pc); continue; }
-        const int fin = dfc_run(bc, run ? DFB - 1 : 0);
+        g_ov_mark = -1;
+        g_ov_gap = g_ov_in = 0;
+        const int fin = dfc_run(bc, run == 1 || run == 2 ? DFB - 1 : 0);
         const long long prop = batch_core_spec_proposed(bc), acc = batch_core_spec_accepted(bc);
         const char *why = batch_core_spec_note(bc);
         int same = 1;
@@ -2033,12 +2068,20 @@ static void dflash_beside_a_part(int slow) {
         if (run == 2)
             TEST_ASSERT(same && prop == 0 && why && strstr(why, "does not hand back"),
                         "a part without end_taps: no drafts, the reason, the same text");
+        if (run == 3) {
+            printf("    the draft's context pass: %lld dispatches during steps, %lld between\n",
+                   g_ov_in, g_ov_gap);
+            TEST_ASSERT(same && g_ov_in > 0 && g_ov_gap == 0,
+                        "the draft's context pass runs while the next step is on the part");
+        }
         batch_core_destroy(bc);
         prefix_cache_free(&pc);
     }
     if (part) cpu->part_free(part);
     if (dev) cpu->close(dev);
     cpu_backend_set_pool(NULL);
+    threadpool_destroy(g_ov_tp);
+    g_ov_tp = NULL;
     if (Dm.state) loaded_model_free(&Dm);
     if (M.state) loaded_model_free(&M);
     threadpool_destroy(tp);

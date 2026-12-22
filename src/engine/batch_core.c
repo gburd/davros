@@ -308,6 +308,12 @@ struct BatchCore {
     float     *mtp_res, *mtp_hin, *mtp_hout;
     unsigned char *mtp_all;        /* [max_batch_rows] ones (MTP_NEXTN's row_hidden) */
     float     *mtp_logits;         /* [max_batch_rows][vocab] MTP_NEXTN's passes */
+    /* Rows of the draft's own KV still to compute after a device step
+     * (mtp_process's or df_process's pass, held in d_* and mtp_hin or
+     * df_taps): ctx_flush() runs them once the next step is on the device,
+     * so the CPU's pass overlaps the GPU's, and before anything reads the
+     * draft's KV or reuses those arrays. 0: none. */
+    int        ctx_n;
     /* A DFlash draft (MTP_DFLASH, transformer/dflash.h): its weights with the
      * target's embedding and head (dflash_bind), the step's taps
      * [max_batch_rows][n_taps * dim] (sb.tap_out), and a block pass's
@@ -2058,8 +2064,26 @@ static void mtp_process(BatchCore *bc, const Group *gr) {
                (size_t)wide * sizeof(float));
         sl->mtp_n = gr->row_pos[r + kept - 1] + 1;
     }
-    if (n > 0 && mtp_pass(bc, n, 0) != 0)
-        for (int i = 0; i < bc->opt.n_slots; i++) bc->slots[i].mtp_n = -1;
+    bc->ctx_n = n;
+}
+
+/* The draft's context rows mtp_process or df_process queued (ctx_n), on the
+ * SIMD pool from this thread; a failed pass leaves every slot drafting
+ * nothing until it starts over. Called after the next device step begins,
+ * and before a propose, the next queue or a reset reads those rows. */
+static void ctx_flush(BatchCore *bc) {
+    const int n = bc->ctx_n;
+    if (n == 0) return;
+    bc->ctx_n = 0;
+    ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
+    const int failed = bc->mtp == MTP_DFLASH
+        ? dflash_inject(bc->df_taps, bc->cfg->dim, bc->d_pos, bc->d_state, n, &bc->dsb,
+                        bc->opt.draft_cfg, &bc->df_w, bc->opt.draft_mc, tp) != TN_OK
+        : mtp_pass(bc, n, 0) != 0;
+    for (int i = 0; failed && i < bc->opt.n_slots; i++) {
+        bc->slots[i].mtp_n = -1;
+        prefix_cache_truncate(&bc->slots[i].dpc, 0);
+    }
 }
 
 /* An MTP draft's proposals for group gi's drafting slots (as draft_propose
@@ -2150,13 +2174,7 @@ static void df_process(BatchCore *bc, const Group *gr) {
         }
         sl->mtp_n = gr->row_pos[r + kept - 1] + 1;
     }
-    ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
-    if (n > 0 && dflash_inject(bc->df_taps, bc->cfg->dim, bc->d_pos, bc->d_state, n, &bc->dsb,
-                               bc->opt.draft_cfg, &bc->df_w, bc->opt.draft_mc, tp) != TN_OK)
-        for (int i = 0; i < bc->opt.n_slots; i++) {
-            bc->slots[i].mtp_n = -1;
-            prefix_cache_truncate(&bc->slots[i].dpc, 0);
-        }
+    bc->ctx_n = n;
 }
 
 /* A DFlash draft's proposals for group gi's drafting slots: one block pass
@@ -2383,6 +2401,7 @@ static int plan(BatchCore *bc, int gi) {
     gr->spec_n = drafters;
     gr->spec_depth = drafters ? spec_policy_depth(&gr->spec, drafters, bc->opt.spec_tokens) : 0;
     if (gr->spec_depth > 0 && bc->opt.draft_cfg) {
+        ctx_flush(bc);
         if (bc->mtp == MTP_DFLASH) df_propose(bc, gi);
         else if (bc->mtp) mtp_propose(bc, gi);
         else draft_propose(bc, gi);
@@ -2790,6 +2809,7 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
     bc->sb.hc_res_out = NULL;
     if (bc->mtp == MTP_DFLASH && err == TN_OK && gr->rows) df_process(bc, gr);
     else if (bc->mtp && err == TN_OK && gr->rows) mtp_process(bc, gr);
+    ctx_flush(bc);
     for (int o = 0; bc->paged && err == TN_OK && o < gr->n_order; o++) {
         slot_register_blocks(bc, &bc->slots[gr->order[o]]);
         spec_trim(bc, &bc->slots[gr->order[o]]);
@@ -2838,8 +2858,9 @@ static void stage_failed(BatchCore *bc, int gi, int p) {
  * group's), or, after the last part, the logits, sampled in place. */
 /* After a device step with a hidden-state draft: the part's rows (end_taps)
  * where a CPU step's go, then the draft's processing, as step_cpu runs
- * it. */
+ * it, except that its pass waits for the next step's begin (ctx_flush). */
 static void part_hidden_rows(BatchCore *bc, Group *gr, const float *taps) {
+    ctx_flush(bc);
     const size_t wide = bc->mtp == MTP_DFLASH ? (size_t)bc->df_w.dflash->n_taps * bc->cfg->dim
                                               : (size_t)bc->mtp_wide;
     memcpy(bc->mtp == MTP_DFLASH ? bc->df_taps : bc->mtp_res, taps,
@@ -3184,6 +3205,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
             g_st.begin += now_s() - t0;
             step_trace_report();
         }
+        ctx_flush(bc);   /* the draft's pass, while the device runs the step */
         if (f.fd < 0 && !f.fn) continue;           /* finished on this thread: collect now */
         /* Only the last part's fence goes to the engine, which holds one
          * at a time: with GPU parts in a row (ROADMAP 5.6) the other group
@@ -3681,6 +3703,12 @@ void batch_core_reset(BatchCore *bc) {
         for (KvIo *io; bc->kvio_on && (io = kvio_pop(bc, p)) != NULL; ) kvio_finish(bc, io, 1);
     }
     for (int i = 0; i < bc->opt.n_slots; i++) atomic_store(&bc->slots[i].kv_bad, 0);
+    /* The draft's context rows not yet run: every slot's draft starts over. */
+    for (int i = 0; bc->ctx_n && i < bc->opt.n_slots; i++) {
+        bc->slots[i].mtp_n = -1;
+        prefix_cache_truncate(&bc->slots[i].dpc, 0);
+    }
+    bc->ctx_n = 0;
 }
 
 /* ── Lifetime ─────────────────────────────────────────────────────────── */
