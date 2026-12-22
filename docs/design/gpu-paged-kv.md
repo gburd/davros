@@ -1,28 +1,32 @@
-# Design: the GPU part's KV in blocks (ROADMAP 5.4), 2026-11-17
+# Design: the GPU part's KV in blocks (row 3-13; ROADMAP 3.3, 5.4)
 
-Status: design only. The change lives in `src/gpu/` and `include/backend/backend.h`, which the
-gpu-overlap worker (W1) is changing now; it should land after W1 merges, by whoever owns `src/gpu/`
-then.
+Written 2026-11-17 as a design only; brought up to master's shapes 2026-12-21 (master 7ac145eef)
+for the build on `wip/w9-gpupaged`.
 
 ## The problem
 
 A device part allocates its KV for every slot at the full context when it is created
-(`vk_model_create_range`, `src/gpu/vk_model.c:405`):
-
-    kv = n_slots x n_layers x n_kv_heads x max_seq x head_dim x 2 bytes (F16), for K and for V
-
-and the planner reserves exactly that before it decides how many layers the GPU holds
-(`device_setup.c` `gpu_layers_fit`, `fit_context`). The CPU-only server has sized its KV by the
-tokens actually held since 2026-11-17 (`kv_cache/kv_pool`, 16-position blocks taken as a
-sequence grows, given back when it ends, preemption when the pool runs dry). The GPU part has
-none of that, so a `--parallel 16 --ctx-size 1024` server reserves 16 x 1024 positions per GPU
-layer even when its requests hold a few hundred positions each.
+(`vk_model_create_split`: `n_slots x pos_elems x max_seq` elements for K and again for V, F16,
+F32 or 8-bit; `cu_model.c` `alloc_buffers`: the same, F16 or 8-bit), where `pos_elems` is the
+KV elements of one position over the part's layers (each layer's KV heads x its head width;
+Gemma 4's layers differ, Qwen3.5's linear layers and a layer that reads another's KV count 0).
+The planner reserves exactly that before it decides how many layers the GPU holds
+(`device_setup.c` `gpu_layers_fit`, `device_part_ctx`, `moe_split_fit`). The CPU-only server
+has sized its KV by the tokens actually held since 2026-11-17 (`kv_cache/kv_pool`, 16-position
+blocks taken as a sequence grows, given back when it ends, preemption when the pool runs dry),
+but `batch_core_paged()` is off whenever there are parts, so a `--parallel 16 --ctx-size 2048`
+server reserves 16 x 2048 positions per GPU layer even when its requests hold a few hundred
+positions each, and an all-GPU server cuts the context per request to fit `--parallel` whole
+contexts in VRAM.
 
 Every layer the GPU gives up for KV goes to the CPU, and on floki the CPU's layers bound the
 step (7B at 16 rows: CPU 28-50 ms a layer, GPU about 1). So VRAM spent on KV that nobody uses
 lengthens the pipeline's slow stage.
 
 ## Numbers for Qwen2.5-7B Q8_0 on floki's RTX 3070 Ti
+
+These are the 2026-11-17 estimates that motivated the row; the measurements at the end replace
+them.
 
 Inputs (measured or read from the model): 28 layers; dim 3584, 4 KV heads of 128 (kv_dim 512);
 the GGUF is 8.10 GB, about 0.289 GB a layer by `device_setup`'s estimate (0.248 GB of Q8_0
@@ -51,82 +55,378 @@ the GPU part stays at about 1 ms a layer, so it idles for most of a 196 ms CPU s
 The 80%-busy goal needs a model whose CPU share is small, or a faster CPU stage (the MoE split,
 or the CPU's attention overlapped with its FFN), not more GPU layers.
 
-## The change
+## The change in one paragraph
 
-1. **Block tables in the step** (`include/backend/backend.h`, `DV_BACKEND_ABI` 3 -> 4):
+Every Vulkan and CUDA part keeps its KV in blocks of 16 positions, and the batch core hands
+out the block ids. The host's `KvPool` (the CPU server's allocator, its refcounts, free lists
+and block prefix cache) becomes the one allocator for all parts of a server; each part holds
+the storage for the same block ids over its own layers, and each step carries the block table
+of every row's sequence. A part made without a pool (an older host, the probes, data mode)
+gets the same blocked layout with a fixed table: slot s owns blocks
+`[s x max_blocks, (s + 1) x max_blocks)`, which is today's contiguous cache relabelled. So
+there is one layout and one set of kernels; the old per-slot layout goes away.
 
-        typedef struct {
-            ...                         /* as now */
-            const int *block_table;     /* [n][max_blocks]: block ids of each row's sequence,
-                                           NULL: contiguous slots (as now) */
-            int        max_blocks;      /* entries per row in block_table */
-        } DvStep;
+## The backend ABI (DV_ABI_PAGED_KV)
 
-   and in `DvPartSpec` a `kv_blocks` count (0: contiguous, `n_slots x max_seq` as now) with the
-   block size fixed at 16 positions (`BATCH_CORE_KV_BLOCK_DEFAULT`). A part made with
-   `kv_blocks > 0` holds `kv_blocks x 16` positions of KV in all; `kv_bytes_per_pos` is
-   unchanged (the planner multiplies by the blocks it can afford instead of slots x max_seq).
-   The block ids are the host pool's: one block table per sequence, shared by all its parts, so
-   a split's CPU part and GPU part use the same ids for the same positions. Every part's pool
-   has the same block count.
+`include/backend/backend.h`, `DV_BACKEND_ABI` -> `DV_ABI_PAGED_KV` (the next number; code names
+the constant only). Three additions, each at the end of its struct:
 
-2. **The batch core** (`src/engine/batch_core.c`): today `bc->paged` is off with parts
-   (`!opt.n_parts`). With parts it becomes a block allocator only: the slot block tables,
-   `slot_grow`, `plan_blocks` and preemption work as now, but `kv_pool_create` allocates no
-   storage when every part holds its own (a `KvPool` with `k = v = NULL`, refcounts and lists
-   only), and `plan()` fills a `[rows][max_blocks]` table per group next to `part_slot`. The
-   block prefix cache stays off with parts at first: a hit would need the matched blocks' KV on
-   every part, which holds, but a part's KV is written only by that part's own steps, so it is
-   correct only if every part saw the step that wrote the block (true for a layer split, not for
-   data mode's two routes: each route needs its own allocator, i.e. its own pool).
+- `DvPartSpec.kv_blocks`: the blocks of `DV_KV_BLOCK` (16) positions the part holds over its
+  layers, shared by all its slots; 0 asks for today's capacity, `n_slots x ceil(max_seq / 16)`
+  blocks with the fixed table. The request may be refused: a part that cannot page (below)
+  makes the fixed-table cache and says so through the next op.
+- `DvBackendOps.kv_blocks(const DvPart *)`: the blocks the part holds when it pages, 0 when it
+  keeps the fixed table. NULL (an older module): 0. The batch core pages only when every part
+  answers non-zero.
+- `DvStep.table`: `[n]` pointers, row r's sequence's block table (position p's block id at
+  `table[r][p / 16]`, entries valid up to `pos[r] / 16`); rows of one sequence share one
+  pointer. NULL: the fixed table of `slot[r]`. The host sends it only to a part whose
+  `kv_blocks` was non-zero. The tables are the host's (`Slot.table`), read during `begin` and
+  never kept: a part copies the entries it needs into its own step buffer, as it copies `pos`.
 
-3. **The CPU part** (`src/backend/cpu_backend.c`): `cpu_part_create` with `kv_blocks > 0`
-   creates a `KvPool` over its layer range and attaches each slot's RunState to the row's block
-   table at `begin` (`kv_pool_attach` takes the table pointer; the step's rows point into the
-   DvStep table). The attention code already reads through `kv_row()`.
+`slot` stays in the step for every per-sequence state that is not KV (Gated DeltaNet's state,
+Qwen4's indexer keys, the draft undo's records): a paged part still has `n_slots` slots, and
+only its KV moves into blocks. `kv_bytes_per_pos` is unchanged; a block costs
+`16 x kv_bytes_per_pos` and the planner multiplies by blocks instead of slots x context.
+`part_fixed_bytes` keeps counting everything but KV.
 
-4. **The Vulkan part** (`src/gpu/vk_model.c`, shaders): the cache becomes
-   `[block][layer][kv_head]` with V per head `[16 pos][hd]` and K per head `[hd / 4][16 pos][4]`
-   (the transposed K of 2026-11-15 inside a block, so a thread per position still reads
-   consecutive addresses). The meta buffer gets the step's block tables (`rows x max_blocks`
-   ints, uploaded with pos and slot). Shader changes, all three the same:
-   - `kv_store.comp`: `blk = TBL[r * max_blocks + pos / 16]`, `off = pos % 16`;
-     `base = blk x (n_layers x nk x 16 x hd) + layer x (nk x 16 x hd)`; the per-head offsets use
-     16 in place of max_seq.
-   - `attn.comp` and `attn_gqa.comp`: the score and value loops walk positions in tiles of
-     `TILE` (256 / 128); a tile spans 16 or 8 blocks, so the loop body computes `blk` per 16
-     positions (one table read per block, from a shared-memory copy of the row's table slice
-     loaded at the tile's start). `kv_load4(kb, d * max_seq + t)` becomes
-     `kv_load4(block_base(t), d * 16 + t % 16)`. Split-K chunks are rounded to whole blocks.
-   - Push constants: `max_seq` is replaced by `max_blocks`, plus the table address; `PKv`
-     (72 bytes) and `PAttn` (96) grow by 8, still under the 128 bytes every device offers.
-   The command-buffer cache key (`step_key`) is unchanged: the table lives in the meta buffer,
-   not in the recording.
+A module reads `spec->kv_blocks` and `st->table` only when the host's ABI
+(`DvHost.abi`) is at least `DV_ABI_PAGED_KV`, as `cu_model.c` reads `DV_ABI_RUN_PAR`'s field.
+The block size is a constant of the ABI, not a field: the kernels index blocks with a shift
+and a mask, and the CPU pool's default is the same 16 (`BATCH_CORE_KV_BLOCK_DEFAULT`); a server
+with parts refuses another `kv_block_size`.
 
-5. **The planner** (`src/cli/device_setup.c`): `gpu_layers_fit` and `fit_context` size the GPU
-   part's KV as `blocks x 16 x kv_bytes_per_pos`, with blocks = the host KV budget's tokens
-   (the CPU's `kv_strategy_budget_tokens` already sizes the CPU pool that way) capped by what
-   VRAM leaves after the weights, and at least one full context. The context per request is no
-   longer cut to fit VRAM: a request that cannot get blocks waits or preempts, as on the CPU.
+## The batch core as a block allocator with parts
+
+`src/engine/batch_core.c`. `batch_core_paged()` gains the parts case: with parts it is on when
+every part's `kv_blocks` op answers non-zero, the server has one route (not data mode), and the
+model is not Mamba or Nemotron-H (as without parts). What runs as on the CPU-only server:
+`pool_create` (sized by `kv_budget_tokens`, below), `slot_attach`'s tables, `slot_grow` at each
+planned row, `plan_blocks` and its preemption, `spec_blocks` for draft rows, the block release
+at a job's end, admission by estimate. What differs:
+
+- Storage. With no CPU part the pool holds no KV: `KvPoolSpec` gets a `no_storage` flag that
+  makes `kv_pool_create_shaped` skip `pool_storage` and leave `k`, `v`, `kq`, `vq` NULL (the
+  refcounts, lists and prefix-cache arrays are made as now). With a CPU part the host pool is
+  still storage-free: the CPU part keeps its own (next section), so no host RAM goes to the
+  GPU's layers.
+- Slots. The slots' RunStates keep no KV of their own either way (`slot_attach`, as now); the
+  engine's exclusive slot 0 path is not used with parts.
+- Size. The pool has as many blocks as the part with the fewest (`pool_create` asks each
+  part's `kv_blocks` op), for positions up to the parts' context (`cfg->seq_len`, which
+  `device_setup` cuts to it, not the slots' own `max_seq_len`). Every part holds those ids.
+- The step. `stage_begin` sets `DvStep.table` to `[rows]` pointers, `gr->row_table[r] =
+  bc->slots[gr->row_slot[r]].table`, filled where `plan` fills `part_slot`.
+- What a part saw. A block id is reused only after its refcount drops to 0, and a released
+  block's KV is rewritten before it is read, so a part needs no invalidation. With two groups
+  (the layer pipeline) both groups' steps take blocks from one pool on the boundary thread,
+  which already serialises `plan`.
+- `kv_committed`. The loop that sets every slot's `kv_committed` to `max_seq` with parts
+  (batch_core.c, end of `batch_core_create`) stays for the contiguous case only.
+
+## The CPU part on a KvPool over its layer range
+
+`src/backend/cpu_backend.c`. With `spec->kv_blocks > 0`, `cpu_part_create` makes one `KvPool`
+over the part's layers in place of `n_slots` contiguous caches: `kv_pool_create_shaped` with
+`n_blocks = kv_blocks`, block size 16, the part's KV type, and the part's shape (its `p->cfg`
+holds `n_layers = l1 - l0` for a generic-cache part; a Qwen3 wide-head part takes
+`kv_pool_shape_for`'s shape over all of `cfg`'s layers, as the batch core's pool does, since
+its caches are indexed by absolute layer). The pool's refcounts and prefix cache go unused: the
+host's pool decides which ids are live. Each slot's RunState is made without KV
+(`run_state_alloc_ex(..., true)`), and `cpu_begin` attaches row r's state to the step's table
+(`kv_pool_attach(&p->pool, p->row_state[r], s->table[r])`) before the forward, so `kv_row()`
+reads block `table[pos >> 4]`, as on the CPU-only server. The attach only sets three fields,
+so doing it per row per step costs nothing measurable.
+
+`cpu_kv_bytes_per_pos` is unchanged, and `cpu_part_memory` counts
+`kv_blocks x 16 x kv_bytes_per_pos` in place of `n_slots x max_seq x` the same. The CPU part's
+`kv_blocks` op answers `p->pool.n_blocks`, or 0 for a part of the fixed layout.
+`cpu_kv_read` and `cpu_kv_write` go through `kv_row()` already; a paged part takes the
+slot's table from the last step that ran it (see KV I/O below).
+
+## The device block layout (Vulkan and CUDA)
+
+Today a slot's region holds `pos_elems x max_seq` elements: layer l's head h starts at element
+`(slot x pos_elems + kv_ofs[l] + h x hd) x max_seq`, and inside a head region Vulkan keeps K as
+`[hd / 4][max_seq][4]` (a thread per position reads consecutive words) and V as
+`[max_seq][hd]`; CUDA keeps both as `[max_seq][hd]`. 8-bit KV adds an F16 scale per 32 elements
+at element offset / 16 (Vulkan: `[(h, block of 32)][pos]` for K, `[(h, pos)][block]` for V;
+CUDA: offset / 32).
+
+The block layout is that formula with the slot replaced by the block and `max_seq` by 16:
+
+    head base(b, l, h) = (b x pos_elems + kv_ofs[l] + h x hd[l]) x 16
+    K (Vulkan)  base + (d / 4) x 64 + (p % 16) x 4 + d % 4      V  base + (p % 16) x hd + d
+    K, V (CUDA) base + (p % 16) x hd + d
+
+with `b = table[p / 16]`. A block is `pos_elems x 16` elements of K and as many of V (plus
+scales), every layer of the part for 16 positions: one allocation, one table for all layers,
+and the per-layer offsets (`kv_ofs`) and per-layer widths (Gemma 4's 256/512, Qwen3.5's 0 for
+a linear layer, 0 for a layer that reads another layer's KV) carry over as they are. The fixed
+table gives slot s's position p the block `s x max_blocks + p / 16`, so a part with
+`kv_blocks = 0` holds exactly today's bytes (`max_seq` rounded up to 16).
+
+K inside a block keeps the transposed `[hd / 4][16][4]` order on Vulkan: within one block a
+thread per position still reads consecutive 16-byte words, and a head's 16 positions are
+`hd x 16` elements (1 KiB at hd 64, F16), so a 32- or 64-position tile reads 2 to 4 blocks of
+whole cache lines. 8-bit scales keep the same rule (`element offset / 16` for a block's K and
+V), so the scale arrays are indexed from the same base.
+
+MLA (w9-gpufam6, the CPU's absorbed form on the device): one latent row of
+`kv_lora_rank + qk_rope_dim` (576 for DeepSeek-V2/V3) per position per layer, read as both K
+and V. In this layout that is a layer with `nk = 1`, `hd = 576` and no V array: `pos_elems`
+counts 576 per MLA layer, the V buffer is not made (`v` NULL, as the CPU pool's `k_only`),
+`kv_bytes_per_pos` counts K only, and a kernel reading V reads the first `kv_lora_rank`
+elements of the K row (the latent), so the same `base(b, l, 0)` serves both. 576 is a multiple
+of 4 and of 32, so the transposed K order and 8-bit blocks hold. Nothing in the table or the
+block size depends on the head width.
+
+## The kernels that read or write KV
+
+Every kernel that reads or writes KV changes the same way: the per-slot `base` becomes a
+per-block `base` computed from the row's table entry, and the position inside the head region
+becomes `p % 16`. The kernels take the step's tables where they took `slot` (the KV kernels
+need no slot), so `PKv`, `PAttn` and `PAttnSel` keep their sizes (`PAttn` is exactly the 128
+bytes every Vulkan device takes). The tables are one region (`stage_tables` in both
+modules): an int per row, row r's offset from r to its entries, then each sequence's entries,
+so position t of row r is in block `T[r + T[r] + t / 16]`. The offset is relative to the row
+because Vulkan's MoE split records a segment of rows with the row pointers moved by its first
+row (`forward_groups`), and the lookup still lands on the row's own entries. Rows of one
+sequence share entries. Vulkan keeps the region in the host-visible meta buffer after the row
+map; CUDA in a pinned `tbl_h` that `record_in` copies to `tbl_d` beside the meta (a size that
+depends on the row count only), so neither the Vulkan command-buffer key (`step_key`) nor a
+CUDA graph changes with the tables' contents: the kernels read them at run time, as `pos`.
+A kernel looks up only positions up to the row's own (entries past `pos / 16` are not
+written), so a tile's lanes past the context read a valid entry or none.
+
+- `kv_store` (Vulkan `kv_store.comp`, CUDA `kv_store_kernel` / `kv_store_q8_kernel`): one table
+  read per row, then the block formula. MLA writes K only.
+- Decode attention (Vulkan `attn.comp`, `attn_gqa.comp`; CUDA `attn_kernel` for head widths
+  64, 128, 256 and 512 and up to 8 query heads per KV head): the loop over positions keeps its
+  tiles (Vulkan 256 / 128 positions; CUDA a warp per 32 positions); a thread looks up
+  `table[t >> 4]` for its position, a load that hits L1 for 15 of every 16 positions. Split-K
+  (`attn_gqa`'s chunks, CUDA's `n_split`) is unchanged: each position looks up its own
+  block, so a chunk may start inside one, and the chunk count stays a function of the row
+  count and context only.
+- Prompt attention (Vulkan `attn_rows.comp`, QB 16 rows by TK 32 positions; CUDA
+  `attn_rows_kernel`, the tensor-core kernel for head widths 64 and 128): a 32-position K/V
+  tile is two blocks; the tile loader takes the two ids once and the rest is as now. The split
+  chunk (`ROWS_CHUNK`, 512) is a multiple of 16 already.
+- Gemma 4's 512-wide global heads: no kernel-specific change; `hd[l]` already enters the base
+  per layer, and a 512 x 16 F16 head block is 16 KiB.
+- Sliding windows (`window`, `t_lo`): the window is in positions and reads `[t_lo, n_ctx)`
+  through the table like any range. The pool keeps a sliding layer's blocks for the whole
+  sequence (as the CPU pool does); freeing blocks behind the window is a later row.
+- Sinks (GPT-OSS): a logit per head, not KV: unchanged.
+- Qwen4's sparse attention (`attn_sel.comp`, CUDA `attn_sel_kernel`): the picked cells are
+  positions, looked up through the table per cell. The indexer's own keys stay per slot (next
+  section).
+- KV I/O (`head_base` in vk_model.c, `kv_read`/`kv_write` in both modules): per position
+  through the slot's table (below).
+
+MLA's kernels (`attn_mla.comp`, CUDA `attn_mla_kernel`, and `kv_store` with no V buffer) take
+`base(b, l, 0)` for the latent row of each position's block and read V from it, as they read it
+from the slot's region before: one row is K and V, so the block holds one view of it.
+
+## What stays contiguous, and why
+
+Only KV that grows with the context goes into blocks. Per-sequence state of fixed size stays in
+the part's `n_slots` slot regions, indexed by `DvStep.slot` as now:
+
+- Qwen3.5/3.6 and Qwen4's Gated DeltaNet state (`rs`, `cs`: one recurrent matrix and conv
+  ring per linear layer per slot) and Mamba's: their size does not depend on the position,
+  so a block gains nothing; their full-attention layers' KV does go into blocks.
+- The draft undo's snapshots and records (5-260, `seq_arm` / `seq_settle`): they copy the
+  recurrent state of the armed slots only, never KV (attention KV past a rejected draft is
+  overwritten by the next step, as now), so they are unchanged.
+- Qwen4's sparse-attention indexer keys (`qsa_raw [slot][max_seq][d]`, `qsa_pool`): they
+  grow with the context, but the CPU keeps them per slot too (`RunState.q4_qsa`), they are
+  `qsa_dim` floats a position on the indexer layers only, and their pooled blocks use the
+  model's compress ratio, not 16. They stay per slot here; paging them is a proposed row.
+- Nemotron-H and Mamba models: no paging with or without parts (`batch_core_paged`), as now.
+- Tensor-parallel parts (`part_create_tp`): each rank holds a share of the KV heads; their
+  `kv_blocks` op answers 0 in this change, so a TP server keeps the fixed table (proposed
+  row: page TP parts, a per-rank pool of the same ids).
+- `--isolate-engine` runs the whole engine (its parts and batch core) in the engine process,
+  so it pages as an in-process server does.
+
+## The planner
+
+`src/cli/device_setup.c`, the planner functions only. Today every fit counts
+`slots x ctx x kv_bytes_per_pos` of KV: `gpu_layers_fit` (at a 1024-position context for auto's
+split), `device_part_ctx` (which then cuts the context per request until that fits),
+`moe_split_fit`, and `build_parts`' CPU side (`fit_cpu_context`). With paging, a fit counts a
+KV floor instead, and the part takes whatever the weights leave as blocks:
+
+    floor = max(max_seq, slots x min(max_seq, DEVICE_CTX_STEP))   tokens (256 a request)
+    layers: the most g with weights(g) + floor x per_pos(g) <= room
+    kv_blocks = min((room - weights(g)) / (16 x per_pos(g)), slots x ceil(max_seq / 16))
+
+and, with a CPU part, the CPU's `kv_blocks` from its KV budget (`--kv-ram-fraction`, as
+`fit_cpu_context` sizes it) the same way; every part is then made with the smallest of the
+counts, which is the pool's size. The floor is the least the planner already cuts a context to
+(`DEVICE_CTX_STEP`) for every request, plus one whole context, so a lone request of the full
+context always fits; the context per request is no longer cut for VRAM unless even the floor
+does not fit (then `device_part_ctx`'s bisection runs on the floor, as now on the reservation).
+A request that finds no free block waits (admission by estimate) or preempts the newest job
+(`plan_blocks`), as on the CPU-only server.
+
+When the server does not page (a module or part that answers `kv_blocks` 0, data mode, TP,
+`--isolate-engine`, `--kv-disk-dir`), every function keeps today's arithmetic. The choice is
+known before the fit (`device_paged`: the module's op and the options), so one argument
+selects the formula. The placement cache keys already hold the GPU layer count the fit gave,
+which paging changes, so a split cached by a contiguous start is not reused by a paged one.
+A paged start prints `[GPU] KV in blocks: N blocks of 16 positions (...)`.
+
+One case keeps the fixed table for now: auto with a model that fits the GPU whole and
+`--parallel` above 1, since `plan_fit` may still choose data mode after the GPU part exists,
+and data mode's routes keep each slot's context. `--placement single` and every split page.
+
+## Preemption, admission and the undo snapshots
+
+Preemption with parts is the CPU-only server's: `plan_blocks` takes the newest-admitted
+running job's blocks when a row finds none free, and the preempted job recomputes its prompt
+(and the text it generated) when it is admitted again, on whatever parts the step runs. A
+part sees nothing of it: the victim's slot simply stops appearing in steps, and its block ids
+turn up later in another row's table. With two groups (the layer pipeline) a victim can be in
+the other group's step in flight. The boundary thread plans only its own group's rows, so
+`newest_running` already skips jobs of the other group; a block freed by a job whose step is
+in flight would be wrong, and the same restriction keeps that from happening.
+
+Admission: `batch_core_admission` reports the pool's policy with parts too, so
+`--admission estimate` (the default for a paged server) admits on the estimate and
+`--admission reserve` admits only when the pool can hold the whole request. The refusal
+"--admission estimate: --device parts keep their own KV" stays for the servers that do not
+page.
+
+Draft rows (`--spec`, MTP): `spec_blocks` takes blocks for drafts only while a block stays free
+for every running job's next row, as now. A rejected draft's KV in a block is overwritten by
+the next step; the recurrent state's undo (5-260, `seq_arm` / `seq_settle`) is per slot and
+unchanged.
+
+## Data mode and the expert split
+
+Data mode (`--placement data`, `routes > 1`): the CPU's route and the GPU's each hold the whole
+model for their own slot range, each with its own KV, and a request never moves between them.
+One pool would hand a block id to a CPU-route request that the GPU part also holds storage for,
+wasting it, and a block's KV is valid on one route only. Paging data mode needs one allocator
+per route (two pools, each with its route's parts' blocks), which this change does not build:
+data mode keeps the fixed table on both routes, as `batch_core_paged` decides (proposed row).
+
+The MoE split (`--n-cpu-moe`, `--cpu-moe`; one GPU part of every layer whose routed experts run
+on the host through `DvHostFfn`): attention and its KV are the part's, the host computes only
+expert FFNs, so it pages as a whole-on-GPU part does: `moe_split_fit` counts the floor (above)
+in place of `slots x ctx`, and the VRAM it saves goes to more layers' experts on the GPU. The
+Vulkan split's streamed step (`record_streamed`, the rows split into chunks around the host's
+FFN) and the two-group overlap probe (`overlap_probe`) read KV through the same kernels, so
+they need nothing else. The probes run with a part of its own (one slot, 64 to 256 positions)
+that keeps the fixed table.
+
+## The prefix cache with parts
+
+The block prefix cache (`slot_register_blocks` after a step, `slot_match_blocks` at a job's
+start) maps a chain of full blocks of tokens to block ids. A hit hands the matched ids to the
+new job's table and its prompt skips those positions. That is correct only when the matched
+blocks hold the KV of those tokens on every part that will read them, which holds when every
+part ran every step that wrote the block. Then the KV each part holds for a block id is the
+KV of the block's tokens over that part's layers:
+
+- A layer split (CPU part then GPU part, or one part of every layer, or the MoE split): every
+  row of every step runs through all the parts in layer order, so every part wrote every
+  block. The cache is on.
+- Data mode: a request's blocks are written by its route only. It does not page in this
+  change, so the cache stays off, as now.
+- A step that failed on some part (device lost, `stage_failed`): its jobs end, and
+  `slot_register_blocks` runs only for a step that completed (the batch core's existing rule:
+  `err == TN_OK`), so a block one part never wrote is never registered.
+- Results must not depend on which engine wrote a block: blocks are registered under the
+  request's `KvKey`, whose `dev` names the parts' modules, devices and KV types
+  (`api_parts_kv_key`), so a block written on one device configuration is not matched by a
+  server with another (the disk checkpoints already rely on it).
+
+So with parts the cache is on exactly when the server pages (one route, every part's
+`kv_blocks` non-zero), the request may use the cache (`job_cache`: not recurrent, not a
+prefill-device job), and `--prompt-cache-mb` is not 0; recurrent models (Qwen3.5/Qwen4) stay
+off, since a block hit cannot restore their per-slot state. A hit's text is the same as a miss's
+only up to the GPU's batch-variance (a prompt computed in one chunk and a prompt resumed after
+a cached prefix take different kernels); the e2e check compares greedy text, as the CPU's
+cache tests do.
+
+## KV I/O (disk checkpoints, kv_read / kv_write)
+
+`kv_read` and `kv_write` (ABI `DV_ABI_KV_IO`) move a slot's KV for positions `[p0, p1)`; the
+batch core uses them for `--kv-disk-dir` checkpoints with parts (`slot_load_parts`,
+`kvio_save`). They name a slot, not a table, and with paging a slot's blocks are the host's to
+know. Rather than widen those ops in this change, a server with parts and `--kv-disk-dir` does
+not page: it keeps the fixed table, where slot s's positions are blocks
+`s x max_blocks + p / 16`, so both modules' `kv_read` / `kv_write` (vk_model.c `head_base`,
+cu_model.c's copy loops) walk the fixed table and keep working, and the CPU part's go through
+`kv_row()`. The disk checkpoints keep their byte order (`DvKvIo`: per position, per layer, K
+then V), so a checkpoint written by master's contiguous parts loads into the blocked ones and
+the other way round: the order is the API, not the device layout. Paging with disk
+checkpoints (a table argument to `kv_read` / `kv_write`, and the host pool's demotion of
+evicted blocks, row 3-62, for device parts) is a proposed row.
 
 ## Costs and risks
 
-- Attention reads one table entry per 16 positions per (row, head): about 1/16 of a load per
-  position next to the 64 K/V loads of a 128-wide head. On the CPU paged attention measured
-  equal to contiguous (2026-11-17, ec2 A/B). Expect the same on the GPU; measure it (RTX, 1 and
-  16 rows, 512 and 2048 positions) before switching the default.
-- GPU bit-identity across groupings holds only up to 16 rows a step today; block order does not
-  change the arithmetic, so it should not get worse. e2e_gpu_split's 8-request checks cover it.
-- Preemption of a request whose KV is on the GPU recomputes it on the GPU, as on the CPU.
-- Data mode: two routes need two allocators (two pools), one per device's slot range.
+- Table reads. A decode thread reads one table entry per position it scores, from a table of
+  `max_seq / 16` ints that stays in L1 across the row's tiles; next to the `hd / 4` vector loads
+  of K (16 at hd 64) and the same of V per position it is expected to be within the A/A noise.
+  The CPU's paged attention measured equal to contiguous (2026-11-17). It is measured before
+  READY: the c1 decode of a whole-on-GPU 7B and a 2048-position context (where a step is mostly
+  attention), master against the branch, 6 interleaved rounds after an A/A; a slowdown beyond
+  the A/A is a bug to fix, not a cost to ship.
+- Locality. A sequence's blocks are scattered in VRAM; each block is `pos_elems x 16` elements
+  (one layer's head of 16 positions is `hd x 16` contiguous elements: 2 KiB F16 at hd 64), so a
+  tile still reads whole cache lines. What is lost is DRAM page locality across blocks, which
+  the decode kernels never had within a tile of 256 positions either.
+- Batch invariance. Blocks change addresses, not arithmetic: a row's attention sums the same
+  products in the same order as before (split-K chunks are whole blocks, and their count stays
+  a function of the context and row count). Greedy text with paging equals the fixed table's
+  for the same steps; the tests check logits bit-equal.
+- Device memory. A paged part's KV is one allocation sized at start, as now; nothing grows at
+  run time, so a server never fails a step for VRAM it planned for.
+- Old modules. A module of an earlier ABI gets no `kv_blocks` and no table: its parts keep the
+  fixed table, and the server does not page; nothing else changes for it.
 
 ## Tests
 
-- test_vk_model: a paged part and a contiguous part give the same logits for the same rows
-  (shuffled block ids, a sequence crossing several blocks, rows of different lengths).
-- test_batch_core with fake parts: the block table each part sees covers each row's position;
-  preemption with parts.
-- e2e_gpu_split: a `--parallel 16 --ctx-size 2048` split on floki holds more GPU layers than
-  master (the `[GPU] layers` line) and gives the same greedy replies.
-- Measure: 7B on floki at c1/c4/c16, GPU layers, tok/s and each device's busy share, against
-  master.
+Each with a plant (the old code put back after the line under test, each check failing on its
+own):
+
+- `test_vk_model` and `test_cu_model`: one part made paged and one with the fixed table, the
+  same rows through both (block ids shuffled, so a sequence's blocks are not in order; one
+  sequence crossing several blocks; rows of different lengths in one step; a prompt chunk and
+  decode rows together; split-K on; a 512-wide head where the test model has one): logits
+  bit-equal. Plants: the store's block from the slot instead of the table; a tile reading
+  block `t >> 4` of the wrong row.
+- `test_batch_core_*` with fake parts (a fake module that records each step's table): every
+  row's table covers its position, rows of one sequence share a table, a freed block is
+  handed to another sequence only after the step that last used it ended, and preemption with
+  parts gives the victim's blocks to the other job and recomputes the victim later. Plant:
+  `stage_begin` without the table.
+- `test_batch_core` refusals: data mode, `--kv-disk-dir`, a module without `kv_blocks` keep the
+  fixed table.
+- `e2e_gpu_split` and `e2e_moe_split` at `--parallel 16 --ctx-size 2048`: the `[GPU] layers`
+  line holds more layers than master's, and the greedy replies equal master's. Plant: the
+  planner's old `slots x ctx` term.
+- The prefix cache on a device server: a second request sharing a long prefix reports cached
+  tokens (`usage.prompt_tokens_details.cached_tokens`) and its greedy text equals the first
+  run's. Plant: registration with parts turned back off.
+- `tests/e2e_models.sh` and the golden checks on a VULKAN=1 and a CUDA=1 build (5-93: Vulkan
+  and CUDA greedy text equal to the CPU's on one model).
+
+## Measurements
+
+A from master, B from the branch, an A/A first, at least 6 interleaved rounds, pinned; floki
+under `benchlock.sh floki` in its windows, thor under `host-lease run /lan/thor`.
+
+| Run | Host | Config | What is compared |
+|---|---|---|---|
+| 7B dense split | floki RTX 3070 Ti | Qwen2.5-7B Q8_0, auto split, --parallel 1 / 4 / 16, ctx 2048 | GPU layers, tok/s, TTFT, each device's busy share |
+| MoE split | floki | Qwen3-30B-A3B Q4_K_M, --n-cpu-moe auto, --parallel 4 / 16 | GPU expert layers, tok/s, TTFT |
+| Long context, whole on GPU | thor RTX PRO 4000 | a model that fits whole, the largest --parallel x --ctx-size that starts | the largest that starts, then tok/s at it |
+| Table cost | floki | a 1.7B model whole on the GPU, c1 decode at 2048 positions | tok/s within the A/A |
+
+Results go in `docs/reports/` with the environment record and the verdict (STABLE / NOISY /
+UNSTABLE), and the summary here.
