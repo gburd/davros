@@ -16,6 +16,8 @@ layout(push_constant, scalar) uniform P {
     uint rows, nq, nk, hd, layout_;
     float freq_scale, ext_factor, attn_factor, corr0, corr1;
     uint rot;   // rotated dims per head (hd: all)
+    uint qs, ks;   // elements from one head to the next in q and k (0: hd); MLA's q_pe and k_pe
+                   // sit inside wider rows (record_mla)
 } p;
 
 // sin and cos of x to about 1.3e-7 absolute (glibc's sinf and cosf: 3.3e-8). Vulkan lets
@@ -78,12 +80,13 @@ void main() {
         float c = cs_[i].x, s = cs_[i].y;
         uint a, b;
         if (p.layout_ == 1) { a = i; b = i + half_; } else { a = 2 * i; b = 2 * i + 1; }
+        uint qs = p.qs != 0u ? p.qs : p.hd, ks = p.ks != 0u ? p.ks : p.hd;
         if (h < p.nq) {
-            uint base = r * p.nq * p.hd + h * p.hd;
+            uint base = r * p.nq * qs + h * qs;
             float v0 = Q.v[base + a], v1 = Q.v[base + b];
             Q.v[base + a] = v0 * c - v1 * s; Q.v[base + b] = v0 * s + v1 * c;
         } else {
-            uint base = r * p.nk * p.hd + (h - p.nq) * p.hd;
+            uint base = r * p.nk * ks + (h - p.nq) * ks;
             float v0 = K.v[base + a], v1 = K.v[base + b];
             K.v[base + a] = v0 * c - v1 * s; K.v[base + b] = v0 * s + v1 * c;
         }

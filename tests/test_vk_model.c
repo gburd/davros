@@ -334,6 +334,8 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             tn_i8 ***src = *es[i];
             *es[i] = (tn_i8 ***)calloc((size_t)L, sizeof(tn_i8 **));
             for (int l = 0; l < L; l++) {
+                /* DeepSeek's leading dense layers have no experts. */
+                if (!src[l] || !moe_layer_is_moe(mc, l)) continue;
                 (*es[i])[l] = (tn_i8 **)calloc((size_t)ne, sizeof(tn_i8 *));
                 int t = src_t[i == 2][l];
                 size_t e = (size_t)dim * eh;
@@ -359,7 +361,9 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             const int lhd = config_layer_head_dim(c, hd, mc->attn_head_dim_swa, l);
             const int lq = lhd * c->n_heads, lkv = lhd * config_layer_kv_heads(c, l);
             const int lh = w->ffn_dim ? w->ffn_dim[l] : hid;   /* Gemma 4 E2B's differ */
-            const int n7[7] = { dim, dim, dim, lq, dim, lh, dim };
+            /* MLA's wo reads every head's v_head_dim outputs (mla_attention.c). */
+            const int wo_n = mc->has_mla ? c->n_heads * mc->v_head_dim : lq;
+            const int n7[7] = { dim, dim, dim, wo_n, dim, lh, dim };
             const int d7[7] = { q35 ? 2 * lq : lq, lkv, lkv, dim, lh, dim, lh };
             ns[l] = n7[i];
             ds[l] = d7[i];
@@ -445,7 +449,7 @@ static void cpu_weights_free(LoadedModel *M) {
             tn_i8 ***es[3] = { R.moe_w1, R.moe_w3, R.moe_w2 };
             for (int i = 0; i < 3; i++) {
                 for (int l = 0; l < M->config.n_layers; l++) {
-                    for (int x = 0; x < mc->num_experts; x++) free(es[i][l][x]);
+                    for (int x = 0; es[i][l] && x < mc->num_experts; x++) free(es[i][l][x]);
                     free(es[i][l]);
                 }
                 free(es[i]);
@@ -646,8 +650,8 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
     TransformerWeights *ws[2] = { &M->weights, built > 0 ? &R : NULL };
     const int L = M->config.n_layers, dim = M->config.dim, nh = M->config.n_heads;
     const int sinks = M->moe_config.has_qk_norm;
-    if (M->moe_config.has_linear_attn) {
-        printf("  (Qwen3.5's attention takes no output bias, sinks or window on the CPU) "
+    if (M->moe_config.has_linear_attn || M->moe_config.has_mla) {
+        printf("  (Qwen3.5's and MLA's attention take no output bias, sinks or window on the CPU) "
                "sliding window, sinks and output bias skipped\n");
         return;
     }
@@ -832,10 +836,11 @@ static void part19_kv_io(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *t
     const Config *c = &M->config;
     const MoEConfig *mc = &M->moe_config;
     char err[256] = "";
-    if (mc->has_linear_attn) {
+    if (mc->has_linear_attn || mc->has_mla) {
         /* Qwen3.5 (row 5-215): a slot is its full layers' KV and its recurrent state and
          * conv history; a per-position export would hand a caller half of it, so the part
-         * refuses kv_info, kv_read and kv_write (the host then keeps no checkpoint). */
+         * refuses kv_info, kv_read and kv_write (the host then keeps no checkpoint). MLA's
+         * one latent row a position (K = V) has no export form yet either. */
         VkModel *g = vk_model_create(vk, c, &M->weights, mc, 2, 64, P, err, sizeof(err));
         int type = -1;
         size_t bpp = 0;
@@ -1016,6 +1021,12 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     if (mc->has_qk_norm || mc->has_linear_attn) {
         printf("  (the CPU keeps this model's KV in F32: no 8-bit reference) "
                "8-bit KV comparison skipped\n");
+        return;
+    }
+    /* Absorbed MLA's latent rows are F32 on the CPU and F16 at most on the GPU (an 8-bit KV
+     * request takes F16: part_shape). */
+    if (mc->has_mla) {
+        printf("  (MLA's latent KV is not 8-bit on either device) 8-bit KV comparison skipped\n");
         return;
     }
     float *ref = (float *)malloc((size_t)P * V * sizeof(float));
@@ -1625,6 +1636,22 @@ static void supported_refusals(void) {
     cc2.attn_softcap = 50.0f;
     TEST_ASSERT(vk_model_supported(&cc2, &w0, &mc) == NULL,
                 "vk_model_supported takes Gemma 2's attention soft-cap");
+    /* DeepSeek-V3's routing (row 5-10, 2026-12-21): group-limited routing, a selection-only
+     * bias and a leading dense layer; the bias stays refused beside the MoE split. */
+    {
+        MoEConfig mv = moe;
+        TransformerWeights wv = wm;
+        mv.n_expert_groups = 2; mv.n_group_used = 1; mv.first_k_dense_replace = 1;
+        wv.moe_probs_b = sr_biases;
+        why = vk_model_supported(&c0, &wv, &mv);
+        char m5[200];
+        snprintf(m5, sizeof(m5), "vk_model_supported takes DeepSeek-V3's groups, selection bias and "
+                 "a leading dense layer (%s)", why ? why : "taken");
+        TEST_ASSERT(why == NULL, m5);
+        static const unsigned char host1[SR_L] = { 0, 1 };
+        TEST_ASSERT(vk_model_supported_split(&c0, &wv, &mv, host1) != NULL,
+                    "vk_model_supported refuses a selection bias beside the MoE split");
+    }
     /* Row 5-09 (2026-12-09): sliding windows, partial and LongRoPE (Phi-3), attention sinks
      * and the output bias (GPT-OSS). */
     Config cs = c0;
@@ -1880,8 +1907,8 @@ static void supported_refusals(void) {
         "Llama 4 QK L2 norm", "-", "-",
         "-", "-", "-",
         "an encoder", "-", "Llama 4's gating",
-        "group-limited routing", "interleaved MoE layers", "routing weights before the FFN",
-        "an expert selection bias", "-", "-", "a ternary output head",
+        "-", "interleaved MoE layers", "routing weights before the FFN",
+        "-", "-", "-", "a ternary output head",   /* DeepSeek-V3's groups and bias: row 5-10 */
         "LayerNorm (Phi-2)", "a parallel attention + FFN block", "an FFN up bias",
         "an FFN down bias", "an attention-norm bias", "a final-norm bias", "a classifier bias",
         "a gateless FFN (no w3)",

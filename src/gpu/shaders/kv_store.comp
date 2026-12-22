@@ -8,7 +8,8 @@
 // threads that each take one position read consecutive addresses. Q8
 // (2026-11-29): each 32 elements of a head's row get an f16 scale
 // amax / 127 and int8 codes round-to-even(x / scale), as quant_q8.comp
-// does for activations; one thread per block of 32.
+// does for activations; one thread per block of 32. vc 0 (absorbed MLA, whose one row of
+// latent and rope key serves as K and V: record_mla) writes K only, F32 or F16.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint KVT = KV_F32;
@@ -80,10 +81,10 @@ void main() {
             // asked for; the logits do not show it (docs/reports/
             // vk-f16-kv-subnormals-2026-12-07.md), so none is.
             F16Buf(p.kc + base * esz).v[ok] = float16_t(clamp(kv, -65504.0, 65504.0));
-            F16Buf(p.vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
+            if (p.vc != 0ul) F16Buf(p.vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
         } else {
             F32Buf(p.kc + base * esz).v[ok] = kv;
-            F32Buf(p.vc + base * esz).v[ov] = vv;
+            if (p.vc != 0ul) F32Buf(p.vc + base * esz).v[ov] = vv;
         }
     }
 }

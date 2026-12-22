@@ -120,6 +120,7 @@ typedef struct {
     uint32_t rows, nq, nk, hd, layout;
     float freq_scale, ext_factor, attn_factor, corr0, corr1;
     uint32_t rot;
+    uint32_t qs, ks;   /* head strides in q and k (0: hd), MLA's (record_mla) */
 } PRope;
 /* kv_ofs: the layer's first element of a slot's position (the earlier layers' heads x
  * widths, Layer.kv_ofs); pos_elems: every layer's of the part (VkModel.pos_elems). */
@@ -138,6 +139,18 @@ typedef struct {
     uint32_t chunk, n_split;
     uint64_t part, map, kcs, vcs, sinks;
 } PAttn;
+/* attn_mla.comp and mla_row.comp (record_mla). */
+typedef struct {
+    uint64_t q, kc, pos, slot, out;
+    uint32_t rows, nq, w, lora, max_seq, kv_ofs, pos_elems;
+    float scale;
+} PAttnMla;
+typedef struct {
+    uint64_t x, w, out;
+    uint32_t rows, n, xs, xo, os, oo;
+    float eps;
+    uint32_t mode;
+} PMlaRow;
 typedef char pattn_fits_check[sizeof(PAttn) <= 128 ? 1 : -1];
 typedef struct { uint64_t part, out; uint32_t rows, nq, hd, n_split; uint64_t blocks; } PAttnReduce;
 typedef struct { uint64_t g, u; uint32_t n, act, w, us; } PSilu;
@@ -161,6 +174,8 @@ typedef struct {
     float scale;
     uint64_t bias;
     uint64_t escale;   /* [ne] per-expert weight scale (Gemma 4), 0: none */
+    uint64_t sel;      /* [ne] selection-only bias (DeepSeek-V3), 0: none */
+    uint32_t n_grp, n_grp_used;   /* group-limited routing (DeepSeek-V3); n_grp <= 1: none */
 } PMoeRoute;
 typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PMoeBias;
 typedef struct { uint64_t pick, eid, xr, er, ofs, tl; uint32_t n, ne, k, ntl; } PMoeSort;
@@ -173,6 +188,7 @@ typedef struct {
 typedef struct { uint64_t x, y, wgt, sy, sg; uint32_t rows, dim, k, set; } PMoeCombine;
 #define MOE_MAXK 16     /* MAXK in moe_route.comp */
 #define MOE_MAXE 512    /* cnt[] in moe_sort.comp */
+#define MOE_MAXG 64     /* MAXG in moe_route.comp */
 
 /* The most moe_mm tiles (moe_sort.comp's: up to 32 entries of one expert) that E entries over
  * ne experts can need: each expert used takes ceil(c / 32) of them, and at most min(E, ne)
@@ -427,11 +443,14 @@ typedef struct {
     VkBuf *pg, *pp, *ppn;
     int    tpg, tpp;
     int    hid;               /* the dense FFN's width (Gemma 4's differ by layer: w->ffn_dim) */
+    int    moe;               /* its FFN is routed experts (moe_layer_is_moe): DeepSeek's leading
+                                 layers in a MoE model are dense (w1, w2, w3) */
     float  out_scale;         /* x *= it after the layer (Gemma 4's layer_output_scale); 0: none */
     /* A MoE layer (w1, w2, w3 NULL): the F32 router [ne][dim] and every
      * expert's gate, up and down stacked, expert e at e x the stride. */
     VkBuf *router, *e1, *e2, *e3;
     VkBuf *rb, *eb1, *eb3, *eb2;  /* router logit bias [ne], experts' [ne][width] (GPT-OSS) */
+    VkBuf *psb;                   /* selection-only bias [ne] (DeepSeek-V3's exp_probs_b) */
     int    te13, te2;             /* their shader weight types */
     size_t s13, s2;               /* bytes per expert */
     /* Its shared expert (Qwen2-MoE, Qwen3.5-MoE), NULL: none: gate, up and down in their
@@ -464,6 +483,14 @@ typedef struct {
     int    qsa, qi;
     VkBuf *xk, *xq, *xkn, *xqn;
     int    txk, txq;
+    /* An absorbed MLA layer (DeepSeek-V2/V3, record_mla; VkModel.mla): the query's nope and
+     * rope rows (mqn [nq * nope] and mqp [nq * rope] of wq, or of the query LoRA's q_b, with
+     * q_a [ql] and its norm mqa_n), the KV compression's latent and rope-key rows (mla_l
+     * [lora], mla_p [rope]) and the latent's norm, and the per-head k_b [nq][lora][nope] and
+     * v_b [nq][v_dim][lora] stacks, head h at h x the stride. */
+    VkBuf *mqn, *mqp, *mqa, *mqa_n, *mla_l, *mla_p, *mla_n, *mkb, *mvb;
+    int    tqn, tqp, tqa, tml, tmp, tkb, tvb;
+    size_t skb, svb;
 } Layer;
 
 /* A part's device copy of a LoRA adapter, and of a control vector (row 5-93). */
@@ -531,6 +558,7 @@ struct VkModel {
     int ne, top_k, ehid;                  /* experts, picks per row, expert hidden width (MoE) */
     int gating, norm_topk;                /* moe_route.comp's gating and norm */
     float wscale;
+    int n_grp, n_grp_used;                /* its expert groups (DeepSeek-V3), 0: none */
     VkBuf *rlog, *pick, *wgt, *eid, *exr, *eer, *eofs, *eh, *eh2, *ey;   /* MoE scratch */
     VkBuf *etl;                           /* moe_sort's tile list for moe_mm (moe_tiles ints) */
     int shid;                             /* shared expert width, 0: no GPU layer has one */
@@ -619,6 +647,18 @@ struct VkModel {
     int    c_cursor;                      /* the layer the next refill pass starts at */
     unsigned long long c_steps, c_hit_n, c_pick_n, c_fills;
     size_t device_bytes;
+    /* Absorbed MLA (DeepSeek-V2/V3, mla 1; record_mla): the latent and rope widths, nope and
+     * v head widths, the query LoRA's width (0: none) and the attention scale; a layer's KV is
+     * one row of lora + rope elements a position (hd = that, nk 1), the latent serving as both
+     * K and V. Its RoPE table (mla_freq [rope / 2]) and YaRN bounds are its own; the scratch
+     * rows mq ([nq][nope + rope]: q_nope then q_pe), mqn_s ([nq][nope]: q_nope compact, the
+     * k_b stack's input), mqa ([nq][lora + rope]: q_abs then q_pe), mla_in (the latent and rope key, [lora + rope]), mlat ([nq][lora]: each head's
+     * latent sum) and mqr (the query LoRA's [ql]); the static head-to-"expert" table mpick
+     * ([rows][nq]: h) that moe_sort turns into the per-head stacks' entries. */
+    int mla, mla_lora, mla_rope, mla_nope, mla_v, mla_ql;
+    float mla_scale, mla_corr[2];
+    VkBuf *mla_freq, *mq, *mqn_s, *mqa_s, *mla_in, *mlat, *mqr, *mpick;
+    VkPipe *p_attn_mla, *p_mla_row;
     /* Qwen3.5 (q35 1; 2 Qwen3-Next's block head repeat): the part's linear
      * layers (n_lin); their shape; each slot's recurrent
      * state rs [slot][n_lin][nv][ss][ss] and conv history cs
@@ -712,6 +752,8 @@ const DvHost *vk_model_host(void) { return g_host; }
 /* The attention head width: the model's own (MoEConfig.attn_head_dim,
  * Qwen3 with key_length != dim/n_heads), else dim/n_heads. */
 static int head_width(const Config *cfg, const MoEConfig *mc) {
+    /* Absorbed MLA: the cache's one row of latent and rope key a position (record_mla). */
+    if (mc && mc->has_mla) return mc->kv_lora_rank + mc->qk_rope_head_dim;
     return mc && (mc->has_qk_norm || mc->has_linear_attn) && mc->attn_head_dim > 0
                ? mc->attn_head_dim : cfg->dim / cfg->n_heads;
 }
@@ -724,7 +766,10 @@ static int layer_hd(const Config *cfg, const MoEConfig *mc, int l) {
     return config_layer_head_dim(cfg, head_width(cfg, mc), mc ? mc->attn_head_dim_swa : 0, l);
 }
 
-static int layer_nk(const Config *cfg, int l) { return config_layer_kv_heads(cfg, l); }
+/* Absorbed MLA keeps one KV row a position: one KV head (head_width). */
+static int layer_nk(const Config *cfg, const MoEConfig *mc, int l) {
+    return mc && mc->has_mla ? 1 : config_layer_kv_heads(cfg, l);
+}
 
 /* Whether layer l is a Qwen3.5 Gated DeltaNet layer: no attention, no KV
  * (its state is per slot: q35_state_bytes). */
@@ -736,7 +781,7 @@ static int q35_lin(const MoEConfig *mc, int l) {
  * DeltaNet layer or a layer that reads an earlier layer's KV). */
 static size_t layer_kv_elems(const Config *cfg, const MoEConfig *mc, int l) {
     if (q35_lin(mc, l) || config_kv_source(cfg, l) != l) return 0;
-    return (size_t)layer_nk(cfg, l) * (size_t)layer_hd(cfg, mc, l);
+    return (size_t)layer_nk(cfg, mc, l) * (size_t)layer_hd(cfg, mc, l);
 }
 
 /* Layers [l0, l1)'s widest head, most KV heads, widest K/V row and the KV elements of one
@@ -750,8 +795,8 @@ static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int 
     PartShape s = { 0, 0, 0, 0, 0, 0 };
     int odd = 0;
     for (int l = l0; l < l1; l++) {
-        const int hd = layer_hd(cfg, mc, l), nk = layer_nk(cfg, l);
-        s.mixed |= hd != layer_hd(cfg, mc, l0) || nk != layer_nk(cfg, l0);
+        const int hd = layer_hd(cfg, mc, l), nk = layer_nk(cfg, mc, l);
+        s.mixed |= hd != layer_hd(cfg, mc, l0) || nk != layer_nk(cfg, mc, l0);
         if (hd > s.hd) s.hd = hd;
         if (nk > s.nk) s.nk = nk;
         if (hd * nk > s.kvd) s.kvd = hd * nk;
@@ -759,6 +804,9 @@ static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int 
         s.pos_elems += layer_kv_elems(cfg, mc, l);
     }
     s.q8_hd = odd ? odd : s.hd;
+    /* attn_mla.comp reads F32 and F16 rows only: an MLA part's 8-bit KV request takes F16
+     * (kv_kind's fallback for a width not a multiple of 32). */
+    if (mc && mc->has_mla) s.q8_hd = 1;
     return s;
 }
 
@@ -821,6 +869,36 @@ static int expert_type(int gguf) {
 
 /* Whether expert type t (expert_type) is a 256-element K-quant block. */
 static int expert_kq(int t) { return t == WT_Q4K || t == WT_Q6K; }
+
+/* Bytes of one row of n weights of an MLA stack type mla_stack_type takes, as the loader's
+ * tn_dense_row_bytes steps through the stack (mla_head_stack); 0 for any other type. */
+static size_t mla_row_bytes(int weight_type, int n) {
+    switch (weight_type) {
+    case WEIGHT_TYPE_F32: return (size_t)n * 4;
+    case WEIGHT_TYPE_F16: return (size_t)n * 2;
+    case WEIGHT_TYPE_Q8_0: return (size_t)n / 32 * 34;
+    case WEIGHT_TYPE_Q4K: return (size_t)n / 256 * 144;
+    case WEIGHT_TYPE_Q6K: return (size_t)n / 256 * 210;
+    case WEIGHT_TYPE_Q5_0: return (size_t)n / 32 * 22;
+    case WEIGHT_TYPE_Q5_1: return (size_t)n / 32 * 24;
+    default: return 0;
+    }
+}
+
+/* An MLA k_b or v_b stack's loader type (WEIGHT_TYPE_*, mla_head_stack) as the expert type
+ * moe_mm reads it in, or -1: each head's matrix is one "expert" (record_mla). */
+static int mla_stack_type(int weight_type) {
+    switch (weight_type) {
+    case WEIGHT_TYPE_F32: return expert_type(GGUF_TYPE_F32);
+    case WEIGHT_TYPE_F16: return expert_type(GGUF_TYPE_F16);
+    case WEIGHT_TYPE_Q8_0: return expert_type(GGUF_TYPE_Q8_0);
+    case WEIGHT_TYPE_Q4K: return expert_type(GGUF_TYPE_Q4_K);
+    case WEIGHT_TYPE_Q6K: return expert_type(GGUF_TYPE_Q6_K);
+    case WEIGHT_TYPE_Q5_0: return expert_type(GGUF_TYPE_Q5_0);
+    case WEIGHT_TYPE_Q5_1: return expert_type(GGUF_TYPE_Q5_1);
+    default: return -1;
+    }
+}
 
 /* A shared expert matrix's GGUF type (shared_w*_type_per_layer) as the loader type
  * upload_w takes, the dense projections' path, or -1 for one it does not take. */
@@ -894,32 +972,34 @@ static int  cache_setup(VkModel *m, const char **why);
 static void record_cached_half(VkModel *m, int i, int r0, int rn);
 
 /* Why a MoE model cannot run on the GPU, or NULL: routed experts in every
- * layer (Mixtral, Qwen3-MoE), no leading dense layers (DeepSeek), and for
- * the layers whose experts stay on the GPU (host: the layers the host runs
- * the FFN of, NULL: none) no shared experts, at most MOE_MAXK picks of
- * MOE_MAXE experts, expert types the shaders read. */
+ * layer from the leading dense ones on (DeepSeek's first_k_dense_replace
+ * layers run the dense FFN, Layer.moe), and for the layers whose experts
+ * stay on the GPU (host: the layers the host runs the FFN of, NULL: none)
+ * at most MOE_MAXK picks of MOE_MAXE experts, expert types the shaders
+ * read. */
 static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
                                  const MoEConfig *mc, const unsigned char *host) {
-    if (mc->first_k_dense_replace > 0) return "leading dense layers are not on the GPU path yet";
     int gpu_moe = 0;
     for (int l = 0; l < cfg->n_layers; l++) gpu_moe += !host_layer(host, l);
     if (!gpu_moe) return NULL;
     if (mc->num_experts_per_tok > MOE_MAXK || mc->num_experts > MOE_MAXE || mc->num_experts_per_tok < 1)
         return "more experts per token than the GPU router takes";
-    /* Routing moe_route.comp does not do (Llama 4, DeepSeek-V3), whatever else refuses those
-     * models today. */
+    /* Routing moe_route.comp does not do (Llama 4), whatever else refuses those models
+     * today. */
     if (mc->expert_gating_func != 0 && mc->expert_gating_func != MOE_GATING_SOFTMAX &&
         mc->expert_gating_func != MOE_GATING_SIGMOID &&
         mc->expert_gating_func != MOE_GATING_SOFTMAX_WEIGHT)
         return "only softmax, sigmoid and softmax-of-the-picks expert gating run on the GPU";
-    if (mc->n_expert_groups > 1 || mc->moe_layer_step > 0 || mc->weight_before_ffn)
-        return "group-limited routing, interleaved MoE layers and routing weights before the FFN "
-               "are not on the GPU path yet";
-    /* A router logit bias and the experts' biases (GPT-OSS) run; a selection-only bias
-     * (DeepSeek-V3's moe_probs_b) does not. The MoE split's host experts and cache take none. */
+    if (mc->moe_layer_step > 0 || mc->weight_before_ffn)
+        return "interleaved MoE layers and routing weights before the FFN are not on the GPU "
+               "path yet";
+    /* DeepSeek-V3's group-limited routing (moe_route.comp's groups) up to MOE_MAXG groups. */
+    if (mc->n_expert_groups > MOE_MAXG) return "more expert groups than the GPU router takes";
+    /* A router logit bias and the experts' biases (GPT-OSS) and a selection-only bias
+     * (DeepSeek-V3's moe_probs_b) run. The MoE split's host experts and cache take none. */
     for (int l = 0; l < cfg->n_layers; l++) {
-        if (w->moe_probs_b && w->moe_probs_b[l])
-            return "an expert selection bias (DeepSeek-V3) is not on the GPU path yet";
+        if (host && w->moe_probs_b && w->moe_probs_b[l])
+            return "an expert selection bias does not run beside the MoE split yet";
         if (host && ((w->moe_gate_b && w->moe_gate_b[l]) || (w->moe_b1 && w->moe_b1[l]) ||
                      (w->moe_b2 && w->moe_b2[l]) || (w->moe_b3 && w->moe_b3[l])))
             return "router and expert biases do not run beside the MoE split yet";
@@ -1020,14 +1100,60 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
     return vk_model_supported_split(cfg, w, mc, NULL);
 }
 
+/* MLA's attention scale, mla_attention.c's mla_kq_scale (llama.cpp deepseek2.cpp's kq_scale):
+ * mscale^2 / sqrt(nope + rope), with mscale = 1 + rope_yarn_log_mul ln(1 / freq_scale) under
+ * YaRN, else 1. This must stay identical to the CPU's. */
+static float mla_kq_scale(const Config *cfg, const MoEConfig *mc) {
+    float mscale = 1.0f;
+    if (cfg->rope_yarn_ext_factor != 0.0f && cfg->rope_yarn_log_mul != 0.0f &&
+        cfg->rope_freq_scale < 1.0f)
+        mscale = 1.0f + cfg->rope_yarn_log_mul * logf(1.0f / cfg->rope_freq_scale);
+    return mscale * mscale / sqrtf((float)(mc->qk_nope_head_dim + mc->qk_rope_head_dim));
+}
+
+/* Whether an MLA model's attention runs on the GPU (record_mla), or why not: the absorbed
+ * layout only (the fused one, legacy V2-Lite files, expands K and V per head), widths the
+ * shaders take, and per-head k_b and v_b stacks moe_mm reads. */
+static const char *mla_supported(const Config *cfg, const TransformerWeights *w,
+                                 const MoEConfig *mc) {
+    if (!mc->mla_absorbed)
+        return "MLA's fused layout (a legacy file without a query LoRA) runs on the CPU only";
+    const int lora = mc->kv_lora_rank, rope = mc->qk_rope_head_dim, nope = mc->qk_nope_head_dim;
+    const int vd = mc->v_head_dim, ql = mc->q_lora_rank;
+    if (lora % 32 || nope % 32 || vd % 32 || rope % 4 || rope <= 0 || (ql > 0 && ql % 32))
+        return "MLA widths that are not multiples of 32 (the rope width of 4)";
+    if ((lora + rope) / 4 > 160 || lora / 4 > LOCAL || rope / 2 > 256)
+        return "an MLA latent row wider than attn_mla.comp takes (640)";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const int kt = mla_stack_type(w->mla_wk_b_type[l]);
+        const int vt = mla_stack_type(w->mla_wv_b_type[l]);
+        if (kt < 0 || vt < 0)
+            return "only F32, F16, Q8_0, Q5_0, Q5_1, Q4_K and Q6_K MLA k_b and v_b stacks run on "
+                   "the GPU";
+        if ((expert_kq(kt) && nope % 256) || (expert_kq(vt) && lora % 256))
+            return "K-quant MLA k_b or v_b stacks need widths that are multiples of 256";
+        const int t[5] = { ql > 0 ? w->mla_wq_a_type[l] : w->mla_wq_type[l],
+                           ql > 0 ? w->mla_wq_b_type[l] : WEIGHT_TYPE_F32,
+                           w->mla_wkv_a_type[l], w->wo_type[l], WEIGHT_TYPE_F32 };
+        for (int i = 0; i < 5; i++)
+            if (map_type(t[i], 0) == WT_TR || map_type(t[i], 0) == WT_TERN ||
+                (map_type(t[i], 0) == WT_F32 && t[i] != WEIGHT_TYPE_F32))
+                return "an MLA projection type the GPU does not read";
+    }
+    return NULL;
+}
+
 const char *vk_model_supported_split(const Config *cfg, const TransformerWeights *w,
                                      const MoEConfig *mc, const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host) return "the Vulkan module was not given the host's helpers";
-    if (w->q35_is_q2_0_model || (mc && (mc->has_mla || mc->is_ssm || mc->is_nemotron_h ||
-                                         mc->is_rwkv7)))
+    if (w->q35_is_q2_0_model || (mc && (mc->is_ssm || mc->is_nemotron_h || mc->is_rwkv7)))
         return "only attention models with dense or routed-expert FFNs, and Qwen3.5/3.6's "
                "Gated DeltaNet, run on the GPU";
+    if (mc && mc->has_mla) {
+        const char *why = mla_supported(cfg, w, mc);
+        if (why) return why;
+    }
     if (mc && mc->has_linear_attn) {
         const char *why = q35_supported(cfg, w, mc, host);
         if (why) return why;
@@ -1045,7 +1171,8 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
      * has_qk_norm, the norms in qwen3moe_attn_*_norm); any other model with
      * one is not a model this path knows. */
     int hd = head_width(cfg, mc);
-    if (hd != cfg->dim / cfg->n_heads && !(mc && (mc->has_qk_norm || mc->has_linear_attn)))
+    if (hd != cfg->dim / cfg->n_heads &&
+        !(mc && (mc->has_qk_norm || mc->has_linear_attn || mc->has_mla)))
         return "head width differs from dim/heads";
     /* Every Config feature the shaders do not implement, as
      * cu_model_supported refuses them: without these checks a Gemma or
@@ -1129,25 +1256,29 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         /* V from K's projection (Gemma 4's global layers: record_step copies K into V) is
          * the wide-head attention's, qwen3moe_attention.c's. A Gated DeltaNet layer has
          * no attention projections. */
-        if (!w->wv[l] && !(mc && mc->has_qk_norm) && !q35_lin(mc, l))
+        if (!w->wv[l] && !(mc && (mc->has_qk_norm || mc->has_mla)) && !q35_lin(mc, l))
             return "a layer without attn_v outside the wide-head attention";
         if (w->ffn_norm_b && w->ffn_norm_b[l])
             return "FFN-norm biases (StarCoder2) are not on the GPU path yet";
-        const int lhd = layer_hd(cfg, mc, l), lnk = layer_nk(cfg, l);
-        if (lhd > 512) return "head width above 512";
+        const int lhd = layer_hd(cfg, mc, l), lnk = layer_nk(cfg, mc, l);
+        /* MLA's one cache row (attn_mla.comp, bounded by mla_supported) is no attention head. */
+        if (lhd > 512 && !(mc && mc->has_mla)) return "head width above 512";
         if (lhd % 4) return "head width not a multiple of 4";
         if (lnk <= 0 || cfg->n_heads % lnk) return "heads not a multiple of KV heads";
     }
-    if (hd > 512) return "head width above 512";
+    if (hd > 512 && !(mc && mc->has_mla)) return "head width above 512";
     if (hd % 4) return "head width not a multiple of 4";
     if (cfg->dim % 32 || cfg->hidden_dim % 32) return "model width not a multiple of 32";
     if (cfg->n_heads % cfg->n_kv_heads) return "heads not a multiple of KV heads";
     for (int l = 0; l < cfg->n_layers; l++) {
         const int t[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                            w->w1_type[l], w->w2_type[l], w->w3_type[l] };
-        /* A routed-expert layer's dense projections: Gemma 4's branch beside the experts. */
-        const int np = mc && mc->is_moe && !g4_moe(w) ? 4 : 7;
-        for (int i = 0; i < np; i++)
+        /* A routed-expert layer's dense projections: Gemma 4's branch beside the experts. An
+         * MLA layer's attention projections are its own (mla_supported) and its leading
+         * dense layers' FFN the generic one. */
+        const int moe_l = mc && moe_layer_is_moe(mc, l) && !g4_moe(w);
+        const int p0 = mc && mc->has_mla ? 4 : 0, np = moe_l ? 4 : 7;
+        for (int i = p0; i < np; i++)
             if (t[i] != WEIGHT_TYPE_F32 && t[i] != WEIGHT_TYPE_F16 && t[i] != WEIGHT_TYPE_BF16 &&
                 t[i] != WEIGHT_TYPE_Q8_0 && t[i] != WEIGHT_TYPE_Q8_0_R16 &&
                 t[i] != WEIGHT_TYPE_Q4K && t[i] != WEIGHT_TYPE_Q4K_X8 &&
@@ -1713,8 +1844,10 @@ static void expert_to_device(unsigned char *o, const unsigned char *src, int wt,
     }
 }
 
-static VkBuf *upload_experts(VkModel *m, tn_i8 *const *ex, int gt, int ne, int n, int d, size_t *stride) {
-    int wt = expert_type(gt);
+/* ne matrices (each n x d, shader expert type wt, GGUF layout at ex[e]) as one buffer of
+ * their device forms at *stride bytes each: upload_experts' layout. */
+static VkBuf *upload_stack(VkModel *m, tn_i8 *const *ex, int wt, int ne, int n, int d,
+                           size_t *stride) {
     size_t one = device_weight_bytes(wt, n, d), total = one * (size_t)ne;
     unsigned char *h = (unsigned char *)malloc(total);
     if (!h) return NULL;
@@ -1724,6 +1857,10 @@ static VkBuf *upload_experts(VkModel *m, tn_i8 *const *ex, int gt, int ne, int n
     free(h);
     *stride = one;
     return b;
+}
+
+static VkBuf *upload_experts(VkModel *m, tn_i8 *const *ex, int gt, int ne, int n, int d, size_t *stride) {
+    return upload_stack(m, ex, expert_type(gt), ne, n, d, stride);
 }
 
 /* Projection i of layer y (q, k, v, o, 1, 2, 3): a trellis matrix keeps
@@ -1752,6 +1889,47 @@ static VkBuf *upload_proj(VkModel *m, Layer *y, int i, const void *src, int t, i
     if (wt != WT_TR) return upload_w(m, src, t, wt, n, d);
     y->tr[i] = upload_tr(m, (const TrMatrix *)src, y->tr, i);
     return y->tr[i] ? y->tr[i]->buf : NULL;
+}
+
+/* MLA layer l into y (record_mla's weights, Layer's comment): the query (or its LoRA, its
+ * norm and q_b), the KV compression, the latent's norm, k_b and v_b as per-head stacks in
+ * their expert form, and wo, each in its shader type. 0, or -1 when an upload failed. */
+static int upload_mla(VkModel *m, Layer *y, int l, int q5) {
+    const TransformerWeights *w = m->w;
+    const int dim = m->dim, nq = m->nq, lora = m->mla_lora, rope = m->mla_rope;
+    const int nope = m->mla_nope, vd = m->mla_v, ql = m->mla_ql, qw = nope + rope;
+    if (ql > 0) {
+        y->tqa = map_type(w->mla_wq_a_type[l], q5);
+        y->tqn = map_type(w->mla_wq_b_type[l], q5);
+        y->mqa = upload_w(m, w->mla_wq_a[l], w->mla_wq_a_type[l], y->tqa, dim, ql);
+        y->mqa_n = upload(m, w->mla_q_a_norm[l], (size_t)ql * 4);
+        y->mqn = upload_w(m, w->mla_wq_b[l], w->mla_wq_b_type[l], y->tqn, ql, nq * qw);
+        if (!y->mqa || !y->mqa_n) return -1;
+    } else {
+        y->tqn = map_type(w->mla_wq_type[l], q5);
+        y->mqn = upload_w(m, w->mla_wq[l], w->mla_wq_type[l], y->tqn, dim, nq * qw);
+    }
+    y->tml = map_type(w->mla_wkv_a_type[l], q5);
+    y->mla_l = upload_w(m, w->mla_wkv_a[l], w->mla_wkv_a_type[l], y->tml, dim, lora + rope);
+    y->mla_n = upload(m, w->rms_attn_sub_norm[l], (size_t)lora * 4);
+    /* Head h's k_b [lora][nope] and v_b [v][lora] at h x their row bytes (mla_head_stack). */
+    y->tkb = mla_stack_type(w->mla_wk_b_type[l]);
+    y->tvb = mla_stack_type(w->mla_wv_b_type[l]);
+    const size_t kb1 = (size_t)lora * mla_row_bytes(w->mla_wk_b_type[l], nope);
+    const size_t vb1 = (size_t)vd * mla_row_bytes(w->mla_wv_b_type[l], lora);
+    tn_i8 **hs = (tn_i8 **)malloc(2 * (size_t)nq * sizeof(*hs));
+    if (!hs) return -1;
+    for (int h = 0; h < nq; h++) {
+        hs[h] = w->mla_wk_b[l] + (size_t)h * kb1;
+        hs[nq + h] = w->mla_wv_b[l] + (size_t)h * vb1;
+    }
+    y->mkb = upload_stack(m, hs, y->tkb, nq, nope, lora, &y->skb);
+    y->mvb = upload_stack(m, hs + nq, y->tvb, nq, lora, vd, &y->svb);
+    free(hs);
+    y->to = map_type(w->wo_type[l], q5);
+    y->wo = upload_w(m, w->wo[l], w->wo_type[l], y->to, nq * vd, dim);
+    m->wt_mask |= 1u << y->tqn | 1u << y->tml | 1u << y->to | (ql > 0 ? 1u << y->tqa : 0u);
+    return y->mqn && y->mla_l && y->mla_n && y->mkb && y->mvb && y->wo ? 0 : -1;
 }
 
 /* Qwen3.5's Gated DeltaNet layer l into y (y->lin set): the five
@@ -1892,7 +2070,9 @@ void vk_model_free(VkModel *m) {
                         y->c_e1, y->c_e3, y->c_e2, y->sh1, y->sh3, y->sh2, y->shg,
                         y->rsc, y->esc, y->pre2, y->pn1, y->pn2,
                         y->lqkv, y->lz, y->la, y->lb, y->lout, y->lconv, y->lssm_a, y->ldtb,
-                        y->lnorm, y->xk, y->xq, y->xkn, y->xqn, y->pg, y->pp, y->ppn };
+                        y->lnorm, y->xk, y->xq, y->xkn, y->xqn, y->pg, y->pp, y->ppn, y->psb,
+                        y->mqn, y->mqp, y->mqa, y->mqa_n, y->mla_l, y->mla_p, y->mla_n, y->mkb,
+                        y->mvb };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         free(y->slot_of);
         free(y->ex_of);
@@ -1916,8 +2096,12 @@ void vk_model_free(VkModel *m) {
                     m->ple_nk, m->ple_nq, m->ple_nc, m->ple_conv, m->ple_hist, m->pemb, m->pkey,
                     m->pval, m->pgv, m->pcn, m->qsa_raw, m->qsa_pool, m->qsa_kr, m->qsa_q,
                     m->qsa_score, m->qsa_sel, m->qsa_nsel, m->g4_mp, m->g4_pn, m->g4_tok,
-                    m->g4_ple, m->g4_gate };
+                    m->g4_ple, m->g4_gate, m->mla_freq, m->mq, m->mqn_s, m->mqa_s, m->mla_in,
+                    m->mlat,
+                    m->mqr, m->mpick };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
+    vk_pipe_free(c, m->p_attn_mla);
+    vk_pipe_free(c, m->p_mla_row);
     for (int j = 0; m->mix_down && j <= 2 * m->n_layers; j++) {
         vk_buf_free(c, m->mix_down[j]);
         vk_buf_free(c, m->mix_up[j]);
@@ -2129,7 +2313,7 @@ static void kq_shape_probe(VkModel *m, int wt, int slot, const char *tn) {
     int n = 0, d = 0, at = -1;
     for (int l = 0; l < m->n_layers && !w; l++) {
         const Layer *y = &m->L[l];
-        const int ffn = m->ne == 0 || y->rsc;   /* Gemma 4: the dense branch */
+        const int ffn = !y->moe || y->rsc;   /* Gemma 4: the dense branch */
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
             { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
             { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
@@ -2210,7 +2394,7 @@ static void kq_cs_probe(VkModel *m) {
     PMatmul p = { 0 };
     for (int l = 0; l < m->n_layers; l++) {
         const Layer *y = &m->L[l];
-        const int ffn = m->ne == 0 || y->rsc;   /* Gemma 4: the dense branch */
+        const int ffn = !y->moe || y->rsc;   /* Gemma 4: the dense branch */
         const struct { VkBuf *w; int t, n, d; VkBuf *out; } pr[7] = {
             { y->wq, y->tq, m->dim, y->qd, m->q }, { y->wk, y->tk, m->dim, y->kvd, m->k },
             { y->wv, y->tv, m->dim, y->kvd, m->v }, { y->wo, y->to, y->qd, m->dim, m->xb },
@@ -2296,6 +2480,13 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->vd = mc->ssm_inner_size; m->conv = 2 * m->nkh * m->ss + m->vd;
         for (int l = l0; l < l1; l++) m->n_lin += q35_lin(mc, l);
     }
+    if (mc && mc->has_mla) {
+        m->mla = 1;
+        m->mla_lora = mc->kv_lora_rank; m->mla_rope = mc->qk_rope_head_dim;
+        m->mla_nope = mc->qk_nope_head_dim; m->mla_v = mc->v_head_dim;
+        m->mla_ql = mc->q_lora_rank > 0 ? mc->q_lora_rank : 0;
+        m->mla_scale = mla_kq_scale(cfg, mc);
+    }
     m->ple = -1;
     if (w->q4) {
         m->q4 = w->q4;
@@ -2319,6 +2510,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                     : mc->expert_gating_func == MOE_GATING_SOFTMAX_WEIGHT ? 2 : 0;
         m->norm_topk = mc->expert_weights_norm != 0;
         m->wscale = mc->expert_weights_scale;
+        m->n_grp = mc->n_expert_groups > 1 ? mc->n_expert_groups : 0;
+        m->n_grp_used = mc->n_group_used;
     }
     m->l0 = l0;
     m->kq_probed[0] = m->kq_probed[1] = -1;
@@ -2508,9 +2701,9 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                                                                         : cfg->n_kv_heads;
     int hd1 = 0, nk1 = 0;
     for (int l = l0; l < l1 && !hd1; l++)
-        if (layer_hd(cfg, mc, l) != hd0 || layer_nk(cfg, l) != nk0) {
+        if (layer_hd(cfg, mc, l) != hd0 || layer_nk(cfg, mc, l) != nk0) {
             hd1 = layer_hd(cfg, mc, l);
-            nk1 = layer_nk(cfg, l);
+            nk1 = layer_nk(cfg, mc, l);
         }
     m->kvt = kv_kind(kv, ps.q8_hd);
     if (kv == VK_KV_Q8 && m->kvt != VK_KV_Q8)
@@ -2566,7 +2759,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->attn_split = -1;   /* auto: each row's chunks by its own context (forward_begin_x) */
     if (getenv("DAVROS_VK_ATTN_SPLIT")) m->attn_split = atoi(getenv("DAVROS_VK_ATTN_SPLIT"));
     vk_pipe_set_name(m->p_attn_gqa, "attn_gqa");
-    m->attn_kind = attn_at_create(attn, m->nq, min_kv_heads(cfg));
+    m->attn_kind = m->mla ? VK_ATTN_HEAD : attn_at_create(attn, m->nq, min_kv_heads(cfg));
     m->p_silu   = vk_pipe_new(vk, VKS_SILU_MUL, VKS_SILU_MUL_LEN, (uint32_t)sizeof(PSilu), local,
                               1);
     m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
@@ -2646,6 +2839,28 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             !m->p_moe_mv || !m->p_moe_bias)
             FAIL("could not create the MoE pipelines");
     }
+    if (m->mla) {
+        /* The MLA layers' sorts and per-head stacks run on the MoE kernels (record_mla). */
+        const uint32_t mla_spec[2] = { LOCAL, (uint32_t)m->kvt };
+        m->p_attn_mla = vk_pipe_new(vk, VKS_ATTN_MLA, VKS_ATTN_MLA_LEN, (uint32_t)sizeof(PAttnMla),
+                                    mla_spec, 2);
+        m->p_mla_row = vk_pipe_new(vk, VKS_MLA_ROW, VKS_MLA_ROW_LEN, (uint32_t)sizeof(PMlaRow),
+                                   local, 1);
+        if (!m->moe_pipes) {
+            m->p_moe_sort = vk_pipe_new(vk, VKS_MOE_SORT, VKS_MOE_SORT_LEN,
+                                        (uint32_t)sizeof(PMoeSort), local, 1);
+            m->p_moe_mm = vk_pipe_new(vk, VKS_MOE_MM, VKS_MOE_MM_LEN, (uint32_t)sizeof(PMoeMm),
+                                      NULL, 0);
+            m->p_moe_mv = vk_pipe_new(vk, VKS_MOE_MV, VKS_MOE_MV_LEN, (uint32_t)sizeof(PMoeMm),
+                                      NULL, 0);
+            const char *mv = getenv("DAVROS_VK_MOE_MV");
+            m->moe_mv_on = !(mv && mv[0] == '0');
+        }
+        vk_pipe_set_name(m->p_attn_mla, "attn_mla");
+        vk_pipe_set_name(m->p_mla_row, "mla_row");
+        if (!m->p_attn_mla || !m->p_mla_row || !m->p_moe_sort || !m->p_moe_mm || !m->p_moe_mv)
+            FAIL("could not create the MLA pipelines");
+    }
     m->p_add    = vk_pipe_new(vk, VKS_ADD, VKS_ADD_LEN, 24, local, 1);
     m->p_scale  = vk_pipe_new(vk, VKS_SCALE, VKS_SCALE_LEN, (uint32_t)sizeof(PScale), local, 1);
     vk_pipe_set_name(m->p_scale, "scale");
@@ -2723,7 +2938,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
          * when it is the second one the part's pipelines were made for. A Gated DeltaNet
          * layer has no attention and no KV (kvd 0, so kv_ofs skips it). */
         y->hd = layer_hd(cfg, mc, l);
-        y->nk = layer_nk(cfg, l);
+        y->nk = layer_nk(cfg, mc, l);
         y->qd = m->nq * y->hd;
         y->kvd = y->lin || config_kv_source(cfg, l) != l ? 0 : y->nk * y->hd;
         y->kv_src = config_kv_source(cfg, l) != l ? config_kv_source(cfg, l) - l0 : -1;
@@ -2734,7 +2949,9 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         y->hid = w->ffn_dim ? w->ffn_dim[l] : hid;
         /* Qwen3.5's wq is [Q | gate], twice the query width. */
         const int wqd = m->q35 ? 2 * y->qd : y->qd;
-        if (!y->lin) {
+        if (m->mla) {
+            if (upload_mla(m, y, l, q5) != 0) FAIL("out of device memory uploading MLA's weights");
+        } else if (!y->lin) {
             y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, wqd,
                                 tscale(w->sq, l));
             if (y->kvd > 0)
@@ -2748,9 +2965,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                                 tscale(w->so, l));
         }
         if (w->g4 && w->g4->out_scale && w->g4->out_scale[l]) y->out_scale = *w->g4->out_scale[l];
-        if (m->ne > 0 && host_layer(m->host ? m->host->layers : NULL, l)) {
+        y->moe = m->ne > 0 && moe_layer_is_moe(mc, l);
+        if (y->moe && host_layer(m->host ? m->host->layers : NULL, l)) {
             /* The MoE split: the host runs this layer's FFN from the mmap. */
-        } else if (m->ne > 0) {
+        } else if (y->moe) {
             int g13 = w->expert_w13_quant_per_layer[l], g2 = w->expert_w2_quant_per_layer[l];
             y->te13 = expert_type(g13);
             y->te2 = expert_type(g2);
@@ -2761,6 +2979,10 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             if (!y->router || !y->e1 || !y->e2 || !y->e3) FAIL("out of device memory uploading the experts");
             const size_t ne = (size_t)m->ne, eh = (size_t)m->ehid;
             if (w->moe_gate_b && w->moe_gate_b[l]) y->rb = upload(m, w->moe_gate_b[l], ne * 4);
+            if (w->moe_probs_b && w->moe_probs_b[l]) {
+                y->psb = upload(m, w->moe_probs_b[l], ne * 4);
+                if (!y->psb) FAIL("out of device memory uploading the expert selection bias");
+            }
             if (w->moe_b1 && w->moe_b1[l]) y->eb1 = upload(m, w->moe_b1[l], ne * eh * 4);
             if (w->moe_b3 && w->moe_b3[l]) y->eb3 = upload(m, w->moe_b3[l], ne * eh * 4);
             if (w->moe_b2 && w->moe_b2[l]) y->eb2 = upload(m, w->moe_b2[l], ne * (size_t)dim * 4);
@@ -2806,7 +3028,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             y->rms_att = upload(m, w->rms_att_weight[l], (size_t)dim * 4);
             y->rms_ffn = upload(m, w->rms_ffn_weight[l], (size_t)dim * 4);
         }
-        if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l])
+        /* MLA's rms_attn_sub_norm is its latent's norm (upload_mla's mla_n). */
+        if (!m->mla && w->rms_attn_sub_norm && w->rms_attn_sub_norm[l])
             y->sub_att = upload(m, w->rms_attn_sub_norm[l], (size_t)qd * 4);
         if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l])
             y->sub_ffn = upload(m, w->rms_ffn_sub_norm[l], (size_t)y->hid * 4);
@@ -2837,19 +3060,20 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         }
         if (y->lin)
             m->wt_mask |= 1u << y->tqkv | 1u << y->tz | 1u << y->ta | 1u << y->tb | 1u << y->tout;
-        else
+        else if (!m->mla)   /* MLA's types: upload_mla */
             m->wt_mask |= 1u << y->tq | (y->wk ? 1u << y->tk : 0u) | (y->wv ? 1u << y->tv : 0u) |
                           1u << y->to;
         /* Experts: moe_mm, one kernel; Gemma 4's dense branch beside them: these. */
-        const int dense = m->ne == 0 || y->rsc;
+        const int dense = !y->moe || y->rsc;
         if (dense) m->wt_mask |= 1u << y->t1 | 1u << y->t2 | 1u << y->t3;
         const int lt[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                             w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int k = 0; k < (dense ? 7 : 4); k++) m->q5k_n += lt[k] == WEIGHT_TYPE_Q5K;
         m->q5k_own = q5;
-        if ((!y->lin && (!y->wq || (y->kvd > 0 && !y->wk) || (y->kvd > 0 && w->wv[l] && !y->wv) ||
-                         !y->wo)) ||
-            (m->ne == 0 && (!y->w1 || !y->w2 || !y->w3)) ||
+        if ((!y->lin && !m->mla &&
+             (!y->wq || (y->kvd > 0 && !y->wk) || (y->kvd > 0 && w->wv[l] && !y->wv) ||
+              !y->wo)) ||
+            (!y->moe && (!y->w1 || !y->w2 || !y->w3)) ||
             (!m->q4 && (!y->rms_att || !y->rms_ffn)) ||
             (qn && !y->qn) || (kn && !y->kn) || (w->bo && w->bo[l] && !y->bo) ||
             (w->attn_sinks && w->attn_sinks[l] && !y->sinks) ||
@@ -2926,10 +3150,30 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->yarn_corr[0] = start < 0.0f ? 0.0f : start > hdf - 1.0f ? hdf - 1.0f : start;
         m->yarn_corr[1] = end < 0.0f ? 0.0f : end > hdf - 1.0f ? hdf - 1.0f : end;
     }
+    /* MLA's own RoPE table over its rope width (mla_run_state.c: no frequency factors) and
+     * YaRN bounds (mla_attention.c's yarn_corr_dims over rope). */
+    if (m->mla) {
+        const int rd = m->mla_rope;
+        float *mf = (float *)malloc((size_t)(rd / 2) * sizeof(float));
+        if (!mf) FAIL("out of memory");
+        g_host->rope_freqs(mf, rd, cfg->rope_theta > 0.0f ? cfg->rope_theta : 10000.0f, NULL, 0);
+        m->mla_freq = upload(m, mf, (size_t)(rd / 2) * 4);
+        free(mf);
+        if (!m->mla_freq) FAIL("out of device memory (RoPE table)");
+        const float pi = 3.14159265358979323846f, log_base = logf(cfg->rope_theta);
+        const float rdf = (float)rd, ctx = (float)cfg->rope_orig_ctx_len;
+        float start = floorf(rdf * logf(ctx / (cfg->rope_yarn_beta_fast * 2.0f * pi)) /
+                             (2.0f * log_base));
+        float end = ceilf(rdf * logf(ctx / (cfg->rope_yarn_beta_slow * 2.0f * pi)) /
+                          (2.0f * log_base));
+        m->mla_corr[0] = start < 0.0f ? 0.0f : start > rdf - 1.0f ? rdf - 1.0f : start;
+        m->mla_corr[1] = end < 0.0f ? 0.0f : end > rdf - 1.0f ? rdf - 1.0f : end;
+    }
     size_t kv_elems = (size_t)n_slots * (size_t)m->pos_elems * (size_t)max_seq;
     size_t kv_bytes = kv_elems * (m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1);
     m->kc = scratch(m, kv_bytes);
-    m->vc = scratch(m, kv_bytes);
+    /* Absorbed MLA keeps one row a position, K and V at once: no V cache. */
+    m->vc = m->mla ? NULL : scratch(m, kv_bytes);
     if (m->kvt == VK_KV_Q8) {
         m->kcs = scratch(m, kv_elems / 16);
         m->vcs = scratch(m, kv_elems / 16);
@@ -2939,6 +3183,27 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * (size_t)m->qd * 4);
     m->k = scratch(m, R * kvd * 4); m->v = scratch(m, R * kvd * 4); m->att = scratch(m, R * (size_t)m->qd * 4);
     m->hb = scratch(m, R * hid * 4); m->hb2 = scratch(m, R * hid * 4);
+    if (m->mla) {
+        /* record_mla's rows (VkModel.mla's comment) and mpick: entry r * nq + h is head h.
+         * Its (row, head) entries sort into the MoE sort buffers (below). */
+        const size_t nq = (size_t)m->nq, kw = (size_t)(m->mla_lora + m->mla_rope);
+        const size_t E = R * nq;
+        m->mq = scratch(m, E * (size_t)(m->mla_nope + m->mla_rope) * 4);
+        m->mqn_s = scratch(m, E * (size_t)m->mla_nope * 4);
+        m->mqa_s = scratch(m, E * kw * 4);
+        m->mla_in = scratch(m, R * kw * 4);
+        m->mlat = scratch(m, E * (size_t)m->mla_lora * 4);
+        if (m->mla_ql > 0) m->mqr = scratch(m, R * (size_t)m->mla_ql * 4);
+        int *pk = (int *)malloc(E * sizeof(int));
+        if (!pk) FAIL("out of memory");
+        for (size_t i = 0; i < E; i++) pk[i] = (int)(i % nq);
+        m->mpick = upload(m, pk, E * 4);
+        free(pk);
+        if (!m->mq || !m->mqn_s || !m->mqa_s || !m->mla_in || !m->mlat ||
+            (m->mla_ql > 0 && !m->mqr) ||
+            !m->mpick)
+            FAIL("out of device memory (MLA scratch)");
+    }
     if (m->q35) {
         /* q35_state_bytes per slot: these two. */
         const size_t ns = (size_t)n_slots * (size_t)m->n_lin;
@@ -3040,14 +3305,24 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             if (!m->trh) FAIL("out of device memory (trellis scratch)");
         }
     }
+    /* moe_sort's buffers: the experts' (row, pick) entries, and MLA's (row, head) ones
+     * (record_mla), at the larger of the two counts. */
+    if (m->moe_pipes || m->mla) {
+        const size_t Ee = m->moe_pipes ? R * (size_t)m->top_k : 0, Em = m->mla ? R * (size_t)m->nq : 0;
+        const size_t Es = Ee > Em ? Ee : Em, ns = (size_t)(m->ne > m->nq ? m->ne : m->nq);
+        const int tl = m->moe_pipes ? moe_tiles((int)Ee, m->ne) : 0;
+        const int tm = m->mla ? moe_tiles((int)Em, m->nq) : 0;
+        m->eid = scratch(m, Es * 4); m->exr = scratch(m, Es * 4); m->eer = scratch(m, Es * 4);
+        m->eofs = scratch(m, (ns + 1) * 4);
+        m->etl = scratch(m, (size_t)(tl > tm ? tl : tm) * 4);
+        if (!m->eid || !m->exr || !m->eer || !m->eofs || !m->etl)
+            FAIL("out of device memory (MoE scratch)");
+    }
     if (m->moe_pipes) {
         /* Per (row, pick) entry: the expert's hidden pair and its output. */
         size_t E = R * (size_t)m->top_k;
         m->rlog = scratch(m, R * (size_t)m->ne * 4);
         m->pick = scratch(m, E * 4); m->wgt = scratch(m, E * 4);
-        m->eid = scratch(m, E * 4); m->exr = scratch(m, E * 4); m->eer = scratch(m, E * 4);
-        m->eofs = scratch(m, ((size_t)m->ne + 1) * 4);
-        m->etl = scratch(m, (size_t)moe_tiles((int)E, m->ne) * 4);
         m->eh = scratch(m, E * (size_t)m->ehid * 4); m->eh2 = scratch(m, E * (size_t)m->ehid * 4);
         m->ey = scratch(m, E * (size_t)dim * 4);
         if (m->shid > 0) {
@@ -3089,7 +3364,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     /* x rows, then pos, slot, attn_rows blocks (2 per row at most) and
      * attn's row map, R ints each but blocks. */
     m->meta = vk_buf_new(vk, R * (size_t)dim * 4 + 5 * R * 4, VK_BUF_UPLOAD);
-    if (!m->freq || !m->kc || !m->vc || !m->x || !m->xb || !m->q || !m->k || !m->v || !m->att ||
+    if (!m->freq || !m->kc || (!m->vc && !m->mla) || !m->x || !m->xb || !m->q || !m->k ||
+        !m->v || !m->att ||
         !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
         ((!m->last || m->host) && !m->hidden_host) || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
@@ -3141,7 +3417,9 @@ static size_t qsa_bytes_per_pos(const MoEConfig *mc, int layers) {
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv) {
     if (!cfg || l0 < 0 || l1 <= l0) return 0;
     const PartShape ps = part_shape(cfg, mc, l0, l1);
-    return (size_t)2 * ps.pos_elems * kv_sixteenths(kv_kind(kv, ps.q8_hd)) / 16 +
+    /* K and V a position, or MLA's one row that is both (record_mla). */
+    const size_t copies = mc && mc->has_mla ? 1 : 2;
+    return copies * ps.pos_elems * kv_sixteenths(kv_kind(kv, ps.q8_hd)) / 16 +
            qsa_bytes_per_pos(mc, qsa_layer_count(mc, l0, l1));
 }
 
@@ -3165,6 +3443,28 @@ static size_t proj_dev_bytes(const void *src, int t, int q5k, int n, int d) {
 }
 
 /* What upload_linear uploads for Qwen3.5's linear layer l. */
+/* An MLA layer's attention weights as upload_mla stores them (q5k as proj_dev_bytes). */
+static size_t mla_dev_bytes(const TransformerWeights *w, const MoEConfig *mc, int l, int dim,
+                            int nq, int q5k) {
+    const int lora = mc->kv_lora_rank, rope = mc->qk_rope_head_dim, nope = mc->qk_nope_head_dim;
+    const int vd = mc->v_head_dim, ql = mc->q_lora_rank > 0 ? mc->q_lora_rank : 0;
+    const int qw = nope + rope;
+    size_t b = 0;
+    if (ql > 0) {
+        b += proj_dev_bytes(w->mla_wq_a[l], w->mla_wq_a_type[l], q5k, dim, ql);
+        b += (size_t)ql * 4;
+        b += proj_dev_bytes(w->mla_wq_b[l], w->mla_wq_b_type[l], q5k, ql, nq * qw);
+    } else {
+        b += proj_dev_bytes(w->mla_wq[l], w->mla_wq_type[l], q5k, dim, nq * qw);
+    }
+    b += proj_dev_bytes(w->mla_wkv_a[l], w->mla_wkv_a_type[l], q5k, dim, lora + rope);
+    b += (size_t)lora * 4;
+    b += (size_t)nq * device_weight_bytes(mla_stack_type(w->mla_wk_b_type[l]), nope, lora);
+    b += (size_t)nq * device_weight_bytes(mla_stack_type(w->mla_wv_b_type[l]), lora, vd);
+    b += proj_dev_bytes(w->wo[l], w->wo_type[l], q5k, nq * vd, dim);
+    return b;
+}
+
 static size_t q35_linear_dev_bytes(const TransformerWeights *w, const MoEConfig *mc, int l,
                                    int dim, int q5k) {
     const int ss = mc->ssm_state_size, nv = mc->ssm_time_step_rank, vd = mc->ssm_inner_size;
@@ -3187,8 +3487,8 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
                               int *tr_wide) {
     const int dim = cfg->dim, hd = layer_hd(cfg, mc, l);
     const int hid = w->ffn_dim ? w->ffn_dim[l] : cfg->hidden_dim;   /* as Layer.hid */
-    const int qd = hd * cfg->n_heads, kvd = hd * layer_nk(cfg, l);
-    const int moe = mc && mc->is_moe;
+    const int qd = hd * cfg->n_heads, kvd = hd * layer_nk(cfg, mc, l);
+    const int moe = mc && moe_layer_is_moe(mc, l);
     const void *src[7] = { w->wq[l], w->wk[l], w->wv[l], w->wo[l], w->w1[l], w->w2[l], w->w3[l] };
     const int ty[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                         w->w1_type[l], w->w2_type[l], w->w3_type[l] };
@@ -3199,12 +3499,14 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     /* Step 1: the projections, as upload_proj stores them (a Gated
      * DeltaNet layer's: upload_linear's). */
     if (lin) b += q35_linear_dev_bytes(w, mc, l, dim, q5k);
+    const int mla = mc && mc->has_mla;
+    if (mla) b += mla_dev_bytes(w, mc, l, dim, cfg->n_heads, q5k);
     for (int i = 0; i < 7; i++) {
         if (ty[i] == WEIGHT_TYPE_TRELLIS && nin[i] > *tr_wide) *tr_wide = nin[i];
         /* No attn_v: V from K (Gemma 4); none of the four on a Gated DeltaNet layer, no K or
          * V on a layer that reads another's KV; a MoE layer's dense branch only on Gemma 4's
          * GPU layers (upload_g4_moe). */
-        if ((i >= 4 && moe && (host || !g4_moe(w))) || !src[i] || (i < 4 && lin) ||
+        if ((i >= 4 && moe && (host || !g4_moe(w))) || !src[i] || (i < 4 && (lin || mla)) ||
             ((i == 1 || i == 2) && config_kv_source(cfg, l) != l))
             continue;
         b += proj_dev_bytes(src[i], ty[i], q5k, nin[i], dout[i]);
@@ -3224,6 +3526,7 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
         b += ne * (size_t)dim * 4;
         b += 2 * ne * device_weight_bytes(a, dim, eh) + ne * device_weight_bytes(c, eh, dim);
         if (w->moe_gate_b && w->moe_gate_b[l]) b += ne * 4;
+        if (w->moe_probs_b && w->moe_probs_b[l]) b += ne * 4;
         if (w->moe_b1 && w->moe_b1[l]) b += ne * (size_t)eh * 4;
         if (w->moe_b3 && w->moe_b3[l]) b += ne * (size_t)eh * 4;
         if (w->moe_b2 && w->moe_b2[l]) b += ne * (size_t)dim * 4;
@@ -3239,7 +3542,8 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     /* Step 3: the norms (Qwen4's mixers are its norms: q4_dev_bytes), biases and QK-norm
      * weights. */
     if (!w->q4) b += 2 * (size_t)dim * 4;
-    if (w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) b += (size_t)qd * 4;
+    /* MLA keeps its latent's norm in rms_attn_sub_norm (mla_dev_bytes counts it). */
+    if (!mla && w->rms_attn_sub_norm && w->rms_attn_sub_norm[l]) b += (size_t)qd * 4;
     if (w->rms_ffn_sub_norm && w->rms_ffn_sub_norm[l]) b += (size_t)hid * 4;
     if (w->rms_post_att_weight && w->rms_post_att_weight[l]) b += (size_t)dim * 4;
     if (w->rms_post_ffn_weight && w->rms_post_ffn_weight[l]) b += (size_t)dim * 4;
@@ -3356,10 +3660,26 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
     }
     /* A MoE part makes the expert scratch whenever it may run experts:
      * its own, or a split's streamed or cached ones (taken as always). */
-    if (mc && mc->is_moe) {
+    /* The sort buffers (eid, exr, eer, eofs, the tile list) at the larger of the experts' and
+     * MLA's entry counts, as vk_model_create_split makes them. */
+    const int mla = mc && mc->has_mla, moe = mc && mc->is_moe;
+    if (moe || mla) {
+        const size_t Ee = moe ? R * (size_t)mc->num_experts_per_tok : 0, Em = mla ? R * nq : 0;
+        const size_t ne = moe ? (size_t)mc->num_experts : 0, Es = Ee > Em ? Ee : Em;
+        const size_t ns = ne > nq ? ne : nq;
+        const int tl = moe ? moe_tiles((int)Ee, (int)ne) : 0, tm = mla ? moe_tiles((int)Em, (int)nq) : 0;
+        total += 3 * Es * 4 + (ns + 1) * 4 + (size_t)(tl > tm ? tl : tm) * 4;
+    }
+    if (mla) {   /* record_mla's rows and mpick */
+        const size_t E = R * nq, lora = (size_t)mc->kv_lora_rank, rope = (size_t)mc->qk_rope_head_dim;
+        const size_t nope = (size_t)mc->qk_nope_head_dim;
+        total += E * (nope + rope + nope + lora + rope + lora + 1) * 4 + R * (lora + rope) * 4;
+        if (mc->q_lora_rank > 0) total += R * (size_t)mc->q_lora_rank * 4;
+        total += (size_t)mc->qk_rope_head_dim / 2 * 4;   /* mla_freq */
+    }
+    if (moe) {
         const size_t E = R * (size_t)mc->num_experts_per_tok, ne = (size_t)mc->num_experts;
-        total += R * ne * 4 + 5 * E * 4 + (ne + 1) * 4;
-        total += (size_t)moe_tiles((int)E, (int)ne) * 4;   /* moe_mm's tile list */
+        total += R * ne * 4 + 2 * E * 4;   /* rlog, pick, wgt */
         total += E * (2 * (size_t)mc->expert_hidden_dim + dim) * 4;
         int shared = 0;
         for (int l = l0; l < l1; l++) shared |= !host_layer(host, l) && has_shared(w, mc, l);
@@ -3398,7 +3718,7 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
      * (vk_model_set_attention) takes those partials from what the part
      * leaves free, and the part keeps head attention without room. */
     int rctx, rchunk, rwgs;
-    const int gqa = attn_at_create(attn, cfg->n_heads, min_kv_heads(cfg)) == VK_ATTN_GQA;
+    const int gqa = !mla && attn_at_create(attn, cfg->n_heads, min_kv_heads(cfg)) == VK_ATTN_GQA;
     if ((hd == 64 || hd == 128) && !ps.mixed && !rows_split_conf(&rctx, &rchunk, &rwgs) &&
         max_seq >= rctx && !gqa)
         total += R * nq * ROWS_MAX_SPLIT * (hd + 2) * 4;
@@ -3421,6 +3741,7 @@ VkCtx *vk_model_ctx(const VkModel *m) { return m ? m->vk : NULL; }
  * them, and fails, leaving the kind as it was, when they do not fit. */
 int vk_model_set_attention(VkModel *m, int kind) {
     if (!m || (kind != VK_ATTN_HEAD && kind != VK_ATTN_GQA)) return -1;
+    if (kind == VK_ATTN_GQA && m->mla) return -1;   /* attn_mla.comp is MLA's only kernel */
     if (kind == VK_ATTN_GQA && m->nq / min_kv_heads(m->cfg) > ATTN_GQA_MAXG) return -1;
     if (kind == VK_ATTN_GQA && !m->attn_part) {
         m->attn_part = scratch(m, (size_t)m->max_rows * (size_t)m->nq * ATTN_MAX_SPLIT *
@@ -3859,6 +4180,7 @@ typedef struct {
     uint64_t esc;                 /* per-expert weight scale (Gemma 4), 0: none */
     uint64_t rx, out;             /* the router's input and the sum's target, 0: xb and x */
     int set;                      /* 1: the sum overwrites out (Gemma 4's routed branch) */
+    uint64_t sel;                 /* selection-only bias (DeepSeek-V3), 0: none */
 } ExpSet;
 
 static void record_moe_set(VkModel *m, const ExpSet *y, int n);
@@ -3891,7 +4213,8 @@ static void record_shared(VkModel *m, const Layer *y, int n) {
 static void record_moe(VkModel *m, const Layer *y, int n) {
     ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3),
                   vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2, kv_addr(y->rb),
-                  kv_addr(y->eb1), kv_addr(y->eb3), kv_addr(y->eb2), 0, 0, 0, 0, 0, 0 };
+                  kv_addr(y->eb1), kv_addr(y->eb3), kv_addr(y->eb2), 0, 0, 0, 0, 0, 0,
+                  kv_addr(y->psb) };
     if (y->sh1) {
         record_shared(m, y, n);
         es.sy = vk_buf_addr(m->shy);
@@ -3932,7 +4255,7 @@ static void record_g4_moe(VkModel *m, const Layer *y, int n) {
     norm_x(m, y->pre2, n, 0);
     ExpSet es = { vk_buf_addr(y->router), vk_buf_addr(y->e1), vk_buf_addr(y->e3),
                   vk_buf_addr(y->e2), y->te13, y->te2, y->s13, y->s2, 0, 0, 0, 0, 0, 0,
-                  vk_buf_addr(y->esc), vk_buf_addr(m->g4b), vk_buf_addr(m->g4b), 1 };
+                  vk_buf_addr(y->esc), vk_buf_addr(m->g4b), vk_buf_addr(m->g4b), 1, 0 };
     record_moe_set(m, &es, n);
     /* The two branches into x. */
     sub_norm(m, m->g4b, y->pn2, dim, n);
@@ -3956,7 +4279,8 @@ static void record_moe_set(VkModel *m, const ExpSet *y, int n) {
     vk_barrier(m->vk);
     PMoeRoute pr = { vk_buf_addr(m->rlog), vk_buf_addr(m->pick), vk_buf_addr(m->wgt), (uint32_t)n,
                      (uint32_t)m->ne, (uint32_t)k, (uint32_t)m->gating, (uint32_t)m->norm_topk,
-                     m->wscale, y->rb, y->esc };
+                     m->wscale, y->rb, y->esc, y->sel, (uint32_t)m->n_grp,
+                     (uint32_t)m->n_grp_used };
     vk_dispatch(m->vk, m->p_moe_route, &pr, (uint32_t)n, 1, 1);   /* a workgroup per row */
     vk_barrier(m->vk);
     moe_sort_rec(m, vk_buf_addr(m->pick), E, m->ne, k);
@@ -4013,12 +4337,12 @@ static double attn_fmas(const VkModel *m, int n) {
     return proj * n + 2.0 * m->qd * m->step_ctx;
 }
 
-/* A layer's FFN half for n rows: the dense FFN, or n x top-k experts and the router. */
-static double ffn_fmas(const VkModel *m, int n) {
-    if (m->ne > 0)
+/* Layer y's FFN half for n rows: the dense FFN, or n x top-k experts and the router. */
+static double ffn_fmas(const VkModel *m, const Layer *y, int n) {
+    if (y->moe)
         return (double)n * ((double)m->dim * m->ne + 3.0 * m->dim * m->ehid * m->top_k +
                             3.0 * m->dim * m->shid + (m->g4moe ? 3.0 * m->dim * m->hidden : 0));
-    return 3.0 * (double)m->dim * m->hidden * n;
+    return 3.0 * (double)m->dim * y->hid * n;
 }
 
 /* Qwen3.5's [Q | gate] rows (qg, q35_gate.comp): mode 0 copies each head's Q
@@ -4181,6 +4505,118 @@ static void record_linear(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
 }
 
 /* A layer's attention for n rows: x += the attention block's output. */
+
+/* A per-head stack (k_b or v_b: head h's d x n matrix at h x stride) over the (row, head)
+ * entries mla_sort_rec grouped by head: out[r][h] = W_h . x[r][h] for every row and head,
+ * x and out [rows][nq][width]. */
+static void mla_heads_mm(VkModel *m, const VkBuf *w, int wt, size_t stride, const VkBuf *x,
+                         VkBuf *out, int nin, int d, int n) {
+    const int E = n * m->nq;
+    /* Gather and scatter on the entry itself: x's and out's rows are the entries (r * nq +
+     * h), which moe_sort's er holds for each sorted entry (its xr is the row r). */
+    const uint64_t eer = vk_buf_addr(m->eer);
+    PMoeMm p = { vk_buf_addr(w), vk_buf_addr(x), vk_buf_addr(out), vk_buf_addr(m->eid), eer, eer,
+                 (uint64_t)stride, (uint32_t)nin, (uint32_t)d, (uint32_t)E, (uint32_t)wt, 1, 1,
+                 vk_buf_addr(m->etl), 0 };
+    const uint32_t gx = (uint32_t)(d + 63) / 64;
+    if (E <= MOE_MV_ENTRIES && m->moe_mv_on) {
+        vk_dispatch(m->vk, m->p_moe_mv, &p, gx, (uint32_t)E, 1);
+        return;
+    }
+    double per_tile = 32.0 * (double)nin * (double)d;
+    int step = per_tile >= MOE_MM_DISPATCH_FMAS ? 1 : (int)(MOE_MM_DISPATCH_FMAS / per_tile);
+    for (int t0 = 0; t0 < m->etl_n; t0 += step) {
+        int nt = m->etl_n - t0 < step ? m->etl_n - t0 : step;
+        p.t0 = (uint32_t)t0;
+        vk_dispatch(m->vk, m->p_moe_mm, &p, gx, (uint32_t)nt, 1);
+    }
+}
+
+/* An absorbed MLA layer's attention for n rows (mla_absorbed_forward_rows' order): x +=
+ * wo . v_b(attention over the latent cache of q_abs = k_b . q_nope and q_pe). The KV row of
+ * a position is [rmsnorm(c) | rope(k_pe)] (kv_store with one head of lora + rope); each head's
+ * k_b and v_b run as moe_mm "experts" over the step's (row, head) entries, sorted by head once
+ * a step (moe_sort on mpick, h for entry r * nq + h). */
+static void record_mla(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
+                       uint64_t slot_addr) {
+    const Config *cfg = m->cfg;
+    const int dim = m->dim, nq = m->nq, lora = m->mla_lora, rope = m->mla_rope;
+    const int nope = m->mla_nope, vd = m->mla_v, qw = nope + rope, kw = lora + rope;
+    const float eps = cfg->rms_norm_eps;
+    /* Step 1: the input norm, the KV compression and the query (or its LoRA). Both matmuls
+     * on xb run first, on the 8-bit rows block_in left in xq, before the query LoRA's
+     * quant_x of mqr replaces them. */
+    block_in(m, y->rms_att, n,
+             reads_xq(m, m->mla_ql > 0 ? y->tqa : y->tqn, n) || reads_xq(m, y->tml, n));
+    mm(m, y->mla_l, y->tml, m->xb, m->mla_in, dim, kw, n, n, 0);
+    if (m->mla_ql > 0) {
+        mm(m, y->mqa, y->tqa, m->xb, m->mqr, dim, m->mla_ql, n, n, 0);
+        vk_barrier(m->vk);
+        sub_norm(m, m->mqr, y->mqa_n, m->mla_ql, n);
+        quant_x(m, m->mqr, m->mla_ql, n, reads_xq(m, y->tqn, n));
+        mm(m, y->mqn, y->tqn, m->mqr, m->mq, m->mla_ql, nq * qw, n, n, 0);
+    } else {
+        mm(m, y->mqn, y->tqn, m->xb, m->mq, dim, nq * qw, n, n, 0);
+    }
+    vk_barrier(m->vk);
+    /* Step 2: the latent's norm (in place on each row's first lora), then RoPE on q_pe (each
+     * head's last rope of qw) and k_pe (the row's last rope of kw), NORM pairs with YaRN. */
+    PMlaRow pm = { vk_buf_addr(m->mla_in), vk_buf_addr(y->mla_n), 0, (uint32_t)n,
+                   (uint32_t)lora, (uint32_t)kw, 0, 0, 0, eps, 0 };
+    vk_dispatch(m->vk, m->p_mla_row, &pm, (uint32_t)n, 1, 1);
+    PRope ro = { vk_buf_addr(m->mq) + (uint64_t)nope * 4, vk_buf_addr(m->mla_in) +
+                 (uint64_t)lora * 4, pos_addr, vk_buf_addr(m->mla_freq), (uint32_t)n,
+                 (uint32_t)nq, 1u, (uint32_t)rope, 0u,
+                 cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f,
+                 cfg->rope_yarn_ext_factor, cfg->rope_yarn_attn_factor, m->mla_corr[0],
+                 m->mla_corr[1], (uint32_t)rope, (uint32_t)qw, (uint32_t)kw };
+    vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
+    vk_barrier(m->vk);
+    /* Step 3: the cache row [c | k_pe] at each row's position. */
+    PKv pk = { vk_buf_addr(m->mla_in), vk_buf_addr(m->mla_in), vk_buf_addr(m->kc), 0,
+               pos_addr, slot_addr, (uint32_t)n, 1u, (uint32_t)kw,
+               (uint32_t)m->max_seq, (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, 0, 0 };
+    vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
+    /* Step 4: q_abs = k_b[h] . q_nope[h] into each entry's first lora of mqa_s, and q_pe
+     * copied after it; the entries sorted by head once for both stacks. */
+    /* Each entry's q_nope compact (the stacks read rows of their input width), q_pe after
+     * where q_abs goes. */
+    PMlaRow pc = { vk_buf_addr(m->mq), 0, vk_buf_addr(m->mqn_s), (uint32_t)(n * nq),
+                   (uint32_t)nope, (uint32_t)qw, 0, (uint32_t)nope, 0, 0.0f, 1u };
+    vk_dispatch(m->vk, m->p_mla_row, &pc, (uint32_t)(n * nq), 1, 1);
+    PMlaRow pe = { vk_buf_addr(m->mq), 0, vk_buf_addr(m->mqa_s), (uint32_t)(n * nq),
+                   (uint32_t)rope, (uint32_t)qw, (uint32_t)nope, (uint32_t)kw, (uint32_t)lora,
+                   0.0f, 1u };
+    vk_dispatch(m->vk, m->p_mla_row, &pe, (uint32_t)(n * nq), 1, 1);
+    moe_sort_rec(m, vk_buf_addr(m->mpick), n * nq, nq, 1);
+    vk_barrier(m->vk);
+    mla_heads_mm(m, y->mkb, y->tkb, y->skb, m->mqn_s, m->mlat, nope, lora, n);
+    vk_barrier(m->vk);
+    PMlaRow pa_ = { vk_buf_addr(m->mlat), 0, vk_buf_addr(m->mqa_s), (uint32_t)(n * nq),
+                    (uint32_t)lora, (uint32_t)lora, 0, (uint32_t)kw, 0, 0.0f, 1u };
+    vk_dispatch(m->vk, m->p_mla_row, &pa_, (uint32_t)(n * nq), 1, 1);
+    vk_barrier(m->vk);
+    /* Step 5: the attention, a workgroup per (row, head), into each entry's latent sum. */
+    PAttnMla pa = { vk_buf_addr(m->mqa_s), vk_buf_addr(m->kc), pos_addr, slot_addr,
+                    vk_buf_addr(m->mlat), (uint32_t)n, (uint32_t)nq, (uint32_t)kw,
+                    (uint32_t)lora, (uint32_t)m->max_seq, (uint32_t)y->kv_ofs,
+                    (uint32_t)m->pos_elems, m->mla_scale };
+    vk_dispatch(m->vk, m->p_attn_mla, &pa, (uint32_t)n, (uint32_t)nq, 1);
+    vk_barrier(m->vk);
+    /* Step 6: each head's v_b over its latent sum into att, then x += wo . att. */
+    mla_heads_mm(m, y->mvb, y->tvb, y->svb, m->mlat, m->att, lora, vd, n);
+    vk_barrier(m->vk);
+    quant_x(m, m->att, nq * vd, n, reads_xq(m, y->to, n));
+    if (cfg->residual_scale > 0.0f) {
+        mm(m, y->wo, y->to, m->att, m->xb, nq * vd, dim, n, n, 0);
+        vk_barrier(m->vk);
+        scale_rows(m, m->xb, n * dim, 0, cfg->residual_scale);
+        add_rows(m, m->x, m->xb, n * dim);
+        return;
+    }
+    mm(m, y->wo, y->to, m->att, m->x, nq * vd, dim, n, n, 1);
+    vk_barrier(m->vk);
+}
 /* Qwen4's indexer on full layer y (qwen4_qsa_rows, the CUDA module's record_qsa): every
  * row's raw key into its slot's keys, the blocks the rows complete pooled, then each row's
  * queries normed and rotated, its blocks scored and picked (qsa_pick.comp: none while the
@@ -4212,7 +4648,7 @@ static void record_qsa(VkModel *m, const Layer *y, int n, float scale, uint64_t 
     vk_barrier(m->vk);
     PRope ro = { vk_buf_addr(m->qsa_q), vk_buf_addr(m->qsa_q), pos_addr, vk_buf_addr(m->freq),
                  (uint32_t)n, (uint32_t)m->qsa_h, 0, (uint32_t)d, 1u, 1.0f, 0.0f, 1.0f,
-                 m->yarn_corr[0], m->yarn_corr[1], (uint32_t)m->qsa_rot };
+                 m->yarn_corr[0], m->yarn_corr[1], (uint32_t)m->qsa_rot, 0, 0 };
     vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
     PQsaPick pk = { vk_buf_addr(m->qsa_q), pool, pos_addr, slot_addr, vk_buf_addr(m->qsa_score),
@@ -4437,6 +4873,8 @@ unsigned vk_model_extras(const VkModel *m, const char *why[2]) {
                                        "Qwen4 (nor on the CPU)"
                    : m->g4_pw > 0 || m->w->g4 ? "LoRA adapters and steering do not run on a "
                                                 "Vulkan Gemma 4 part yet"
+                   : m->mla ? "LoRA adapters and steering do not run on a Vulkan MLA "
+                              "(DeepSeek-V2/V3) part yet"
                    : NULL;
     if (why) why[0] = why[1] = no;
     return no ? 0u : (unsigned)(DV_STEP_LORA | DV_STEP_STEER);
@@ -4539,7 +4977,7 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
                  plain ? 1.0f : cfg->rope_freq_scale > 0.0f ? cfg->rope_freq_scale : 1.0f,
                  plain ? 0.0f : cfg->rope_yarn_ext_factor,
                  plain ? 1.0f : cfg->rope_yarn_attn_factor, m->yarn_corr[0],
-                 m->yarn_corr[1], (uint32_t)(own ? hd : m->rot) };
+                 m->yarn_corr[1], (uint32_t)(own ? hd : m->rot), 0, 0 };
     /* SmolLM3's NoPE layers leave Q and K unrotated (qwen3moe_attention.c's q3_rope). */
     if (!config_layer_is_nope(cfg, m->l0 + l)) {
         vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
@@ -4844,6 +5282,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (m->n_tap) record_tap(m, l, n);
         if (m->q4) record_q4_pre(m, y, l, n, split, chunk, pos_addr, slot_addr);
         else if (y->lin) record_linear(m, y, n, pos_addr, slot_addr);
+        else if (m->mla) record_mla(m, y, n, pos_addr, slot_addr);
         else record_attn(m, y, l, n, split, chunk, pos_addr, slot_addr);
         if (host_layer(m->host ? m->host->layers : NULL, m->l0 + l)) {
             /* Qwen4's host FFN reads its mixer's output (xb), the others x. */
@@ -4858,15 +5297,15 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
             *stop = l;
             return n;
         }
-        if (submit_cut(m, ffn_fmas(m, n))) return 0;
+        if (submit_cut(m, ffn_fmas(m, y, n))) return 0;
         if (y->rsc) {
             record_g4_moe(m, y, n);
             continue;
         }
         block_in(m, y->rms_ffn, n,
-                 m->ne == 0 ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
-                            : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
-        if (m->ne > 0) {
+                 !y->moe ? reads_xq(m, y->t1, n) || reads_xq(m, y->t3, n)
+                         : y->sh1 && (reads_xq(m, y->tsh1, n) || reads_xq(m, y->tsh3, n)));
+        if (y->moe) {
             record_moe(m, y, n);
             if (m->q4) record_q4_post(m, n);
             if (m->steer_on) record_steer(m, l, n);
@@ -5176,7 +5615,7 @@ static void record_stream_ffn(VkModel *m, const Layer *y, int i, int n) {
     vk_dispatch(m->vk, m->p_rms, &pf, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
     ExpSet es = { base + sl->router, base + sl->e1, base + sl->e3, base + sl->e2,
-                  sl->te13, sl->te2, sl->s13, sl->s2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+                  sl->te13, sl->te2, sl->s13, sl->s2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     record_moe_set(m, &es, n);
 }
 
@@ -5983,9 +6422,9 @@ static int forward_begin(VkModel *m, const int *tokens, const float *x, const in
     }
     m->sub_work = 0;
     m->cut_failed = 0;
-    m->cut_on = m->submit_fmas > 0 && !m->host &&
-                m->n_layers * (attn_fmas(m, n) + ffn_fmas(m, n)) +
-                (double)wanted * m->dim * m->vocab > m->submit_fmas;
+    double work = (double)wanted * m->dim * m->vocab;
+    for (int l = 0; l < m->n_layers; l++) work += attn_fmas(m, n) + ffn_fmas(m, &m->L[l], n);
+    m->cut_on = m->submit_fmas > 0 && !m->host && work > m->submit_fmas;
     int dim = m->dim;
     /* Host side: embeddings (or the previous part's rows), positions, slots
      * into the mapped meta buffer. */
@@ -6279,8 +6718,9 @@ static size_t kv_row_bytes(const VkModel *m, size_t n) {
 }
 
 int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos) {
-    /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. */
-    if (!m || m->q35) return -1;
+    /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. MLA's one row
+     * (K = V) has no export form yet. */
+    if (!m || m->q35 || m->mla) return -1;
     *type = m->kvt;
     *bytes_per_pos = 2u * kv_row_bytes(m, (size_t)m->pos_elems);
     return 0;
@@ -6444,11 +6884,11 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
 }
 
 int vk_model_kv_read(VkModel *m, int slot, int p0, int p1, void *dst) {
-    if (!m || m->q35) return -1;
+    if (!m || m->q35 || m->mla) return -1;
     return kv_io(m, slot, p0, p1, (unsigned char *)dst, NULL);
 }
 
 int vk_model_kv_write(VkModel *m, int slot, int p0, int p1, const void *src) {
-    if (!m || m->q35) return -1;
+    if (!m || m->q35 || m->mla) return -1;
     return kv_io(m, slot, p0, p1, NULL, (const unsigned char *)src);
 }

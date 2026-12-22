@@ -1,0 +1,34 @@
+#version 450
+// MLA's row helpers (record_mla, 2026-12-21), a workgroup per row:
+//   mode 0: x[r][0 .. n) = rmsnorm(x[r][0 .. n)) * w in place, rows of xs elements (the KV
+//           compression's latent, before its rope key in the same row): mla_absorbed_write's
+//           tn_rmsnorm over kv_lora_rank.
+//   mode 1: out[r][oo .. oo + n) = x[r][xo .. xo + n), rows of xs and os elements: each head's
+//           roped q_pe after its q_abs in the attention's query row.
+// rmsnorm.comp's sum and scale expressions, so a row gets its bits.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(push_constant, scalar) uniform P {
+    uint64_t x, w, out_;
+    uint rows, n, xs, xo, os, oo;
+    float eps;
+    uint mode;
+} p;
+void main() {
+    uint r = gl_WorkGroupID.x;
+    if (r >= p.rows) return;
+    F32Buf X = F32Buf(p.x);
+    if (p.mode == 1u) {
+        F32Buf O = F32Buf(p.out_);
+        for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL)
+            O.v[r * p.os + p.oo + i] = X.v[r * p.xs + p.xo + i];
+        return;
+    }
+    F32Buf W = F32Buf(p.w);
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) { float v = X.v[r * p.xs + i]; ss += v * v; }
+    ss = wg_sum(ss);
+    float sc = 1.0 / sqrt(ss / float(p.n) + p.eps);
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL)
+        X.v[r * p.xs + i] = X.v[r * p.xs + i] * sc * W.v[i];
+}

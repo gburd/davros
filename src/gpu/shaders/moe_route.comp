@@ -28,10 +28,16 @@ layout(push_constant, scalar) uniform P {
     float scale;
     uint64_t bias;                    // [ne] logit bias, 0 = none
     uint64_t escale;                  // [ne] per-expert weight scale, 0 = none
+    uint64_t sel;                     // [ne] selection-only bias (DeepSeek-V3), 0 = none
+    uint n_grp, n_grp_used;           // expert groups and the best ones kept; n_grp <= 1: none
 } p;
 #define MAXK 16
 #define MAXE 512                      // vk_model.c's MOE_MAXE
+#define MAXG 64                       // vk_model.c's MOE_MAXG
 shared float pv[MAXE];                // the row's probabilities (gating 2: its biased logits)
+shared float sk[MAXE];                // the pick keys: pv, plus sel, masked to the kept groups
+shared float gs[MAXG];
+shared uint gk[MAXG];
 shared int ps[MAXK];                  // the picks in pick order
 shared float pw[MAXK];
 shared float zs;
@@ -64,17 +70,51 @@ void main() {
         for (uint e = t; e < p.ne; e += LOCAL) pv[e] = 1.0 / (1.0 + exp(-pv[e]));
     }
     if (t < MAXK) { ps[t] = -1; pw[t] = -3.402823e38; }
+    // DeepSeek-V3 (2026-12-21): the picks rank by the probability plus a selection-only bias
+    // (sel: 0 = none) within the n_grp_used best of n_grp groups of consecutive experts (a
+    // group scores its two best, as moe_router.c's mask_expert_groups); the weights stay the
+    // probabilities. A selected-against expert's key is -FLT_MAX: never picked.
+    if (p.sel != 0ul || p.n_grp > 1u) {
+        barrier();
+        F32Buf SB = F32Buf(p.sel != 0ul ? p.sel : p.logits + uint64_t(r) * p.ne * 4u);
+        float sbs = p.sel != 0ul ? 1.0 : 0.0;
+        for (uint e = t; e < p.ne; e += LOCAL) sk[e] = pv[e] + sbs * SB.v[e];
+        barrier();
+        if (p.n_grp > 1u && p.n_grp_used > 0u && p.n_grp_used < p.n_grp && p.ne % p.n_grp == 0u) {
+            uint per = p.ne / p.n_grp;
+            for (uint g = t; g < p.n_grp; g += LOCAL) {
+                float a = -3.402823e38, b = -3.402823e38;
+                for (uint i = 0u; i < per; i++) {
+                    float v = sk[g * per + i];
+                    if (v > a) { b = a; a = v; } else if (v > b) b = v;
+                }
+                gs[g] = per > 1u ? a + b : a;
+            }
+            barrier();
+            for (uint g = t; g < p.n_grp; g += LOCAL) {
+                uint rank = 0u;   // top_k_select's order: higher score, then lower index
+                for (uint f = 0u; f < p.n_grp; f++)
+                    if (gs[f] > gs[g] || (gs[f] == gs[g] && f < g)) rank++;
+                gk[g] = rank < p.n_grp_used && gs[g] > -3.402823e38 ? 1u : 0u;
+            }
+            barrier();
+            for (uint e = t; e < p.ne; e += LOCAL)
+                if (gk[e / per] == 0u) sk[e] = -3.402823e38;
+        }
+    } else {
+        for (uint e = t; e < p.ne; e += LOCAL) sk[e] = pv[e];
+    }
     barrier();
     // Each expert's rank: the experts that come before it in pick order.
     for (uint e = t; e < p.ne; e += LOCAL) {
-        float v = pv[e];
+        float v = sk[e];
         if (!(v > -3.402823e38)) continue;
         uint rank = 0u;
         for (uint f = 0u; f < p.ne && rank < p.k; f++) {
-            float u = pv[f];
+            float u = sk[f];
             if (u > v || (u == v && f < e)) rank++;
         }
-        if (rank < p.k) { ps[rank] = int(e); pw[rank] = v; }
+        if (rank < p.k) { ps[rank] = int(e); pw[rank] = pv[e]; }
     }
     barrier();
     if (t != 0u) return;

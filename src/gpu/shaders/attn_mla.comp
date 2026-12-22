@@ -1,0 +1,65 @@
+#version 450
+// Absorbed multi-head latent attention (DeepSeek-V2/V3, MLA; 2026-12-21) for one (row, head) per
+// workgroup over positions 0..pos of the row's slot, as mla_attention.c's mla_absorbed_items:
+//   s[t] = (q_abs . c[t] + q_pe . k_pe[t]) * scale,  out = sum_t softmax(s)[t] c[t]
+// The cache keeps one row of W = lora + rope elements a position ([c | k_pe], kv_store.comp's K
+// layout [W / 4][pos][4] with one KV head): c serves as both the key's first lora elements and
+// the value. q [rows x nq*W] holds each head's [q_abs | q_pe]; out [rows x nq*lora] each head's
+// latent sum, which v_b projects afterwards. Online softmax over tiles of TILE positions, as
+// attn.comp: the score loop takes one position per thread (vec4 loads of the row); the value
+// loop gives each thread one vec4 of the lora output dims and walks the tile's positions. F32 or
+// F16 elements (KVT); W % 4 == 0, lora % 4 == 0, lora / 4 <= LOCAL.
+#include "common.glsl"
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint KVT = KV_F32;
+layout(push_constant, scalar) uniform P {
+    uint64_t q, kc, pos, slot, out_;
+    uint rows, nq, w, lora, max_seq, kv_ofs, pos_elems;
+    float scale;
+} p;
+#define TILE 256
+#define MAXW4 160   // W / 4 for W up to 640 (DeepSeek's 576)
+shared float sc[TILE];
+shared vec4 qv[MAXW4];
+void main() {
+    uint r = gl_WorkGroupID.x, h = gl_WorkGroupID.y, lid = gl_LocalInvocationID.x;
+    if (r >= p.rows || h >= p.nq) return;
+    I32Buf POS = I32Buf(p.pos), SL = I32Buf(p.slot);
+    uint n_ctx = uint(POS.v[r]) + 1, sl = uint(SL.v[r]);
+    const uint w4 = p.w / 4u, l4 = p.lora / 4u;
+    uint64_t base = (uint64_t(sl) * p.pos_elems + p.kv_ofs) * p.max_seq;
+    uint64_t kb = p.kc + base * kv_esz(KVT);
+    uint qo = (r * p.nq + h) * p.w;
+    V4Buf Q = V4Buf(p.q + uint64_t(qo) * 4ul);
+    for (uint d = lid; d < w4; d += LOCAL) qv[d] = Q.v[d];
+    barrier();
+    vec4 acc = vec4(0.0);
+    float m = -3.402823e38, l = 0.0;
+    for (uint t0 = 0; t0 < n_ctx; t0 += TILE) {
+        uint nt = min(TILE, n_ctx - t0);
+        for (uint t = lid; t < nt; t += LOCAL) {
+            float s = 0.0;
+            for (uint d = 0; d < w4; d++)
+                s += dot(qv[d], kv_k4(kb, kb, d, t0 + t, p.max_seq, KVT));
+            sc[t] = s * p.scale;
+        }
+        barrier();
+        float tm = -3.402823e38;
+        for (uint t = lid; t < nt; t += LOCAL) tm = max(tm, sc[t]);
+        tm = wg_max(tm);
+        float mn = max(m, tm);
+        float corr = exp(m - mn);
+        acc *= corr; l *= corr;
+        float ls = 0.0;
+        for (uint t = lid; t < nt; t += LOCAL) { float e = exp(sc[t] - mn); sc[t] = e; ls += e; }
+        ls = wg_sum(ls);
+        barrier();                             // sc[] holds the weights now
+        l += ls;
+        m = mn;
+        if (lid < l4)
+            for (uint t = 0; t < nt; t++)
+                acc += sc[t] * kv_k4(kb, kb, lid, t0 + t, p.max_seq, KVT);
+        barrier();
+    }
+    if (lid < l4) V4Buf(p.out_ + (uint64_t(r * p.nq + h) * p.lora) * 4ul).v[lid] = acc / l;
+}

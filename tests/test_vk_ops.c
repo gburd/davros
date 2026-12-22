@@ -33,6 +33,7 @@
 #include "gpu/vk_model.h"
 #include "math/matmul_trellis.h"
 #include "math/rope.h"
+#include "transformer/moe_router.h"
 #include "transformer/mxfp4_dot.h"
 #include "quant/rht.h"
 #include "quant/trellis.h"
@@ -572,7 +573,7 @@ static void test_moe_sort_tiles(VkCtx *vk) {
  * picks exactly, the values within 1e-6 relative. */
 static void test_gpt_oss_moe(VkCtx *vk) {
     typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
-                     uint64_t bias, escale; } PRoute;
+                     uint64_t bias, escale, sel; uint32_t n_grp, n_grp_used; } PRoute;
     typedef struct { uint64_t out, b, eid, er; uint32_t rows, d, scatter; } PBias;
     typedef struct { uint64_t g, u; uint32_t n, act, w, us; } PSilu;
     enum { R = 5, NE = 32, K = 4, D = 24, E = R * K, N = 64 };
@@ -603,7 +604,7 @@ static void test_gpt_oss_moe(VkCtx *vk) {
         vk_upload(vk, bi, 0, eid, sizeof(eid)); vk_upload(vk, bi, sizeof(eid), er, sizeof(er));
         vk_upload(vk, bg, 0, g, sizeof(g)); vk_upload(vk, bu, 0, u, sizeof(u));
         PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp), vk_buf_addr(bw), R, NE, K, 2, 0, 0.0f,
-                     vk_buf_addr(bbias), 0 };
+                     vk_buf_addr(bbias), 0, 0, 0, 0 };
         PBias b = { vk_buf_addr(by), vk_buf_addr(beb), vk_buf_addr(bi),
                     vk_buf_addr(bi) + sizeof(eid), E, D, (uint32_t)scatter };
         PSilu c = { vk_buf_addr(bg), vk_buf_addr(bu), N, 3, 0, 0 };
@@ -672,7 +673,7 @@ static float route_logit(int fill) {
 
 static void test_moe_route(VkCtx *vk) {
     typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
-                     uint64_t bias, escale; } PRoute;
+                     uint64_t bias, escale, sel; uint32_t n_grp, n_grp_used; } PRoute;
     enum { R = 9, NE = 512, K = 8, NNE = 7 };
     static const int nes[NNE] = { 8, 32, 60, 64, 128, 256, 512 }, ks[] = { 1, 2, 4, 6, 8 };
     const uint32_t l1[1] = { 64 }, l4[1] = { 256 };
@@ -706,7 +707,8 @@ static void test_moe_route(VkCtx *vk) {
             for (int v = 0; v < 3; v++) {
                 PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp) + v * part,
                              vk_buf_addr(bw) + v * part, R, (uint32_t)ne, (uint32_t)k,
-                             (uint32_t)gating, (uint32_t)norm, norm ? 0.0f : 2.5f, b, e };
+                             (uint32_t)gating, (uint32_t)norm, norm ? 0.0f : 2.5f, b, e, 0, 0,
+                             0 };
                 if (v == 0) vk_dispatch(vk, ref, &a, (R + 63) / 64, 1, 1);
                 else vk_dispatch(vk, pr[v - 1], &a, R, 1, 1);
             }
@@ -732,6 +734,75 @@ static void test_moe_route(VkCtx *vk) {
     free(lg);
 }
 
+/* moe_route.comp's DeepSeek-V3 routing (2026-12-21, row 5-10): sigmoid gating, a selection-only
+ * bias (exp_probs_b) and group-limited routing (8 groups, the best 4 kept), renormalised and
+ * scaled, against moe_router.c's moe_router_select: the picks exactly and the weights within
+ * 1e-6 relative, on 9 rows of 256 experts top 8 and 64 experts top 4, groups on and off, on
+ * uniform logits and on a grid of halves (ties). Each check fails when its piece is dropped:
+ * without the bias or the groups the picks differ. */
+static void test_moe_route_v3(VkCtx *vk) {
+    typedef struct { uint64_t logits, pick, wgt; uint32_t rows, ne, k, gating, norm; float scale;
+                     uint64_t bias, escale, sel; uint32_t n_grp, n_grp_used; } PRoute;
+    enum { R = 9, NE = 256, K = 8 };
+    const uint32_t l4[1] = { 256 };
+    VkPipe *pr = vk_pipe_new(vk, VKS_MOE_ROUTE, VKS_MOE_ROUTE_LEN, sizeof(PRoute), l4, 1);
+    float *lg = (float *)malloc((size_t)R * NE * 4), sel[NE];
+    VkBuf *bl = vk_buf_new(vk, (size_t)R * NE * 4, 0), *bs = vk_buf_new(vk, NE * 4, 0);
+    VkBuf *bp = vk_buf_new(vk, R * K * 4, 0), *bw = vk_buf_new(vk, R * K * 4, 0);
+    int ok = pr && lg && bl && bs && bp && bw, cases = 0, bad = 0, nobias = 0, nogroup = 0;
+    TEST_ASSERT(ok, "moe_route (DeepSeek-V3) pipeline and buffers");
+    for (int c = 0; ok && c < 2 * 2 * 2; c++) {
+        const int ne = c % 2 ? 64 : NE, k = c % 2 ? 4 : K, grp = c / 2 % 2 ? 8 : 0;
+        const int fill = c / 4;
+        for (int i = 0; i < R * ne; i++) lg[i] = route_logit(fill);
+        for (int i = 0; i < ne; i++) sel[i] = 0.5f * frand();
+        vk_upload(vk, bl, 0, lg, (size_t)R * ne * 4);
+        vk_upload(vk, bs, 0, sel, (size_t)ne * 4);
+        PRoute a = { vk_buf_addr(bl), vk_buf_addr(bp), vk_buf_addr(bw), R, (uint32_t)ne,
+                     (uint32_t)k, 1, 1, 2.5f, 0, 0, vk_buf_addr(bs), (uint32_t)grp, 4 };
+        vk_begin(vk);
+        vk_dispatch(vk, pr, &a, R, 1, 1);
+        ok = vk_submit_wait(vk) == 0;
+        int p[R * K];
+        float w[R * K];
+        ok = ok && vk_download(vk, bp, 0, p, (size_t)R * k * 4) == 0 &&
+             vk_download(vk, bw, 0, w, (size_t)R * k * 4) == 0;
+        for (int r = 0; ok && r < R; r++) {
+            float sc[NE], cw[K], s2[NE], w2[K];
+            int cp[K], p2[K];
+            const MoERouterOpts o = { MOE_GATING_SIGMOID, 1, 2.5f, sel, NULL, grp, 4 };
+            memcpy(sc, lg + (size_t)r * ne, (size_t)ne * 4);
+            moe_router_select(sc, cp, cw, ne, k, &o);
+            for (int i = 0; i < k; i++) {
+                const float d = fabsf(cw[i] - w[r * k + i]);
+                bad += cp[i] != p[r * k + i] || d > 1e-6f * fabsf(cw[i]);
+            }
+            /* The same row without the bias, then without the groups: picks that differ show
+             * this row's check sees each piece. */
+            const MoERouterOpts o2 = { MOE_GATING_SIGMOID, 1, 2.5f, NULL, NULL, grp, 4 };
+            memcpy(s2, lg + (size_t)r * ne, (size_t)ne * 4);
+            moe_router_select(s2, p2, w2, ne, k, &o2);
+            nobias += memcmp(p2, cp, (size_t)k * sizeof(int)) != 0;
+            if (grp) {
+                const MoERouterOpts o3 = { MOE_GATING_SIGMOID, 1, 2.5f, sel, NULL, 0, 0 };
+                memcpy(s2, lg + (size_t)r * ne, (size_t)ne * 4);
+                moe_router_select(s2, p2, w2, ne, k, &o3);
+                nogroup += memcmp(p2, cp, (size_t)k * sizeof(int)) != 0;
+            }
+        }
+        cases++;
+    }
+    printf("  moe_route DeepSeek-V3: %d cases of %d rows (sigmoid, selection bias, 8 groups keep "
+           "4): %d picks or weights differ from moe_router_select; rows the bias moves %d, the "
+           "groups %d\n", cases, R, bad, nobias, nogroup);
+    TEST_ASSERT(ok, "moe_route (DeepSeek-V3) steps ran");
+    TEST_ASSERT(ok && bad == 0, "moe_route's selection bias and groups pick as moe_router.c");
+    TEST_ASSERT(nobias > 0 && nogroup > 0, "the selection bias and the groups move some picks");
+    vk_buf_free(vk, bl); vk_buf_free(vk, bs); vk_buf_free(vk, bp); vk_buf_free(vk, bw);
+    vk_pipe_free(vk, pr);
+    free(lg);
+}
+
 /* RoPE (rope.comp) against the CPU's (math/rope.c, apply_rope_ex) on one random
  * q and k row at positions out to 300,000, SmolLM2-1.7B's shape (32 heads of 64, theta
  * 130000), NEOX and NORM pairs, values in [-1, 1). Both sides compute the same f32
@@ -743,7 +814,7 @@ static void test_rope(VkCtx *vk) {
         uint64_t q, k, pos, freq;
         uint32_t rows, nq, nk, hd, layout;
         float freq_scale, ext_factor, attn_factor, corr0, corr1;
-        uint32_t rot;
+        uint32_t rot, qs, ks;
     } PRope;
     static const int ps[8] = { 0, 1, 37, 1000, 4095, 32767, 131071, 300000 };
     enum { NQ = 32, NK = 32, HD = 64, R = 8 };
@@ -763,7 +834,7 @@ static void test_rope(VkCtx *vk) {
         vk_upload(vk, bp, 0, ps, sizeof(ps));
         vk_upload(vk, bf, 0, freq, sizeof(freq));
         PRope p = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bp), vk_buf_addr(bf), R, NQ,
-                    NK, HD, (uint32_t)layout, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, HD };
+                    NK, HD, (uint32_t)layout, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, HD, 0, 0 };
         vk_begin(vk);
         vk_dispatch(vk, pr, &p, R, 1, 1);
         vk_submit_wait(vk);
@@ -802,7 +873,7 @@ static void test_rope_partial(VkCtx *vk) {
         uint64_t q, k, pos, freq;
         uint32_t rows, nq, nk, hd, layout;
         float freq_scale, ext_factor, attn_factor, corr0, corr1;
-        uint32_t rot;
+        uint32_t rot, qs, ks;
     } PRope;
     enum { NQ = 4, NK = 2, HD = 128, ROT = 96, R = 3 };
     static const int ps[R] = { 0, 17, 4000 };
@@ -822,7 +893,7 @@ static void test_rope_partial(VkCtx *vk) {
         vk_upload(vk, bp, 0, ps, sizeof(ps));
         vk_upload(vk, bf, 0, freq, sizeof(freq));
         PRope p = { vk_buf_addr(bq), vk_buf_addr(bk), vk_buf_addr(bp), vk_buf_addr(bf), R, NQ,
-                    NK, HD, ROPE_LAYOUT_NEOX, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, ROT };
+                    NK, HD, ROPE_LAYOUT_NEOX, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, ROT, 0, 0 };
         vk_begin(vk);
         vk_dispatch(vk, pr, &p, R, 1, 1);
         vk_submit_wait(vk);
@@ -2018,6 +2089,7 @@ int main(void) {
     test_moe_sort_tiles(vk);
     test_gpt_oss_moe(vk);
     test_moe_route(vk);
+    test_moe_route_v3(vk);
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);
