@@ -1897,7 +1897,8 @@ static void test_dflash_beside_a_part(void) {
                    (th->tensors[i].n_dims == 1 ? 1.0f : 0.0f);
     }
     GGUFHeader *dh = build_dflash();
-    const char *tpath = tn_test_tmp("dflash_target.gguf"), *dpath = tn_test_tmp("dflash_draft.gguf");
+    const char *tpath = tn_test_tmp("dflash_target.gguf");
+    const char *dpath = tn_test_tmp("dflash_draft.gguf");
     const int written = write_header(th, tpath) == 0 && write_header(dh, dpath) == 0;
     free_bufs();
     free(th);

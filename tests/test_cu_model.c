@@ -2587,7 +2587,9 @@ static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     TEST_ASSERT(cu_model_set_taps(g, tap, 3) == 0, "taps: two layer inputs and the head's");
     int tok[R], ps[R], sl[R];
     unsigned char wt[R];
-    for (int i = 0; i < R; i++) { tok[i] = 5 + (31 * i + 7) % 900; ps[i] = i; sl[i] = 0; wt[i] = 1; }
+    for (int i = 0; i < R; i++) {
+        tok[i] = 5 + (31 * i + 7) % 900; ps[i] = i; sl[i] = 0; wt[i] = 1;
+    }
     float *gl = (float *)malloc((size_t)R * c->vocab_size * sizeof(float));
     const size_t tw = (size_t)2 * dim + (size_t)wide;
     float *gt = (float *)malloc((size_t)R * tw * sizeof(float));
@@ -2630,7 +2632,8 @@ static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         sb.tap_out = NULL; sb.row_hidden = NULL; sb.hidden_out = NULL; sb.hc_res_out = NULL;
         for (int i = 0; ok && i < R; i++) {
             memcpy(ct + (size_t)i * tw, tl + (size_t)i * 2 * dim, (size_t)2 * dim * sizeof(float));
-            memcpy(ct + (size_t)i * tw + 2 * dim, ho + (size_t)i * wide, (size_t)wide * sizeof(float));
+            memcpy(ct + (size_t)i * tw + 2 * dim, ho + (size_t)i * wide,
+                   (size_t)wide * sizeof(float));
         }
         free(tl);
         free(ho);
@@ -2638,7 +2641,8 @@ static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     double worst = 0, per[3] = { 0, 0, 0 };
     for (int i = 0; ok && i < R; i++) {
         for (int j = 0; j < 3; j++) {
-            const size_t at = (size_t)i * tw + (size_t)j * dim, w = j < 2 ? (size_t)dim : (size_t)wide;
+            const size_t at = (size_t)i * tw + (size_t)j * dim;
+            const size_t w = j < 2 ? (size_t)dim : (size_t)wide;
             const double e = rel_l2(gt + at, ct + at, (int)w);
             if (e > per[j]) per[j] = e;
             if (e > worst) worst = e;

@@ -168,14 +168,18 @@ fi
 if [ -n "${E2E_HIDDEN_DRAFT:-}" ]; then
     start_server --draft-model "$E2E_HIDDEN_DRAFT" --spec-tokens 8 || exit 1
     hk=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
-         python3 -c 'import json,sys; p=json.load(sys.stdin)["features"]["parallel"]; print(p["spec"], p.get("spec_note"))')
+         python3 -c 'import json,sys
+p = json.load(sys.stdin)["features"]["parallel"]
+print(p["spec"], p.get("spec_note"))')
     run_cases "$TMP/hidden.txt"
-    hkept=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '/^davros_spec_accepted_total /{print $2}')
+    hkept=$(curl -s "http://127.0.0.1:$PORT/metrics" |
+            awk '/^davros_spec_accepted_total /{print $2}')
     stop_server
     case "$hk" in dflash\ None|mtp\ None) hk_ok=1;; *) hk_ok=0;; esac
     if [ "$hk_ok" = 1 ] && [ "${hkept:-0}" -gt 0 ] 2>/dev/null &&
        cmp -s "$TMP/off.txt" "$TMP/hidden.txt"; then
-        pass "$(basename "$E2E_HIDDEN_DRAFT") beside the GPU (${hk% *}): the --spec off text, $hkept kept"
+        hn=$(basename "$E2E_HIDDEN_DRAFT")
+        pass "$hn beside the GPU (${hk% *}): the --spec off text, $hkept kept"
     else
         fail "$(basename "$E2E_HIDDEN_DRAFT") beside the GPU: /v1/config '$hk', kept '${hkept:-}',\
  text $(cmp -s "$TMP/off.txt" "$TMP/hidden.txt" && echo same || echo differs)"
