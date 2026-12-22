@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: the CUDA MoE split's prompt time (wip/w9-splitprof, rows 5-262, 5-269)
+
+- What: a streamed prompt step (record_streamed) now runs each host layer's FFN in two halves
+  (st_ffn): the router and its biases go to the device first (st_route), the device routes
+  (record_moe_route) and its picks come back (st_pick_h, st_pev), and only the picked experts
+  are copied from the staging buffer (st_copy, in runs; the cache's slots gather only picked
+  ones) before the experts run (record_moe_experts). Layers with a shared expert stream: the
+  shared expert stays resident (upload_shared, counted by shared_pieces in part_layout), and
+  Qwen4's layers stream with their mixers around the FFN (st_attn, record_q4_post; the FFN
+  reads xb unnormed). The fixed stream count on CUDA is cu_stream_rows_fixed:
+  dv_stream_rows_fixed capped at 256 rows (Vulkan keeps the shared rule).
+- Why: a streamed step copied every expert of every host layer (12.4 GB a 265-token
+  Qwen3-30B-A3B prompt at --n-cpu-moe 34), where llama.cpp copies the used ones; Qwen4 and
+  shared-expert models never streamed (all their prompt experts on the CPU), and Qwen4's fixed
+  count (512) kept even a streamable model's 265-row chunks on the CPU. Profile and tables:
+  /scratch/davros/w9-splitprof/profile.md and report.md.
+- Caveats: each streamed host layer now waits for its picks (one device round trip a layer);
+  the staging fill still writes every expert, so a host whose fill is the bottleneck (thor:
+  ~21 ms a layer) gains less than one whose PCIe copy is (floki: ~34 ms a layer). Real text at
+  256+ rows picks most experts, so the copy saving is largest on short chunks and on prompts
+  that repeat tokens. The 256 cap comes from probes on two hosts (RTX 3070 Ti Laptop: 256 rows
+  for Qwen3-30B-A3B and Qwen4-35B-A3B; RTX PRO 4000: 128).
+- Affected: src/cuda/cu_model.c, include/cuda/cu_model.h, tests/test_cu_model.c (part 20's
+  moe_streamed_picks, the stream rows check in main, part 20 on shared-expert models).
+
 ### 2026-12-22: the engine link on libxtc v2026.12.21 (wip/w9-xtc21-ob, libxtc reports 57, 44, 56)
 
 - What: engine_child.c's channel_send calls xtc_xproc_send / xtc_xproc_parent_send from the
