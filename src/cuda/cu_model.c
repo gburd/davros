@@ -4518,7 +4518,7 @@ static void record_linear(CuModel *m, int l, int n) {
                     y->li, m->n_lin));
     CHK(cu_q35_delta(st, m->sconv, m->sz, m->sbeta, m->salpha, m->rs, m->score, y->lssm_a,
                      y->ldtb, y->lnorm, pos, slot, ord, n, m->nkh, m->nv, y->li, m->n_lin,
-                     m->q35 == 2, m->q4 != NULL, m->cfg->rms_norm_eps));
+                     m->q35 == 2, m->q4 != NULL, m->cfg->rms_norm_eps, m->n_slots));
     /* Step 3: x += out . core. */
     m->xh_of = m->xq_of = m->xr_of = NULL;
     mm(m, &y->lout, m->score, m->x, n, 1);
@@ -7310,7 +7310,7 @@ static int rb_replay(CuModel *m, int slot, int rows) {
         CHK(cu_q35_delta(st, m->sconv, m->sz, m->rb_beta + (li * cap + (size_t)k0) * nv,
                          m->rb_alpha + (li * cap + (size_t)k0) * nv, m->rs, m->score, y->lssm_a,
                          y->ldtb, y->lnorm, pos, slt, ord, rows, m->nkh, m->nv, y->li, m->n_lin,
-                         m->q35 == 2, m->q4 != NULL, m->cfg->rms_norm_eps));
+                         m->q35 == 2, m->q4 != NULL, m->cfg->rms_norm_eps, m->n_slots));
     }
     const int failed = m->failed || cudaStreamSynchronize(s) != cudaSuccess;
     m->failed = 0;

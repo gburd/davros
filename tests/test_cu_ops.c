@@ -59,7 +59,10 @@
  *   8. the norm and the SiLU-multiply with F16 outputs (cu_rmsnorm_h,
  *      cu_act_mul_h): the F16 has cu_f32_to_f16's bits of cu_rmsnorm's and
  *      cu_act_mul's F32, saturated at 65504, and the F32 they write (only
- *      the rows or elements asked for) has those functions' bits.
+ *      the rows or elements asked for) has those functions' bits;
+ *   9. the Gated DeltaNet scan (cu_q35_delta, a block per v-head and slot)
+ *      on a step of three slots: the outputs and states of
+ *      cu_q35_delta_ref (a block per v-head), bit for bit.
  * The KV cache has two slots and two layers and the rows use slot 1,
  * layer 1, so the cache offsets are exercised.
  */
@@ -590,6 +593,77 @@ static void rope_parts(void) {
         TEST_ASSERT(ok && worst < 1e-5, what);
     }
     cudaFree(q_d); cudaFree(k_d); cudaFree(p_d); cudaFree(f_d);
+}
+
+/* ── Part 4: the tensor-parallel all-reduce ────────────────────────────── */
+
+/* Part 9: cu_q35_delta (a block per v-head and slot, row 5-276) against
+ * cu_q35_delta_ref (a block per v-head, the step's rows one after another)
+ * on a step of three slots: slot 0 a decode row, slot 2 a 40-row prompt
+ * continuing its state, slot 3 a new sequence of 9 rows (position 0), slot
+ * 1 absent, the device rows in another order than the step's. Qwen4's
+ * shapes: nk 2, nv 4 (block heads off), sigmoid gate. The outputs and every
+ * slot's state, bit for bit. */
+static void q35_scan_parts(void) {
+    enum { NK = 2, NV = 4, SS = 128, NS = 4, NL = 2, LI = 1, R = 50 };
+    const size_t C = (size_t)(2 * NK + NV) * SS, sts = (size_t)NS * NL * NV * SS * SS;
+    float *xc = (float *)malloc((size_t)R * C * 4);
+    float *z = (float *)malloc((size_t)R * NV * SS * 4);
+    float *bt = (float *)malloc((size_t)R * NV * 4), *al = (float *)malloc((size_t)R * NV * 4);
+    float *s0 = (float *)malloc(sts * 4), *o1 = (float *)malloc((size_t)R * NV * SS * 4);
+    float *o2 = (float *)malloc((size_t)R * NV * SS * 4), *t1 = (float *)malloc(sts * 4);
+    float *t2 = (float *)malloc(sts * 4), av[NV], dt[NV], nw[SS];
+    int pos[R], slot[R], ord[R];
+    int ok = xc && z && bt && al && s0 && o1 && o2 && t1 && t2;
+    for (size_t i = 0; ok && i < (size_t)R * C; i++) xc[i] = frand();
+    for (size_t i = 0; ok && i < (size_t)R * NV * SS; i++) z[i] = 2.0f * frand();
+    for (int i = 0; ok && i < R * NV; i++) { bt[i] = 2.0f * frand(); al[i] = 2.0f * frand(); }
+    for (size_t i = 0; ok && i < sts; i++) s0[i] = 0.1f * frand();
+    for (int h = 0; h < NV; h++) { av[h] = -0.5f - 0.25f * (frand() + 1.0f); dt[h] = frand(); }
+    for (int i = 0; i < SS; i++) nw[i] = 1.0f + 0.5f * frand();
+    /* Step order: slot 0's decode row, slot 2's 40 rows, slot 3's 9. */
+    for (int k = 0; k < R; k++) {
+        if (k == 0) { slot[k] = 0; pos[k] = 17; }
+        else if (k <= 40) { slot[k] = 2; pos[k] = 100 + k - 1; }
+        else { slot[k] = 3; pos[k] = k - 41; }
+        ord[k] = (k * 7) % R;   /* device rows in another order than the step's */
+    }
+    int dpos[R], dslot[R];
+    for (int k = 0; k < R; k++) { dpos[ord[k]] = pos[k]; dslot[ord[k]] = slot[k]; }
+    float *xc_d = ok ? (float *)dev_copy(xc, (size_t)R * C * 4) : NULL;
+    float *z_d = ok ? (float *)dev_copy(z, (size_t)R * NV * SS * 4) : NULL;
+    float *bt_d = ok ? (float *)dev_copy(bt, (size_t)R * NV * 4) : NULL;
+    float *al_d = ok ? (float *)dev_copy(al, (size_t)R * NV * 4) : NULL;
+    float *st_d = (float *)dev_copy(NULL, sts * 4);
+    float *o_d = (float *)dev_copy(NULL, (size_t)R * NV * SS * 4);
+    float *a_d = (float *)dev_copy(av, sizeof(av)), *dt_d = (float *)dev_copy(dt, sizeof(dt));
+    float *nw_d = (float *)dev_copy(nw, sizeof(nw));
+    int *p_d = (int *)dev_copy(dpos, sizeof(dpos)), *s_d = (int *)dev_copy(dslot, sizeof(dslot));
+    int *ord_d = (int *)dev_copy(ord, sizeof(ord));
+    ok = ok && xc_d && z_d && bt_d && al_d && st_d && o_d && a_d && dt_d && nw_d && p_d && s_d &&
+         ord_d;
+    for (int pass = 0; ok && pass < 2; pass++) {
+        ok = cudaMemcpy(st_d, s0, sts * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemset(o_d, 0, (size_t)R * NV * SS * 4) == cudaSuccess &&
+             (pass ? cu_q35_delta(NULL, xc_d, z_d, bt_d, al_d, st_d, o_d, a_d, dt_d, nw_d, p_d,
+                                  s_d, ord_d, R, NK, NV, LI, NL, 0, 1, 1e-6f, NS)
+                   : cu_q35_delta_ref(NULL, xc_d, z_d, bt_d, al_d, st_d, o_d, a_d, dt_d, nw_d,
+                                      p_d, s_d, ord_d, R, NK, NV, LI, NL, 0, 1, 1e-6f)) == 0 &&
+             cudaMemcpy(pass ? o2 : o1, o_d, (size_t)R * NV * SS * 4, cudaMemcpyDeviceToHost) ==
+                 cudaSuccess &&
+             cudaMemcpy(pass ? t2 : t1, st_d, sts * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    const int same_out = ok && memcmp(o1, o2, (size_t)R * NV * SS * 4) == 0;
+    const int same_state = ok && memcmp(t1, t2, sts * 4) == 0;
+    printf("  Gated DeltaNet scan, 3 slots of %d rows: outputs %s, states %s "
+           "cu_q35_delta_ref's\n", R, same_out ? "equal" : "differ from",
+           same_state ? "equal" : "differ from");
+    TEST_ASSERT(ok, "Gated DeltaNet scan steps");
+    TEST_ASSERT(same_out, "cu_q35_delta: the outputs of cu_q35_delta_ref, bit for bit");
+    TEST_ASSERT(same_state, "cu_q35_delta: the states of cu_q35_delta_ref, bit for bit");
+    cudaFree(xc_d); cudaFree(z_d); cudaFree(bt_d); cudaFree(al_d); cudaFree(st_d); cudaFree(o_d);
+    cudaFree(a_d); cudaFree(dt_d); cudaFree(nw_d); cudaFree(p_d); cudaFree(s_d); cudaFree(ord_d);
+    free(xc); free(z); free(bt); free(al); free(s0); free(o1); free(o2); free(t1); free(t2);
 }
 
 /* ── Part 4: the tensor-parallel all-reduce ────────────────────────────── */
@@ -1961,6 +2035,7 @@ int main(void) {
     gpt_oss_parts();
     attn_parts(mask);
     rope_parts();
+    q35_scan_parts();
     allreduce_parts();
     argmax_parts();
     TEST_SUMMARY();

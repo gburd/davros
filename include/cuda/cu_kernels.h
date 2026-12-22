@@ -373,19 +373,26 @@ int cu_list_rows(void *st, const float *src, float *dst, const int *list, int ca
 int cu_q35_conv(void *st, const float *x, float *out, float *hist, const float *kern,
                 const int *pos, const int *slot, const int *ord, int rows, int c, int k, int li,
                 int nlin);
-/* The recurrence of nv v-heads of state width 128 (a block per v-head)
+/* The recurrence of nv v-heads of state width 128 (a block per v-head and slot)
  * over xc [rows][(2 nk + nv) * 128] ([q | k | v], the conv's output):
  * per row q and k of the row's k-head L2-normed, beta = sigmoid(beta),
  * g = exp(a * softplus(alpha + dtb)), S = g S, S += k (beta (v - S^T k))^T,
  * o = S^T q / sqrt(128), then the gated norm o = rmsnorm(o) * nw *
  * silu(z) (sig_gate: * sigmoid(z), Qwen4) into out [rows][nv * 128].
- * State st [slot][nlin][nv][128][128] ([i][d]). block_heads: k-head
- * hv / (nv / nk) (Qwen3-Next), else hv % nk (Qwen3.5). */
+ * State st [slot][nlin][nv][128][128] ([i][d]), slots 0 .. n_slots - 1.
+ * block_heads: k-head hv / (nv / nk) (Qwen3-Next), else hv % nk (Qwen3.5). */
 int cu_q35_delta(void *st, const float *xc, const float *z, const float *beta,
                  const float *alpha, float *state, float *out, const float *a,
                  const float *dtb, const float *nw, const int *pos, const int *slot,
                  const int *ord, int rows, int nk, int nv, int li, int nlin, int block_heads,
-                 int sig_gate, float eps);
+                 int sig_gate, float eps, int n_slots);
+/* Tests: cu_q35_delta a block per v-head, the slots' rows one after
+ * another (n_slots unused): the bits cu_q35_delta must give. */
+int cu_q35_delta_ref(void *st, const float *xc, const float *z, const float *beta,
+                     const float *alpha, float *state, float *out, const float *a,
+                     const float *dtb, const float *nw, const int *pos, const int *slot,
+                     const int *ord, int rows, int nk, int nv, int li, int nlin,
+                     int block_heads, int sig_gate, float eps);
 /* The full-attention layers' [Q | gate] heads, qg [rows][nq][2 hd]:
  * mode 0 copies each head's Q into q [rows][nq][hd]; mode 1 multiplies
  * q (attention's output by then) by sigmoid(gate), element by element. */

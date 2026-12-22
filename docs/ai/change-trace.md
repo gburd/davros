@@ -1,8 +1,28 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-23: CUDA prompt and decode kernels, same bits (wip/w9-cudaprompt, rows 5-276, 5-244)
+
+- What: cu_moe_gemm's kq_gemm_kernel takes KQ_EXPERT_WR = 2 tiles of 16 weight rows a block and
+  loads the next K step into registers before the current step's MMAs (the plain and trellis
+  GEMMs get the prefetch at WR 1); rmsnorm_kernel keeps four loads in flight a thread and
+  rope_kernel spreads a row over several blocks; the Gated DeltaNet scan (q35_scan_kernel) runs a
+  block per (v-head, slot) with two barriers a row, the old kernel kept as cu_q35_delta_ref.
+- Why: on thor's RTX PRO 4000 (sm_120) nsys put the routed experts' prompt GEMM at 36% of a
+  Qwen3-Coder c16 run (L2-bound: every 16-row block reread its entries' activations), Gemma 4
+  31B's 245 norms a token at 12 us each, and Qwen4's prompt scan at 640 us a layer (llama.cpp's
+  chunked scan 97 us). Every change keeps each sum's order, so the logits are master's bit for
+  bit (tools/kl_divergence --save on three models, byte-identical).
+- Tests: test_cu_ops part 7 (cu_moe_gemm entries = cu_kq_gemm's row bits), part 8 (cu_rmsnorm
+  against a host model of its order, a row where pairing the squares changes the sum), part 9
+  (the scan against cu_q35_delta_ref on three slots, outputs and states).
+- Left: the chunked tensor-core scan (changes bits: KL), Qwen4's F32 GEMVs, the decode
+  attention of row 5-247 (attn_kernel, coordinated with the paged-KV stream).
+- Affected: src/cuda/cu_kernels.cu, src/cuda/cu_model.c, include/cuda/cu_kernels.h,
+  tests/test_cu_ops.c.
 
 ### 2026-12-23: a prompt-cache hit on device parts leaves two prompt rows (wip/w9-small5, row 5-290)
 

@@ -3136,7 +3136,8 @@ extern "C" int cu_q35_conv(void *st, const float *x, float *out, float *hist, co
 }
 
 /* A block of 128 threads per v-head; thread d owns column d of the head's
- * state, S[i][d] in registers (q35_delta.comp). */
+ * state, S[i][d] in registers (q35_delta.comp). cu_q35_delta_ref: the
+ * bits q35_scan_kernel must give. */
 __global__ void __launch_bounds__(Q35_SS) q35_delta_kernel(
     const float *xc, const float *z, const float *beta, const float *alpha, float *state,
     float *out, const float *a, const float *dtb, const float *nw, const int *pos,
@@ -3192,16 +3193,133 @@ __global__ void __launch_bounds__(Q35_SS) q35_delta_kernel(
     }
 }
 
-extern "C" int cu_q35_delta(void *st, const float *xc, const float *z, const float *beta,
-                            const float *alpha, float *state, float *out, const float *a,
-                            const float *dtb, const float *nw, const int *pos, const int *slot,
-                            const int *ord, int rows, int nk, int nv, int li, int nlin,
-                            int block_heads, int sig_gate, float eps) {
+extern "C" int cu_q35_delta_ref(void *st, const float *xc, const float *z, const float *beta,
+                                const float *alpha, float *state, float *out, const float *a,
+                                const float *dtb, const float *nw, const int *pos,
+                                const int *slot, const int *ord, int rows, int nk, int nv, int li,
+                                int nlin, int block_heads, int sig_gate, float eps) {
     if (rows <= 0) return 0;
     if (nk < 1 || nv < 1 || nv % nk) return -1;
     q35_delta_kernel<<<(unsigned)nv, Q35_SS, 0, ST(st)>>>(xc, z, beta, alpha, state, out, a, dtb,
                                                          nw, pos, slot, ord, rows, nk, nv, li,
                                                          nlin, block_heads, sig_gate, eps);
+    return LAUNCHED();
+}
+
+/* q35_delta_kernel's recurrence, a block per (v-head, slot): block y takes
+ * the step's rows of slot y, which come together and in position order
+ * (cu_q35_conv's rule), so only the first can start a sequence. The slots
+ * of a step scan at once, and a row costs two barriers instead of six:
+ * row k's output norm sums with row k + 1's q and k norms, and row k + 1's
+ * inputs load while row k computes. Each sum keeps block_sum's order and
+ * each thread q35_delta_kernel's arithmetic, so the bits are its. */
+__global__ void __launch_bounds__(Q35_SS) q35_scan_kernel(
+    const float *xc, const float *z, const float *beta, const float *alpha, float *state,
+    float *out, const float *a, const float *dtb, const float *nw, const int *pos,
+    const int *slot, const int *ord, int rows, int nk, int nv, int li, int nlin, int block_heads,
+    int sig_gate, float eps) {
+    __shared__ float qs[Q35_SS], ks[Q35_SS], pq[Q35_SS / 32], pk[Q35_SS / 32], po[Q35_SS / 32];
+    __shared__ int span[2];   /* the slot's first and last step row */
+    const int hv = blockIdx.x, sl = blockIdx.y, d = threadIdx.x, lane = d & 31, w = d >> 5;
+    const int kh = block_heads ? hv / (nv / nk) : hv % nk;
+    const size_t C = (size_t)(2 * nk + nv) * Q35_SS;
+    const float qscale = 1.0f / sqrtf((float)Q35_SS);
+    /* The slot's rows: every thread looks at some, the extremes by atomics. */
+    if (d == 0) { span[0] = rows; span[1] = -1; }
+    __syncthreads();
+    for (int k = d; k < rows; k += Q35_SS) {
+        if (slot[ord[k]] == sl) {
+            atomicMin(&span[0], k);
+            atomicMax(&span[1], k);
+        }
+    }
+    __syncthreads();
+    const int k0 = span[0], k1 = span[1] + 1;
+    if (k1 <= k0) return;   /* block-uniform: the slot has no rows */
+    float *sp = state + (((size_t)sl * nlin + li) * nv + hv) * Q35_SS * Q35_SS;
+    const float ah = a[hv], dh = dtb[hv], nd = nw[d];
+    float S[Q35_SS];
+    /* The next row's inputs, raw. */
+    int r = ord[k0], rp = -1;
+    float qd, kd, vd, bt, al, zd, o = 0.0f, zp = 0.0f;
+    auto load = [&](int rr) {
+        const float *row = xc + (size_t)rr * C;
+        qd = row[kh * Q35_SS + d];
+        kd = row[(nk + kh) * Q35_SS + d];
+        vd = row[(2 * nk + hv) * Q35_SS + d];
+        bt = beta[(size_t)rr * nv + hv];
+        al = alpha[(size_t)rr * nv + hv];
+        zd = z[((size_t)rr * nv + hv) * Q35_SS + d];
+    };
+    /* Row rp's gated norm and output, its warps' sums of o * o in po. */
+    auto finish = [&]() {
+        const float ss2 = warp_sum(lane < Q35_SS / 32 ? po[lane] : 0.0f);
+        const float sg = 1.0f / (1.0f + expf(-zp));
+        const float y = o / sqrtf(ss2 / (float)Q35_SS + eps) * nd;
+        out[((size_t)rp * nv + hv) * Q35_SS + d] = y * (sig_gate ? sg : zp * sg);
+    };
+    load(r);
+    if (pos[r] == 0) {
+#pragma unroll
+        for (int i = 0; i < Q35_SS; i++) S[i] = 0.0f;
+    } else {
+#pragma unroll
+        for (int i = 0; i < Q35_SS; i++) S[i] = sp[(size_t)i * Q35_SS + d];
+    }
+    for (int k = k0; k < k1;) {
+        /* This row's q and k norms, and the previous row's output norm. */
+        const float sq = warp_sum(qd * qd), sk = warp_sum(kd * kd);
+        const float so = rp >= 0 ? warp_sum(o * o) : 0.0f;
+        if (lane == 0) { pq[w] = sq; pk[w] = sk; po[w] = so; }
+        __syncthreads();   /* the previous row's reads of qs and ks are done too */
+        if (rp >= 0) finish();
+        const float qn = warp_sum(lane < Q35_SS / 32 ? pq[lane] : 0.0f);
+        const float kn = warp_sum(lane < Q35_SS / 32 ? pk[lane] : 0.0f);
+        qs[d] = qd / fmaxf(sqrtf(qn), eps) * qscale;
+        ks[d] = kd / fmaxf(sqrtf(kn), eps);
+        __syncthreads();   /* qs, ks in place; pq, pk, po read */
+        const float v = vd, bh = 1.0f / (1.0f + expf(-bt)), ab = al + dh;
+        rp = r;
+        zp = zd;
+        if (k + 1 < k1) {
+            r = ord[k + 1];
+            load(r);
+        }
+        const float spl = ab > 20.0f ? ab : log1pf(expf(ab));
+        const float g = expf(ah * spl);
+        float vp = 0.0f;
+#pragma unroll
+        for (int i = 0; i < Q35_SS; i++) {
+            S[i] *= g;
+            vp += S[i] * ks[i];
+        }
+        const float delta = bh * (v - vp);
+        o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < Q35_SS; i++) {
+            S[i] += ks[i] * delta;
+            o += S[i] * qs[i];
+        }
+        k++;
+    }
+    const float so = warp_sum(o * o);
+    if (lane == 0) po[w] = so;
+    __syncthreads();
+    finish();
+#pragma unroll
+    for (int i = 0; i < Q35_SS; i++) sp[(size_t)i * Q35_SS + d] = S[i];
+}
+
+extern "C" int cu_q35_delta(void *st, const float *xc, const float *z, const float *beta,
+                            const float *alpha, float *state, float *out, const float *a,
+                            const float *dtb, const float *nw, const int *pos, const int *slot,
+                            const int *ord, int rows, int nk, int nv, int li, int nlin,
+                            int block_heads, int sig_gate, float eps, int n_slots) {
+    if (rows <= 0) return 0;
+    if (nk < 1 || nv < 1 || nv % nk || n_slots < 1) return -1;
+    q35_scan_kernel<<<dim3((unsigned)nv, (unsigned)n_slots), Q35_SS, 0, ST(st)>>>(
+        xc, z, beta, alpha, state, out, a, dtb, nw, pos, slot, ord, rows, nk, nv, li, nlin,
+        block_heads, sig_gate, eps);
     return LAUNCHED();
 }
 
