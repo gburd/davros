@@ -11,7 +11,11 @@
 #     equal their sequential replies in text, log-probabilities within 1e-4
 #     (per-row steering in the batched pass);
 #   - an unknown vector and a non-finite scale are a 400 naming "steering"
-#     (f:inf is refused at start); GET /v1/config lists the vectors.
+#     (f:inf is refused at start); GET /v1/config lists the vectors;
+#   - E2E_STEER_DEVICE: the same on a device's parts (the primary's and a
+#     --serve-model model's), the CPU's text.
+# E2E_SERVER_ARGS: extra flags for every server ("--isolate-engine": the
+# requests' steering crosses into the engine process).
 # Usage: tests/e2e_steering.sh <model.gguf>
 set -u
 MODEL="${1:?usage: e2e_steering.sh <model.gguf>}"
@@ -30,8 +34,9 @@ PY=python3
 
 # The model's width and layers, from a run's banner-free metadata: ask the server.
 start_server() {
+    # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
     $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check --threads 4 \
-        --ctx-size 2048 "$@" > "$TMP/server.log" 2>&1 &
+        --ctx-size 2048 ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -144,6 +149,48 @@ $BIN --model "$MODEL" --prompt x --control-vector "$TMP/none.gguf" --no-update-c
     && fail "a missing control vector ran" || pass "a missing control vector stops the run"
 $BIN --model "$MODEL" --prompt x --control-vector-scaled "$CV:inf" --no-update-check > "$TMP/inf.log" 2>&1 \
     && fail "--control-vector-scaled f:inf ran" || pass "--control-vector-scaled f:inf is refused"
+
+# 6. E2E_STEER_DEVICE=vulkan:1 (or cuda): the same steering on a server and a CLI whose model
+#    runs on the device (row 5-93) gives the CPU's text (an F16 model, as e2e_lora's leg).
+if [ -n "${E2E_STEER_DEVICE:-}" ]; then
+    D=$E2E_STEER_DEVICE
+    start_server --control-vector-scaled "$CV:0" --parallel 2 --device "$D" --placement single \
+        || exit 1
+    on=$(curl -s "http://127.0.0.1:$PORT/v1/config" | $PY -c \
+        'import json,sys; print(json.load(sys.stdin)["features"]["device"]["steering"]["on"])')
+    [ "$on" = True ] && pass "--device $D: /v1/config features.device.steering.on" \
+        || fail "--device $D: features.device.steering $on"
+    ask d_base > /dev/null
+    ask d_req8 ',"steering":{"vector":"calm","scale":8}' > /dev/null
+    ask d_proj ',"steering":{"vector":"calm","scale":1,"mode":"project"}' > /dev/null
+    ask d_off > /dev/null & A=$!
+    ask d_on ',"steering":{"vector":"calm","scale":8}' > /dev/null & B=$!
+    wait $A $B
+    ok=1
+    for pr in "base d_base" "req8 d_req8" "proj d_proj" "base d_off" "req8 d_on"; do
+        # shellcheck disable=SC2086  # two names
+        set -- $pr
+        [ "$(text "$1")" = "$(text "$2")" ] \
+            || { ok=0; echo "    $2: '$(text "$2")' vs the CPU's '$(text "$1")'"; }
+    done
+    [ $ok = 1 ] \
+        && pass "--device $D: unsteered, scale 8, project and a mixed batch give the CPU's text" \
+        || fail "--device $D: steered text differs from the CPU's"
+    stop_server
+    # A served model on the device (--serve-model ...,device=) steers by
+    # name to the CPU's text too.
+    start_server --control-vector-scaled "$CV:0" --parallel 2 \
+        --serve-model "dv=$MODEL,device=$D,placement=single" || exit 1
+    ask s_base ',"model":"dv"' > /dev/null
+    ask s_req8 ',"model":"dv","steering":{"vector":"calm","scale":8}' > /dev/null
+    [ "$(text s_base)" = "$(text base)" ] && [ "$(text s_req8)" = "$(text req8)" ] \
+        && pass "--serve-model on $D: unsteered and scale 8 give the CPU's text" \
+        || fail "--serve-model on $D: '$(head -c 160 "$TMP/s_req8.json")'"
+    stop_server
+    d=$(cli --device "$D" --placement single --control-vector-scaled "$CV:8")
+    [ "$d" = "$c" ] && pass "--device $D: the CLI's --control-vector prints the CPU CLI's text" \
+        || fail "--device $D CLI: '$d' vs the CPU's '$c'"
+fi
 
 echo "RESULT: $n_pass passed, $n_fail failed"
 [ "$n_fail" -eq 0 ]

@@ -7,7 +7,8 @@
 # Also: "model": "<model>:<name>" and "lora" pick the adapter, an
 # unknown "lora" is 404, /v1/models lists adapters, run-time load from
 # --lora-dir (a path outside it refused), a swap ("replace": true) and an
-# unload, each while a request runs on the adapter.
+# unload, each while a request runs on the adapter. E2E_LORA_DEVICE runs the
+# adapters on a device too (the leg at the end).
 #
 # Usage: tests/e2e_lora.sh <dense-model.gguf>   Not part of `make test`.
 set -u
@@ -225,15 +226,63 @@ ask d2 1 "gpt-4o" > /dev/null
     || fail "default adapter: id gave $(content "$TMP/d1.json" | head -c 50), other gave $(content "$TMP/d2.json" | head -c 50)"
 stop_server
 
-# E2E_LORA_DEVICE=vulkan:1: a server whose model runs on the device applies
-# no adapter, so a run-time load is refused, as --lora at startup is.
+# E2E_LORA_DEVICE=vulkan:1 (or cuda): the same adapters on a server whose model runs on the
+# device (row 5-93). Each text, alone and in a mixed batch, equals the CPU server's (an F16
+# model: the CPU runs Q8_0 projections on 8-bit activations); a run-time load serves too, on
+# the primary and on a --serve-model model on the device, and the CLI's --lora with --device
+# prints the CPU CLI's text.
 if [ -n "${E2E_LORA_DEVICE:-}" ]; then
-    start_server --parallel 4 --device "$E2E_LORA_DEVICE" --lora-dir "$TMP/loras" || exit 1
-    c6=$(post /v1/lora/load '{"name":"alpha","path":"alpha.lora.bin"}')
-    grep -q 'CPU only' "$TMP/post.json" && [ "$c6" = 409 ] \
-        && pass "--device $E2E_LORA_DEVICE: run-time load refused (409)" \
-        || fail "--device $E2E_LORA_DEVICE: load answered $c6 $(cat "$TMP/post.json")"
+    D=$E2E_LORA_DEVICE
+    start_server --parallel 6 --queue-size 8 --device "$D" --placement single \
+        --lora-dir "$TMP/loras" --lora-max 3 "${LORAS[@]}" || exit 1
+    on=$(curl -s "$URL/v1/config" | python3 -c \
+        'import json,sys; print(json.load(sys.stdin)["features"]["device"]["lora"]["on"])')
+    [ "$on" = True ] && pass "--device $D: /v1/config features.device.lora.on" \
+        || fail "--device $D: features.device.lora $on"
+    for k in 0 1 2; do ask "dev$k" 1 "${NAMES[$k]}" > /dev/null; done
+    pids=
+    for k in 0 1 2; do ask "dmix$k" 1 "${NAMES[$k]}" > /dev/null & pids="$pids $!"; done
+    # shellcheck disable=SC2086  # a list of pids
+    wait $pids
+    same=1
+    for k in 0 1 2; do
+        [ "$(content "$TMP/dev$k.json")" = "$(content "$TMP/one$k.json")" ] && \
+            [ "$(content "$TMP/dmix$k.json")" = "$(content "$TMP/one$k.json")" ] || {
+            same=0; echo "    ${NAMES[$k]}: cpu=$(content "$TMP/one$k.json" | head -c 60)"
+            echo "    ${NAMES[$k]}: dev=$(content "$TMP/dev$k.json" | head -c 60)"
+            echo "    ${NAMES[$k]}: mixed=$(content "$TMP/dmix$k.json" | head -c 60)"; }
+    done
+    [ $same = 1 ] \
+        && pass "--device $D: base and two adapters, alone and in one batch, give the CPU's text" \
+        || fail "--device $D: texts differ from the CPU's"
+    c6=$(post /v1/lora/load '{"name":"delta","path":"alpha.lora.bin"}')
+    ask ddelta 1 delta > /dev/null
+    [ "$c6" = 200 ] && [ "$(content "$TMP/ddelta.json")" = "$b" ] \
+        && pass "--device $D: a run-time load serves the CPU's text" \
+        || fail "--device $D: load answered $c6, text $(content "$TMP/ddelta.json" | head -c 60)"
     stop_server
+    # A served model on the device (--serve-model ...,device=): an adapter
+    # loaded for it at run time gives the CPU's text, and its base rows too.
+    start_server --parallel 2 --lora-dir "$TMP/loras" \
+        --serve-model "dv=$MODEL,device=$D,placement=single" || exit 1
+    c7=$(post /v1/lora/load '{"name":"sd","path":"alpha.lora.bin","model":"dv"}')
+    ask sbase 1 dv > /dev/null
+    ask slora 1 dv ',"lora":"sd"' > /dev/null
+    [ "$c7" = 200 ] && [ "$(content "$TMP/sbase.json")" = "$a" ] &&
+        [ "$(content "$TMP/slora.json")" = "$b" ] \
+        && pass "--serve-model on $D: a run-time adapter and the base give the CPU's text" \
+        || fail "--serve-model on $D: load $c7 $(head -c 120 "$TMP/post.json"), base" \
+                "'$(content "$TMP/sbase.json" | head -c 40)' lora" \
+                "'$(content "$TMP/slora.json" | head -c 40)'"
+    stop_server
+    # The reply, not the banner.
+    cli() { timeout 300 $BIN --model "$MODEL" --prompt "Name 1 animals that live in water." \
+        --max-tokens 16 --temperature 0 --no-update-check "$@" 2>/dev/null | tail -2; }
+    t_cpu=$(cli --lora "$TMP/loras/alpha.lora.bin") t_base=$(cli)
+    t_dev=$(cli --device "$D" --placement single --lora "$TMP/loras/alpha.lora.bin")
+    [ -n "$t_cpu" ] && [ "$t_dev" = "$t_cpu" ] && [ "$t_cpu" != "$t_base" ] \
+        && pass "--device $D: the CLI's --lora prints the CPU CLI's text" \
+        || fail "--device $D CLI: dev '$t_dev' cpu '$t_cpu' base '$t_base'"
 fi
 
 # --isolate-engine: a run-time adapter outlives the engine process. Load

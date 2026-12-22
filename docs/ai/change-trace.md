@@ -4,6 +4,48 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: LoRA adapters and steering on Vulkan and CUDA parts (wip/w9-gpufeat, row 5-93)
+
+- What: DvStep.extras ([n] DvRowExtras: each row's adapter and SteerUse, NULL when no row has
+  either) and DvBackendOps.step_extras (ABI DV_ABI_STEP_EXTRAS). batch_core's stage_begin fills
+  the array from the rows' RunStates; the CPU backend copies it into its part RunStates; the
+  Vulkan and CUDA modules keep device copies of the adapters steps used (n_slots entries by
+  LoRAWeights.id, LRU) and of the vectors (by address), and per step run LoRA for the targets
+  that share an input (q/k/v, o, gate/up, down) as one shrink, t = A x in f32 from the
+  projection's f32 input (lora_a.comp, lora_a_kernel: a warp per rank row), and one expand,
+  y += scale B t with B kept transposed (lora_b.comp, lora_b_kernel: a thread per output), in
+  attention.c's and ffn.c's places, and steer_apply's add/project after each layer, each row
+  through its own entry (S-LoRA style: one step mixes adapters). device_setup's extras check
+  (every part's step_extras) replaces the "CPU only" refusals; /v1/config
+  features.device.lora/steering and parts[i].lora/steering. The CLI's
+  --lora and --control-vector with --device are checked after placement, and the one-shot
+  device prompt now carries --lora. A served model on a device (--serve-model, --models-dir)
+  refuses only what its parts lack (served_place reads its own extras check) and loads the
+  control vectors. Under --isolate-engine the engine process runs the parts, and a job's
+  adapter and vector cross by name in the JobSpec (option B), so no field was added. CUDA's
+  norm_rows and act_mul_h write every row's F32 when a step has adapters (the shrink reads
+  F32).
+- Why: ROADMAP 5.14 (owner ruling 2026-12-07 (a)): LoRA and steering refused every GPU model.
+- Speed (A10G, SmolLM2-135M F16, the public rank-64 Reasoner-V2 adapter, c1 decode): CUDA
+  2.08 ms a token without an adapter, 3.72 with it (llama.cpp --lora 1.81 and 4.44); a fused
+  one-block-per-row kernel took 8.0 and per-target launches 6.2. A plain request on the
+  branch runs as on master (468 tok/s both).
+- Tests: test_vk_model part 23 and test_cu_model's row_extras (two seeded adapters on all seven
+  targets, a vector, a plain row; each row against the CPU's run, the plain row bit for bit
+  against a part without extras, project mode); plants drop the down delta, give every row
+  slot 0, skip steering at a layer, or drop 1/dot(d, d): each fails. test_api_info pins the new
+  /v1/config fields. e2e_lora.sh and e2e_steering.sh gain E2E_LORA_DEVICE / E2E_STEER_DEVICE
+  legs (CPU text, mixed batch, run-time load, a --serve-model model on the device, CLI), and
+  e2e_steering takes E2E_SERVER_ARGS for an --isolate-engine run; batch_core sending no extras
+  fails all five, the engine process's job reader dropping the names fails 2 + 3 isolated
+  checks, and the old served-model refusals fail both --serve-model checks.
+- Affected: include/backend/backend.h, src/backend/cpu_backend.c, src/ov/ov_backend.c,
+  src/engine/batch_core.c, src/cli/{device_setup,main}.c, include/api/api_server.h,
+  src/api/api_info.c, src/gpu/{vk_model,vk_backend}.c, src/gpu/shaders/{lora_a,lora_b,steer}.comp,
+  src/cuda/{cu_model,cu_backend}.c, src/cuda/cu_kernels.cu, tests/test_{vk,cu}_model.c,
+  tests/test_api_info.c, tests/e2e_{lora,steering}.sh, tools/bench_serve.py, CHANGELOG.md.
+  src/api/served_model.c.
+
 ### 2026-12-22: DAVROS_POOL_CONTENDED_MS can turn the contended window off (lead)
 
 - What: the SIMD pool passes DAVROS_POOL_CONTENDED_MS to xtc_par's contended_ns as written (ms):
@@ -285,7 +327,6 @@
   src/kv_cache/kv_disk.c, src/api/debug_endpoints.c, src/engine/device_worker.c,
   src/api/http_server.c, src/kv_cache/kvstore.c, tests/test_rt_stats.c, Makefile,
   CMakeLists.txt, docs/design/libxtc-architecture.md, CHANGELOG.md.
-
 ### 2026-12-21: Qwen3-MoE prompt steps keep their scratch between calls (wip/w9-cpumoe3, row 5-255)
 
 - What: qwen3moe_attention_forward_rows keeps its N-wide Q, K, V and attention-output buffers in
@@ -303,7 +344,6 @@
   0-13.
 - Affected: src/transformer/qwen3moe_attention.c, src/math/matmul_q4k.c, src/math/matmul_q6k.c,
   the three tests, CHANGELOG.md.
-
 ### 2026-12-21: DFlash block drafts on the CPU (wip/w9-dflash, row 3-113)
 
 - What: arch `dflash` loads as a draft only (generic dense path, wide heads, no embedding or
@@ -333,7 +373,6 @@
   include/engine/batch_core.h, src/api/api_info.c, src/cli/{args.c,model_load.c},
   src/speculative/spec_decode.c, tests/dst/fake_core.c, tests/test_gguf_loader_checks.c,
   docs/WEBUI_GUIDE.md, CHANGELOG.md.
-
 ### 2026-12-20: A request's constraint waits for the reasoning block the prompt opened (wip/w9-p0ev, row 5-263)
 
 - What: gen_session_begin holds a request's own constraint (a GBNF grammar that is not a tool
