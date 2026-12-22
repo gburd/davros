@@ -6741,13 +6741,23 @@ static void print_endpoints(int port, const ApiContext *ctx) {
         printf("[API]   Auth enabled (Authorization: Bearer <key> required)\n");
 }
 
+/* What batch_core_paged reads of the server's parts (n_parts of them, 0: none), as
+ * start_parallel will give them: their ops, the route count and the disk store. */
+static void parts_paging(const ApiContext *ctx, int n_parts, BatchCoreOptions *o) {
+    memset(o, 0, sizeof(*o));
+    o->n_parts = n_parts;
+    o->ops = ctx->part_ops;
+    o->part = ctx->parts;
+    o->routes = ctx->placement && strcmp(ctx->placement, "data") == 0 && n_parts == 2 ? 2 : 1;
+    if (n_parts && kvstore_enabled(&ctx->kv_store)) o->kv_store = (KvStore *)&ctx->kv_store;
+}
+
 /* --admission for the batch core of the primary model (BatchCoreOptions.
  * admission): the asked mode, or, unset, estimate where the KV is paged and
  * reserve where the slots keep it contiguous. */
 static int core_admission(const ApiContext *ctx, const MoEConfig *mc, int n_parts) {
     BatchCoreOptions o;
-    memset(&o, 0, sizeof(o));
-    o.n_parts = n_parts;
+    parts_paging(ctx, n_parts, &o);
     if (ctx->server_config.admission >= 0) return ctx->server_config.admission;
     return batch_core_paged(mc, &o) ? BATCH_CORE_ADMIT_ESTIMATE : BATCH_CORE_ADMIT_RESERVE;
 }
@@ -6760,8 +6770,7 @@ static TernaryError admission_check(const ApiContext *ctx) {
     int batched = ctx->server_config.parallel > 1 || ctx->n_parts || ctx->prefill_part;
     if (!batched || ctx->server_config.admission < 0) return TN_OK;
     BatchCoreOptions o;
-    memset(&o, 0, sizeof(o));
-    o.n_parts = ctx->n_parts;
+    parts_paging(ctx, ctx->n_parts, &o);
     o.admission = ctx->server_config.admission;
     const char *why = batch_core_admission_refusal(ctx->moe_cfg, &o);
     if (!why) return TN_OK;

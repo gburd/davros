@@ -105,7 +105,8 @@ static void test_pool_offload(void) {
     static const int types[2] = { KV_TYPE_F32, KV_TYPE_I8 };
     for (int t = 0; t < 2; t++) {
         KvPool p;
-        TEST_ASSERT_EQ(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 16, types[t], tmp_dir() }), TN_OK,
+        const KvPoolSpec sp = { 0, 6, 16, types[t], tmp_dir(), 0 };
+        TEST_ASSERT_EQ(kv_pool_create(&p, &c, &sp), TN_OK,
                        t ? "int8 pool on disk" : "F32 pool on disk");
         uintptr_t b = (uintptr_t)p.file.base, e = b + p.file.bytes;
         void *arr[4] = { p.k, p.v, p.kq, p.vq };
@@ -129,8 +130,8 @@ static void test_pool_offload(void) {
         TEST_ASSERT(p.file.base == NULL && p.k == NULL && p.kq == NULL, "freed");
     }
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 16, KV_TYPE_F32, "/nonexistent/davros-dir" })
-                != TN_OK, "a missing offload directory is refused");
+    const KvPoolSpec none = { 0, 6, 16, KV_TYPE_F32, "/nonexistent/davros-dir", 0 };
+    TEST_ASSERT(kv_pool_create(&p, &c, &none) != TN_OK, "a missing offload directory is refused");
     TEST_ASSERT(p.k == NULL && p.ref == NULL, "nothing left allocated");
 }
 

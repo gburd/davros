@@ -108,8 +108,10 @@ typedef struct {
      * slots' shared KV pool (a power of two; 0: BATCH_CORE_KV_BLOCK_DEFAULT;
      * -1: every slot keeps a whole contiguous context). The pool holds
      * kv_budget_tokens positions (at least one context, at most n_slots
-     * contexts; on disk with --kv-offload). Contiguous regardless with
-     * device parts. */
+     * contexts; on disk with --kv-offload). With device parts the pool
+     * is the parts' block allocator only, holding no KV (every part has
+     * kv_budget_tokens / DV_KV_BLOCK blocks of its own, batch_core_paged);
+     * parts that do not page keep contiguous slots. */
     int        kv_block_size;
     /* Paged, --prompt-cache-admit second: the block cache evicts blocks
      * seen once before any seen twice (kv_cache/kv_pool.h,
@@ -506,6 +508,9 @@ long long batch_core_kv_budget(const BatchCore *bc);
  * running job's next row, so the newest running job gave its blocks back
  * and was recomputed later). Any thread. */
 long long batch_core_preemptions(const BatchCore *bc);
+/* Paged: step rows that began in a block the block cache holds (another
+ * slot may read it); always 0 unless reuse goes wrong. Any thread. */
+long long batch_core_cached_writes(const BatchCore *bc);
 
 /* Speculative decoding (GenerationParams.spec_tokens): draft rows planned
  * and draft rows accepted (their token was the one sampled), since create. */

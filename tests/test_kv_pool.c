@@ -25,7 +25,7 @@ static const KvKey K0 = { 0, 0, 0, 0 };
 static void test_alloc_free_refcount(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 3 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK, "pool of 3 blocks of 4");
     TEST_ASSERT_EQ(p.n_free, 3, "all blocks free");
     int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), d = kv_pool_alloc(&p);
     TEST_ASSERT(a == 0 && b == 1 && d == 2, "blocks handed out in id order");
@@ -42,7 +42,7 @@ static void test_alloc_free_refcount(void) {
     TEST_ASSERT_EQ(kv_pool_bytes_per_pos(&p), (size_t)2 * 2 * 2 * 8 * sizeof(float),
                    "bytes per position: K+V x layers x heads x head_dim");
     kv_pool_free(&p);
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 6, KV_TYPE_F32, NULL }) == TN_ERR_INVALID_ARGS,
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 6, KV_TYPE_F32, NULL, 0 }) == TN_ERR_INVALID_ARGS,
                 "a block size that is not a power of two is refused");
 }
 
@@ -51,7 +51,7 @@ static void test_alloc_free_refcount(void) {
 static void test_table_walk(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 5, 4, KV_TYPE_I8, NULL }) == TN_OK, "i8 pool");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 5, 4, KV_TYPE_I8, NULL, 0 }) == TN_OK, "i8 pool");
     RunState s;
     memset(&s, 0, sizeof(s));
     s.max_seq_len = 12;
@@ -84,7 +84,7 @@ static void test_table_walk(void) {
 static void test_shape(void) {
     Config c = small_cfg();
     KvPool p;
-    KvPoolSpec sp = { 12, 4, 4, KV_TYPE_F32, NULL };
+    KvPoolSpec sp = { 12, 4, 4, KV_TYPE_F32, NULL, 0 };
     const KvPoolShape one_head = { 3, 1, 1, 0 };
     TEST_ASSERT(kv_pool_create_shaped(&p, &c, &sp, &one_head) == TN_OK,
                 "pool of 3 layers x 1 head, K only");
@@ -106,13 +106,31 @@ static void test_shape(void) {
                 "a quantized K-only pool is refused");
 }
 
+/* A pool with no storage (KvPoolSpec.no_storage: device parts hold the KV of its ids): no K
+ * or V arrays, and handing out, referencing and giving back every block works as with
+ * storage. */
+static void test_no_storage(void) {
+    Config c = small_cfg();
+    KvPool p;
+    KvPoolSpec sp = { 0, 4, 4, KV_TYPE_F32, NULL, 1 };
+    TEST_ASSERT(kv_pool_create(&p, &c, &sp) == TN_OK, "a pool without storage");
+    TEST_ASSERT(!p.k && !p.v && !p.kq && !p.vq, "no K or V arrays");
+    int b[4];
+    for (int i = 0; i < 4; i++) b[i] = kv_pool_alloc(&p);
+    TEST_ASSERT(b[0] >= 0 && b[3] >= 0 && p.n_free == 0 && kv_pool_alloc(&p) < 0,
+                "every block handed out, then none");
+    for (int i = 0; i < 4; i++) (void)kv_pool_unref(&p, b[i]);
+    TEST_ASSERT(p.n_free == 4 && kv_pool_alloc(&p) >= 0, "given back and handed out again");
+    kv_pool_free(&p);
+}
+
 /* The block prefix cache: register, hit, a hash collision that must miss,
  * revival from the cached free list in LRU order, and eviction dropping a
  * block's registration and its children's. */
 static void test_prefix_cache(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK, "pool of 4 blocks of 4");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t9[4] = { 9, 9, 9, 9 };
     uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
     TEST_ASSERT(h0 != h1 && h0 != kv_pool_hash(0, t0, 4, (KvKey){ 7, 0, 0, 0 }), "the hash covers tokens, parent and extra key");
@@ -145,7 +163,7 @@ static void test_prefix_cache(void) {
     kv_pool_free(&p);
     /* keep_cached bounds the memory cached blocks hold: past it, the LRU
      * cached block is reused before a never-used block is touched. */
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK, "pool of 4 blocks");
     p.keep_cached = 1;
     a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
     kv_pool_register(&p, a, -1, h0, t0, K0);
@@ -158,7 +176,7 @@ static void test_prefix_cache(void) {
     kv_pool_free(&p);
     /* A parent evicted and handed out again while its child is still held:
      * the child must not be found under the parent's new contents. */
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 2 blocks");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK, "pool of 2 blocks");
     a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
     kv_pool_register(&p, a, -1, h0, t0, K0);
     kv_pool_register(&p, b, a, h1, t1, K0);
@@ -174,7 +192,7 @@ static void test_prefix_cache(void) {
 static void test_prefix_cache_kv_key(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK, "pool of 4 blocks");
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK, "pool of 4 blocks");
     static const int t0[4] = { 1, 2, 3, 4 };
     const KvKey k = { 11, 22, 33, 0 };
     const KvKey other[] = { { 0, 22, 33, 0 }, { 11, 0, 33, 0 }, { 11, 22, 0, 0 },
@@ -212,7 +230,7 @@ static void note_chain(void *ud, const int *table, int n, const int *tokens, KvK
 static void test_each_chain(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK,
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
                 "pool of 6 blocks");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t2[4] = { 9, 10, 11, 12 };
     uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
@@ -245,7 +263,7 @@ static void test_each_chain(void) {
 static void test_on_evict(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK,
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
                 "pool of 6 blocks");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t2[4] = { 9, 10, 11, 12 };
     static const int t3[4] = { 13, 14, 15, 16 }, t4[4] = { 17, 18, 19, 20 };
@@ -287,7 +305,7 @@ static void test_on_evict(void) {
 static void test_demote_next(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL }) == TN_OK,
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 6, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
                 "pool of 6 blocks");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 }, t3[4] = { 13, 14, 15, 16 };
     uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
@@ -326,7 +344,7 @@ static void test_demote_next(void) {
     kv_pool_unref(&p, ta);
     kv_pool_free(&p);
 
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK,
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
                 "pool of 4 blocks");
     a = kv_pool_alloc(&p);
     b = kv_pool_alloc(&p);
@@ -362,7 +380,7 @@ static void seen_fn(void *ud, const KvPoolEvent *e, const int *tokens) {
 static void test_events(void) {
     Config c = small_cfg();
     KvPool p;
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK,
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
                 "pool of 2 blocks");
     static const int t0[4] = { 1, 2, 3, 4 }, t1[4] = { 5, 6, 7, 8 };
     uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(h0, t1, 4, K0);
@@ -419,7 +437,7 @@ static void test_admit_second(void) {
     uint64_t h0 = kv_pool_hash(0, t0, 4, K0), h1 = kv_pool_hash(0, t1, 4, K0);
     uint64_t h2 = kv_pool_hash(0, t2, 4, K0);
     for (int second = 0; second < 2; second++) {
-        TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 4, KV_TYPE_F32, NULL }) == TN_OK,
+        TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 3, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
                     "pool of 3 blocks");
         TEST_ASSERT(!second || kv_pool_admit_second(&p) == 0, "admit on second hit on");
         int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p), d = kv_pool_alloc(&p);
@@ -442,7 +460,7 @@ static void test_admit_second(void) {
     }
     /* A key computed again after its block was handed out is admitted: the
      * filter remembers the first registration. */
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL }) == TN_OK &&
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 2, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK &&
                 kv_pool_admit_second(&p) == 0, "pool of 2 blocks, admit on second hit");
     int a = kv_pool_alloc(&p), b = kv_pool_alloc(&p);
     kv_pool_register(&p, a, -1, h0, t0, K0);
@@ -458,7 +476,7 @@ static void test_admit_second(void) {
     kv_pool_free(&p);
     /* A twin (another sequence registers the same key) admits the block;
      * keep admits a held block before it is freed. */
-    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL }) == TN_OK &&
+    TEST_ASSERT(kv_pool_create(&p, &c, &(KvPoolSpec){ 0, 4, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK &&
                 kv_pool_admit_second(&p) == 0, "pool of 4 blocks, admit on second hit");
     a = kv_pool_alloc(&p); b = kv_pool_alloc(&p);
     int d = kv_pool_alloc(&p), e = kv_pool_alloc(&p);
@@ -480,6 +498,7 @@ int main(void) {
     RUN_TEST(test_alloc_free_refcount);
     RUN_TEST(test_table_walk);
     RUN_TEST(test_shape);
+    RUN_TEST(test_no_storage);
     RUN_TEST(test_prefix_cache);
     RUN_TEST(test_prefix_cache_kv_key);
     RUN_TEST(test_each_chain);

@@ -2268,7 +2268,7 @@ static void test_deepseek3_split_mla_matches_reference(void) {
     /* ROADMAP 3.3: the latent rows in the batch core's block pool (2-position
      * blocks, out of order) give the contiguous cache's bits. */
     KvPool pool;
-    KvPoolSpec ps = { 0, 4, 2, KV_TYPE_F32, NULL };
+    KvPoolSpec ps = { 0, 4, 2, KV_TYPE_F32, NULL, 0 };
     KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(&L.cfg, &L.mc, &ps, &shape);
     static const int tab[4] = { 3, 0, 2, 1 };
@@ -2869,7 +2869,8 @@ static void check_llama_sliding_window(int dim) {
         static const int tab[4] = { 3, 0, 2, 1 };
         RunState s;
         float d = INFINITY;
-        if (kv_pool_create(&pool, &L.cfg, &(KvPoolSpec){ 0, 4, 2, KV_TYPE_F32, NULL }) == TN_OK) {
+        const KvPoolSpec ps4 = { 0, 4, 2, KV_TYPE_F32, NULL, 0 };
+        if (kv_pool_create(&pool, &L.cfg, &ps4) == TN_OK) {
             if (run_state_alloc_ex(&s, &L.cfg, L.cfg.seq_len, true) == TN_OK) {
                 sw_init(&s.sw, L.cfg.seq_len, 0);
                 kv_pool_attach(&pool, &s, tab);
@@ -8358,7 +8359,7 @@ static void gemma4_check(void) {
     snprintf(msg, sizeof(msg), "gemma4: KV bytes per position %lld, each layer's heads x width "
              "%lld", (long long)kv_strategy_bytes_per_token(&L.cfg, &L.mc), (long long)want_bytes);
     TEST_ASSERT(kv_strategy_bytes_per_token(&L.cfg, &L.mc) == want_bytes, msg);
-    KvPoolSpec ps = { 0, 4, 2, KV_TYPE_F32, NULL };
+    KvPoolSpec ps = { 0, 4, 2, KV_TYPE_F32, NULL, 0 };
     KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(&L.cfg, &L.mc, &ps, &shape);
     if (kv_pool_create_shaped(&pool, &L.cfg, &ps, &shape) == TN_OK) {

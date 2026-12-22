@@ -521,7 +521,8 @@ static void test_tiled_rows_match_one_row(void) {
     /* Paged: A's KV through a table of 8-position blocks out of order, so
      * the read phase's runs of rows end at block edges. */
     KvPool pool;
-    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ 0, 16, 8, KV_TYPE_F32, NULL }) == TN_OK,
+    const KvPoolSpec ps16 = { 0, 16, 8, KV_TYPE_F32, NULL, 0 };
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &ps16) == TN_OK,
                 "pool of 16 blocks of 8");
     static const int tab[16] = { 9, 2, 14, 0, 7, 11, 3, 15, 5, 12, 1, 8, 13, 4, 10, 6 };
     RunState pg;
@@ -687,7 +688,7 @@ static void paged_matches_contiguous(int kv_type) {
     TransformerWeights w;
     build_dense_ternary_model(&cfg, &w);
     KvPool pool;
-    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ 0, 8, 4, kv_type, NULL }) == TN_OK, "pool of 8 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ 0, 8, 4, kv_type, NULL, 0 }) == TN_OK, "pool of 8 blocks of 4");
     static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
     RunState ref[2], pg[2];
     for (int i = 0; i < 2; i++) {
@@ -926,7 +927,7 @@ static void test_mla_paged_matches_contiguous(void) {
     MoEConfig mc;
     build_mla_ternary_model(&cfg, &w, &mc);
     KvPool pool;
-    KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL };
+    KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL, 0 };
     KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(&cfg, &mc, &ps, &shape);
     TEST_ASSERT(ps.kv_type == KV_TYPE_F32 && shape.n_kv_heads == M_KV_HEADS + 1 &&
@@ -1352,7 +1353,7 @@ static void test_qwen3moe_paged_matches_contiguous(void) {
     MoEConfig mc;
     build_qwen3moe_ternary_model(&cfg, &w, &mc);
     KvPool pool;
-    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ Q3_HEAD_DIM, 8, 4, KV_TYPE_F32, NULL }) == TN_OK,
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ Q3_HEAD_DIM, 8, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
                 "pool of 8 blocks of 4, wide rows");
     static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
     RunState ref[2], pg[2];
@@ -1487,7 +1488,7 @@ static void test_qwen35_paged_matches_contiguous(void) {
     HybridBufs hb;
     build_hybrid_model(&cfg, &w, &mc, &hb);
     KvPool pool;
-    KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL };
+    KvPoolSpec ps = { 0, 8, 4, KV_TYPE_I8, NULL, 0 };
     KvPoolShape shape = { 0, 0, 0, 0 };
     kv_pool_shape_for(&cfg, &mc, &ps, &shape);
     TEST_ASSERT(ps.kv_type == KV_TYPE_F32 && ps.head_dim == H_HD && shape.n_layers == 2 &&

@@ -148,6 +148,10 @@ typedef struct {
      * directory (memory/file_backed.h), so the pool may exceed RAM and the
      * page cache keeps the hot blocks; NULL: the heap. */
     const char *offload_dir;
+    /* Block ids, refcounts and the prefix cache only: no K or V storage
+     * (the batch core's pool with device parts, which hold the KV of
+     * the same ids themselves). Nothing may attach a RunState to it. */
+    int no_storage;
 } KvPoolSpec;
 
 /* The cache's shape when it is not cfg's n_layers x n_kv_heads of K and V
@@ -187,6 +191,14 @@ void kv_pool_ref(KvPool *p, int b);
 /* Drops one reference; at 0 the block goes to the free list's tail.
  * Returns the count left. */
 int  kv_pool_unref(KvPool *p, int b);
+/* kv_pool_unref, but a block left free and unregistered goes to the plain
+ * free list's back, handed out after every other plain one (a slot's
+ * partial last block, which its next job may take back: kv_pool_reclaim). */
+int  kv_pool_unref_last(KvPool *p, int b);
+/* Copies block src's rows into block dst (all of its positions: the rows
+ * past those a copy-on-write needs are written before anything reads
+ * them). A pool without storage copies nothing. */
+void kv_pool_copy_block(KvPool *p, int src, int dst);
 
 /* The chained hash of a block: its parent's hash (0 for the first block),
  * its n token ids and the KvKey. */
@@ -217,6 +229,20 @@ int  kv_pool_admit_second(KvPool *p);
  * comes back for it): with admit on second hit it ages in the LRU, not on
  * probation. A no-op for a block that is not registered. */
 void kv_pool_keep(KvPool *p, int b);
+
+/* Copy-on-write of a cached prefix that ends inside a block: the
+ * registered child of parent (-1: a first block) under key whose tokens
+ * begin with the most of tokens[0 .. n), n below block_size, or -1 when
+ * none shares even one. *m: the tokens it shares. A child registered
+ * under a stale parent generation does not count. */
+int  kv_pool_longest_child(const KvPool *p, int parent, const int *tokens, int n, KvKey key,
+                           int *m);
+
+/* Takes back block b, which its last holder gave up at generation gen
+ * unregistered (a sequence's partial last block): 1 when it is still free
+ * at that generation and not registered (no other holder has had it since,
+ * so its rows are as they were), now held (reference count 1); else 0. */
+int  kv_pool_reclaim(KvPool *p, int b, int gen);
 
 /* What kv_pool_each_chain hands its callback: one registered chain, the
  * block ids from the sequence's first block (table[0..n)), its n *

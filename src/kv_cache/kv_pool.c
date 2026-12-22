@@ -189,8 +189,9 @@ TernaryError kv_pool_create_shaped(KvPool *p, const Config *cfg, const KvPoolSpe
                         quant ? array_bytes(n_blocks, sc, on_disk) : 1,
                         quant ? array_bytes(n_blocks, sc, on_disk) : 1 };
     void *arr[4] = { NULL, NULL, NULL, NULL };
-    const int n_arr = quant ? 4 : p->k_only ? 1 : 2;
-    TernaryError e = sizes[0] && sizes[2] ? pool_storage(p, spec->offload_dir, sizes, arr, n_arr)
+    const int n_arr = spec->no_storage ? 0 : quant ? 4 : p->k_only ? 1 : 2;
+    TernaryError e = n_arr == 0 ? TN_OK
+                   : sizes[0] && sizes[2] ? pool_storage(p, spec->offload_dir, sizes, arr, n_arr)
                                           : TN_ERR_OOM;
     p->on_disk = on_disk;
     if (quant) {
@@ -276,6 +277,7 @@ static void list_push_front(KvPool *p, int l, int b) {
  * faults inside attention (as run_state_kv_reserve does for a slot). */
 static void block_commit(KvPool *p, int b) {
     if (p->on_disk) return;   /* the page cache decides (as run_state_kv_reserve) */
+    if (!p->k && !p->kq) return;   /* no storage (KvPoolSpec.no_storage) */
     size_t off = (size_t)b * p->block_bytes;
     if (p->k) {
         tn_mem_commit((char *)p->k + off, p->block_bytes);
@@ -374,6 +376,27 @@ int kv_pool_unref(KvPool *p, int b) {
     if (l) list_push_back(p, l, b);
     else list_push_front(p, 0, b);
     return 0;
+}
+
+int kv_pool_unref_last(KvPool *p, int b) {
+    if (--p->ref[b] > 0) return p->ref[b];
+    list_push_back(p, list_of(p, b), b);
+    return 0;
+}
+
+void kv_pool_copy_block(KvPool *p, int src, int dst) {
+    const size_t bb = p->block_bytes, s0 = (size_t)src * bb, d0 = (size_t)dst * bb;
+    if (p->k) {
+        memcpy((char *)p->k + d0, (const char *)p->k + s0, bb);
+        if (p->v) memcpy((char *)p->v + d0, (const char *)p->v + s0, bb);
+        return;
+    }
+    if (!p->kq) return;   /* no storage (KvPoolSpec.no_storage) */
+    const size_t sc = p->rows_per_block * (size_t)p->row_scales * sizeof(float);
+    memcpy(p->kq + d0, p->kq + s0, bb);
+    memcpy(p->vq + d0, p->vq + s0, bb);
+    memcpy((char *)p->ks + (size_t)dst * sc, (const char *)p->ks + (size_t)src * sc, sc);
+    memcpy((char *)p->vs + (size_t)dst * sc, (const char *)p->vs + (size_t)src * sc, sc);
 }
 
 uint64_t kv_pool_hash(uint64_t parent_hash, const int *tokens, int n, KvKey key) {
@@ -493,6 +516,30 @@ int kv_pool_admit_second(KvPool *p) {
 
 void kv_pool_keep(KvPool *p, int b) {
     if (p->cached[b]) admit(p, b);
+}
+
+int kv_pool_longest_child(const KvPool *p, int parent, const int *tokens, int n, KvKey key,
+                          int *m) {
+    /* shortcut: a scan of every block, a few thousand compares at a hit's start; a child
+     * list per block when pools of 100k+ blocks make it show. */
+    int best = -1, most = 0;
+    for (int b = 0; b < p->n_blocks && n > 0; b++) {
+        if (!p->cached[b] || p->parent[b] != parent || !kv_key_equal(p->key[b], key)) continue;
+        if (parent >= 0 && p->parent_gen[b] != p->gen[parent]) continue;
+        const int *t = p->tokens + (size_t)b * (size_t)p->block_size;
+        int k = 0;
+        while (k < n && t[k] == tokens[k]) k++;
+        if (k > most) { best = b; most = k; }
+    }
+    *m = most;
+    return best;
+}
+
+int kv_pool_reclaim(KvPool *p, int b, int gen) {
+    if (b < 0 || b >= p->n_blocks || p->ref[b] != 0 || p->cached[b] || p->gen[b] != gen) return 0;
+    list_remove(p, 0, b);
+    p->ref[b] = 1;
+    return 1;
 }
 
 /* 1 when registered block b's parent link is live: no parent, or a
