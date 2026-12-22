@@ -5131,6 +5131,20 @@ static int st_probe(CuModel *m) {
     return ok ? from : 0;
 }
 
+/* The fixed stream row count (row 5-269): dv_stream_rows_fixed, which
+ * counts a copy of every expert, capped at CU_STREAM_ROWS_CAP rows,
+ * because a streamed step here copies only the experts its rows pick
+ * (st_copy), so its cost stops growing with the model's experts. The
+ * probe's crossovers with that copy: Qwen3-30B-A3B (128 experts, top 8)
+ * and Qwen4-35B-A3B (256, top 8) 256 rows on an RTX 3070 Ti Laptop beside
+ * an i7-12800H, 128 on an RTX PRO 4000 Blackwell beside a Xeon. The rule
+ * depends on the model and the device's kind only, as the bits must. */
+#define CU_STREAM_ROWS_CAP 256
+int cu_stream_rows_fixed(int ne, int top_k, int mxfp4, int integrated) {
+    const int r = dv_stream_rows_fixed(ne, top_k, mxfp4, integrated);
+    return r > CU_STREAM_ROWS_CAP ? CU_STREAM_ROWS_CAP : r;
+}
+
 /* Streaming for a part whose host asked for it (st_wanted): the host
  * layers' layouts, two pinned staging buffers and the device buffer, each
  * the largest host layer's set, and the experts' scratch (alloc_buffers,
@@ -5165,8 +5179,8 @@ static int st_setup(CuModel *m, const MoEConfig *mc) {
     const int asked = *m->host->stream_rows;
     const int i0 = st_next(m, 0);
     const int mx = i0 >= 0 && m->st_lay[i0].t13 == CU_WT_MXFP4;
-    m->st_rows = asked == DV_STREAM_FIXED
-                     ? dv_stream_rows_fixed(m->ne, m->top_k, mx, cu_dev_integrated(m->dev))
+    m->st_rows = asked == DV_STREAM_FIXED ? cu_stream_rows_fixed(m->ne, m->top_k, mx,
+                                                                cu_dev_integrated(m->dev))
                  : asked < 0 ? st_probe(m) : asked;
     return m->st_rows;
 }

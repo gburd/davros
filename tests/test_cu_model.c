@@ -2469,11 +2469,11 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         probed += h.calls - c0;
         cu_model_free(f);
     }
-    const int want_rows = dv_stream_rows_fixed(mc->num_experts, mc->num_experts_per_tok,
+    const int want_rows = cu_stream_rows_fixed(mc->num_experts, mc->num_experts_per_tok,
                                                M->weights.expert_w13_quant_per_layer[0] ==
                                                    GGUF_TYPE_MXFP4,
                                                cu_dev_integrated(d));
-    printf("  MoE split's fixed stream rows: %d and %d (dv_stream_rows_fixed %d), %llu host "
+    printf("  MoE split's fixed stream rows: %d and %d (cu_stream_rows_fixed %d), %llu host "
            "FFN runs at create\n", got[0], got[1], want_rows, probed);
     TEST_ASSERT(got[0] == want_rows && got[1] == want_rows && probed == 0,
                 "the split streams from the device's fixed count, start after start, unmeasured");
@@ -3517,6 +3517,15 @@ int main(void) {
     tn_q8_0_f32_activations = 1;
     cu_set_host(dv_backend_host());
     supported_refusals();
+    /* Row 5-269 (no device needed): the fixed stream count is the shared
+     * rule's, capped at 256 rows: Qwen3-30B-A3B's shape (128 experts, top
+     * 8) keeps 256, GPT-OSS-20B's (32, top 4, MXFP4) 64, and Qwen4-35B-A3B's
+     * (256, top 8), 512 by the shared rule, gets 256; an integrated GPU 0. */
+    TEST_ASSERT(cu_stream_rows_fixed(128, 8, 0, 0) == 256 &&
+                    cu_stream_rows_fixed(32, 4, 1, 0) == 64 &&
+                    cu_stream_rows_fixed(256, 8, 0, 0) == 256 &&
+                    cu_stream_rows_fixed(256, 8, 0, 1) == 0,
+                "the MoE split's fixed stream rows: the shared rule's, at most 256");
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");

@@ -106,6 +106,11 @@ unsigned long long cu_model_st_gathered(const CuModel *m);
 /* Tests: the experts streamed prompt steps copied from the host (only the
  * ones a row picks). */
 unsigned long long cu_model_st_copied(const CuModel *m);
+/* The MoE split's fixed stream row count for a model of ne experts, top_k
+ * a row (mxfp4: MXFP4 experts), on a device whose memory is the host's
+ * (integrated) or not: dv_stream_rows_fixed, at most 256 (a streamed step
+ * copies only the experts its rows pick). */
+int cu_stream_rows_fixed(int ne, int top_k, int mxfp4, int integrated);
 /* Tests: arena bytes no piece took (0 when the count that sized it is
  * exact). */
 size_t cu_model_arena_unused(const CuModel *m);
