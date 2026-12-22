@@ -1613,12 +1613,17 @@ static void greedy_ids(CuDev *d, const LoadedModel *M) {
  * the tests' BF16 table here (load_model), an F16 weight on cuBLAS. S slots in
  * S-row steps against the same rows in 8-row steps: the same hidden rows,
  * bit for bit. Skipped where the device lacks the kernel or the model's
- * projections are not K-quants. */
+ * projections are not K-quants: the check names Q4_K (and its x8 repack), Q5_K and
+ * Q6_K, so Q8_0, F16 and the loader's repacked forms of other types (Q8_0_R16 on
+ * an AVX-512 VNNI host) skip instead of running a check whose premise fails. */
 static void kq_invariance(CuDev *d, const LoadedModel *M) {
     enum { S_MAX = CU_KQ_MAX_ROWS, P = 4, B = 8 };
-    if (!cu_kq_gemm_usable() || M->weights.wq_type[0] == WEIGHT_TYPE_Q8_0 ||
-        M->weights.wq_type[0] == WEIGHT_TYPE_F16) {
-        printf("  (no K-quant GEMM here, or not a K-quant model) part 17 skipped\n");
+    const int t0 = M->weights.wq_type[0];
+    const int kquant = t0 == WEIGHT_TYPE_Q4K || t0 == WEIGHT_TYPE_Q4K_X8 ||
+                       t0 == WEIGHT_TYPE_Q5K || t0 == WEIGHT_TYPE_Q6K;
+    if (!cu_kq_gemm_usable() || !kquant) {
+        printf("  (no K-quant GEMM here, or layer 0's wq is weight type %d, not a K-quant)"
+               " part 17 skipped\n", t0);
         return;
     }
     const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
