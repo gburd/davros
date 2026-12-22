@@ -48,9 +48,12 @@ void main() {
                 V4Buf X = V4Buf(p.x + (uint64_t(r0 + xr) * p.n + k0 + xk) * 4u);
                 x0 = X.v[0]; x1 = X.v[1];
             }
+            // Saturated, as the CUDA module's half_sat: an activation past f16's range (a
+            // residual that a model's own outlier channels or a planted sink drive past 65504)
+            // would become inf and the tile's output NaN.
             [[unroll]] for (uint e = 0; e < 4; e++) {
-                As[xr * SK + xk + e] = float16_t(x0[e]);
-                As[xr * SK + xk + 4 + e] = float16_t(x1[e]);
+                As[xr * SK + xk + e] = float16_t(clamp(x0[e], -65504.0, 65504.0));
+                As[xr * SK + xk + 4 + e] = float16_t(clamp(x1[e], -65504.0, 65504.0));
             }
         }
         for (uint i = lid; i < BN * (BK / 16u); i += LOCAL) {         // W: 16 elements per item

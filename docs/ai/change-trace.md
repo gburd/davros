@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: Vulkan's cooperative-matrix matmul saturates its f16 inputs (wip/w9-gpufam6)
+
+- What: matmul_cm.comp clamps each activation to +-65504 before its f16 conversion, as the CUDA
+  module's half_sat (6fcc5aa2c) does; test_vk_ops plants an activation of 1e5 on both tile
+  shapes.
+- Why: an activation past f16's range became inf and the row's outputs NaN on any
+  cooperative-matrix device (A10G: Granite 3.3 with part 17's planted sinks gave NaN logits for
+  every row of a 24-row step, the same step without cooperative matrices 1.4e-5 from the CPU).
+- Caveats: the clamp changes no finite result. matmul_q8_cm and matmul_kq_cm take 8-bit codes
+  and f16 scales of bounded range; attn*.comp keep f32.
+- Affected: src/gpu/shaders/matmul_cm.comp, tests/test_vk_ops.c.
+
 ### 2026-12-22: the CUDA MoE split's prompt time (wip/w9-splitprof, rows 5-262, 5-269)
 
 - What: a streamed prompt step (record_streamed) now runs each host layer's FFN in two halves

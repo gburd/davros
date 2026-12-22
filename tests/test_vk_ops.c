@@ -198,11 +198,15 @@ static void *make_w(int wt, int n, int d) {
 }
 
 /* Runs pipe on (w, x) -> out, compares with the reference. Returns relative L2 error. */
+/* An activation run() plants at x[0] (0: none), and the f16 inputs' reference saturates it. */
+static float run_big_x;
+
 static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int rows, int acc, uint32_t rpw) {
     void *w = make_w(wt, n, d);
     float *x = (float *)malloc((size_t)rows * n * 4), *o = (float *)malloc((size_t)rows * d * 4);
     float *o0 = (float *)malloc((size_t)rows * d * 4);
     for (int i = 0; i < rows * n; i++) x[i] = frand();
+    if (run_big_x != 0.0f) x[0] = run_big_x;
     for (int i = 0; i < rows * d; i++) o0[i] = frand();
     size_t wb = wt == WT_Q6K ? (size_t)n * d / 256 * 212 : wbytes(wt, n, d);
     void *wdev = wt == WT_Q6K ? q6k_planes(w, n, d) : w;
@@ -227,7 +231,7 @@ static double run(VkCtx *vk, VkPipe *pipe, int kind, int wt, int n, int d, int r
             double s = 0;
             for (int k = 0; k < n; k++) {
                 float a = x[(size_t)r * n + k], b = wval(wt, w, n, d, j, k);
-                if (kind >= 2) { a = r16(a); b = r16(b); }
+                if (kind >= 2) { a = r16(fminf(fmaxf(a, -65504.0f), 65504.0f)); b = r16(b); }
                 s += (double)a * b;
             }
             if (acc) s += o0[(size_t)r * d + j];
@@ -1963,6 +1967,19 @@ int main(void) {
                 }
             }
         }
+    /* matmul_cm's f16 inputs saturate (2026-12-22, row 5-13): an activation of 1e5 would be
+     * inf in f16 and every output of its row NaN; saturated at 65504, as the CUDA module's
+     * half_sat, the row matches the reference that clamps it. */
+    run_big_x = 1.0e5f;
+    for (int k = 0; pc && k < 2; k++) {
+        double e = run(vk, k ? ps : pc, 2 + k, 0, 96, 70, 5, 0, rpw);
+        char what[96];
+        snprintf(what, sizeof(what),
+                 "matmul_cm%s: an input past f16's range saturates (rel L2 %.1e)",
+                 k ? " small" : "", e);
+        TEST_ASSERT(e < 1e-5, what);
+    }
+    run_big_x = 0.0f;
     test_matmul_y0(vk, pm);
     test_spec_consts(vk);
     uint32_t sg_lo, sg_hi;
