@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: kl_divergence steps a device part as the server does (wip/w9-small5, row 1-74)
+
+- What: without --rows, tools/kl_divergence's device part takes 512-row steps
+  (DAVROS_PARALLEL_BATCH_GPU_DEFAULT), the CPU and --device host a whole chunk as before; the tool
+  prints the part's device bytes. docs/EVAL.md says so.
+- Why: the part took max_rows = --ctx, so at --ctx 4096 its scratch and logits were sized for 4096
+  rows; Qwen4-35B as the split did not fit floki's 8 GB card where the server does.
+- Tests: thor sm_120, Qwen4-35B split 2 x 4096: master peak 12330 MiB, this 7380 MiB (part 7.45
+  GB), mean KLD 0.018496 both.
+- Affected: tools/kl_divergence.c, docs/EVAL.md.
+
 ### 2026-12-22: e2e_moe_split's --parallel 4 starts give a context (wip/w9-small5, row 1-75)
 
 - What: the two-group cache checks start their --cpu-moe --parallel 4 servers with --ctx-size

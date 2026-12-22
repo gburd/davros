@@ -14,8 +14,9 @@
  * As llama-perplexity: each chunk of n_ctx tokens runs from position 0
  * with its first token replaced by BOS when the tokenizer adds one, and
  * the second half is scored: row j (n_ctx / 2 <= j < n_ctx - 1) against
- * token j + 1. The rows run in steps of --rows rows on slot 0 of one part
- * holding every layer.
+ * token j + 1. The rows run in steps of --rows rows (default: --ctx on the
+ * CPU and host, 512 on a device module, as the server's steps) on slot 0 of
+ * one part holding every layer.
  *
  * Usage:
  *   build/tools/kl_divergence <model> [--device cpu|host|cuda|...] [--threads T]
@@ -34,6 +35,7 @@
  * DAVROS_BACKEND_PATH=$PWD/build for a CUDA=1 build.  (make build/tools/kl_divergence)
  */
 #include "backend/backend.h"
+#include "api/server_config.h"
 #include "backend/cpu_backend.h"
 #include "cli/model_load.h"
 #include "engine/host_ffn.h"
@@ -103,7 +105,14 @@ static int parse_args(int argc, char **argv, KlArgs *a) {
         else if (!strcmp(k, "--kl-out")) a->kl_out = v;
         else return -1;
     }
-    if (a->rows <= 0 || a->rows > a->n_ctx) a->rows = a->n_ctx;
+    /* Without --rows the CPU and host step n_ctx rows; a device module takes the server's
+     * steps on a GPU (DAVROS_PARALLEL_BATCH_GPU_DEFAULT rows, as many as the MoE split's
+     * PLACEMENT_SPLIT_ROWS_MAX): a part of n_ctx rows holds scratch and logits for each of
+     * them, which at a long --ctx is more than the server's part needs (Qwen4-35B as the split
+     * at 4096 ran out of an 8 GB card's memory where the server fits). */
+    const int on_gpu = strcmp(a->device, "cpu") != 0 && strcmp(a->device, "host") != 0;
+    if (a->rows <= 0) a->rows = on_gpu ? DAVROS_PARALLEL_BATCH_GPU_DEFAULT : a->n_ctx;
+    if (a->rows > a->n_ctx) a->rows = a->n_ctx;
     if (a->n_ctx < 4 || a->chunks < 1 || a->threads < 1) return -1;
     /* Exactly one mode: write a base from a text, or score against one. */
     return (a->text && a->save && !a->base) || (a->base && !a->text && !a->save) ? 0 : -1;
@@ -518,6 +527,8 @@ int main(int argc, char **argv) {
     if (tok && dev_open(&k, a.device, &M, a.n_ctx, a.rows, a.cpu_moe, tp) == 0) {
         printf("kl_divergence: %s on %s, %d chunk(s) of %d, steps of %d rows, BOS %d\n", a.model,
                a.device, n_chunk, a.n_ctx, a.rows, bos);
+        if (k.p) printf("kl_divergence: the part holds %.2f GB of device memory\n",
+                        k.ops->part_memory(k.p) / 1e9);
         rc = run_all(&k, &a, tok, n_chunk, M.config.vocab_size, bos, base, save, kl_out);
         dev_close(&k);
     }

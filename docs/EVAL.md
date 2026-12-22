@@ -357,7 +357,9 @@ backend, and the second half of each chunk's log-probabilities kept, in the form
 prints what `llama-perplexity --kl-divergence` prints: both perplexities, the mean KL divergence
 with its error, its median, 99th percentile and maximum, and how often the top tokens agree.
 `--rows` is the step size, so a base taken in one-row steps against a run in 512-row steps
-compares the decode and prompt paths. The two programs read each other's files: llama.cpp's
+compares the decode and prompt paths. Without it the CPU and `--device host` step a whole chunk
+(`--ctx` rows) and a device module 512 rows, the server's step on a GPU, so a long `--ctx`
+needs no more device memory for scratch and logits than the server does. The two programs read each other's files: llama.cpp's
 `--kl-divergence --kl-divergence-base base-cpu.bin` scores llama.cpp against davros's CPU, and
 davros's `--base` takes a base llama.cpp wrote (its tokens come with it).
 
