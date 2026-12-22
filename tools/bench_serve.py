@@ -244,14 +244,20 @@ async def run_level(erf, kind, base, prompts, conc, output_len, extra_body=None)
                                      enable_cleanup_closed=True, force_close=False)
     timeout = aiohttp.ClientTimeout(total=6 * 60 * 60)
     async with aiohttp.ClientSession(connector=connector, trust_env=True, timeout=timeout) as session:
-        async def one(p):
+        # A list of bodies: request i takes entry i mod its length (--extra-body-cycle).
+        def body(i):
+            if isinstance(extra_body, list):
+                return extra_body[i % len(extra_body)]
+            return extra_body
+
+        async def one(i, p):
             async with sem:
                 inp = erf.RequestFuncInput(prompt=p, api_url=base + "/v1/completions", prompt_len=0,
                                            output_len=output_len, model="m", ignore_eos=True,
-                                           extra_body=extra_body)
+                                           extra_body=body(i))
                 return await fn(inp, session)
         t0 = time.perf_counter()
-        outs = await asyncio.gather(*(one(p) for p in prompts))
+        outs = await asyncio.gather(*(one(i, p) for i, p in enumerate(prompts)))
         wall = time.perf_counter() - t0
         # Requests whose token count came from /tokenize (the server sent no
         # usage). Kept here, not on the output: vLLM's RequestFuncOutput is a
@@ -650,11 +656,16 @@ def main():
     ap.add_argument("--vllm-args", default="",
                     help="extra vllm serve flags, e.g. \"--no-enable-prefix-caching\"")
     ap.add_argument("--extra-body", default="", help='JSON merged into every request, e.g. \'{"speculative": true}\'')
+    ap.add_argument("--extra-body-cycle", default="",
+                    help='a JSON list of bodies, request i merging entry i mod its length (mixed '
+                         'adapters: \'[{"lora": "a"}, {"lora": "b"}, {}]\'); not with --extra-body')
     ap.add_argument("--prefix-len", type=int, default=0,
                     help="words of one shared system prompt before every prompt (prefix-cache runs)")
     ap.add_argument("--long-len", type=int, default=0,
                     help="words of every 8th random prompt (chat with long pastes; 0: all --input-len)")
     a = ap.parse_args()
+    if a.extra_body_cycle and (a.extra_body or a.prompt_set == "agent"):
+        ap.error("--extra-body-cycle takes neither --extra-body nor --prompt-set agent")
 
     os.makedirs(a.out, exist_ok=True)
     erf = load_erf(a.vllm)
@@ -737,6 +748,8 @@ def main():
                                                a.long_len)
                     m0 = scrape_davros(base) if kind.startswith("davros") else {}
                     extra = json.loads(a.extra_body) if a.extra_body else None
+                    if a.extra_body_cycle:
+                        extra = json.loads(a.extra_body_cycle)
                     with UtilSampler(proc.pid, a.gpu) as us:
                         if a.prompt_set == "agent":
                             r = asyncio.run(run_agent_level(base, sessions, agent_sessions.TOOLS,
