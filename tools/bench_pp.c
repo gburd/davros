@@ -185,8 +185,12 @@ int main(int argc, char **argv) {
 #endif
     printf("SIMD: %s\n", tn_simd_init());
     if (davros_rt_init() != 0) return 1;
-    KVStrategyOptions kv_opt = { 0, 0.0f, kv_type, NULL, 0 };
+    /* The context as --ctx-size and --batch's sequences as --parallel: the
+     * loader's x8 expert repack then decides as for a server asked for
+     * them (gguf_loader.c ex8_kv_ok). */
+    KVStrategyOptions kv_opt = { n_pp + n_tg + 1, 0.0f, kv_type, NULL, 0 };
     kv_strategy_set_options(&kv_opt);
+    kv_strategy_set_slots(batch);
     ThreadPool *tp = threadpool_create(threads);
     LoadedModel m;
     memset(&m, 0, sizeof(m));

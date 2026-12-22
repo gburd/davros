@@ -433,8 +433,12 @@ static tn_i64 budget_tokens_at(const Config *cfg, const MoEConfig *mc, tn_i64 fr
 }
 
 tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram) {
-  const tn_i64 room = true_room(cfg, mc, free_ram, atomic_load(&g_w_mapped));
-  return budget_tokens_at(cfg, mc, free_ram, room);
+  return kv_strategy_budget_tokens_w(cfg, mc, free_ram, atomic_load(&g_w_mapped));
+}
+
+tn_i64 kv_strategy_budget_tokens_w(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+                                   tn_i64 mapped) {
+  return budget_tokens_at(cfg, mc, free_ram, true_room(cfg, mc, free_ram, mapped));
 }
 
 static KVStrategyResult kv_select(const Config *cfg, tn_i64 free_ram, tn_i64 room,
@@ -484,6 +488,12 @@ KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, tn_i64
 }
 
 int kv_strategy_ctx_size(void) { return g_kv_opts.ctx_size; }
+
+static int g_kv_slots = 1;
+
+void kv_strategy_set_slots(int n) { g_kv_slots = n > 1 ? n : 1; }
+
+int kv_strategy_slots(void) { return g_kv_slots; }
 
 /* select_kv_strategy_ex with the RAM share of the context cap bounded by
  * room bytes (the true room, select_kv_strategy_w; -1 no bound). */

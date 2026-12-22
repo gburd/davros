@@ -329,6 +329,22 @@ int tn_q4k_x8_vnni_ok(void) {
     return KCOPY_PICK(tn_q4k_x8_vnni_ok)();
 }
 
+KCOPY_DECL(tn_q4k_x8_unit_amx);
+int tn_q4k_x8_unit_amx(void) {
+    return KCOPY_PICK(tn_q4k_x8_unit_amx)();
+}
+
+KCOPY_DECL(tn_q4k_x8_unit_scratch_bytes);
+size_t tn_q4k_x8_unit_scratch_bytes(int nb) {
+    return KCOPY_PICK(tn_q4k_x8_unit_scratch_bytes)(nb);
+}
+
+KCOPY_DECL(tn_q4k_x8_unit);
+void tn_q4k_x8_unit(const TnQ4KX8Block *g0, int n_rows, int nb, const TnQ8KActBlock *acts,
+                    int n_tokens, float *out, size_t out_stride, void *scratch) {
+    KCOPY_PICK(tn_q4k_x8_unit)(g0, n_rows, nb, acts, n_tokens, out, out_stride, scratch);
+}
+
 /* ── matmul_q5_0 ── */
 KCOPY_DECL(parallel_matmul_q5_0);
 void parallel_matmul_q5_0(float *out, const float *x, const uint8_t *w_q5_0, int n, int d,

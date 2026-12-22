@@ -486,12 +486,20 @@ int main(int argc, char **argv) {
     }
     tn_simd_init();
     if (davros_rt_init() != 0) return 1;
-    KVStrategyOptions kv_opt = { 0, 0.0f, KV_TYPE_F32, NULL, 0 };
+    /* The hint as --ctx-size: the loader's x8 expert repack then decides as
+     * for a server asked for this context (gguf_loader.c ex8_kv_ok). */
+    KVStrategyOptions kv_opt = { a.n_ctx, 0.0f, KV_TYPE_F32, NULL, 0 };
     kv_strategy_set_options(&kv_opt);
     ThreadPool *tp = threadpool_create(a.threads);
     static LoadedModel M;
     static Tokenizer t;
-    if (!tp || load_gguf_model(&M, a.model, false, a.n_ctx, tp, false) != TN_OK ||
+    /* A device's upload reads GGUF rows, as a --device server loads them;
+     * the CPU's runs (cpu, host) take the CPU's repacks. */
+    const int on_cpu = !strcmp(a.device, "cpu") || !strcmp(a.device, "host");
+    weights_gguf_set_r16_defer(!on_cpu);
+    const TernaryError le = tp ? load_gguf_model(&M, a.model, false, a.n_ctx, tp, false) : TN_OK;
+    weights_gguf_set_r16_defer(0);
+    if (!tp || le != TN_OK ||
         tokenizer_load_from_gguf(&t, &M.gguf_hdr) != TN_OK) {
         fprintf(stderr, "cannot load %s and its tokenizer\n", a.model);
         return 1;

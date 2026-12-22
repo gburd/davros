@@ -1195,7 +1195,11 @@ int main(void) {
     fclose(f);
     TP = threadpool_create(getenv("DAVROS_SPLIT_THREADS") ? atoi(getenv("DAVROS_SPLIT_THREADS")) : 4);
     memset(&M, 0, sizeof(M));
+    /* GGUF rows for the device's upload, as a --device server loads them: the
+     * Q8_0 16-row and Q4_K expert x8 forms are the CPU's (weights_gguf_r16_realize). */
+    weights_gguf_set_r16_defer(1);
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, TP, false) == TN_OK, "load model");
+    weights_gguf_set_r16_defer(0);
     M_PATH = path;
     V = M.config.vocab_size;
     cpu_backend_set_pool(TP);

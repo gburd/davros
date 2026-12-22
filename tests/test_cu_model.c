@@ -3857,7 +3857,9 @@ int main(void) {
     static LoadedModel M;
     /* A MoE model takes part 14 alone, whose count needs no device. */
     if (!d) {
+        weights_gguf_set_r16_defer(1);   /* GGUF rows, as below */
         int moe = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK && M.moe_config.is_moe;
+        weights_gguf_set_r16_defer(0);
         if (moe) moe_split(NULL, &M, tp);
         printf("  (no " CU_API " device: %s) skipped\n", err);
         if (M.state) loaded_model_free(&M);
@@ -3865,7 +3867,11 @@ int main(void) {
         TEST_SUMMARY();
     }
     printf("  device: %s, model %s\n", cu_dev_name(d), path);
+    /* GGUF rows for the device's upload, as a --device server loads them: the
+     * Q8_0 16-row and Q4_K expert x8 forms are the CPU's (weights_gguf_r16_realize). */
+    weights_gguf_set_r16_defer(1);
     int loaded = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK;
+    weights_gguf_set_r16_defer(0);
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); cu_dev_close(d); TEST_SUMMARY(); }
     if (M.weights.q4 && M.moe_config.qsa_ratio > 0) g_qsa_grains = 2;

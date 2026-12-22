@@ -92,4 +92,22 @@ void parallel_matmul_q4k_x8_tokens_preq(float *out, const TnQ8KActBlock *acts,
                                         const TnQ4KX8Block *repacked,
                                         int n_blocks, int d, int n_tokens, ThreadPool *tp);
 
+/*
+ * tn_q4k_x8_unit: n_rows (16, or 8 for a matrix's last group) x8-repacked
+ * rows from g0 (n_rows / 8 groups of nb blocks, contiguous) against
+ * n_tokens activation vectors (acts: [n_tokens][nb]); out[t * out_stride + r]
+ * gets row r against token t. The kernel is the one
+ * parallel_matmul_q4k_x8_tokens_preq picks for n_tokens tokens (AMX tiles,
+ * the AVX-512 VNNI unit, or the AVX2/AVX-VNNI GEMM), so every result has the
+ * bits of tn_q4k_x8 GEMV per token, at any n_tokens (q4k_amx.h). For a
+ * caller that runs units of several matrices in one pool dispatch (the MoE
+ * experts). NB: where tn_q4k_x8_unit_amx(), each thread calls it between
+ * tn_q8_0_amx_begin() and tn_q8_0_amx_end(); scratch is
+ * tn_q4k_x8_unit_scratch_bytes(nb), 64-byte aligned, one per thread.
+ */
+int tn_q4k_x8_unit_amx(void);
+size_t tn_q4k_x8_unit_scratch_bytes(int nb);
+void tn_q4k_x8_unit(const TnQ4KX8Block *g0, int n_rows, int nb, const TnQ8KActBlock *acts,
+                    int n_tokens, float *out, size_t out_stride, void *scratch);
+
 #endif /* TN_MATMUL_Q4K_X8_H */

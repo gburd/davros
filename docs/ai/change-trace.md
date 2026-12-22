@@ -4,6 +4,54 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: Q4_K experts in the x8 form on the CPU (wip/w9-cpumoe3, row 5-255)
+
+- What: load_routed_experts records each layer's Q4_K expert slabs (ex8_defer_layer: gate and up
+  together, down when it is Q4_K, not a fused gate_up slab) where tn_q4k_x8_has_simd() and the
+  fused MoE executor run; weights_gguf_r16_realize repacks them for the CPU's layer ranges
+  (ex8_realize: a type slot's slabs all or none, one slab's file pages dropped as its copy is
+  made, within R16_ROOM_SHARE of the room) and writes TN_MOE_TYPE_Q4K_X8 into the layer's
+  expert type slots. moe_experts runs every use of such an expert on tn_q4k_x8_unit (16-row
+  units over all of the expert's uses: AMX tiles from 16 uses, the AVX-512 VNNI unit from 4,
+  the AVX2/AVX-VNNI GEMM, the GEMV for one use), the gate and up units in one dispatch and the
+  down units in another (x8_task); their down dots land in dd as the GEMM experts' do.
+- Why: the routed experts were 61% of a Qwen3-Coder 512-row step on the multi-vector row dot
+  (650 GMAC/s on thor); the x8 kernels are faster at every use count (1.04x at one use, 3.8x
+  at 64 with AMX, x8bench). Qwen3-Coder pp512 234 -> 335 tok/s, Qwen4 191 -> 234 (thor, 48
+  threads, 6/6 rounds); decode -0.7%.
+- Bits: a bit-changing switch under 3-29 keyed by device (the ISA tier: x86 with AVX2, as the
+  dense x8 repack), like the dense loader's x8. Every use count runs the x8 family, whose
+  kernels give the x8 GEMV's bits (q4k_amx.h), so a row's output does not depend on the step.
+  KL (40 x 512 chat-wrapped, kl_divergence --device host): Qwen3-Coder 0.006397 against
+  master's 0.006074 (llama.cpp no-repack base), 0.006354 against 0.006480 (llama.cpp's own
+  repack as the base); Qwen4 0.058968 against 0.052562, and 0.056037 against 0.052385. Paired
+  bootstrap: x8 against the repack base is within the CI of master against the no-repack base
+  (Qwen4 +0.0035 [-0.0008, +0.0081]). llama.cpp's two kernels differ by 0.0537 on Qwen4. Per
+  matrix (x8probe, every layer): x8 and the row dots are equally far from an F64 reference
+  (1.68e-2, the Q8K rounding of the rows), 1e-7 from each other.
+- Not on: ARM, RISC-V and the scalar tier (row dots); GPU parts and the MoE split (their layers
+  never reach the realize); --expert-stream; DAVROS_MOE_FUSED=0.
+- KV sizing: the copies are anonymous memory where the file's pages were reclaimable, so the
+  sizing after the load gives a smaller context or pool where RAM bounds it (arnold: Qwen3-30B
+  in 21 GB 40960 -> 1024; Qwen4 on the host 785327 -> 548769). ex8_kv_ok predicts that sizing
+  with and without the copies (select_kv_strategy_w, kv_strategy_budget_tokens_w; the
+  --parallel slots from kv_strategy_set_slots) and keeps GGUF rows, with a [GGUF] line, where
+  the copies would cut an explicit --ctx-size, a trained context that fits without them, a
+  RAM-bound context below max(EX8_CTX_FLOOR 32768, half), a --ctx-size x --parallel pool that
+  fits without them, or a pool below half; a deferred realize may cut nothing. The sizing
+  tier is no gate (Full F32 and Quantized I8 size one context; the line prints both).
+- Tests: test_moe_experts' test_x8_experts (row 0 alone == row 0 in 2-, 8- and 64-row steps,
+  bit for bit, on AVX2, AVX-512 VNNI and AMX on thor; x8 == GGUF rows within rel L2 1e-5). A
+  plant that runs steps of fewer than 4 rows on the row dot fails it.
+  test_gguf_loader_checks' test_x8_experts_kv_rule: each rule's case taken or refused, the
+  prediction never above the load's own sizing; a plant of each rule fails its cases.
+- Affected: src/core/gguf_loader.c, src/transformer/moe_experts.c, src/transformer/moe_ffn.c,
+  src/math/matmul_q4k_x8.c, src/math/kernel_dispatch.c, src/kv_cache/kv_strategy.c,
+  src/cli/main.c, include/math/matmul_q4k_x8.h, include/math/kernel_copies.h,
+  include/transformer/moe_experts.h, include/kv_cache/kv_strategy.h, tools/bench_pp.c,
+  tools/kl_divergence.c, tests/test_moe_experts.c, tests/test_gguf_loader_checks.c,
+  CHANGELOG.md.
+
 ### 2026-12-22: A device part's hidden rows for DFlash and MTP drafts (wip/w9-dflash, rows 3-113, 5-265)
 
 - What: DvBackendOps set_taps and end_taps (ABI DV_ABI_HIDDEN_ROWS): between steps the host

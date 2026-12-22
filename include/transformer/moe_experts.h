@@ -31,6 +31,18 @@
 #include "threading/thread_pool.h"
 #include <stdint.h>
 
+/* A gate, up or down matrix of Q4_K experts the loader repacked into the x8
+ * form (math/matmul_q4k_x8.h): rows / 8 groups of n_inner / 256
+ * TnQ4KX8Block, expert after expert as the GGUF slab had them. Not a GGUF
+ * type: the loader writes it into expert_w13/w2_quant_per_layer, so a
+ * reader that knows only GGUF types refuses it. Every use of such an expert,
+ * one row or many, runs the x8 kernels (tn_q4k_x8_unit), so a row's result
+ * does not depend on what else is in the step. NB: the x8 form gives other
+ * bits than the GGUF rows' row dots, so the choice is made once a load, by
+ * the host's ISA (x86 with AVX2, as the dense x8 repack), never by a step's
+ * row count (ROADMAP 3.18, row 3-29). */
+#define TN_MOE_TYPE_Q4K_X8 1001
+
 typedef struct {
     const uint8_t *w_gate;   /* hdim rows x dim cols, type gate_type; NULL: not gated,
                                 h = act(up x) (Nemotron-H's ReLU² experts) */

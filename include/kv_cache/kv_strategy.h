@@ -121,6 +121,10 @@ tn_i64 kv_strategy_bytes_per_token(const Config *cfg, const MoEConfig *mc);
  * with --kv-offload) holds in total — the pool that parallel-serving slots
  * share. 0 when unknown. */
 tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram);
+/* kv_strategy_budget_tokens() with `mapped` bytes of weights mapped, as
+ * select_kv_strategy_w() is select_kv_strategy(). */
+tn_i64 kv_strategy_budget_tokens_w(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+                                   tn_i64 mapped);
 
 KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc,
                                        const KVStrategyOptions *opt);
@@ -136,6 +140,12 @@ KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, tn_i64
 
 /* --ctx-size (0: not given). */
 int kv_strategy_ctx_size(void);
+
+/* The requests a server's KV pool serves at once (--parallel; 1 for the
+ * CLI and below 2), set before any model loads. The loader's x8 expert
+ * repack sizes the pool with it (gguf_loader.c ex8_kv_ok). */
+void kv_strategy_set_slots(int n);
+int kv_strategy_slots(void);
 
 /* Process-wide options used by select_kv_strategy() (set once from the CLI
  * before any model loads, so every load path — native, GGUF, draft — sizes

@@ -3082,7 +3082,11 @@ int main(void) {
     ThreadPool *tp = threadpool_create(4);
     static LoadedModel M;
     memset(&M, 0, sizeof(M));
+    /* GGUF rows for the device's upload, as a --device server loads them: the
+     * Q8_0 16-row and Q4_K expert x8 forms are the CPU's (weights_gguf_r16_realize). */
+    weights_gguf_set_r16_defer(1);
     int loaded = load_gguf_model(&M, path, true, 0, tp, false) == TN_OK;
+    weights_gguf_set_r16_defer(0);
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); vk_close(vk); TEST_SUMMARY(); }
     const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);

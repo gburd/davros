@@ -549,6 +549,50 @@ static int q4k_x8_amx_run(const MatmulQ4KX8TokensArgs *m, ThreadPool *tp) {
 }
 #endif
 
+int tn_q4k_x8_unit_amx(void) { return tn_q8_0_amx_ok(); }
+
+size_t tn_q4k_x8_unit_scratch_bytes(int nb) {
+    return (tn_q4k_amx_scratch_bytes(nb) + 63) / 64 * 64;
+}
+
+/* One unit of parallel_matmul_q4k_x8_tokens_preq's AMX run, or of its AVX2
+ * run when neither unit runs here (the same choice q4k_x8_amx_run makes for
+ * n_tokens tokens, so the same bits as a whole-matrix call). */
+void tn_q4k_x8_unit(const TnQ4KX8Block *g0, int n_rows, int nb, const TnQ8KActBlock *acts,
+                    int n_tokens, float *out, size_t out_stride, void *scratch) {
+#if !TN_HAS_AVX2
+    (void)scratch;
+    for (int g = 0; g < n_rows / 8; g++)
+        for (int t = 0; t < n_tokens; t++)
+            gemv8_q4k_x8_q8k(out + (size_t)t * out_stride + (size_t)g * 8, acts + (size_t)t * nb,
+                             g0 + (size_t)g * nb, nb);
+#else
+    const MatmulQ4KX8TokensArgs m = { out, acts, g0, nb, (int)out_stride, n_tokens,
+                                      tn_q4k_x8_vnni_ok() };
+    const int amx = n_tokens >= Q4K_AMX_MIN_TOKENS && tn_q8_0_amx_ok();
+    const int units = amx || (n_tokens >= Q4K_VNNI_MIN_TOKENS && tn_q4k_vnni_unit_ok());
+    if (n_rows == 16 && units) {
+        const int tg = amx ? n_tokens / 16 : 0;
+        if (tg) tn_q4k_amx_unit(g0, g0 + nb, nb, acts, tg, out, out_stride, scratch);
+        if (16 * tg < n_tokens)
+            tn_q4k_vnni_unit(g0, g0 + nb, nb, acts + (size_t)16 * tg * nb, n_tokens - 16 * tg,
+                             out + (size_t)16 * tg * out_stride, out_stride, scratch);
+        return;
+    }
+    for (int g = 0; g < n_rows / 8; g++) {
+        /* One token: the GEMV (the same bits as the multi-token form). */
+        if (n_tokens == 1) {
+            gemv8_q4k_x8_q8k(out + (size_t)g * 8, acts, g0 + (size_t)g * nb, nb);
+            continue;
+        }
+        MatmulQ4KX8TokensArgs mg = m;
+        mg.repacked = g0 + (size_t)g * nb;
+        mg.out = out + (size_t)g * 8;
+        gemm8_tokens_group(&mg, 0);
+    }
+#endif
+}
+
 void parallel_matmul_q4k_x8_tokens_preq(float *out, const TnQ8KActBlock *acts,
                                         const TnQ4KX8Block *repacked,
                                         int n_blocks, int d, int n_tokens, ThreadPool *tp) {

@@ -36,6 +36,7 @@
 #include "transformer/moe_router.h"
 #include "core/moe_config.h"
 #include "math/matmul_q4k.h"
+#include "math/matmul_q4k_x8.h"
 #include "math/matmul_q6k.h"
 #include "math/matmul_q5_0.h"
 #include "math/q8_0_act.h"
@@ -880,6 +881,99 @@ static void make_iq4(uint8_t *w, int rows, int n, size_t bb, int per, unsigned l
  * quant/kquant.h, the IQ4 types random blocks (make_iq4), two picks a
  * row. Against the F32 reference of the dequantized weights, and n rows at
  * once against each row alone. */
+/* x8-repacked Q4_K experts (TN_MOE_TYPE_Q4K_X8, row 5-255): row 0's output
+ * alone in a step equals its output inside 2-, 8- and 64-row steps, bit for
+ * bit, so a row's result does not depend on the batch (3.18), whichever x8
+ * kernel the use count picks (one use: the AVX2 GEMM; 4-15: the AVX-512
+ * VNNI unit; 16+: AMX tiles, where the host has them); the rows' outputs
+ * match the GGUF-rows experts within the rounding of a different kernel. */
+static void test_x8_experts(void) {
+    if (!tn_q4k_x8_has_simd()) { printf("    (no x8 kernels on this host) skipped\n"); return; }
+    enum { XD = 512, XH = 256, XE = 4, XP = 2, XR = 64 };
+    unsigned long long r; rng_seed(&r, 5255);
+    const int nbd = XD / 256, nbh = XH / 256;
+    const size_t gr = (size_t)nbd * 144, dr = (size_t)nbh * 144;
+    uint8_t *g = (uint8_t *)malloc(gr * XH * XE), *u = (uint8_t *)malloc(gr * XH * XE);
+    uint8_t *dn = (uint8_t *)malloc(dr * XD * XE);
+    for (int i = 0; i < XH * XE * nbd; i++) {
+        fill_q4k(g + (size_t)i * 144, &r);
+        fill_q4k(u + (size_t)i * 144, &r);
+    }
+    for (int i = 0; i < XD * XE * nbh; i++) fill_q4k(dn + (size_t)i * 144, &r);
+    /* The x8 copies, expert after expert, as the loader makes them. */
+    const size_t gx = (size_t)(XH / 8) * nbd * sizeof(TnQ4KX8Block);
+    const size_t dx = (size_t)(XD / 8) * nbh * sizeof(TnQ4KX8Block);
+    uint8_t *g8 = (uint8_t *)malloc(gx * XE), *u8 = (uint8_t *)malloc(gx * XE);
+    uint8_t *d8 = (uint8_t *)malloc(dx * XE);
+    for (int e = 0; e < XE; e++) {
+        for (int k = 0; k < XH / 8; k++) {
+            const uint8_t *rg[8], *ru[8];
+            for (int i = 0; i < 8; i++) {
+                rg[i] = g + ((size_t)e * XH + (size_t)k * 8 + i) * gr;
+                ru[i] = u + ((size_t)e * XH + (size_t)k * 8 + i) * gr;
+            }
+            tn_q4k_repack_x8((TnQ4KX8Block *)(g8 + e * gx) + (size_t)k * nbd, rg, nbd);
+            tn_q4k_repack_x8((TnQ4KX8Block *)(u8 + e * gx) + (size_t)k * nbd, ru, nbd);
+        }
+        for (int k = 0; k < XD / 8; k++) {
+            const uint8_t *rd[8];
+            for (int i = 0; i < 8; i++) rd[i] = dn + ((size_t)e * XD + (size_t)k * 8 + i) * dr;
+            tn_q4k_repack_x8((TnQ4KX8Block *)(d8 + e * dx) + (size_t)k * nbh, rd, nbh);
+        }
+    }
+    TnMoEExpertJob ex[XE], ref[XE];
+    for (int e = 0; e < XE; e++) {
+        const TnMoEExpertJob j = { g8 + e * gx, u8 + e * gx, d8 + e * dx, TN_MOE_TYPE_Q4K_X8,
+                                   TN_MOE_TYPE_Q4K_X8, TN_MOE_TYPE_Q4K_X8, XH, 1.0f,
+                                   NULL, NULL, NULL };
+        const TnMoEExpertJob k = { g + e * gr * XH, u + e * gr * XH, dn + e * dr * XD,
+                                   GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, GGUF_TYPE_Q4_K, XH, 1.0f,
+                                   NULL, NULL, NULL };
+        ex[e] = j;
+        ref[e] = k;
+    }
+    TEST_ASSERT(moe_experts_job_ok(&ex[0], XD), "x8 expert jobs supported");
+    static float x[XR][XD], out[XR][XD], alone[XD], rows[XR][XD];
+    int pick[XR][XP];
+    float wgt[XR][XP];
+    for (int k = 0; k < XR; k++) {
+        for (int i = 0; i < XD; i++) x[k][i] = rng_float(&r) * 2.0f - 1.0f;
+        /* Expert 0 in every row: its use count is the step's row count. */
+        pick[k][0] = 0; pick[k][1] = 1 + k % (XE - 1);
+        wgt[k][0] = 0.6f; wgt[k][1] = 0.4f;
+    }
+    ThreadPool *tp = threadpool_create(3);
+    TnMoERows r1 = { alone, &x[0][0], XD, XD, 1, ex, XE, &pick[0][0], &wgt[0][0], XP };
+    memset(alone, 0, sizeof(alone));
+    int ok = moe_experts_forward_rows(&r1, XD, 0, tp) == 0;
+    static const int ns[] = { 2, 8, 64 };
+    for (int c = 0; c < 3; c++) {
+        memset(out, 0, sizeof(out));
+        TnMoERows rn = { &out[0][0], &x[0][0], XD, XD, ns[c], ex, XE, &pick[0][0], &wgt[0][0],
+                         XP };
+        ok &= moe_experts_forward_rows(&rn, XD, 0, tp) == 0;
+        if (memcmp(out[0], alone, sizeof(alone)) != 0) {
+            printf("    %d rows: row 0 differs from row 0 alone\n", ns[c]);
+            ok = 0;
+        }
+    }
+    TEST_ASSERT(ok, "x8 experts: a row alone == that row in 2-, 8- and 64-row steps (bits)");
+    /* The 64 rows on the GGUF rows' kernels: close, not equal. */
+    memset(rows, 0, sizeof(rows));
+    TnMoERows rk = { &rows[0][0], &x[0][0], XD, XD, XR, ref, XE, &pick[0][0], &wgt[0][0], XP };
+    double num = 0.0, den = 0.0;
+    if (moe_experts_forward_rows(&rk, XD, 0, tp) == 0)
+        for (int k = 0; k < XR; k++)
+            for (int i = 0; i < XD; i++) {
+                num += (double)(out[k][i] - rows[k][i]) * (out[k][i] - rows[k][i]);
+                den += (double)rows[k][i] * rows[k][i];
+            }
+    printf("    x8 vs GGUF rows: rel L2 %.2e\n", den > 0 ? sqrt(num / den) : -1.0);
+    TEST_ASSERT(den > 0 && sqrt(num / den) < 1e-5, "x8 experts == GGUF-rows experts (rel L2 1e-5)");
+    threadpool_destroy(tp);
+    free(g); free(u); free(dn); free(g8); free(u8); free(d8);
+}
+
 static void test_kq_experts(void) {
     enum { KD = 512, KH = 256, KE = 3, KR = 4, KP = 2, NT = 9 };
     static const int types[NT] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q3_K, GGUF_TYPE_Q2_K,
@@ -1083,6 +1177,7 @@ int main(void) {
     RUN_TEST(test_rows_external);
     RUN_TEST(test_rows_partial);
     RUN_TEST(test_gpt_oss_experts);
+    RUN_TEST(test_x8_experts);
     RUN_TEST(test_kq_experts);
     RUN_TEST(test_float_experts);
     TEST_SUMMARY();

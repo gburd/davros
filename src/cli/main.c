@@ -801,6 +801,7 @@ static int davros_main(int argc, char **argv) {
         KVStrategyOptions kv_opt = { args.ctx_size, args.kv_ram_fraction, args.kv_type,
                                      args.kv_offload_dir, pass_rows };
         kv_strategy_set_options(&kv_opt);
+        kv_strategy_set_slots(args.parallel);
     }
     dv_backend_set_device_cache_mb(args.device_cache_mb);   /* before any module loads */
     (void)tn_cache_info(); /* Phase 27.1: probe once, before any worker threads */

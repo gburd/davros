@@ -29,11 +29,13 @@
 #include "quant/trellis.h"
 #include "transformer/dense_matmul_dispatch.h"
 #include "transformer/moe_experts.h"
+#include "transformer/moe_ffn.h"
 #include "kv_cache/kv_strategy.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <xtc.h>
 
 /* ── Consumed-tensor tracking (2026-11-10) ─────────────────────────────────
  * Every tensor lookup in this file goes through loader_find_tensor(), which
@@ -135,15 +137,32 @@ typedef struct {
     int layer, n_inner, d_rows, done;
 } R16Deferred;
 
+/* A Q4_K expert slab (ffn_gate_exps, ffn_up_exps or ffn_down_exps of one
+ * layer) left as GGUF rows for the x8 repack: the layer's expert pointers
+ * (n_experts of them, each rows x n_inner, e x stride into the slab), the
+ * layer's type slot for them, and a copy of the tensor. Gate and up share
+ * the type slot, so the realize repacks a layer's slabs together or not at
+ * all (one of gate and up in x8 and the other in rows has no kernel). */
+typedef struct {
+    tn_i8 **experts;
+    int *type;
+    GGUFTensor t;
+    size_t stride, off;   /* bytes between experts; the first one's offset */
+    int layer, n_experts, rows, n_inner, done;
+} ExpX8Deferred;
+
 struct GGUFWeightStore {
     void **bufs;
     size_t count;
     size_t cap;
     R16Deferred *r16;   /* deferred repacks (weights_gguf_set_r16_defer) */
     size_t n_r16, cap_r16;
+    ExpX8Deferred *ex8; /* deferred expert repacks, realized with the r16 ones */
+    size_t n_ex8, cap_ex8;
     Config r16_cfg;     /* the model, for the realize's KV sizing test */
     MoEConfig r16_mc;
     int track;          /* the load counts its weights for the KV sizer (g_released) */
+    int loading;        /* the realize runs inside weights_from_gguf, before the KV sizing */
     double mapped;      /* loader_mapped_bytes at the load's end */
     tn_i64 pub_mapped;  /* told to kv_strategy_add_mapped */
 };
@@ -271,6 +290,7 @@ void weights_free_gguf(GGUFWeightStore *s) {
     for (size_t i = 0; i < s->count; i++) free(s->bufs[i]);
     free(s->bufs);
     free(s->r16);
+    free(s->ex8);
     free(s);
 }
 
@@ -366,7 +386,216 @@ static TernaryError r16_defer(GGUFWeightStore *s, tn_i8 **field, int *type, cons
     return TN_OK;
 }
 
+/* Records a Q4_K expert slab for the x8 repack (ExpX8Deferred). */
+static TernaryError ex8_defer(GGUFWeightStore *s, const ExpX8Deferred *d) {
+    if (s->n_ex8 == s->cap_ex8) {
+        size_t cap = s->cap_ex8 ? 2 * s->cap_ex8 : 64;
+        ExpX8Deferred *n = (ExpX8Deferred *)realloc(s->ex8, cap * sizeof(*n));
+        if (!n) return TN_ERR_OOM;
+        s->ex8 = n;
+        s->cap_ex8 = cap;
+    }
+    s->ex8[s->n_ex8++] = *d;
+    return TN_OK;
+}
+
+/* Repacks one expert slab into the x8 form, expert by expert into one
+ * buffer, points the layer's expert pointers at the copies and drops the
+ * slab's pages. The type slot is the caller's to set. TN_ERR_OOM leaves
+ * the pointers as they were. */
+static TernaryError ex8_repack(GGUFWeightStore *store, ExpX8Deferred *d) {
+    const int nb = d->n_inner / 256, groups = d->rows / 8;
+    const size_t per = x8_bytes(d->n_inner, d->rows), row_b = (size_t)nb * 144;
+    TnQ4KX8Block *x8 = (TnQ4KX8Block *)tn_aligned_alloc(per * (size_t)d->n_experts,
+                                                        TN_SIMD_ALIGN);
+    if (!x8) return TN_ERR_OOM;
+    for (int e = 0; e < d->n_experts; e++) {
+        const uint8_t *src = (const uint8_t *)d->t.data + d->off + (size_t)e * d->stride;
+        TnQ4KX8Block *dst = (TnQ4KX8Block *)((uint8_t *)x8 + (size_t)e * per);
+        for (int g = 0; g < groups; g++) {
+            const uint8_t *rows[8];
+            for (int i = 0; i < 8; i++) rows[i] = src + (size_t)(g * 8 + i) * row_b;
+            tn_q4k_repack_x8(dst + (size_t)g * (size_t)nb, rows, nb);
+        }
+    }
+    if (store_add(store, x8) != 0) { tn_aligned_free(x8); return TN_ERR_OOM; }
+    for (int e = 0; e < d->n_experts; e++) d->experts[e] = (tn_i8 *)x8 + (size_t)e * per;
+    d->done = 1;
+    return TN_OK;
+}
+
+/* Points a repacked slab's experts back at the file's rows (whose pages
+ * refault from the mapping): the other slab of its type slot failed. */
+static void ex8_undo(ExpX8Deferred *d) {
+    for (int e = 0; e < d->n_experts; e++)
+        d->experts[e] = (tn_i8 *)d->t.data + d->off + (size_t)e * d->stride;
+    d->done = 0;
+}
+
+/* The bytes of the x8 copies of layers [l0, l1)'s deferred expert slabs,
+ * and in *slabs the bytes of the file's slabs they replace. */
+static double ex8_need(const GGUFWeightStore *s, int l0, int l1, double *slabs) {
+    double need = 0.0;
+    *slabs = 0.0;
+    for (size_t i = 0; i < s->n_ex8; i++) {
+        const ExpX8Deferred *d = &s->ex8[i];
+        if (!d->done && d->layer >= l0 && d->layer < l1) {
+            need += (double)x8_bytes(d->n_inner, d->rows) * d->n_experts;
+            *slabs += (double)d->t.size_bytes;
+        }
+    }
+    return need;
+}
+
+/* The least context, or pool, the x8 copies may leave where the KV sizer
+ * bounds it by RAM rather than by the trained length or an ask (rule 3 of
+ * ex8_kv_ok): such a context of hundreds of thousands of tokens is a
+ * ceiling no request reaches, and the copies make every prompt 1.2-1.4x
+ * faster (row 5-255), but a cut below this, or below half the context
+ * without the copies, is one a user would notice. */
+#define EX8_CTX_FLOOR 32768
+
+/* What the KV sizer gives after the load from free_ram and mapped bytes:
+ * the context, and the positions the server's pool takes for
+ * kv_strategy_slots() requests (start_parallel: the budget, at least one
+ * context and at most one per slot). */
+typedef struct {
+    KVStrategyResult r;
+    long long pool;
+} Ex8Kv;
+
+static Ex8Kv ex8_kv_at(const GGUFWeightStore *s, long long free_ram, long long mapped) {
+    Ex8Kv k;
+    k.r = select_kv_strategy_w(&s->r16_cfg, free_ram, mapped, &s->r16_mc);
+    const long long ctx = k.r.max_seq_len, all = ctx * kv_strategy_slots();
+    const long long b = kv_strategy_budget_tokens_w(&s->r16_cfg, &s->r16_mc, free_ram, mapped);
+    k.pool = b < ctx ? ctx : b > all ? all : b;
+    return k;
+}
+
+/* NULL when the copies may leave `with` positions of one request's
+ * context that has `without` without them, `ask` asked (--ctx-size when
+ * `asked`, else the trained context); else why not. */
+static const char *ex8_ctx_why(long long without, long long with, long long ask, int asked) {
+    if (with >= without) return NULL;
+    if (asked) return "the --ctx-size asked would be cut";
+    if (without >= ask) return "the trained context would no longer fit";
+    const long long least = without / 2 > EX8_CTX_FLOOR ? without / 2 : EX8_CTX_FLOOR;
+    return with >= least ? NULL : "the cut falls below the floor";
+}
+
+/* The same for the pool a server's slots share: a budget, not a promise
+ * of a whole context each (master sizes Qwen3-30B-A3B's 16 slots at 74656
+ * positions in 24 GB), whose cut shows only as preemption when long
+ * requests overlap. Only an explicit capacity ask (--ctx-size C and
+ * --parallel N, `asked`) is kept whole: N x C where the rows' pool held
+ * it. Otherwise the pool keeps half of itself; it never holds less than
+ * one request's context (ex8_kv_at, as start_parallel). */
+static const char *ex8_pool_why(long long without, long long with, long long ask, int asked) {
+    if (with >= without) return NULL;
+    if (asked && without >= ask) return "the --ctx-size x --parallel asked would no longer fit";
+    return with >= without / 2 ? NULL : "the pool would fall below half";
+}
+
+/* Whether the x8 copies (need bytes, replacing slabs bytes of the file)
+ * may change the KV sizing that follows the load, which reads the free
+ * memory the copies take and the mapped bytes they release, and prints the
+ * [GGUF] line when they cut it or are refused:
+ * - a request's context: never a cut of an explicit --ctx-size, nor of
+ *   the trained context where it fits without the copies (so a sliding
+ *   tier's 1024 tokens never replaces a whole context: Qwen3-30B-A3B in a
+ *   21 GB cgroup went from 40960 to 1024); a context the sizer bounds by
+ *   RAM with and without the copies keeps max(EX8_CTX_FLOOR, half of it);
+ * - the --parallel pool: ex8_pool_why.
+ * A change of the sizing tier alone is no reason: Full F32 and Quantized
+ * I8 give the same context (kv_select), and the cache's storage is
+ * --kv-type's whatever the tier.
+ * A deferred realize (a --device load's CPU part) comes after its KV was
+ * sized from the rows, so there the copies may change nothing, as the
+ * 16-row form's rule (weights_gguf_r16_realize).
+ * shortcut: a served model's own ask (its ctx_size) and the other models'
+ * KV (served_ctx) are not seen here, only --ctx-size and the trained
+ * context, and an --isolate-engine CPU child realizes inside its load as a
+ * CPU-only process does; pass them in if a Q4_K MoE there bites. */
+static int ex8_kv_ok(const GGUFWeightStore *s, long long room, double need, double slabs) {
+    const MoEConfig *mc = &s->r16_mc;
+    const double share = mc->num_experts > 0 && mc->num_experts_per_tok > 0
+                             ? (double)mc->num_experts_per_tok / (double)mc->num_experts
+                             : 1.0;
+    /* Inside a tracked load this model's bytes are not published yet. */
+    const long long mine = s->loading ? (long long)loader_mapped_bytes(mc) : 0;
+    const long long mapped = (long long)kv_strategy_mapped() + mine;
+    const Ex8Kv a = ex8_kv_at(s, room, mapped);
+    const Ex8Kv b = ex8_kv_at(s, room - (long long)need,
+                              mapped - (mine > 0 ? (long long)(share * slabs) : 0));
+    const int given = kv_strategy_ctx_size(), trained = s->r16_cfg.seq_len;
+    const long long ask = given > 0 && given < trained ? given : trained;
+    const int n = kv_strategy_slots();
+    const char *why = NULL;
+    if (!s->loading && (b.r.max_seq_len < a.r.max_seq_len || b.pool < a.pool))
+        why = "the KV cache was sized before the copies";
+    else why = ex8_ctx_why(a.r.max_seq_len, b.r.max_seq_len, ask, given > 0);
+    if (!why) why = ex8_pool_why(a.pool, b.pool, ask * n, given > 0 && n > 1);
+    if (why) {
+        printf("[GGUF] Q4_K experts: GGUF rows kept: the x8 form's %.2f GB would take the KV "
+               "cache from %s, %d tokens (pool %lld) to %s, %d (pool %lld): %s\n", need / 1e9,
+               kv_strategy_name(a.r.strategy), a.r.max_seq_len, a.pool,
+               kv_strategy_name(b.r.strategy), b.r.max_seq_len, b.pool, why);
+        return 0;
+    }
+    if (b.r.max_seq_len < a.r.max_seq_len || b.pool < a.pool || a.r.strategy != b.r.strategy)
+        printf("[GGUF] Q4_K experts: x8 form: max context %d -> %d tokens, pool %lld -> %lld, "
+               "sizing tier %s -> %s: kept\n", a.r.max_seq_len, b.r.max_seq_len, a.pool, b.pool,
+               kv_strategy_name(a.r.strategy), kv_strategy_name(b.r.strategy));
+    return 1;
+}
+
+/* The x8 form of layers [l0, l1)'s Q4_K expert slabs (row 5-255), on the
+ * CPU's layers as the 16-row form (weights_gguf_r16_realize): gate, up and
+ * down of a layer that is all Q4_K and repackable, or nothing of it. Each
+ * slab's file pages are dropped as its copy is made, so the resident set
+ * holds one slab twice at most. Returns the slabs repacked. */
+static int ex8_realize(GGUFWeightStore *s, int l0, int l1, long long room) {
+    double slabs = 0.0;
+    const double need = ex8_need(s, l0, l1, &slabs);
+    if (need == 0.0) return 0;
+    if (room < 0 || need > R16_ROOM_SHARE * (double)room) {
+        printf("[GGUF] Q4_K experts: GGUF rows kept: the x8 form needs %.2f GB, more than %.0f%% "
+               "of the %.2f GB the process may take\n", need / 1e9, R16_ROOM_SHARE * 100.0,
+               room < 0 ? 0.0 : (double)room / 1e9);
+        return 0;
+    }
+    if (!ex8_kv_ok(s, room, need, slabs)) return 0;
+    const long long t0 = (long long)xtc_clock_mono();
+    /* A type slot's slabs (a layer's gate and up, or its down) are recorded
+     * next to each other and change type together: all repacked, or none. */
+    int done = 0;
+    for (size_t i = 0; i < s->n_ex8;) {
+        size_t j = i + 1;
+        while (j < s->n_ex8 && s->ex8[j].type == s->ex8[i].type) j++;
+        ExpX8Deferred *d = &s->ex8[i];
+        if (d->done || d->layer < l0 || d->layer >= l1) { i = j; continue; }
+        size_t k = i;
+        while (k < j && ex8_repack(s, &s->ex8[k]) == TN_OK) k++;
+        if (k < j) {
+            while (k-- > i) ex8_undo(&s->ex8[k]);
+            break;
+        }
+        for (k = i; k < j; k++) release_converted(&s->ex8[k].t);
+        *d->type = TN_MOE_TYPE_Q4K_X8;
+        done += (int)(j - i);
+        i = j;
+    }
+    if (done)
+        printf("[GGUF] Q4_K experts: %d slabs (%.2f GB) repacked for the x8 kernels in %.1f s\n",
+               done, need / 1e9, (double)((long long)xtc_clock_mono() - t0) * 1e-9);
+    return done;
+}
+
 int weights_gguf_r16_realize(GGUFWeightStore *s, int l0, int l1) {
+    /* The expert slabs first (where the x8 kernels run: they were recorded
+     * only there), under their own KV rule (ex8_kv_ok). */
+    if (s && s->n_ex8 && !mapped_file_hints_wanted()) (void)ex8_realize(s, l0, l1, r16_room());
     if (!s || !r16_wanted()) return 0;
     double need = 0.0;
     for (size_t i = 0; i < s->n_r16; i++) {
@@ -2571,6 +2800,31 @@ static int expert_gate_up_types_ok(const GGUFTensor *tg, const GGUFTensor *tu) {
  * NB: the caller has run moe_weights_alloc() and allocated the two
  * per-layer type arrays. The stacked tensors are checked by element count
  * (converters split their dimensions differently), the router by shape. */
+/* Records layer l's Q4_K expert slabs for the x8 repack (ex8_realize), where
+ * the x8 kernels run (tn_q4k_x8_has_simd) and the MoE runs through the fused
+ * executor (moe_experts: DAVROS_MOE_FUSED=0 keeps the per-row path's GGUF
+ * rows). Gate and up go together; the down slab goes when it is Q4_K too,
+ * and its rows stay where it is not (Q6_K, the usual Q4_K_M mix). A fused
+ * gate_up slab (Gemma 4) keeps its rows. */
+static TernaryError ex8_defer_layer(TransformerWeights *w, GGUFWeightStore *store, int l,
+                                    int dim, int ne, int hid, const GGUFTensor *tg,
+                                    const GGUFTensor *tu, const GGUFTensor *td, int fused) {
+    if (fused || !store || !tn_q4k_x8_has_simd() || !moe_fused_enabled() ||
+        tg->type != GGUF_TYPE_Q4_K || tu->type != GGUF_TYPE_Q4_K || dim % 256 || hid % 8)
+        return TN_OK;
+    const size_t gu_stride = quant_bytes_for_elems(GGUF_TYPE_Q4_K, (size_t)hid * dim);
+    ExpX8Deferred d = { w->moe_w1[l], &w->expert_w13_quant_per_layer[l], *tg, gu_stride, 0,
+                        l, ne, hid, dim, 0 };
+    TernaryError e = ex8_defer(store, &d);
+    d.experts = w->moe_w3[l];
+    d.t = *tu;
+    if (e == TN_OK) e = ex8_defer(store, &d);
+    if (e != TN_OK || td->type != GGUF_TYPE_Q4_K || hid % 256 || dim % 8) return e;
+    ExpX8Deferred dd = { w->moe_w2[l], &w->expert_w2_quant_per_layer[l], *td, gu_stride, 0,
+                         l, ne, dim, hid, 0 };
+    return ex8_defer(store, &dd);
+}
+
 static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader *hdr,
                                         GGUFWeightStore *store, int l, int dim,
                                         int num_experts, int exp_hid) {
@@ -2649,7 +2903,8 @@ static TernaryError load_routed_experts(TransformerWeights *w, const GGUFHeader 
     }
     w->expert_w2_quant_per_layer[l]  = (int)td_exps->type;
     w->expert_w13_quant_per_layer[l] = (int)tg_exps->type;
-    return TN_OK;
+    return ex8_defer_layer(w, store, l, dim, num_experts, exp_hid, tg_exps, tu_exps, td_exps,
+                           tgu_exps != NULL);
 }
 
 /* Llama 4's routed experts (MoEConfig.weight_before_ffn) run only on the
@@ -6587,7 +6842,11 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
     }
     /* The Q8_0 16-row form for every layer, unless the caller defers it
      * (weights_gguf_set_r16_defer). */
-    if (e == TN_OK && !g_r16_defer) (void)weights_gguf_r16_realize(*store_out, 0, cfg->n_layers);
+    if (e == TN_OK && !g_r16_defer && *store_out) {
+        (*store_out)->loading = 1;
+        (void)weights_gguf_r16_realize(*store_out, 0, cfg->n_layers);
+        (*store_out)->loading = 0;
+    }
     if (e == TN_OK && *store_out && (*store_out)->track) {
         (*store_out)->mapped = loader_mapped_bytes(&(*store_out)->r16_mc);
         store_publish(*store_out);

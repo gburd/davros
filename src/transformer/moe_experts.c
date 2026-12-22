@@ -14,6 +14,8 @@
 #include "math/matmul_kq.h"
 #include "transformer/mxfp4_dot.h"
 #include "math/matmul_q6k.h"
+#include "math/matmul_q4k_x8.h"
+#include "math/q8_0_amx.h"
 #include "math/q8_0_act.h"
 #include "math/simd_dispatch.h"
 #include "core/gguf_quant.h"
@@ -37,6 +39,9 @@ static TN_THREAD_LOCAL TnThreadBuf s_dd_buf;           /* [n_uses][dim] down dot
 static TN_THREAD_LOCAL TnThreadBuf s_xg_buf;           /* a GEMM expert's x rows       */
 static TN_THREAD_LOCAL TnThreadBuf s_one_buf;          /* moe_experts_forward's picks  */
 static TN_THREAD_LOCAL TnThreadBuf s_kq_buf;           /* xk_of, hk_of                 */
+static TN_THREAD_LOCAL TnThreadBuf s_x8_buf;           /* x8u, x8d, ha_at, x8_first    */
+static TN_THREAD_LOCAL TnThreadBuf s_xa_buf, s_ha_buf; /* x8 experts' Q8K x, hidden    */
+static TN_THREAD_LOCAL TnThreadBuf s_x8s_buf;          /* tn_q4k_x8_unit scratch       */
 
 /* One call's plan and scratch, handed to the pool tasks. A "use" is one
  * (row, pick) pair whose pick names an expert; uses are numbered row by
@@ -71,6 +76,21 @@ typedef struct {
     const TnQ8KActBlock **hk_of;   /* [n_uses] in use_of order: its hidden vector as Q8K
                                     * (read only when the down matrix is a K-quant) */
     TnQ8_0ActBlock *x0;  /* [n_rows][dim / 32] */
+    /* Experts in the x8 form (TN_MOE_TYPE_Q4K_X8): every use runs the x8
+     * units (x8_task), never phase 1's or phase 2's row dots. */
+    unsigned char *x8u;  /* [n_experts] 1: gate and up are x8 */
+    unsigned char *x8d;  /* [n_experts] 1: down is x8 */
+    int x8d_any;         /* some active expert's down is x8: its dots go through dd */
+    TnQ8KActBlock *xa;   /* [n_uses][dim / 256] each use's x row, in use_of order */
+    TnQ8KActBlock *ha;   /* [n_uses][hdim / 256] an x8-down use's hidden vector (use_of) */
+    int *ha_at;          /* [n_uses] by use_of place: its block offset in ha */
+    int *x8_first;       /* [n_act + 1] x8_task item where act[a]'s units start */
+    int x8_pass;         /* x8_task: 0 gate and up, 1 down */
+    int x8_amx;          /* x8_task: some unit of the pass runs AMX tiles (16+ uses) */
+    int p1_items;        /* phase1_x8_task: its first p1_items items are phase 1's chunks */
+    int p1_rows;         /* phase 1's rows (act_first[n_act]) */
+    uint8_t *x8_scratch; /* one tn_q4k_x8_unit_scratch_bytes slice per thread */
+    size_t x8_scratch_per;
 } MoEPlan;
 
 /* Types whose dots take Q8K activations (256-element blocks). */
@@ -122,6 +142,7 @@ static size_t row_bytes(int type, int n_inner) {
 /* bytes of activation blocks needed to quantize an n-vector for `type` */
 static size_t act_bytes(int type, int n) {
     if (is_float(type)) return (size_t)n * sizeof(float);
+    if (type == TN_MOE_TYPE_Q4K_X8) return (size_t)(n / 256) * sizeof(TnQ8KActBlock);
     return is_kquant(type) ? (size_t)(n / 256) * sizeof(TnQ8KActBlock)
                            : (size_t)(n / 32)  * sizeof(TnQ8_0ActBlock);
 }
@@ -129,6 +150,7 @@ static size_t act_bytes(int type, int n) {
 int moe_experts_type_ok(int type, int n_inner) {
     if (n_inner <= 0) return 0;
     if (is_float(type)) return 1;
+    if (type == TN_MOE_TYPE_Q4K_X8) return n_inner % 256 == 0;
     if (is_kquant(type)) return n_inner % 256 == 0;
     if (type == GGUF_TYPE_Q4_0 || type == GGUF_TYPE_Q4_1 || type == GGUF_TYPE_Q5_0 ||
         type == GGUF_TYPE_Q5_1 || type == GGUF_TYPE_Q8_0 || type == GGUF_TYPE_MXFP4 ||
@@ -367,6 +389,10 @@ static void act_task(void *arg, int thread_id, int start, int end) {
             if (jb->w_gate) tn_vec_mul(h, h, u, jb->hdim);
         }
         if (m->gemm[m->use_exp[us]]) continue;   /* its down GEMM quantizes h itself */
+        if (m->x8d && m->x8d[m->use_exp[us]]) {   /* the x8 down units read ha */
+            tn_quantize_q8k(m->ha + m->ha_at[m->use_pos[us]], h, jb->hdim / 256);
+            continue;
+        }
         if (is_float(jb->down_type))
             memcpy(dst, h, (size_t)jb->hdim * sizeof(float));
         else if (is_kquant(jb->down_type))
@@ -408,9 +434,10 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
     const MoEPlan *m = (const MoEPlan *)arg;
     const TnMoERows *r = m->r;
     const size_t dim = (size_t)m->dim;
-    if (r->n_rows == 1 && !m->ext) { phase2_one_row(m, start, end); return; }
+    if (r->n_rows == 1 && !m->ext && !m->x8d_any) { phase2_one_row(m, start, end); return; }
     for (int a = 0; m->phase != 2 && a < m->n_act; a++) {
         if (m->gemm[m->act[a]]) continue;   /* its down dots are in dd already */
+        if (m->x8d && m->x8d[m->act[a]]) continue;   /* so are an x8 down's */
         if (m->ext && m->ext[m->act[a]]) continue;   /* the other side's (ext_y) */
         const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
@@ -464,9 +491,129 @@ static int expert_gemm_ok(const TnMoEExpertJob *jb, int n_uses) {
            jb->up_type == GGUF_TYPE_Q8_0 && jb->down_type == GGUF_TYPE_Q8_0;
 }
 
+/* Rows an x8 unit covers: tn_q4k_x8_unit's 16, or 8 for a last group. */
+#define MOE_X8_UNIT 16
+
+/* The x8 experts' units (x8_first, one item per 16 rows of the expert's
+ * gate-and-up or down matrix), their uses' x rows gathered contiguous as
+ * Q8K (xa, in use_of order: what a unit reads), the places of their x8-down
+ * uses' hidden vectors in ha, and the units' per-thread scratch. Returns 0,
+ * or -1 on allocation failure. */
+static int x8_plan(MoEPlan *m, int threads) {
+    const TnMoERows *r = m->r;
+    const int ne = r->n_experts, nbx = m->dim / 256;
+    unsigned char *f = (unsigned char *)tn_thread_buf(
+        &s_x8_buf, 2 * (size_t)ne + ((size_t)m->n_uses + (size_t)m->n_act + 1) * sizeof(int) + 8);
+    if (!f) return -1;
+    m->x8u = f;
+    m->x8d = f + ne;
+    m->ha_at = (int *)(f + 2 * (size_t)ne + (size_t)(-(intptr_t)(f + 2 * ne) & 3));
+    m->x8_first = m->ha_at + m->n_uses;
+    int hb = 0, nbh_max = 0;
+    for (int e = 0; e < ne; e++) m->x8u[e] = m->x8d[e] = 0;
+    for (int a = 0; a < m->n_act; a++) {
+        const int e = m->act[a];
+        const TnMoEExpertJob *jb = r->experts + e;
+        m->x8u[e] = jb->up_type == TN_MOE_TYPE_Q4K_X8 && !(m->ext && m->ext[e]);
+        m->x8d[e] = jb->down_type == TN_MOE_TYPE_Q4K_X8 && !(m->ext && m->ext[e]);
+        m->x8d_any |= m->x8d[e];
+        if (jb->hdim / 256 > nbh_max) nbh_max = jb->hdim / 256;
+        for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
+            m->ha_at[i] = hb;
+            if (m->x8d[e]) hb += jb->hdim / 256;
+        }
+    }
+    m->xa = (TnQ8KActBlock *)tn_thread_buf(&s_xa_buf, ((size_t)m->n_uses * nbx + 1) *
+                                                      sizeof(TnQ8KActBlock));
+    m->ha = (TnQ8KActBlock *)tn_thread_buf(&s_ha_buf, ((size_t)hb + 1) * sizeof(TnQ8KActBlock));
+    const int nb_max = nbx > nbh_max ? nbx : nbh_max;
+    m->x8_scratch_per = tn_q4k_x8_unit_scratch_bytes(nb_max);
+    m->x8_scratch = (uint8_t *)tn_thread_buf(&s_x8s_buf, m->x8_scratch_per * (size_t)threads);
+    return m->xa && m->ha && m->x8_scratch ? 0 : -1;
+}
+
+/* x8_task's units of pass `pass` (0: gate and up of every x8u expert, 1:
+ * down of every x8d expert) into x8_first. Returns the unit count. */
+static int x8_units(MoEPlan *m, int pass) {
+    int n = 0, most = 0;
+    m->x8_first[0] = 0;
+    for (int a = 0; a < m->n_act; a++) {
+        const int e = m->act[a];
+        const TnMoEExpertJob *jb = m->r->experts + e;
+        const int on = pass == 0 ? m->x8u[e] : m->x8d[e];
+        const int rows = pass == 0 ? jb->hdim : m->dim;
+        if (on) n += (rows + MOE_X8_UNIT - 1) / MOE_X8_UNIT;
+        if (on && m->act_uses[a + 1] - m->act_uses[a] > most)
+            most = m->act_uses[a + 1] - m->act_uses[a];
+        m->x8_first[a + 1] = n;
+    }
+    m->x8_pass = pass;
+    /* The tile unit takes groups of 16 uses (tn_q4k_x8_unit): below that
+     * no unit needs the tile configuration, which costs a load and a
+     * release per task. */
+    m->x8_amx = most >= 16 && tn_q4k_x8_unit_amx();
+    return n;
+}
+
+/* One x8 unit per item: 16 rows (or a last 8) of an x8 expert's gate and
+ * up matrices against all of its uses' x rows (pass 0, into g and u), or of
+ * its down matrix against all of its uses' hidden vectors (pass 1, into
+ * dd). The kernel depends only on the use count, and every choice gives
+ * the x8 GEMV's bits (tn_q4k_x8_unit), so a use's result is the same alone
+ * in a step or beside any others. */
+static void x8_task(void *arg, int thread_id, int start, int end) {
+    const MoEPlan *m = (const MoEPlan *)arg;
+    void *scratch = m->x8_scratch + (size_t)thread_id * m->x8_scratch_per;
+    const int amx = m->x8_amx;
+    if (amx) tn_q8_0_amx_begin();
+    int a = 0;
+    for (int it = start; it < end; it++) {
+        while (m->x8_first[a + 1] <= it) a++;
+        const TnMoEExpertJob *jb = m->r->experts + m->act[a];
+        const int i0 = m->act_uses[a], n = m->act_uses[a + 1] - i0;
+        const int r0 = (it - m->x8_first[a]) * MOE_X8_UNIT;
+        if (m->x8_pass == 0) {
+            const int nb = m->dim / 256, nr = jb->hdim - r0 < MOE_X8_UNIT ? 8 : MOE_X8_UNIT;
+            const TnQ8KActBlock *xa = m->xa + (size_t)i0 * nb;
+            const size_t gb = (size_t)(r0 / 8) * nb;
+            float *g = m->g + m->use_off[m->use_of[i0]] + r0;
+            float *u = m->u + m->use_off[m->use_of[i0]] + r0;
+            if (jb->w_gate)
+                tn_q4k_x8_unit((const TnQ4KX8Block *)jb->w_gate + gb, nr, nb, xa, n, g,
+                               (size_t)jb->hdim, scratch);
+            tn_q4k_x8_unit((const TnQ4KX8Block *)jb->w_up + gb, nr, nb, xa, n,
+                           jb->w_gate ? u : g, (size_t)jb->hdim, scratch);
+        } else {
+            const int nb = jb->hdim / 256, nr = m->dim - r0 < MOE_X8_UNIT ? 8 : MOE_X8_UNIT;
+            tn_q4k_x8_unit((const TnQ4KX8Block *)jb->w_down + (size_t)(r0 / 8) * nb, nr, nb,
+                           m->ha + m->ha_at[i0], n, m->dd + (size_t)i0 * m->dim + r0,
+                           (size_t)m->dim, scratch);
+        }
+    }
+    if (amx) tn_q8_0_amx_end();
+}
+
+/* Phase 1's rows (items below p1_items, in chunks of MOE_P1X8_ROWS) and
+ * then pass 0's x8 units, in one dispatch of chunk 1. */
+#define MOE_P1X8_ROWS 32
+static void phase1_x8_task(void *arg, int thread_id, int start, int end) {
+    const MoEPlan *m = (const MoEPlan *)arg;
+    for (int it = start; it < end; it++) {
+        if (it < m->p1_items) {
+            /* Item it covers phase 1's rows [it * R, (it + 1) * R): the item
+             * space is p1_items / R chunks; see forward_rows. */
+            const int r0 = it * MOE_P1X8_ROWS;
+            const int r1 = r0 + MOE_P1X8_ROWS < m->p1_rows ? r0 + MOE_P1X8_ROWS : m->p1_rows;
+            phase1_task(arg, thread_id, r0, r1);
+        } else {
+            x8_task(arg, thread_id, it - m->p1_items, it - m->p1_items + 1);
+        }
+    }
+}
+
 /* Numbers the uses, groups them by expert and sizes the scratch. Returns 0,
  * or -1 on allocation failure or a batch too large for int offsets. */
-static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
+static int plan_build(MoEPlan *m, const TnMoERows *r, int dim, int threads) {
     const int ne = r->n_experts;
     const size_t n_slots = (size_t)r->n_rows * (size_t)r->n_pick;
     if (n_slots > (size_t)INT_MAX / 8 || (size_t)ne > (size_t)INT_MAX / 8) return -1;
@@ -516,7 +663,8 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
         const int ext = m->ext && m->ext[e];   /* no phase-1 rows: the other side runs it */
         m->gemm[e] = !ext && r->n_rows > 1 && expert_gemm_ok(&r->experts[e], fill[e]);
         if (m->gemm[e] && fill[e] > gemm_max) gemm_max = fill[e];
-        if (!m->gemm[e] && !ext) rows += r->experts[e].hdim;
+        if (!m->gemm[e] && !ext && r->experts[e].up_type != TN_MOE_TYPE_Q4K_X8)
+            rows += r->experts[e].hdim;
         if (rows > INT_MAX) return -1;
         m->act_first[a + 1] = (int)rows;
         m->act_uses[a + 1] = m->act_uses[a] + fill[e];
@@ -549,7 +697,11 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
     m->g  = (float *)tn_thread_buf(&s_g_buf, floats * sizeof(float));
     m->u  = (float *)tn_thread_buf(&s_u_buf, floats * sizeof(float));
     m->hq = (unsigned char *)tn_thread_buf(&s_hq_buf, hq_total ? hq_total : 1);
-    m->dd = (float *)tn_thread_buf(&s_dd_buf, ((r->n_rows > 1 || m->ext) && m->n_uses
+    int any_x8 = 0;
+    for (int a = 0; a < m->n_act; a++)
+        any_x8 |= r->experts[m->act[a]].up_type == TN_MOE_TYPE_Q4K_X8 ||
+                  r->experts[m->act[a]].down_type == TN_MOE_TYPE_Q4K_X8;
+    m->dd = (float *)tn_thread_buf(&s_dd_buf, ((r->n_rows > 1 || m->ext || any_x8) && m->n_uses
                                                ? (size_t)m->n_uses : 1) *
                                               (size_t)dim * sizeof(float));
     m->xg = (float *)tn_thread_buf(&s_xg_buf, (size_t)(gemm_max ? gemm_max : 1) * (size_t)dim *
@@ -571,7 +723,7 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim) {
         m->xk_of[i] = m->xk + (size_t)m->use_row[us] * (size_t)(dim / 256);
         m->hk_of[i] = (const TnQ8KActBlock *)(m->hq + m->hq_off[us]);
     }
-    return 0;
+    return any_x8 ? x8_plan(m, threads) : 0;
 }
 
 /* The gate and up GEMMs of every GEMM expert (pass 0), or their down GEMMs
@@ -665,14 +817,15 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
     m.situ_b = situ_b;
     m.situ_lb = situ_lb;
     m.ext = ext ? ext->ext_of : NULL;
-    if (plan_build(&m, r, dim) != 0) return -1;
+    if (plan_build(&m, r, dim, tp && tp->num_threads > 1 ? tp->num_threads : 1) != 0) return -1;
     if (m.n_uses == 0 && !ext) return 0;
 
     /* Quantize every x row once per format an active gate/up matrix reads. */
     int need_k = 0, need_0 = 0;
     for (int a = 0; a < m.n_act; a++) {
         const TnMoEExpertJob *jb = r->experts + m.act[a];
-        need_k |= ((jb->w_gate && is_kquant(jb->gate_type)) || is_kquant(jb->up_type));
+        need_k |= ((jb->w_gate && is_kquant(jb->gate_type)) || is_kquant(jb->up_type) ||
+                   jb->up_type == TN_MOE_TYPE_Q4K_X8);
         need_0 |= ((jb->w_gate && !is_kquant(jb->gate_type) && !is_float(jb->gate_type)) ||
                    (!is_kquant(jb->up_type) && !is_float(jb->up_type)));
     }
@@ -683,13 +836,30 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
     }
     m.vq4 = tn_q4k_vnni_ok();
     m.vq8 = tn_q8_0_act_vnni_ok();
+    /* An x8 expert's uses' x rows, contiguous in use_of order. */
+    for (int a = 0; m.x8u && a < m.n_act; a++) {
+        if (!m.x8u[m.act[a]]) continue;
+        const int nb = dim / 256;
+        for (int i = m.act_uses[a]; i < m.act_uses[a + 1]; i++)
+            memcpy(m.xa + (size_t)i * nb, m.xk + (size_t)m.use_row[m.use_of[i]] * nb,
+                   (size_t)nb * sizeof(TnQ8KActBlock));
+    }
     if (ext && ext_launch(&m, ext) != 0) return -1;   /* launch not called, or it failed */
 
     /* NB: a GEMM failure after phase 1 leaves out unchanged (only phase 2
      * writes it), so the caller's fallback still sees the original rows.
      * With ext, wait is called on every path after a launch. */
-    if (m.act_first[m.n_act] > 0)
-        threadpool_dispatch_chunked(tp, phase1_task, &m, m.act_first[m.n_act], 0);
+    /* Phase 1's rows and the x8 experts' gate and up units in one dispatch:
+     * a decode step has a few of each, and a dispatch costs about as much. */
+    int units = m.x8u ? x8_units(&m, 0) : 0;
+    m.p1_rows = m.act_first[m.n_act];
+    m.p1_items = (m.p1_rows + MOE_P1X8_ROWS - 1) / MOE_P1X8_ROWS;
+    if (units && m.p1_items > 0)
+        threadpool_dispatch_chunked(tp, phase1_x8_task, &m, m.p1_items + units, 1);
+    else if (units)
+        threadpool_dispatch_chunked(tp, x8_task, &m, units, 1);
+    else if (m.p1_rows > 0)
+        threadpool_dispatch_chunked(tp, phase1_task, &m, m.p1_rows, 0);
     int rc = gemm_pass(&m, 0, tp);
     if (rc == 0) {
         /* A one-row step's few uses (top-k + shared) stay on this thread: a
@@ -700,6 +870,8 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
             act_task(&m, 0, 0, m.n_uses);
         if (tn_imatrix_hook) imatrix_rows(&m);
         rc = gemm_pass(&m, 1, tp);
+        units = m.x8u ? x8_units(&m, 1) : 0;
+        if (rc == 0 && units) threadpool_dispatch_chunked(tp, x8_task, &m, units, 1);
     }
     if (!ext) {
         if (rc == 0) threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);

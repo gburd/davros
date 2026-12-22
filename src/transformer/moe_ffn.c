@@ -56,6 +56,7 @@ static float *dequant_expert_weight(RunState *s,
 /* P4: Compute raw byte size of a quantized weight tensor.
  * Used to pass the correct length to mapped_file_willneed(). */
 static size_t quant_tensor_bytes(int quant_type, size_t n_elems) {
+    if (quant_type == TN_MOE_TYPE_Q4K_X8) quant_type = GGUF_TYPE_Q4_K;   /* the same bytes */
     float bpe = gguf_type_bpe((GGUFType)quant_type);   /* block bytes / block elems */
     return (size_t)((double)n_elems * (bpe > 0.0f ? bpe : 4.0f));
 }
