@@ -2289,6 +2289,12 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     return 0;
 }
 
+/* The bytes of the meta block's int section (pos, slot, idx, run blocks, the rest and ord:
+ * 7 ints a row) for R rows, rounded up to 16 so the float rows after it (Qwen4's n-gram
+ * rows, Gemma 4's token rows) stay as aligned as the block: the kernels read their x as
+ * float4. Every site that finds those rows takes their offset from here. */
+static size_t meta_ints_bytes(size_t R) { return (7 * R * 4 + 15) & ~(size_t)15; }
+
 /* KV, scratch, the pinned host buffers and the attention partials. */
 static int alloc_buffers(CuModel *m) {
     size_t R = (size_t)m->max_rows, dim = (size_t)m->dim, kvd = (size_t)m->kv_dim, hid = (size_t)m->hidden;
@@ -2447,7 +2453,7 @@ static int alloc_buffers(CuModel *m) {
      * the device row of each step row (ord, R: the recurrent kernels'
      * order), and Qwen4's decoded n-gram table rows ([R][ple_w], device
      * order) or Gemma 4's per-layer token rows ([R][g4_pw], device order). */
-    m->meta_bytes = R * dim * 4 + 7 * R * 4 + R * (size_t)(m->ple_w + m->g4_pw) * 4;
+    m->meta_bytes = R * dim * 4 + meta_ints_bytes(R) + R * (size_t)(m->ple_w + m->g4_pw) * 4;
     m->meta_d = (char *)dev_take(m, m->meta_bytes);
     /* Rank 0 of the last part holds every rank's logits (out_all); the
      * other ranks' heads write into it and need no output of their own. */
@@ -3172,7 +3178,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         PIECE(R * (size_t)cfg->ple_dim * 4);
         PIECE(R * (size_t)cfg->ple_dim * 4);
     }
-    PIECE(R * dim * 4 + 7 * R * 4 + R * (ple_w + g4pw) * 4);
+    PIECE(R * dim * 4 + meta_ints_bytes(R) + R * (ple_w + g4pw) * 4);
     if (n > 1) {   /* tp_part, tp_counter, tp_err */
         PIECE(R * dim * 4);
         PIECE(16);
@@ -3771,7 +3777,7 @@ static void record_g4_ple(CuModel *m, int n) {
     const Config *cfg = m->cfg;
     const size_t R = (size_t)m->max_rows;
     const float *tok = (const float *)(const void *)(m->meta_d + R * (size_t)m->dim * 4 +
-                                                     7 * R * 4 + R * (size_t)m->ple_w * 4);
+                                                     meta_ints_bytes(R) + R * (size_t)m->ple_w * 4);
     tail_mm(m, &m->g4_mp, m->x, m->g4_ple, n);
     CHK(cu_rmsnorm(st, m->g4_ple, m->g4_pn, m->g4_ple, cfg->ple_dim, n * cfg->n_layers,
                    cfg->rms_norm_eps * (float)m->dim));
@@ -3845,7 +3851,8 @@ static void record_in(CuModel *m, int n) {
     /* pos, slot, idx, blocks, the rest, ord and the n-gram rows in one
      * copy, then the rows. */
     if (cudaMemcpyAsync(m->meta_d + off, m->meta_h + off,
-                        (size_t)7 * m->max_rows * 4 + (size_t)n * (m->ple_w + m->g4_pw) * 4,
+                        meta_ints_bytes((size_t)m->max_rows) +
+                            (size_t)n * (m->ple_w + m->g4_pw) * 4,
                         cudaMemcpyHostToDevice, s) != cudaSuccess)
         m->failed = 1;
     if (m->rows_deferred)
@@ -4207,7 +4214,7 @@ static void record_q4_ple(CuModel *m, int n) {
     const int R = m->max_rows, W = m->wide;
     const int *pos = (const int *)(m->meta_d + (size_t)R * m->dim * 4), *slot = pos + R;
     const int *ord = pos + 6 * R;
-    const float *emb = (const float *)(void *)(ord + R);
+    const float *emb = (const float *)(const void *)((const char *)pos + meta_ints_bytes(R));
     const float eps = m->cfg->rms_norm_eps;
     m->xh_of = m->xq_of = m->xr_of = NULL;
     mm(m, &m->ple_key, emb, m->pkey, n, 0);
@@ -5373,7 +5380,8 @@ static void embed_row(const Config *cfg, const TransformerWeights *w, float *out
 static void g4_tok_row(CuModel *m, int t, int i) {
     const Gemma4Weights *g4 = m->w->g4;
     const size_t pw = (size_t)m->g4_pw, R = (size_t)m->max_rows;
-    float *out = (float *)(void *)(m->meta_h + R * (size_t)m->dim * 4 + 7 * R * 4) + (size_t)i * pw;
+    float *out = (float *)(void *)(m->meta_h + R * (size_t)m->dim * 4 + meta_ints_bytes(R)) +
+                 (size_t)i * pw;
     const size_t rb = gguf_row_bytes((GGUFType)g4->tok_type, pw);
     const unsigned char *row =
         (const unsigned char *)g4->tok + (size_t)(t >= 0 && t < m->vocab ? t : 0) * rb;
@@ -5386,7 +5394,7 @@ static void stage_ngram(CuModel *m, int t, int pos, int sl, int i) {
     const Qwen4Weights *q = m->q4;
     const int R = m->max_rows;
     int *ring = m->q4_tok + (size_t)sl * Q4_TOKS;
-    float *emb = (float *)(void *)(m->meta_h + (size_t)R * m->dim * 4 + (size_t)7 * R * 4) +
+    float *emb = (float *)(void *)(m->meta_h + (size_t)R * m->dim * 4 + meta_ints_bytes(R)) +
                  (size_t)i * m->ple_w;
     if (t < 0 || t >= m->vocab) {
         memset(emb, 0, (size_t)m->ple_w * 4);

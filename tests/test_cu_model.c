@@ -115,6 +115,8 @@
  *      step, settled to keep some; the next step's logits equal a slot
  *      fed only the kept rows, with graphs on and off; a settle with no
  *      snapshot fails, and a MoE split part refuses the undo.
+ *  24. with a Qwen4 or Gemma 4 model, parts of 5 and 6 rows (row 5-272):
+ *      their steps run, and give a part of 8 rows' logits bit for bit.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -2497,6 +2499,49 @@ static void draft_undo(CuDev *d, LoadedModel *M) {
     cu_model_free(g);
 }
 
+/* Part 24 (row 5-272): a part whose max_rows is not a multiple of 4. Its meta block's float
+ * rows after the int section (Qwen4's n-gram rows, Gemma 4's token rows) must stay 16-byte
+ * aligned, since the kernels read them as float4: at 7 ints a row they were not at 5 or 6
+ * rows, and the first step lost the device. A part of max_rows R (5, then 6) runs a 6-token
+ * prompt in R-row steps (the last one short), then one decode row, and gives a part of 8
+ * rows' logits for the same steps bit for bit: a step's kernels follow its own row count. */
+static void odd_rows(CuDev *d, LoadedModel *M) {
+    enum { P = 6 };
+    if (!M->weights.q4 && !M->weights.g4) return;
+    char err[256] = "";
+    const int V = M->config.vocab_size;
+    float *a = (float *)malloc((size_t)P * V * sizeof(float));
+    float *b = (float *)malloc((size_t)P * V * sizeof(float));
+    int tok[P + 1];
+    for (int i = 0; i <= P; i++) tok[i] = 3 + (41 * i + 5) % 5000;
+    for (int R = 5; a && b && R <= 6; R++) {
+        CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                     M->config.n_layers, 1, 32, R, err, sizeof(err));
+        CuModel *g8 = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
+                                      M->config.n_layers, 1, 32, 8, err, sizeof(err));
+        int ok = g && g8;
+        if (ok) { cu_model_set_q8_activations(g, 0); cu_model_set_q8_activations(g8, 0); }
+        int same = 1;
+        for (int p0 = 0; ok && p0 <= P; p0 += R) {
+            const int n = p0 < P ? (P - p0 < R ? P - p0 : R) : 1;
+            int ps[8], sl[8];
+            unsigned char wt[8];
+            for (int i = 0; i < n; i++) { ps[i] = p0 + i; sl[i] = 0; wt[i] = 1; }
+            ok = fwd(g, tok + p0, ps, sl, wt, n, a) == 0 &&
+                 fwd(g8, tok + p0, ps, sl, wt, n, b) == 0;
+            same &= ok && memcmp(a, b, (size_t)n * V * sizeof(float)) == 0;
+            if (p0 >= P) break;
+        }
+        printf("  max_rows %d: steps %s, logits %s a part of 8 rows'\n", R, ok ? "ran" : "FAILED",
+               same ? "bit-identical to" : "differ from");
+        TEST_ASSERT(ok && same, "a part whose max_rows is not a multiple of 4 runs its steps");
+        cu_model_free(g);
+        cu_model_free(g8);
+    }
+    free(a);
+    free(b);
+}
+
 /* Part 22 (row 5-231's QSA commit): Qwen4's sparse attention past the
  * indexer's budget (a model whose top_k is small, e.g. the tiny qwen4exp
  * made with top_k 32: sparse from position 35). P tokens in 7-row steps,
@@ -3361,6 +3406,7 @@ int main(void) {
             recurrent_slots(d, &M, tp);
             qsa_sparse(d, &M, tp);
             draft_undo(d, &M);
+            odd_rows(d, &M);
         }
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
@@ -3441,6 +3487,7 @@ int main(void) {
         if (room_for_copy(gm, "KV export")) kv_io_check(d, &M, tp, toks);
         if (room_for_copy(gm, "recurrent slots")) recurrent_slots(d, &M, tp);
         if (room_for_copy(gm, "draft undo")) draft_undo(d, &M);
+        if (room_for_copy(gm, "odd max_rows")) odd_rows(d, &M);
         if (room_for_copy(gm, "8-bit KV")) {
             tp_kv16_ref = gm;
             kv8(d, &M, tp, toks);

@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: CUDA meta block's float rows 16-byte aligned (wip/w9-tests4-5272, row 5-272)
+
+- What: meta_ints_bytes() rounds the meta block's int section (7 ints a row) up to 16 bytes;
+  all seven sites that find the float rows after it (meta_bytes, part_layout, record_in,
+  record_q4_ple, record_g4_ple, stage_ngram, g4_tok_row) take their offset from it.
+- Why: at max_rows % 4 != 0 Qwen4's n-gram rows (and Gemma 4's token rows) were misaligned for
+  gemv_f16_kernel's float4 reads: the first step lost the device (HTTP 503).
+- Affected: src/cuda/cu_model.c, tests/test_cu_model.c (part 24), CHANGELOG.md.
+
 ### 2026-12-22: a prompt step's MoE routing runs on the pool (wip/w9-cpumoe3, row 5-255)
 
 - What: forward_rows_impl (moe_ffn.c) routes its rows with route_rows_task, dispatched on the
