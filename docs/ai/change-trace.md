@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: the disk store takes a 'D' by its envelope's sender (wip/w9-xtc21p2, libxtc report 39)
+
+- What: kvstore.c's on_cast() is the server's handle_cast_info (libxtc v2026.12.21), and
+  done_cast() compares the envelope's sender (xtc_msg_info_t.from) with the writer it monitors
+  instead of a pid the writer wrote into the 'D'. KvDoneMsg loses that field (nothing else read
+  it); test_kv_disk's and the store DST's hand-built 'D's follow.
+- Why: a proc that wrote the writer's pid into a 'D' passed the old check, and a 'D' naming the
+  write in progress then freed its record under the writer (planted bug 16's failure). Only
+  davros's own procs send to the store, so this closes a trap, not a hole.
+- Tests: test_kv_disk's stray_done_driver also casts a 'D' in the old layout that names the
+  writer's pid; master's kvstore.c takes it (ASan heap-use-after-free in write_orphaned), this
+  one refuses it. Planted bug 16 is still caught at 200 seeds and at row 1-60's pinned seed.
+- Affected: src/kv_cache/kvstore.c, tests/test_kv_disk.c, tests/dst/kvstore.c.
+
 ### 2026-12-22: the pressure-drop skips become plain checks (wip/w9-xtc21p2, libxtc report 38)
 
 - What: tests/e2e_kv_disk.sh section 11b (the snapshot store written at shutdown) and

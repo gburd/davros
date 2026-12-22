@@ -532,13 +532,13 @@ static void filler_main(void *arg) {
  * newest write, which the server must ignore (only its writer's word ends
  * a write).
  * NB: this builds kvstore.c's KvDoneMsg by hand, as test_kv_disk does. */
-typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; void *p; } ForgedDone;
+typedef struct { char kind; uint64_t seq; int ok; void *p; } ForgedDone;
 
 static void forge_done(void) {
     xtc_pid_t s = XTC_PID_NONE;
     if (g_ks.n_pending == 0 || xtc_reg_get(xtc_app_registry(g_app), "kvstore", &s) != XTC_OK)
         return;
-    const ForgedDone d = { 'D', g_ks.write_seq, 1, xtc_self(), NULL };
+    const ForgedDone d = { 'D', g_ks.write_seq, 1, NULL };
     if (xtc_svr_cast(s, &d, sizeof(d)) == XTC_OK) g_forged++;
 }
 

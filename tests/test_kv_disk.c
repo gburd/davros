@@ -1158,11 +1158,16 @@ static void extend_driver(void *arg) {
 }
 
 /* A 'D' that does not come from the writer names no write the server
- * frees (review w8-batch2-5 F6, the reviewer's P3): the write stays
- * pending until the writer's own word, and is counted once. NB: this
- * builds the server's 'D' by hand (kvstore.c's KvDoneMsg layout), the
- * number of the write the server has just numbered first. */
-typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; void *p; } StrayDone;
+ * frees (review w8-batch2-5 F6, the reviewer's P3, and libxtc report 39):
+ * the write stays pending until the writer's own word, and is counted
+ * once. Both 'D's name the write the server has just numbered first.
+ * NB: StrayDone is kvstore.c's KvDoneMsg layout, built by hand; the server
+ * tells it from the writer's by the envelope's sender. ClaimedDone is the
+ * earlier layout, whose payload named its sender, here the writer's pid:
+ * a server that trusted that field took it and freed the record under the
+ * writer, while this one refuses it by its size. */
+typedef struct { char kind; uint64_t seq; int ok; void *p; } StrayDone;
+typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; void *p; } ClaimedDone;
 
 static void stray_done_driver(void *arg) {
     (void)arg;
@@ -1176,10 +1181,11 @@ static void stray_done_driver(void *arg) {
     xtc_pid_t srv = XTC_PID_NONE, wr = XTC_PID_NONE;
     TEST_ASSERT(xtc_reg_get(g_ls.reg, "kvstore", &srv) == XTC_OK, "the server is named");
     TEST_ASSERT(xtc_reg_get(g_ls.reg, KVSTORE_WRITER, &wr) == XTC_OK, "the writer is named");
-    const StrayDone mine = { 'D', 1, 1, xtc_self(), NULL };   /* the right number, not the writer */
-    const StrayDone forged = { 'D', 99, 1, wr, NULL };        /* the writer's pid, no such write */
+    const StrayDone mine = { 'D', 1, 1, NULL };            /* the right number, not the writer */
+    const ClaimedDone claimed = { 'D', 1, 1, wr, NULL };   /* the same, naming the writer */
     TEST_ASSERT(xtc_svr_cast(srv, &mine, sizeof(mine)) == XTC_OK, "cast a 'D' from elsewhere");
-    TEST_ASSERT(xtc_svr_cast(srv, &forged, sizeof(forged)) == XTC_OK, "cast a 'D' for no write");
+    TEST_ASSERT(xtc_svr_cast(srv, &claimed, sizeof(claimed)) == XTC_OK,
+                "cast a 'D' that claims the writer's pid");
     (void)xtc_proc_sleep(30LL * 1000000LL);
     TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 0, "a 'D' not from the writer is ignored");
     wait_puts(1);

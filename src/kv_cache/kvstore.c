@@ -334,9 +334,10 @@ typedef struct KvPending {
     uint64_t          seq;
 } KvPending;
 typedef struct { char kind; KvPending *p; xtc_pid_t from; } KvWriteMsg;   /* 'W' to the writer */
-/* 'D' back. The server names the write by seq; p is for done_lost only
- * (a server that never sees the 'D' leaves the record to the writer). */
-typedef struct { char kind; uint64_t seq; int ok; xtc_pid_t from; KvPending *p; } KvDoneMsg;
+/* 'D' back. The server names the write by seq and takes it only from its
+ * writer, by the envelope's sender; p is for done_lost only (a server that
+ * never sees the 'D' leaves the record to the writer). */
+typedef struct { char kind; uint64_t seq; int ok; KvPending *p; } KvDoneMsg;
 
 /* The longest prefix of tokens a pending write under kv_key holds. */
 static int pending_held(const KvStore *k, uint64_t kv_key, const int *tokens, int n) {
@@ -398,7 +399,7 @@ static void write_one(const KvStore *k, const KvWriteMsg *w) {
     (void)xtc_mask_enter();
     XTC_INJECTION_POINT("davros.kvstore.write");   /* tests: a slow disk */
     const KvDoneMsg v = { 'D', w->p->seq, kv_disk_write(&w->p->w, w->p->c, now_s()) == 0,
-                          xtc_self(), w->p };
+                          w->p };
     int rc = XTC_E_NOMEM;
     for (;;) {
         KvDoneMsg *d = (KvDoneMsg *)xtc_malloc(sizeof(*d));
@@ -572,13 +573,14 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
     ckpt_done(k, c);
 }
 
-/* The writer's word on the pending write numbered d->seq. The 'D' names
- * its write by number, not by address, so one that names no pending write
- * (stale after the writer's DOWN dropped it, or not the writer's at all)
- * is a no-op and never frees a record the writer may still read; and one
- * from a writer the server no longer monitors is ignored. */
-static void done_cast(KvStore *k, const KvDoneMsg *d) {
-    if (!xtc_pid_eq(d->from, k->writer) && !DAVROS_DST_BUG(DST_BUG_STRAY_DONE)) return;
+/* The writer's word on the pending write numbered d->seq, sent by from
+ * (the envelope's sender, which no payload can claim). The 'D' names its
+ * write by number, not by address, so one that names no pending write
+ * (stale after the writer's DOWN dropped it) is a no-op and never frees a
+ * record the writer may still read; and one from any proc but the writer
+ * the server monitors is ignored. */
+static void done_cast(KvStore *k, const KvDoneMsg *d, xtc_pid_t from) {
+    if (!xtc_pid_eq(from, k->writer) && !DAVROS_DST_BUG(DST_BUG_STRAY_DONE)) return;
     for (KvPending **l = &k->pending; *l; l = &(*l)->next)
         if ((*l)->seq == d->seq) {
             KvPending *p = *l;
@@ -588,7 +590,7 @@ static void done_cast(KvStore *k, const KvDoneMsg *d) {
         }
 }
 
-static int on_cast(void *state, const void *msg, size_t sz) {
+static int on_cast(void *state, const void *msg, size_t sz, const xtc_msg_info_t *info) {
     KvStore *k = (KvStore *)state;
     const char kind = sz ? ((const char *)msg)[0] : 0;
     (void)xtc_mask_enter();
@@ -601,7 +603,7 @@ static int on_cast(void *state, const void *msg, size_t sz) {
     } else if (sz == sizeof(KvDoneMsg) && kind == 'D') {
         KvDoneMsg d;
         memcpy(&d, msg, sizeof(d));
-        done_cast(k, &d);
+        done_cast(k, &d, info->from);
     }
     if (k->disk) publish(k);
     events_publish(k);
@@ -707,7 +709,7 @@ static const xtc_svr_callbacks_t g_cb = {
     .size = sizeof(xtc_svr_callbacks_t),
     .init = on_init,
     .handle_call = on_call,
-    .handle_cast = on_cast,
+    .handle_cast_info = on_cast,
     .handle_info = on_info,
     .terminate = on_terminate,
 };
