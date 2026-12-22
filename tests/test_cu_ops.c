@@ -300,8 +300,34 @@ typedef struct {
     int big_t;            /* 8-bit: a position whose K holds 70000, past F16's range */
 } AttnCase;
 
+/* The cache in blocks of CU_KV_BS positions with the fixed table (cu_kernels.h): slot s's
+ * position t in block s x A_BLOCKS + t / CU_KV_BS; in a block, layer l's head h at
+ * ((block x A_LAYERS + l) x nk + h) x CU_KV_BS positions of hd. */
+enum { A_BLOCKS = (A_SEQ + CU_KV_BS - 1) / CU_KV_BS };
+static size_t cache_at(int nk, int hd, int slot, int l, int h, int t) {
+    const size_t b = (size_t)slot * A_BLOCKS + (size_t)(t / CU_KV_BS);
+    return (((b * A_LAYERS + (size_t)l) * (size_t)nk + (size_t)h) * CU_KV_BS +
+            (size_t)(t % CU_KV_BS)) * (size_t)hd;
+}
+
 static size_t kv_at(const AttnCase *c, int kvh, int t) {
-    return ((((size_t)A_SLOT * A_LAYERS + A_LAYER) * c->nk + kvh) * A_SEQ + t) * c->hd;
+    return cache_at(c->nk, c->hd, A_SLOT, A_LAYER, kvh, t);
+}
+
+/* The rows' block tables on the device (cu_kernels.h's layout) for rows of slots slot[] at
+ * positions pos[]: each row its own entries, for every block of its slot. cudaFree it. */
+static int *tables_dev(const int *slot, int rows) {
+    const size_t ints = (size_t)rows * (1 + A_BLOCKS);
+    int *t = (int *)malloc(ints * 4);
+    if (!t) return NULL;
+    for (int r = 0; r < rows; r++) {
+        const int first = rows + r * A_BLOCKS;
+        t[r] = first - r;
+        for (int i = 0; i < A_BLOCKS; i++) t[first + i] = slot[r] * A_BLOCKS + i;
+    }
+    int *d = (int *)dev_copy(t, ints * 4);
+    free(t);
+    return d;
 }
 
 /* Element i of the host cache: F16 bits h, or the 8-bit cache's decoded d,
@@ -376,7 +402,7 @@ static int attn_case_q8(AttnCase *c, size_t n) {
     int *pos_d = NULL, *slot_d = NULL;
     for (int i = 0; ok && i < rows; i++) { slot[i] = i / A_SEQ; pos[i] = i % A_SEQ; }
     ok = ok && kr && vr && kr_d && vr_d && (pos_d = (int *)dev_copy(pos, (size_t)rows * 4)) &&
-         (slot_d = (int *)dev_copy(slot, (size_t)rows * 4));
+         (slot_d = tables_dev(slot, rows));
     /* Planted in the slot the attention cases read: a K element exactly 0 at
      * position 0, an all-zero V block at 1, and at big_t a K element whose
      * block decodes past F16's range (only the 100..229 run reaches it). */
@@ -390,9 +416,7 @@ static int attn_case_q8(AttnCase *c, size_t n) {
         for (int i = 0; i < rows; i++)
             for (int h = 0; h < c->nk; h++)
                 for (int e = 0; e < c->hd; e++) {
-                    size_t o = ((((size_t)slot[i] * A_LAYERS + l) * c->nk + h) * A_SEQ + pos[i]) *
-                                   c->hd +
-                               e;
+                    size_t o = cache_at(c->nk, c->hd, slot[i], l, h, pos[i]) + e;
                     k[o] = kr[(size_t)i * kvd + h * c->hd + e];
                     v[o] = vr[(size_t)i * kvd + h * c->hd + e];
                 }
@@ -480,7 +504,7 @@ static void attn_run(const AttnCase *c, int p0, int nr, unsigned mask, const Att
     attn_ref(c, q, pos, nr, 1, opt, ref_sat);
     float scale = 1.0f / sqrtf((float)c->hd);
     float *q_d = (float *)dev_copy(q, qn * 4), *o_d = (float *)dev_copy(NULL, qn * 4);
-    int *pos_d = (int *)dev_copy(pos, (size_t)nr * 4), *slot_d = (int *)dev_copy(slot, (size_t)nr * 4);
+    int *pos_d = (int *)dev_copy(pos, (size_t)nr * 4), *slot_d = tables_dev(slot, nr);
     int *blk_d = (int *)dev_copy(blocks, sizeof(blocks));
     enum { CHUNK = 64 };
     int n_split = (A_SEQ + CHUNK - 1) / CHUNK;

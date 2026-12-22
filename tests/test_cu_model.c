@@ -1389,6 +1389,93 @@ static void tp4_nccl(LoadedModel *M, CuModel *gm, const int *seq) {
  * each P tokens of its own, in S-row steps, then each slot alone in 1-row
  * steps: the same bits. S is the row count a 1-row step may grow to, at
  * most 16 (Q8_0: 16; F16: 8; weights that take cuBLAS from 8 rows: 7). */
+/* Row 3-13: a part made with its KV in blocks the host names (kv_blocks, the tables out of
+ * id order and slot 1's blocks between slot 0's) against the fixed table: the same steps (a
+ * 40-row prompt of slot 0 crossing three blocks beside slot 1's first row, which the device
+ * puts before the prompt rows, then two-row decode steps) give the same logits, bit for
+ * bit; cu_model_kv_blocks reports each; a paged part has no kv_io. */
+static void paged_kv(CuDev *d, const LoadedModel *M) {
+    static const int T0[8] = { 9, 2, 14, 5, 11, 0, 7, 3 }, T1[8] = { 4, 12, 1, 15, 6, 10, 13, 8 };
+    const int *const tbl1[2] = { T0, T1 };
+    const int V = M->config.vocab_size;
+    char err[256] = "";
+    CuModel *g[2] = { NULL, NULL };
+    for (int k = 0; k < 2; k++)
+        g[k] = cu_model_create_paged(d, &M->config, &M->weights, &M->moe_config, 0,
+                                     M->config.n_layers, 2, 128, 48, k ? 16 : 0, NULL, err,
+                                     sizeof(err));
+    float *out[2] = { (float *)malloc((size_t)2 * V * sizeof(float)),
+                      (float *)malloc((size_t)2 * V * sizeof(float)) };
+    if (!g[0] || !g[1] || !out[0] || !out[1]) {
+        printf("  (paged KV: %s) skipped\n", err);
+    } else {
+        int q8;
+        size_t bpp;
+        TEST_ASSERT(cu_model_kv_blocks(g[0]) == 0 && cu_model_kv_blocks(g[1]) == 16,
+                    "paged KV: the part reports its blocks");
+        TEST_ASSERT(cu_model_kv_info(g[1], &q8, &bpp) != 0, "paged KV: a paged part has no kv_io");
+        int same = 1, ok = 1;
+        for (int s = 0; s < 9 && ok; s++) {
+            int tk[48], ps[48], sl[48], n = 0;
+            unsigned char wt[48];
+            const int *tb[48];
+            if (s == 0) {
+                for (int i = 0; i < 40; i++, n++) { tk[n] = 100 + i; ps[n] = i; sl[n] = 0; }
+                tk[n] = 7; ps[n] = 0; sl[n] = 1; n++;
+            } else {
+                tk[0] = 200 + s; ps[0] = 39 + s; sl[0] = 0;
+                tk[1] = 300 + s; ps[1] = s; sl[1] = 1; n = 2;
+            }
+            for (int i = 0; i < n; i++) {
+                wt[i] = (unsigned char)(s > 0 || i >= 39);
+                tb[i] = tbl1[sl[i]];
+            }
+            for (int k = 0; k < 2 && ok; k++) {
+                DvStep st = { n, tk, NULL, ps, sl, wt, NULL, NULL, NULL };
+                cu_model_set_tables(g[k], k ? tb : NULL);
+                ok = cu_model_forward(g[k], &st, out[k]) == 0;
+            }
+            if (ok) same &= memcmp(out[0], out[1], (size_t)2 * V * sizeof(float)) == 0;
+        }
+        TEST_ASSERT(ok, "paged KV: both parts ran");
+        printf("  paged KV: %s\n", same ? "same bits" : "differ");
+        TEST_ASSERT(same, "paged KV: logits bit-identical to the fixed table");
+        /* The blocks are the table's, not the slot's: slot 1's row with slot 0's table (a
+         * shared prefix) gives slot 0's next logits. */
+        int tk = 999, ps = 48, s0 = 0, s1 = 1;
+        unsigned char w1 = 1;
+        const int *tb0[1] = { T0 };
+        DvStep a = { 1, &tk, NULL, &ps, &s0, &w1, NULL, NULL, NULL };
+        DvStep b = { 1, &tk, NULL, &ps, &s1, &w1, NULL, NULL, NULL };
+        cu_model_set_tables(g[1], tb0);
+        ok = ok && cu_model_forward(g[0], &a, out[0]) == 0 && cu_model_forward(g[1], &b, out[1]) == 0;
+        TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
+                    "paged KV: a row reads its table's blocks, whatever its slot");
+        /* Copy-on-write (cu_model_kv_block_copy): positions 32-35 of slot 0's block T0[2]
+         * copied into block T1[1] (never written), then a row at position 36 on the table
+         * { T0[0], T0[1], T1[1] } reads them from the copy: the logits of slot 0's own row at
+         * 36, bit for bit. */
+        const int cw[3] = { T0[0], T0[1], T1[1] };
+        const int *tbc[1] = { cw };
+        int tk36 = 136, ps36 = 36;
+        DvStep c0 = { 1, &tk36, NULL, &ps36, &s0, &w1, NULL, NULL, NULL };
+        DvStep c1 = { 1, &tk36, NULL, &ps36, &s1, &w1, NULL, NULL, NULL };
+        TEST_ASSERT(cu_model_kv_block_copy(g[1], T0[2], T0[2], 4) != 0 &&
+                        cu_model_kv_block_copy(g[1], T0[2], T1[1], 17) != 0 &&
+                        cu_model_kv_block_copy(g[0], T0[2], T1[1], 4) != 0,
+                    "paged KV: a copy onto itself, of a block's worth plus one, or unpaged fails");
+        ok = ok && cu_model_kv_block_copy(g[1], T0[2], T1[1], 4) == 0;
+        cu_model_set_tables(g[1], tbc);
+        ok = ok && cu_model_forward(g[0], &c0, out[0]) == 0 && cu_model_forward(g[1], &c1, out[1]) == 0;
+        TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
+                    "paged KV: a block's first rows copied, a row after them reads the copy");
+    }
+    free(out[0]);
+    free(out[1]);
+    cu_model_free(g[0]);
+    cu_model_free(g[1]);
+}
+
 static void batch_invariance(CuDev *d, const LoadedModel *M) {
     enum { S_MAX = 16, P = 12 };
     char err[256] = "";
@@ -2834,7 +2921,8 @@ static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
                                                   : D.config.dim / D.config.n_heads;
     char err[256] = "";
     CuModel *g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 2, 64,
-                                       R, NULL, &D.config, &bw, &D.moe_config, err, sizeof(err));
+                                       R, 0, NULL, &D.config, &bw, &D.moe_config, err,
+                                       sizeof(err));
     ok = g != NULL;
     if (!ok) printf("  %s\n", err);
     TEST_ASSERT(ok, "the DFlash draft goes on the part");
@@ -2960,7 +3048,7 @@ static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         wq0[7] = 0x4789;   /* 70144 in BF16 */
         bw.wq[0] = (tn_i8 *)(void *)wq0;
         g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 1, 64, R,
-                                  NULL, &D.config, &bw, &D.moe_config, err, sizeof(err));
+                                  0, NULL, &D.config, &bw, &D.moe_config, err, sizeof(err));
         ok = g != NULL;
         TEST_ASSERT(ok && cu_model_bf16_saturated(g) == 1,
                     "a BF16 draft weight past F16's range saturates, counted");
@@ -4369,6 +4457,7 @@ int main(void) {
         else if (room_for_copy(gm, "8-bit activations"))
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
+        if (room_for_copy(gm, "paged KV")) paged_kv(d, &M);
         if (room_for_copy(gm, "integer GEMV invariance")) kq8_invariance(d, &M);
         if (room_for_copy(gm, "mixed steps")) mixed_invariance(d, &M);
         if (room_for_copy(gm, "greedy ids")) greedy_ids(d, &M);

@@ -205,12 +205,12 @@ int cu_act_mul_h(void *st, float *g, const float *u, void *h, size_t n, size_t n
 /* Absorbed MLA (record_mla, 2026-12-21). cu_mla_rows, a block per row: mode 0 normalizes
  * x[r][0 .. n) in place (rows of xs elements) by RMSNorm with weight w, mode 1 copies
  * x[r][xo .. xo + n) to out[r][oo ..] (rows of xs and os). cu_attn_mla: the attention over
- * the latent cache (F16 rows of w = lora + rope elements, kv_store's layout with one head),
- * q [rows][nq][w] each head's [q_abs | q_pe], out [rows][nq][lora] each head's latent sum;
- * -1 when w > 640 or lora > 512. */
+ * the latent cache (F16 rows of w = lora + rope elements, kv_store's layout with one head, in
+ * the blocks tbl names, as cu_attention's), q [rows][nq][w] each head's [q_abs | q_pe], out
+ * [rows][nq][lora] each head's latent sum; -1 when w > 640 or lora > 512. */
 int cu_mla_rows(void *st, float *x, const float *w, float *out, int rows, int n, int xs, int xo,
                 int os, int oo, float eps, int mode);
-int cu_attn_mla(void *st, const float *q, const void *kc, const int *pos, const int *slot,
+int cu_attn_mla(void *st, const float *q, const void *kc, const int *pos, const int *tbl,
                 float *out, int rows, int nq, int w, int lora, int max_seq, int kv_ofs,
                 int pos_elems, float scale);
 #define CU_MOE_MAXK 16
@@ -275,14 +275,19 @@ int cu_moe_combine(void *st, float *x, const float *y, const float *wgt, const f
 typedef struct {
     void *k, *v;
 } CuKvScales;
-/* k, v [rows][nk][hd] into the cache at (slot[r], head, pos[r]) of a layer whose block of a
- * slot's position starts kv_ofs elements in, of pos_elems per position (every layer's heads
- * x width: Gemma 4's layers have their own):
+/* The KV cache is in blocks of CU_KV_BS positions (docs/design/gpu-paged-kv.md): tbl is the
+ * step's block tables on the device, int r holding row r's offset from r to its entries
+ * (block ids for positions 0 .. pos[r], one per CU_KV_BS). In a block, a layer's KV starts
+ * kv_ofs elements into each position's pos_elems (every layer's heads x width: Gemma 4's
+ * layers have their own), each head [CU_KV_BS][hd]. max_seq is unused (kept for the
+ * signature). */
+#define CU_KV_BS 16
+/* k, v [rows][nk][hd] into the cache at (row r's block for pos[r], head) of such a layer:
  * F16 (sc NULL, saturated to +-65504), or 8-bit codes with their scale
  * (sc set: amax / 127 per 32 elements, codes rounded half to even, as the
  * Vulkan module's 8-bit cache; hd a multiple of 32). */
 int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc, const CuKvScales *sc,
-                const int *pos, const int *slot, int rows, int nk, int hd, int max_seq, int kv_ofs,
+                const int *pos, const int *tbl, int rows, int nk, int hd, int max_seq, int kv_ofs,
                 int pos_elems);
 /* A layer's attention options (row 5-09): a sliding window (the last
  * window positions, the row's own included; 0 = all) and sink logits
@@ -304,7 +309,7 @@ typedef struct {
  * hd is 64, 128, 256 or 512 and nq / nk at most 8 (cu_attn_ok). kv_ofs and pos_elems
  * place the layer's KV as cu_kv_store. */
 int cu_attention(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
-                 const int *pos, const int *slot, float *out, float *part, int rows, int nq, int nk,
+                 const int *pos, const int *tbl, float *out, float *part, int rows, int nq, int nk,
                  int hd, int max_seq, int kv_ofs, int pos_elems, float scale, int n_split,
                  int chunk,
                  const int *rowmap, const CuAttnOpt *opt);
@@ -324,7 +329,7 @@ unsigned cu_attn_rows_setup(int smem_optin);
 /* Whether cu_attention_rows runs head width hd, given setup's mask. */
 int cu_attn_rows_ok(int hd, unsigned mask);
 int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc,
-                      const CuKvScales *sc, const int *pos, const int *slot, float *out,
+                      const CuKvScales *sc, const int *pos, const int *tbl, float *out,
                       const int *blocks, int n_blocks, int nq, int nk, int hd, int max_seq,
                       int kv_ofs, int pos_elems, float scale, const CuAttnOpt *opt);
 int cu_attn_ok(int hd, int group);
@@ -455,7 +460,7 @@ int cu_qsa_pick(void *st, const float *q, const float *pooled, const int *pos, c
                 float *score, int *sel, int *nsel, int rows, int nh, int d, int ratio, int n_top,
                 int max_seq, int stride);
 int cu_attention_sel(void *st, const float *q, const void *kc, const void *vc, const CuKvScales *sc,
-                     const int *slot, const int *sel, const int *nsel, float *out, int rows, int nq,
+                     const int *tbl, const int *sel, const int *nsel, float *out, int rows, int nq,
                      int nk, int hd, int max_seq, int kv_ofs, int pos_elems, int stride,
                      float scale);
 /* ids[r] = sample_argmax of row r of logits (n values, rows pitch

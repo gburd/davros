@@ -93,6 +93,21 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
 CuModel *cu_model_create_split(CuDev *d, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
                                int max_rows, const DvHostFfn *host, char *err, size_t err_cap);
+/* cu_model_create_split with the KV in kv_blocks blocks that the host's tables name
+ * (DvPartSpec.kv_blocks; cu_model_set_tables before each begin); kv_blocks 0: the fixed
+ * table, as many blocks as n_slots whole contexts (docs/design/gpu-paged-kv.md). */
+CuModel *cu_model_create_paged(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                               int max_rows, int kv_blocks, const DvHostFfn *host, char *err,
+                               size_t err_cap);
+/* The block tables the next cu_model_begin reads (DvStep.table: [n] pointers, row r's
+ * sequence's block ids), for a paged model; NULL: the fixed table. That begin only. */
+void cu_model_set_tables(CuModel *m, const int *const *table);
+/* The blocks a paged model holds; 0 for the fixed table. */
+int cu_model_kv_blocks(const CuModel *m);
+/* Copies positions [0, n) of block src into block dst of a paged model (DvBackendOps
+ * kv_block_copy), on its stream, ordered before its next step. 0 or -1. */
+int cu_model_kv_block_copy(CuModel *m, int src, int dst, int n);
 void cu_model_free(CuModel *m);
 /* The device memory the part holds: each of its allocations (one arena,
  * the K and V caches, the dequant scratch, each F16 copy) in whole 2 MiB
@@ -207,7 +222,7 @@ const int *cu_model_end_ids(const CuModel *m);
 int cu_model_set_taps(CuModel *m, const int *tap, int n);
 const float *cu_model_end_taps(const CuModel *m);
 
-/* cu_model_create_split with a DFlash draft on the part's device (row 3-134; dc NULL:
+/* cu_model_create_paged with a DFlash draft on the part's device (row 3-134; dc NULL:
  * none): its layers, fc and norms beside the model's weights, F16 KV for the part's slots
  * and positions, on the part's stream, made after the part's F16 copies, which leave its
  * bytes free; its block pass ends in the part's head. dc, dw (dflash_bind's: the model's
@@ -216,9 +231,9 @@ const float *cu_model_end_taps(const CuModel *m);
  * made. cu_model_free frees both. */
 CuModel *cu_model_create_draft(CuDev *d, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                               int max_rows, const DvHostFfn *host, const Config *dc,
-                               const TransformerWeights *dw, const MoEConfig *dmc, char *err,
-                               size_t err_cap);
+                               int max_rows, int kv_blocks, const DvHostFfn *host,
+                               const Config *dc, const TransformerWeights *dw,
+                               const MoEConfig *dmc, char *err, size_t err_cap);
 /* The device memory cu_model_create_draft's draft takes for a part of n_slots x max_seq and
  * max_rows rows: its fixed bytes (cu_model_fixed_bytes) and its KV. 0: not a draft. */
 size_t cu_model_draft_bytes(const Config *dc, const TransformerWeights *dw, const MoEConfig *dmc,

@@ -2083,16 +2083,50 @@ extern "C" int cu_moe_combine(void *st, float *x, const float *y, const float *w
     return LAUNCHED();
 }
 
+/* KV blocks (docs/design/gpu-paged-kv.md): position t of row r's sequence is in block
+ * tbl[r + tbl[r] + t / CU_KV_BS] (cu_model.c stage_tables), at t % CU_KV_BS in it; head h of
+ * the layer whose KV starts kv_ofs elements into a position keeps [CU_KV_BS][hd] there. The
+ * element offset of (t, dim 0) of that head, in kc / vc (8-bit scales at offset / 32). */
+/* Row r's table entries (block ids by position / CU_KV_BS). */
+static __device__ __forceinline__ const int *row_table(const int *tbl, int r) {
+    return tbl + r + tbl[r];
+}
+
+/* kv_at with the row's entries (row_table) and the head's offset in a block, head0 =
+ * (kv_ofs + h x hd) x CU_KV_BS, already found: what a kernel's loop over positions takes. */
+static __device__ __forceinline__ size_t kv_pos(const int *rt, int t, size_t blk_elems,
+                                                size_t head0, int hd) {
+    return (size_t)rt[t / CU_KV_BS] * blk_elems + head0 + (size_t)(t % CU_KV_BS) * hd;
+}
+
+/* The offsets of a head in the two blocks of the 32-position tile at t0 (a multiple of
+ * CU_KV_BS), kv_pos's base for its positions t0.. and t0 + CU_KV_BS..; a block past t_end is
+ * not looked up (its entry may not be written), and gets lo. */
+static __device__ __forceinline__ void tile_blocks(const int *rt, int t0, int t_end,
+                                                   size_t blk_elems, size_t head0, size_t &lo,
+                                                   size_t &hi) {
+    if (t0 >= t_end) return;
+    lo = (size_t)rt[t0 / CU_KV_BS] * blk_elems + head0;
+    hi = t0 + CU_KV_BS < t_end ? (size_t)rt[t0 / CU_KV_BS + 1] * blk_elems + head0 : lo;
+}
+
+static __device__ __forceinline__ size_t kv_at(const int *tbl, int r, int t, int pos_elems,
+                                                int kv_ofs, int h, int hd) {
+    const int b = tbl[r + tbl[r] + t / CU_KV_BS];
+    return ((size_t)b * pos_elems + kv_ofs + (size_t)h * hd) * CU_KV_BS +
+           (size_t)(t % CU_KV_BS) * hd;
+}
+
 /* Saturated to the F16 range: an inf in the cache would turn every later
  * softmax over it into NaN. */
 __global__ void kv_store_kernel(const float *k, const float *v, __half *kc, __half *vc, const int *pos,
-                                const int *slot, int nk, int hd, int max_seq, int kv_ofs,
+                                const int *tbl, int nk, int hd, int max_seq, int kv_ofs,
                                 int pos_elems) {
     int r = blockIdx.x, total = nk * hd;
-    size_t p = (size_t)pos[r], sl = (size_t)slot[r];
+    (void)max_seq;
     for (int t = threadIdx.x; t < total; t += blockDim.x) {
         int h = t / hd, e = t % hd;
-        size_t o = ((sl * pos_elems + kv_ofs + (size_t)h * hd) * max_seq + p * hd) + e;
+        size_t o = kv_at(tbl, r, pos[r], pos_elems, kv_ofs, h, hd) + e;
         kc[o] = __float2half_rn(fminf(fmaxf(k[(size_t)r * total + t], -65504.0f), 65504.0f));
         if (vc)   /* none for absorbed MLA, whose one row is K and V (record_mla) */
             vc[o] = __float2half_rn(fminf(fmaxf(v[(size_t)r * total + t], -65504.0f), 65504.0f));
@@ -2120,29 +2154,29 @@ static __device__ __forceinline__ void q8_block(const float *x, int8_t *q, __hal
  * K's and V's codes at the F16 cache's element offsets, their scales at
  * offset / 32. */
 __global__ void kv_store_q8_kernel(const float *k, const float *v, int8_t *kc, int8_t *vc,
-                                   __half *ks, __half *vs, const int *pos, const int *slot, int nk,
+                                   __half *ks, __half *vs, const int *pos, const int *tbl, int nk,
                                    int hd, int max_seq, int kv_ofs, int pos_elems) {
     int r = blockIdx.x, lane = threadIdx.x & 31, total = nk * hd;
-    size_t p = (size_t)pos[r], sl = (size_t)slot[r];
+    (void)max_seq;
     for (int b = threadIdx.x >> 5; b < total / 32; b += blockDim.x >> 5) {
         int h = b * 32 / hd, e = b * 32 % hd;
-        size_t o = ((sl * pos_elems + kv_ofs + (size_t)h * hd) * max_seq + p * hd) + e;
+        size_t o = kv_at(tbl, r, pos[r], pos_elems, kv_ofs, h, hd) + e;
         q8_block(k + (size_t)r * total + (size_t)b * 32, kc + o, ks + o / 32, lane);
         q8_block(v + (size_t)r * total + (size_t)b * 32, vc + o, vs + o / 32, lane);
     }
 }
 
 extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, void *vc,
-                           const CuKvScales *sc, const int *pos, const int *slot, int rows, int nk,
+                           const CuKvScales *sc, const int *pos, const int *tbl, int rows, int nk,
                            int hd, int max_seq, int kv_ofs, int pos_elems) {
     if (sc) {
         if (hd % 32) return -1;
         kv_store_q8_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(
-            k, v, (int8_t *)kc, (int8_t *)vc, (__half *)sc->k, (__half *)sc->v, pos, slot, nk, hd,
+            k, v, (int8_t *)kc, (int8_t *)vc, (__half *)sc->k, (__half *)sc->v, pos, tbl, nk, hd,
             max_seq, kv_ofs, pos_elems);
         return LAUNCHED();
     }
-    kv_store_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(k, v, (__half *)kc, (__half *)vc, pos, slot, nk, hd,
+    kv_store_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(k, v, (__half *)kc, (__half *)vc, pos, tbl, nk, hd,
                                                         max_seq, kv_ofs, pos_elems);
     return LAUNCHED();
 }
@@ -2188,7 +2222,7 @@ template <int HD, int GM, bool Q8>
 __global__ void __launch_bounds__(ATTN_WARPS * 32)
 attn_kernel(const float *__restrict__ q, const void *__restrict__ kc, const void *__restrict__ vc,
             const __half *__restrict__ ksc, const __half *__restrict__ vsc,
-            const int *__restrict__ pos, const int *__restrict__ slot, float *__restrict__ out,
+            const int *__restrict__ pos, const int *__restrict__ tbl, float *__restrict__ out,
             float *__restrict__ part, int nq, int nk, int max_seq, int kv_ofs, int pos_elems,
             float scale, int n_split, int chunk, const int *__restrict__ rowmap, CuAttnOpt opt) {
     /* 16-byte chunks per row; lanes per row (a lane takes NC chunks of a row: 2 at 512 wide,
@@ -2216,12 +2250,24 @@ attn_kernel(const float *__restrict__ q, const void *__restrict__ kc, const void
         }
         return;
     }
+    /* The row's table entries and the head's place in a block, read and computed once, before
+     * the queries are staged so that the table reads overlap that. A tile that starts on a block
+     * boundary (every tile, unless a sliding window moves t_beg) covers two whole blocks: their
+     * ids are read once a tile, a tile ahead, and every K and V offset in it is arithmetic on
+     * them, as in one contiguous region. */
+    static_assert(2 * CU_KV_BS == 32, "a tile is two blocks");
+    const int *rt = row_table(tbl, r);
+    const size_t blk_elems = (size_t)pos_elems * CU_KV_BS;
+    const size_t head0 = ((size_t)kv_ofs + (size_t)kvh * HD) * CU_KV_BS;
+    const bool whole = t_beg % CU_KV_BS == 0;
+    size_t nlo = 0, nhi = 0;   /* the next tile's offsets of the head in its two blocks */
+    if (whole) tile_blocks(rt, t_beg + wi * 32, t_end, blk_elems, head0, nlo, nhi);
     for (int i = threadIdx.x; i < GM * HD; i += blockDim.x) {
         int g = i / HD;
         qs[g][i % HD] = g < G ? q[((size_t)r * nq + kvh * G + g) * HD + i % HD] * scale : 0.0f;
     }
     __syncthreads();
-    size_t base = ((size_t)slot[r] * pos_elems + kv_ofs + (size_t)kvh * HD) * (size_t)max_seq;
+    (void)max_seq;
     int pg = lane / LPC, dc = lane % LPC;
     float m[GM], l[GM], acc[GM][8 * NC];
 #pragma unroll
@@ -2233,11 +2279,14 @@ attn_kernel(const float *__restrict__ q, const void *__restrict__ kc, const void
     for (int t0 = t_beg + wi * 32; t0 < t_end; t0 += ATTN_WARPS * 32) {
         CU_NO_HOIST();   /* qs stays in shared memory */
         int t = t0 + lane, valid = t < t_end;
+        const size_t blo = nlo, bhi = nhi;
+        if (whole) tile_blocks(rt, t0 + ATTN_WARPS * 32, t_end, blk_elems, head0, nlo, nhi);
         float sc[GM];
 #pragma unroll
         for (int g = 0; g < GM; g++) sc[g] = 0.0f;
         if (valid) {
-            const size_t kr = base + (size_t)t * HD;
+            const size_t kr = whole ? (lane < CU_KV_BS ? blo : bhi) + (size_t)(lane % CU_KV_BS) * HD
+                                    : kv_pos(rt, t, blk_elems, head0, HD);
 #pragma unroll 8
             for (int c = 0; c < HD / 8; c++) {
                 float4 a, b;
@@ -2279,8 +2328,12 @@ attn_kernel(const float *__restrict__ q, const void *__restrict__ kc, const void
         float vf[NL];
 #pragma unroll
         for (int i = 0; i < NL; i++) {
-            int t = t0 + pg + PG * (i / NC);
-            size_t o = base + (size_t)t * HD + (dc + LPC * (i % NC)) * 8;
+            /* PG divides CU_KV_BS, so the block half (hi) is a constant of the unrolled i. */
+            const int j = PG * (i / NC), hi = j >= CU_KV_BS;
+            int t = t0 + pg + j;
+            size_t o = whole ? (hi ? bhi : blo) + (size_t)(pg + j - hi * CU_KV_BS) * HD
+                             : (t < t_end ? kv_pos(rt, t, blk_elems, head0, HD) : 0);
+            o += (dc + LPC * (i % NC)) * 8;
             vv[i] = make_uint4(0, 0, 0, 0);
             vf[i] = 0.0f;
             if (t < t_end) {
@@ -2384,26 +2437,26 @@ __global__ void attn_reduce_kernel(const float *part, float *out, int nq, int hd
 template <int HD, bool Q8>
 static void attn_launch_q(dim3 g, cudaStream_t s, int G, const float *q, const void *kc,
                           const void *vc, const __half *ksc, const __half *vsc, const int *pos,
-                          const int *slot, float *out, float *part, int nq, int nk, int max_seq,
+                          const int *tbl, float *out, float *part, int nq, int nk, int max_seq,
                           int kv_ofs, int pos_elems, float scale, int n_split, int chunk,
                           const int *rowmap, CuAttnOpt o) {
     if (G <= 1)
-        attn_kernel<HD, 1, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out,
+        attn_kernel<HD, 1, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, tbl, out,
                                                              part, nq, nk, max_seq, kv_ofs,
                                                              pos_elems, scale, n_split, chunk,
                                                              rowmap, o);
     else if (G <= 2)
-        attn_kernel<HD, 2, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out,
+        attn_kernel<HD, 2, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, tbl, out,
                                                              part, nq, nk, max_seq, kv_ofs,
                                                              pos_elems, scale, n_split, chunk,
                                                              rowmap, o);
     else if (G <= 4)
-        attn_kernel<HD, 4, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out,
+        attn_kernel<HD, 4, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, tbl, out,
                                                              part, nq, nk, max_seq, kv_ofs,
                                                              pos_elems, scale, n_split, chunk,
                                                              rowmap, o);
     else
-        attn_kernel<HD, 8, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, slot, out,
+        attn_kernel<HD, 8, Q8><<<g, ATTN_WARPS * 32, 0, s>>>(q, kc, vc, ksc, vsc, pos, tbl, out,
                                                              part, nq, nk, max_seq, kv_ofs,
                                                              pos_elems, scale, n_split, chunk,
                                                              rowmap, o);
@@ -2411,16 +2464,16 @@ static void attn_launch_q(dim3 g, cudaStream_t s, int G, const float *q, const v
 
 template <int HD>
 static void attn_launch(dim3 g, cudaStream_t s, int G, const float *q, const void *kc,
-                        const void *vc, const CuKvScales *sc, const int *pos, const int *slot,
+                        const void *vc, const CuKvScales *sc, const int *pos, const int *tbl,
                         float *out, float *part, int nq, int nk, int max_seq, int kv_ofs,
                         int pos_elems, float scale, int n_split, int chunk, const int *rowmap,
                         CuAttnOpt o) {
     if (sc)
         attn_launch_q<HD, true>(g, s, G, q, kc, vc, (const __half *)sc->k, (const __half *)sc->v,
-                                pos, slot, out, part, nq, nk, max_seq, kv_ofs, pos_elems, scale,
+                                pos, tbl, out, part, nq, nk, max_seq, kv_ofs, pos_elems, scale,
                                 n_split, chunk, rowmap, o);
     else
-        attn_launch_q<HD, false>(g, s, G, q, kc, vc, NULL, NULL, pos, slot, out, part, nq, nk,
+        attn_launch_q<HD, false>(g, s, G, q, kc, vc, NULL, NULL, pos, tbl, out, part, nq, nk,
                                  max_seq, kv_ofs, pos_elems, scale, n_split, chunk, rowmap, o);
 }
 
@@ -2538,7 +2591,7 @@ __global__ void __launch_bounds__(AR_WARPS * 32)
     attn_rows_kernel(const float *__restrict__ q, const void *__restrict__ kc,
                      const void *__restrict__ vc, const __half *__restrict__ ksc,
                      const __half *__restrict__ vsc, const int *__restrict__ pos,
-                     const int *__restrict__ slot, float *__restrict__ out,
+                     const int *__restrict__ tbl, float *__restrict__ out,
                      const int *__restrict__ blocks, int nq, int nk, int max_seq, int kv_ofs,
                      int pos_elems, float scale, CuAttnOpt opt) {
     constexpr int LD = AR_LD(HD), KC = HD / 16, NT = AR_T / 8, NO = HD / 8;
@@ -2572,7 +2625,7 @@ __global__ void __launch_bounds__(AR_WARPS * 32)
     for (int nb = 0; nb < NO; nb++) o[nb][0] = o[nb][1] = o[nb][2] = o[nb][3] = 0.0f;
     float mrow[2] = { NEG_BIG, NEG_BIG }, lrow[2] = { 0.0f, 0.0f };
     int lim[2] = { p0 + w0 + qr, p0 + w0 + qr + 8 };   /* row sees positions <= lim */
-    size_t base = ((size_t)slot[r0] * pos_elems + kv_ofs + (size_t)kvh * HD) * (size_t)max_seq;
+    (void)max_seq;   /* the run's rows are one sequence's: row r0's table serves them all */
     /* A sliding layer: a row sees positions (lim - window, lim]. The tiles stay at multiples of
      * AR_T and start at the one holding the block's first visible position: a tile a row sees
      * none of leaves its sums as they were (corr 1, weights 0), so its bits do not depend on
@@ -2586,7 +2639,7 @@ __global__ void __launch_bounds__(AR_WARPS * 32)
             int t = i / (HD / 8), c = i % (HD / 8);
             uint4 kz = make_uint4(0, 0, 0, 0), vz = kz;
             if (t < nt) {
-                size_t o = base + (size_t)(t0 + t) * HD + c * 8;
+                size_t o = kv_at(tbl, r0, t0 + t, pos_elems, kv_ofs, kvh, HD) + c * 8;
                 if (Q8) {
                     kz = kv_q8_to_h8((const int8_t *)kc, ksc, o);
                     vz = kv_q8_to_h8((const int8_t *)vc, vsc, o);
@@ -2695,7 +2748,7 @@ __global__ void __launch_bounds__(AR_WARPS * 32)
 }
 
 extern "C" int cu_attention(void *st, const float *q, const void *kc, const void *vc,
-                            const CuKvScales *sc, const int *pos, const int *slot, float *out,
+                            const CuKvScales *sc, const int *pos, const int *tbl, float *out,
                             float *part, int rows, int nq, int nk, int hd, int max_seq, int kv_ofs,
                             int pos_elems, float scale, int n_split, int chunk, const int *rowmap,
                             const CuAttnOpt *opt) {
@@ -2707,16 +2760,16 @@ extern "C" int cu_attention(void *st, const float *q, const void *kc, const void
     if (n_split < 1) return -1;
     dim3 g((unsigned)rows, (unsigned)nk, (unsigned)n_split);
     if (hd == 64)
-        attn_launch<64>(g, ST(st), G, q, kc, vc, sc, pos, slot, out, part, nq, nk, max_seq, kv_ofs,
+        attn_launch<64>(g, ST(st), G, q, kc, vc, sc, pos, tbl, out, part, nq, nk, max_seq, kv_ofs,
                         pos_elems, scale, n_split, chunk, rowmap, o);
     else if (hd == 128)
-        attn_launch<128>(g, ST(st), G, q, kc, vc, sc, pos, slot, out, part, nq, nk, max_seq, kv_ofs,
+        attn_launch<128>(g, ST(st), G, q, kc, vc, sc, pos, tbl, out, part, nq, nk, max_seq, kv_ofs,
                          pos_elems, scale, n_split, chunk, rowmap, o);
     else if (hd == 256)
-        attn_launch<256>(g, ST(st), G, q, kc, vc, sc, pos, slot, out, part, nq, nk, max_seq, kv_ofs,
+        attn_launch<256>(g, ST(st), G, q, kc, vc, sc, pos, tbl, out, part, nq, nk, max_seq, kv_ofs,
                          pos_elems, scale, n_split, chunk, rowmap, o);
     else
-        attn_launch<512>(g, ST(st), G, q, kc, vc, sc, pos, slot, out, part, nq, nk, max_seq, kv_ofs,
+        attn_launch<512>(g, ST(st), G, q, kc, vc, sc, pos, tbl, out, part, nq, nk, max_seq, kv_ofs,
                          pos_elems, scale, n_split, chunk, rowmap, o);
     if (part)
         attn_reduce_kernel<<<dim3((unsigned)rows, (unsigned)nq), (unsigned)(hd < 256 ? hd : 256), 0, ST(st)>>>(
@@ -2756,21 +2809,21 @@ extern "C" int cu_attn_rows_ok(int hd, unsigned mask) {
 
 template <int HD>
 static void attn_rows_launch(cudaStream_t s, dim3 g, const float *q, const void *k, const void *v,
-                             const CuKvScales *sc, const int *pos, const int *slot, float *out,
+                             const CuKvScales *sc, const int *pos, const int *tbl, float *out,
                              const int *blocks, int nq, int nk, int max_seq, int kv_ofs,
                              int pos_elems, float scale, CuAttnOpt o) {
     if (sc)
         attn_rows_kernel<HD, true><<<g, AR_WARPS * 32, attn_rows_smem<HD>(), s>>>(
-            q, k, v, (const __half *)sc->k, (const __half *)sc->v, pos, slot, out, blocks, nq, nk,
+            q, k, v, (const __half *)sc->k, (const __half *)sc->v, pos, tbl, out, blocks, nq, nk,
             max_seq, kv_ofs, pos_elems, scale, o);
     else
         attn_rows_kernel<HD, false><<<g, AR_WARPS * 32, attn_rows_smem<HD>(), s>>>(
-            q, k, v, NULL, NULL, pos, slot, out, blocks, nq, nk, max_seq, kv_ofs, pos_elems, scale,
+            q, k, v, NULL, NULL, pos, tbl, out, blocks, nq, nk, max_seq, kv_ofs, pos_elems, scale,
             o);
 }
 
 extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const void *vc,
-                                 const CuKvScales *sc, const int *pos, const int *slot, float *out,
+                                 const CuKvScales *sc, const int *pos, const int *tbl, float *out,
                                  const int *blocks, int n_blocks, int nq, int nk, int hd,
                                  int max_seq, int kv_ofs, int pos_elems, float scale,
                                  const CuAttnOpt *opt) {
@@ -2779,10 +2832,10 @@ extern "C" int cu_attention_rows(void *st, const float *q, const void *kc, const
     const CuAttnOpt o = opt ? *opt : CuAttnOpt{ 0, NULL, 0.0f };
     dim3 g((unsigned)n_blocks, (unsigned)nq);
     if (hd == 64)
-        attn_rows_launch<64>(ST(st), g, q, kc, vc, sc, pos, slot, out, blocks, nq, nk, max_seq,
+        attn_rows_launch<64>(ST(st), g, q, kc, vc, sc, pos, tbl, out, blocks, nq, nk, max_seq,
                              kv_ofs, pos_elems, scale, o);
     else
-        attn_rows_launch<128>(ST(st), g, q, kc, vc, sc, pos, slot, out, blocks, nq, nk, max_seq,
+        attn_rows_launch<128>(ST(st), g, q, kc, vc, sc, pos, tbl, out, blocks, nq, nk, max_seq,
                               kv_ofs, pos_elems, scale, o);
     return LAUNCHED();
 }
@@ -3055,19 +3108,21 @@ extern "C" int cu_mla_rows(void *st, float *x, const float *w, float *out, int r
 /* Absorbed MLA attention (2026-12-21), a block of 256 threads per (row, head), as
  * mla_attention.c's mla_absorbed_items: s[t] = (q_abs . c[t] + q_pe . k_pe[t]) * scale over
  * the row's positions 0 .. pos, out = sum_t softmax(s)[t] c[t]. The cache keeps one F16 row of
- * W = lora + rope elements a position (kv_store_kernel's [pos][hd] with one head): c serves as
- * both K and V. q [rows][nq][W] holds [q_abs | q_pe], out [rows][nq][lora]. Online softmax over
- * tiles of 256 positions: a thread a position for the scores, MLA_DPT output dims a thread for
- * the sums (lora <= 256 * MLA_DPT: DeepSeek's and GigaChat's 512). */
+ * W = lora + rope elements a position (kv_store_kernel's [CU_KV_BS][hd] in a block, one head):
+ * c serves as both K and V. q [rows][nq][W] holds [q_abs | q_pe], out [rows][nq][lora]. Online
+ * softmax over tiles of 256 positions: a thread a position for the scores, MLA_DPT output dims
+ * a thread for the sums (lora <= 256 * MLA_DPT: DeepSeek's and GigaChat's 512). */
 #define MLA_DPT 2
 __global__ void __launch_bounds__(256)
-attn_mla_kernel(const float *q, const __half *kc, const int *pos, const int *slot, float *out,
+attn_mla_kernel(const float *q, const __half *kc, const int *pos, const int *tbl, float *out,
                 int nq, int w, int lora, int max_seq, int kv_ofs, int pos_elems, float scale) {
     __shared__ float qs[640];
     __shared__ float sc[256];
     const int r = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
     const int n_ctx = pos[r] + 1;
-    const size_t base = ((size_t)slot[r] * pos_elems + kv_ofs) * (size_t)max_seq;
+    (void)max_seq;
+    const int *rt = row_table(tbl, r);
+    const size_t blk_elems = (size_t)pos_elems * CU_KV_BS, head0 = (size_t)kv_ofs * CU_KV_BS;
     const float *qh = q + ((size_t)r * nq + h) * w;
     for (int i = t; i < w; i += blockDim.x) qs[i] = qh[i];
     __syncthreads();
@@ -3075,7 +3130,7 @@ attn_mla_kernel(const float *q, const __half *kc, const int *pos, const int *slo
     for (int t0 = 0; t0 < n_ctx; t0 += 256) {
         const int nt = min(256, n_ctx - t0);
         if (t < nt) {
-            const __half *row = kc + base + (size_t)(t0 + t) * w;
+            const __half *row = kc + kv_pos(rt, t0 + t, blk_elems, head0, w);
             float s = 0.0f;
             for (int d = 0; d < w; d++) s += qs[d] * __half2float(row[d]);
             sc[t] = s * scale;
@@ -3099,7 +3154,7 @@ attn_mla_kernel(const float *q, const __half *kc, const int *pos, const int *slo
             const int d = t + j * 256;
             if (d < lora)
                 for (int i = 0; i < nt; i++)
-                    acc[j] += sc[i] * __half2float(kc[base + (size_t)(t0 + i) * w + d]);
+                    acc[j] += sc[i] * __half2float(kc[kv_pos(rt, t0 + i, blk_elems, head0, w) + d]);
         }
         __syncthreads();
     }
@@ -3109,12 +3164,12 @@ attn_mla_kernel(const float *q, const __half *kc, const int *pos, const int *slo
 }
 
 extern "C" int cu_attn_mla(void *st, const float *q, const void *kc, const int *pos,
-                           const int *slot, float *out, int rows, int nq, int w, int lora,
+                           const int *tbl, float *out, int rows, int nq, int w, int lora,
                            int max_seq, int kv_ofs, int pos_elems, float scale) {
     if (rows <= 0) return 0;
     if (w > 640 || lora > 256 * MLA_DPT) return -1;
     attn_mla_kernel<<<dim3((unsigned)rows, (unsigned)nq), 256, 0, ST(st)>>>(
-        q, (const __half *)kc, pos, slot, out, nq, w, lora, max_seq, kv_ofs, pos_elems, scale);
+        q, (const __half *)kc, pos, tbl, out, nq, w, lora, max_seq, kv_ofs, pos_elems, scale);
     return LAUNCHED();
 }
 
@@ -3842,7 +3897,7 @@ extern "C" int cu_qsa_pick(void *st, const float *q, const float *pooled, const 
 template <int HD, bool Q8>
 __global__ void __launch_bounds__(128) attn_sel_kernel(
     const float *q, const void *kc, const void *vc, const __half *ksc, const __half *vsc,
-    const int *slot, const int *sel, const int *nsel, float *out, int nq, int nk, int max_seq,
+    const int *tbl, const int *sel, const int *nsel, float *out, int nq, int nk, int max_seq,
     int kv_ofs, int pos_elems, int stride, float scale) {
     const int r = blockIdx.x, h = blockIdx.y, t = threadIdx.x, ns = nsel[r];
     if (ns <= 0) return;
@@ -3852,12 +3907,12 @@ __global__ void __launch_bounds__(128) attn_sel_kernel(
     const int kvh = h / (nq / nk);
     for (int i = t; i < HD; i += blockDim.x) qs[i] = q[((size_t)r * nq + h) * HD + i];
     __syncthreads();
-    const size_t base = ((size_t)slot[r] * pos_elems + kv_ofs + (size_t)kvh * HD) * (size_t)max_seq;
+    (void)max_seq;
     const int *sr = sel + (size_t)r * stride;
     /* Scores: a thread a cell. */
     float mx = -3.402823e38f;
     for (int c = t; c < ns; c += blockDim.x) {
-        const size_t kr = base + (size_t)sr[c] * HD;
+        const size_t kr = kv_at(tbl, r, sr[c], pos_elems, kv_ofs, kvh, HD);
         float s = 0.0f;
         for (int e = 0; e < HD; e += 8) {
             float4 a, b;
@@ -3886,7 +3941,7 @@ __global__ void __launch_bounds__(128) attn_sel_kernel(
     for (int i = t; i < HD; i += blockDim.x) {
         float acc = 0.0f;
         for (int c = 0; c < ns; c++) {
-            const size_t o = base + (size_t)sr[c] * HD + i;
+            const size_t o = kv_at(tbl, r, sr[c], pos_elems, kv_ofs, kvh, HD) + i;
             const float v = Q8 ? (float)((const int8_t *)vc)[o] * __half2float(vsc[o / 32])
                                : __half2float(((const __half *)vc)[o]);
             acc += att[c] * v;
@@ -3896,7 +3951,7 @@ __global__ void __launch_bounds__(128) attn_sel_kernel(
 }
 
 extern "C" int cu_attention_sel(void *st, const float *q, const void *kc, const void *vc,
-                                const CuKvScales *sc, const int *slot, const int *sel,
+                                const CuKvScales *sc, const int *tbl, const int *sel,
                                 const int *nsel, float *out, int rows, int nq, int nk, int hd,
                                 int max_seq, int kv_ofs, int pos_elems, int stride, float scale) {
     if (rows <= 0) return 0;
@@ -3906,9 +3961,9 @@ extern "C" int cu_attention_sel(void *st, const float *q, const void *kc, const 
     const __half *ks = sc ? (const __half *)sc->k : NULL, *vs = sc ? (const __half *)sc->v : NULL;
 #define SEL_LAUNCH(H)                                                                           \
     do {                                                                                        \
-        if (sc) attn_sel_kernel<H, true><<<g, 128, shm, ST(st)>>>(q, kc, vc, ks, vs, slot,   \
+        if (sc) attn_sel_kernel<H, true><<<g, 128, shm, ST(st)>>>(q, kc, vc, ks, vs, tbl,   \
                     sel, nsel, out, nq, nk, max_seq, kv_ofs, pos_elems, stride, scale);         \
-        else attn_sel_kernel<H, false><<<g, 128, shm, ST(st)>>>(q, kc, vc, ks, vs, slot,     \
+        else attn_sel_kernel<H, false><<<g, 128, shm, ST(st)>>>(q, kc, vc, ks, vs, tbl,     \
                     sel, nsel, out, nq, nk, max_seq, kv_ofs, pos_elems, stride, scale);         \
     } while (0)
     if (hd == 64) SEL_LAUNCH(64);

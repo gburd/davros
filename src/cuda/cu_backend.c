@@ -55,8 +55,11 @@ static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     CbPart *p = (CbPart *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     const DvDraft *dr = spec->draft;
+    /* DvPartSpec.kv_blocks only from a host of DV_ABI_PAGED_KV or later. */
+    const DvHost *h = cu_host();
+    const int kv_blocks = h && h->abi >= DV_ABI_PAGED_KV ? spec->kv_blocks : 0;
     p->m = cu_model_create_draft(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
-                                 spec->max_seq, spec->max_rows, spec->host_ffn,
+                                 spec->max_seq, spec->max_rows, kv_blocks, spec->host_ffn,
                                  dr ? dr->cfg : NULL, dr ? dr->w : NULL, dr ? dr->mc : NULL, err,
                                  err_cap);
     if (!p->m) {
@@ -151,7 +154,20 @@ static int cb_begin(DvPart *dp, const DvStep *s, int *fence_fd) {
     CbPart *p = part(dp);
     if (p->tp) return s->extras ? -1 : cu_tp_begin(p->tp, s, fence_fd);
     if (cu_model_set_extras(p->m, s->extras, s->n) != 0) return -1;
+    const DvHost *h = cu_host();
+    cu_model_set_tables(p->m, h && h->abi >= DV_ABI_PAGED_KV ? s->table : NULL);
     return cu_model_begin(p->m, s, fence_fd);
+}
+
+/* A tensor-parallel part keeps the fixed table. */
+static int cb_kv_blocks(const DvPart *dp) {
+    const CbPart *p = part(dp);
+    return p->tp ? 0 : cu_model_kv_blocks(p->m);
+}
+
+static int cb_kv_block_copy(DvPart *dp, int src, int dst, int n) {
+    CbPart *p = part(dp);
+    return p->tp ? -1 : cu_model_kv_block_copy(p->m, src, dst, n);
 }
 
 static float *cb_end(DvPart *dp) {
@@ -299,8 +315,8 @@ static const DvBackendOps g_ops = {
     cb_step_extras,
     cb_set_taps, cb_end_taps,
     cb_draft_bytes, cb_draft_ctx, cb_draft_block,
-    NULL,   /* kv_blocks */
-    NULL,   /* kv_block_copy */
+    cb_kv_blocks,
+    cb_kv_block_copy,
 };
 
 #if defined(_WIN32)
