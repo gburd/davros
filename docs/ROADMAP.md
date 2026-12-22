@@ -1251,6 +1251,14 @@ and a placement planner decides which device runs which layers and which rows.
    requests, never the +10% `--placement auto` needs
    ([report](reports/npu-arc-contention-wini-2026-12-10.md)). `--device` with a GPU beside
    `openvino` stays refused and cites the report. Open: a discrete GPU beside an NPU (5-216).)
+   (**2026-12-22**, rows 5-262, 5-269: a streamed CUDA prompt step routes on the GPU first and
+   copies only the experts its rows pick (a 265-token Qwen3-30B-A3B prompt copied 12.4 GB before),
+   shared-expert models and Qwen4 stream too (the shared expert stays on the GPU), and the CUDA
+   stream row count is capped at 256. thor (RTX PRO 4000), against llama.cpp CUDA at the same
+   flags: Qwen3-Coder-30B-A3B TTFT 0.51x/0.50x at c1/c4 and tok/s 1.36x/1.65x; Qwen4-35B-A3B
+   TTFT 1.06x/0.63x, tok/s 0.95x/1.30x. floki Qwen3-30B-A3B TTFT 913 against 763 ms: its PCIe copy
+   bounds it. Open: a stream count keyed by the GPU's host link, hot experts kept resident for
+   streamed steps, filling only the picked experts, and the same pick-only copy on Vulkan.)
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
