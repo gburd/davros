@@ -205,7 +205,7 @@ A second device worker in the same process (§6, P4) needs these fixed first.
 ### 2.2 Primitives that do not apply, and why
 
 - **`xtc_batch` / `xtc_sched`** — see §3.3(c). Experimental (`xtc_batch.h:3`), only
-  available with `--enable-sched-policy`, and a group can only be created before the
+  available with `--enable-sched-policy`; before 2.2 a group could only be created before the
   loop's first run.
 - **`xtc_tnt` (Isolates)** — see §3.3(d).
 - **`xtc_launch`** — davros has no bounded-duration cooperative work on a fiber. Every
@@ -564,8 +564,47 @@ The restart row decides it. Keep the logic from `batch_scheduler.c`, rehosted:
 - `step()` moves into the CPU device's `run`;
 - `scheduler_main`'s loop becomes the engine's mailbox loop.
 
-Revisit `xtc_batch` for GPU groups only if libxtc allows creating a group after the loop
-has started (§7, Q9).
+**Re-checked 2026-12-22 against libxtc v2026.12.21.**  The restart row is gone since 2.2: a
+process on a running loop may create a group, and the group closes when its owner dies
+(xtc_batch(3) RUN-TIME CREATION), which is the shape of a restarted engine.  Report 47's
+other asks are answered too: `xtc_batch_get_free_units()` reads the free units from any
+thread (item 1, for a planner on the device thread); xtc_batch(3) says what the experimental
+tier promises, any minor release may change the header, so a user pins the minor (item 3);
+and `xtc_batch_loop_for_device()` places a group made at run time, or before the run on a
+placed executor, on its device's node (item 4).  Item 2, a reference-counted shared charge,
+is not built; SHARED UNITS describes the owner or pin member convention instead.
+
+The scheduler stays davros's all the same, because the group would hold none of its
+decisions.  The members, the slots and the units all come from the paged KV pool and its
+block cache, and each of these is decided from that one structure (`src/engine/batch_core.c`
+on master 439faffb0):
+
+- the charge exists only after `gen_session_prepare()` tokenizes the queue head inside
+  `admit()`, and it is the prompt's blocks less those the cache holds (`blocks_to_start()`);
+- the slot is the one whose cached prefix the job matches most (`pick_slot()`);
+- room is made by evicting idle slots' KV before admission (`kv_make_room()`), and cached
+  free blocks count as free;
+- a job that cannot grow preempts the newest admitted one while the step is being planned,
+  taking its rows out of that step (`plan_blocks()`, `unplan()`), and the victim's blocks stay
+  cached for its return (`preempt()`);
+- an exclusive job takes every unit and waits for a quiet device, and encoder jobs ride on it
+  with no units (`engine.c` `start_job()`, `gather_riders()`);
+- under `--isolate-engine` the parent's engine link, not the child that schedules, holds
+  the jobs across a child's death (`engine_link.c` `on_child_death()`);
+- with GPU parts there are no units yet: each part sizes its KV per slot when created, and
+  row 3-13 (docs/design/gpu-paged-kv.md) changes that;
+- decode rows, prompt chunks under `--prefill-budget` and draft rows are packed per step
+  (`plan()`), a budget of rows rather than units held;
+- a layer split's two step groups and `--placement data`'s routes share one pool, and a job
+  moves between groups (`rebalance()`), which xtc_batch(3) MULTI-STAGE OPERATIONS rules out;
+- the queue is ordered by the request's `priority` (`engine.c` `queue_push()`), not FCFS.
+
+A shared charge would mirror one more piece of that state in the group and leave every
+decision above in davros.  davros's answer to libxtc's question on item 2 (2026-12-22) says
+so, with the file:line for each.  What would reopen this is an admission callback that asks
+the application where and whether a member fits at the boundary (report 20's 3.2), and even
+then the preemption mid-plan, the exclusive jobs, the child restart and the shared pipeline
+pool would stay.
 
 #### (d) Isolates (`xtc_tnt`): not used
 
@@ -1147,9 +1186,8 @@ bottleneck; q2 TLS later, not in v1; q8 Vulkan first; davros lives on Codeberg `
    socket timeouts?
 8. **First GPU/NPU runtime** (CUDA, Vulkan, OpenCL, Level Zero, Metal). This decides fence fd
    vs persistent waiter thread, and whether `--with-accel` matters.
-9. **`xtc_batch` later.** Ask the libxtc maintainer whether batch groups can be created after
-   the loop's first run. Without that, a supervised owner cannot recreate its group after a
-   restart.
+9. **`xtc_batch` later.** Answered by libxtc 2.2 (a group can be created on a running loop);
+   the scheduler stays davros's for the reasons in §3.3(c).
 10. **libxtc pin policy.** Track the 2.1.x LTS line, or move to 2.2 when it is tagged (it
     carries the pid-across-executors fix that matters only with two executors)?
 11. **Fault containment in sanitizer builds.** Accept release-only containment tests, or

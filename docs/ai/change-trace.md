@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: xtc_batch re-checked against libxtc v2026.12.21 (wip/w9-xtc21p2, libxtc report 47)
+
+- What: docs/design/libxtc-architecture.md section 3.3(c) says what v2026.12.21 answers of
+  report 47 (free units from any thread, the experimental tier's promise, run-time placement;
+  the restart row since 2.2) and lists the decisions that keep the batch scheduler davros's,
+  each by function; section 2.2 and open question 9 no longer say a group cannot be made on a
+  running loop.  The same list, with file:line, answers libxtc's question on item 2 (is a
+  shared charge the only gap?) in davros's libxtc reports.
+- Affected: docs/design/libxtc-architecture.md.
+
 ### 2026-12-22: the disk store takes a 'D' by its envelope's sender (wip/w9-xtc21p2, libxtc report 39)
 
 - What: kvstore.c's on_cast() is the server's handle_cast_info (libxtc v2026.12.21), and
