@@ -70,6 +70,7 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -3132,6 +3133,40 @@ static int ref299_match(Ref299 *r, const float *g, double bound) {
     printf("    against the CPU's scalar tier: relative L2 %.2e\n", e);
     return e < bound && argmax(g, V) == argmax(r->cs, V);
 }
+
+/* Runs the model checks on DAVROS_TEST_MLA_MODEL too (a DeepSeek-V3-layout GGUF, such as
+ * tools/mktiny_mla.py writes), in a child process: the CPU reference weights (cpu_weights)
+ * are built once a process, for one model. Returns 1 in the child, which carries on with
+ * DAVROS_TEST_MODEL set to the MLA model; 0 in the parent once the child has exited, whose
+ * status is one check. Call it before the device is opened. */
+static int g_mla_child;
+static int mla_model_fork(void) {
+    const char *mla = getenv("DAVROS_TEST_MLA_MODEL");
+    if (!mla || !*mla) {
+        printf("  skipped: no MLA model (tools/mktiny_mla.py)\n");
+        return 0;
+    }
+#if defined(_WIN32)
+    printf("  (no fork on Windows) MLA model skipped: run with DAVROS_TEST_MODEL=%s\n", mla);
+    return 0;
+#else
+    printf("  MLA model %s, in a child process:\n", mla);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setenv("DAVROS_TEST_MODEL", mla, 1);
+        unsetenv("DAVROS_TEST_MLA_MODEL");
+        g_mla_child = 1;
+        return 1;
+    }
+    int st = 0;
+    const int waited = pid > 0 && waitpid(pid, &st, 0) == pid;
+    TEST_ASSERT(waited && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                "the MLA model's run (DAVROS_TEST_MLA_MODEL) passes");
+    printf("  MLA model's run ended (wait status %d)\n", st);
+    return 0;
+#endif
+}
+
 #endif
 
 int main(void) {
@@ -3157,6 +3192,7 @@ int main(void) {
     supported_refusals();
     dev_tune_table();
     q8_0_conversion();
+    (void)mla_model_fork();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
@@ -3185,6 +3221,11 @@ int main(void) {
     weights_gguf_set_r16_defer(0);
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); vk_close(vk); TEST_SUMMARY(); }
+    if (g_mla_child) {
+        const char *mw = vk_model_supported(&M.config, &M.weights, &M.moe_config);
+        TEST_ASSERT(M.moe_config.has_mla && !mw, "the MLA model runs on the GPU");
+        if (mw) printf("  %s\n", mw);
+    }
     const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);
     if (!why) (void)cpu_weights(&M);   /* before any upload: it changes a K-quant head */
     if (why) {

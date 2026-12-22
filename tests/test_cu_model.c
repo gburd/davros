@@ -156,6 +156,7 @@
 #if defined(DAVROS_HAS_CUDA)
 #include <time.h>
 #if !defined(_WIN32)
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #endif
@@ -3530,7 +3531,7 @@ static void supported_refusals(void) {
                  "clamped SwiGLU and MXFP4 experts (%s)", why ? why : "taken");
         TEST_ASSERT(why == NULL, msg);
         /* DeepSeek-V3 (row 5-10, 2026-12-21): a selection bias, groups and a leading dense
-         * layer run; a selection bias beside the MoE split does not. */
+         * layer run (the MoE split streams the bias with its host layers). */
         w.moe_probs_b = sr_biases;
         MoEConfig mv = m;
         Config cv = c;
@@ -3873,6 +3874,39 @@ static void supported_refusals(void) {
     }
 }
 
+/* Runs the model checks on DAVROS_TEST_MLA_MODEL too (a DeepSeek-V3-layout GGUF, such as
+ * tools/mktiny_mla.py writes), in a child process: the CPU reference weights (cpu_weights)
+ * are built once a process, for one model. Returns 1 in the child, which carries on with
+ * DAVROS_TEST_MODEL set to the MLA model; 0 in the parent once the child has exited, whose
+ * status is one check. Call it before the device is opened. */
+static int g_mla_child;
+static int mla_model_fork(void) {
+    const char *mla = getenv("DAVROS_TEST_MLA_MODEL");
+    if (!mla || !*mla) {
+        printf("  skipped: no MLA model (tools/mktiny_mla.py)\n");
+        return 0;
+    }
+#if defined(_WIN32)
+    printf("  (no fork on Windows) MLA model skipped: run with DAVROS_TEST_MODEL=%s\n", mla);
+    return 0;
+#else
+    printf("  MLA model %s, in a child process:\n", mla);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setenv("DAVROS_TEST_MODEL", mla, 1);
+        unsetenv("DAVROS_TEST_MLA_MODEL");
+        g_mla_child = 1;
+        return 1;
+    }
+    int st = 0;
+    const int waited = pid > 0 && waitpid(pid, &st, 0) == pid;
+    TEST_ASSERT(waited && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                "the MLA model's run (DAVROS_TEST_MLA_MODEL) passes");
+    printf("  MLA model's run ended (wait status %d)\n", st);
+    return 0;
+#endif
+}
+
 #endif
 
 int main(void) {
@@ -3894,6 +3928,7 @@ int main(void) {
                     cu_stream_rows_fixed(256, 8, 0, 0) == 256 &&
                     cu_stream_rows_fixed(256, 8, 0, 1) == 0,
                 "the MoE split's fixed stream rows: the shared rule's, at most 256");
+    (void)mla_model_fork();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
@@ -3924,6 +3959,11 @@ int main(void) {
     weights_gguf_set_r16_defer(0);
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); cu_dev_close(d); TEST_SUMMARY(); }
+    if (g_mla_child) {
+        const char *mw = cu_model_supported(&M.config, &M.weights, &M.moe_config);
+        TEST_ASSERT(M.moe_config.has_mla && !mw, "the MLA model runs on " CU_API);
+        if (mw) printf("  %s\n", mw);
+    }
     if (M.weights.q4 && M.moe_config.qsa_ratio > 0) g_qsa_grains = 2;
     if (M.moe_config.is_moe) {
         (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
