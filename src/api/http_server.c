@@ -1779,7 +1779,7 @@ void api_job_refs(ApiContext *ctx, const EngineJob *job, JobSpecRefs *refs) {
     memset(refs, 0, sizeof(*refs));
     /* The payload is freed by the link once the spec is written
      * (job_spec_write copies it). */
-    static __thread void *payload;
+    static TN_THREAD_LOCAL void *payload;
     free(payload);
     payload = NULL;
     if (job->request != NULL || job->gp.pool_out) {

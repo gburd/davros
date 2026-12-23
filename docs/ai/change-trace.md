@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: master builds on Windows again (MSVC, clang-cl)
+
+- What: api_engine_state_call (engine_child.c) waits for its proc's answer on an xtc_notify with a
+  bounded xtc_notify_wait, on xtc_clock_mono, instead of a pthread condvar with a CLOCK_MONOTONIC
+  condattr; StateCall's done and refs are atomics. api_job_refs's thread-local payload is
+  TN_THREAD_LOCAL, not `__thread`.
+- Why: option B (b82913901, 2026-12-22) broke both Windows compilers: libxtc's Windows pthread
+  shim has no pthread_condattr_setclock, clock_gettime or CLOCK_MONOTONIC, and MSVC has no
+  `__thread`. No Windows build ran between that merge and 2026-12-23.
+- Affected: src/api/engine_child.c, src/api/http_server.c.
+
 ### 2026-12-23: A DFlash draft on its target's CUDA part (wip/w9-dflash-3134, row 3-134)
 
 - What: cu_model_draft_create puts a DFlash draft on the part that holds the whole model: a

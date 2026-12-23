@@ -25,7 +25,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #define ENGINE_CHILD_ENTRY "davros-engine"
@@ -385,21 +384,16 @@ typedef struct {
     uint8_t         what;
     size_t          n;
     int64_t         timeout_ns;
-    char           *answer;
-    int             done, refs;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
+    char           *answer;   /* the proc's, until it sets done */
+    atomic_int      done, refs;
+    xtc_notify_t   *done_note;   /* signalled with done */
     unsigned char   body[];
 } StateCall;
 
 static void state_call_unref(StateCall *sc) {
-    pthread_mutex_lock(&sc->mu);
-    const int last = --sc->refs == 0;
-    pthread_mutex_unlock(&sc->mu);
-    if (!last) return;
+    if (atomic_fetch_sub(&sc->refs, 1) != 1) return;
     free(sc->answer);
-    pthread_cond_destroy(&sc->cv);
-    pthread_mutex_destroy(&sc->mu);
+    xtc_notify_destroy(sc->done_note);
     free(sc);
 }
 
@@ -407,10 +401,8 @@ static void state_call_unref(StateCall *sc) {
  * waiting thread is told (with no answer) and the proc's reference goes. */
 static void state_call_exit(void *arg) {
     StateCall *sc = (StateCall *)arg;
-    pthread_mutex_lock(&sc->mu);
-    sc->done = 1;
-    pthread_cond_signal(&sc->cv);
-    pthread_mutex_unlock(&sc->mu);
+    atomic_store(&sc->done, 1);
+    (void)xtc_notify_signal(sc->done_note);
     state_call_unref(sc);
 }
 
@@ -420,10 +412,7 @@ static void state_call_main(void *arg) {
         state_call_exit(sc);
         return;
     }
-    char *a = engine_link_state(&sc->ctx->elink, sc->what, sc->body, sc->n, sc->timeout_ns);
-    pthread_mutex_lock(&sc->mu);
-    sc->answer = a;
-    pthread_mutex_unlock(&sc->mu);
+    sc->answer = engine_link_state(&sc->ctx->elink, sc->what, sc->body, sc->n, sc->timeout_ns);
 }
 
 char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, size_t n,
@@ -437,44 +426,31 @@ char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, siz
     sc->ctx = ctx; sc->what = what; sc->n = n; sc->timeout_ns = timeout_ns;
     memcpy(sc->body, body, n);
     sc->refs = 2;
-    pthread_mutex_init(&sc->mu, NULL);
-    pthread_condattr_t ca;
-    pthread_condattr_init(&ca);
-    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-    pthread_cond_init(&sc->cv, &ca);
-    pthread_condattr_destroy(&ca);
-    if (xtc_proc_spawn(xtc_app_loop(ctx->app), state_call_main, sc, NULL, NULL) != XTC_OK)
-        sc->refs = 1;   /* no proc holds it */
+    if (xtc_notify_create(NULL, &sc->done_note) != XTC_OK) {
+        free(sc);
+        return NULL;
+    }
     char *a = NULL;
-    pthread_mutex_lock(&sc->mu);
-    if (sc->refs == 2) {
-        struct timespec until;
-        clock_gettime(CLOCK_MONOTONIC, &until);
-        const int64_t ns = timeout_ns + 1000LL * 1000 * 1000;
-        until.tv_sec += (time_t)(ns / 1000000000LL);
-        until.tv_nsec += (long)(ns % 1000000000LL);
-        if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+    if (xtc_proc_spawn(xtc_app_loop(ctx->app), state_call_main, sc, NULL, NULL) != XTC_OK) {
+        atomic_store(&sc->refs, 1);   /* no proc holds it */
+    } else {
+        const int64_t until = xtc_clock_mono() + timeout_ns + 1000LL * 1000 * 1000;
         /* Woken every 100 ms to see whether the server stops: its
          * teardown drains the pool this thread runs on. */
         for (;;) {
-            if (sc->done || !atomic_load(&ctx->running) || atomic_load(&ctx->engine.shutdown))
+            if (atomic_load(&sc->done) || !atomic_load(&ctx->running) ||
+                atomic_load(&ctx->engine.shutdown))
                 break;
-            struct timespec now, step;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            if (now.tv_sec > until.tv_sec ||
-                (now.tv_sec == until.tv_sec && now.tv_nsec >= until.tv_nsec))
-                break;
-            step = now;
-            step.tv_nsec += 100L * 1000 * 1000;
-            if (step.tv_nsec >= 1000000000L) { step.tv_sec++; step.tv_nsec -= 1000000000L; }
-            (void)pthread_cond_timedwait(&sc->cv, &sc->mu, &step);
+            const int64_t left = until - xtc_clock_mono();
+            if (left <= 0) break;
+            (void)xtc_notify_wait(sc->done_note, left < 100000000LL ? left : 100000000LL);
         }
-        if (sc->done) {
+        /* The proc wrote its answer before it set done, and writes no more. */
+        if (atomic_load(&sc->done)) {
             a = sc->answer;
             sc->answer = NULL;
         }
     }
-    pthread_mutex_unlock(&sc->mu);
     state_call_unref(sc);
     return a;
 }
