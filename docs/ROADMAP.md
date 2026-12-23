@@ -185,7 +185,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
 | Gemma 2, 3n and 4 (26B and E2B/E4B), Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12, Gemma 4 31B since 2026-12-14, Qwen3.5/3.6 and Qwen4 since 2026-12-18) | 5.2 (rows 5-13, 5-243) |
 | The REPL on a GPU `--device` (the CLI's `--prompt` runs there since 2026-12-11) | 5.2 (row 5-225) |
-| EAGLE-3, DFlash 2 and DSpark drafts, and DFlash beside device parts (MTP and nextn drafts done 2026-12-11, DFlash on the CPU 2026-12-21) | 3.7 (rows 5-200, 3-113) |
+| EAGLE-3, DFlash 2 and DSpark drafts, and a draft that runs on the GPU (MTP and nextn drafts done 2026-12-11, DFlash on the CPU 2026-12-21, beside GPU parts on request 2026-12-22) | 3.7 (rows 5-200, 3-113, 3-134) |
 | Audio endpoints (`/v1/rerank` and `/v1/systemone` done 2026-11-25) | 3.24 |
 | HTTP keep-alive; a bind address for HTTPS off-host | 3.20 |
 | OTLP traces | 3.26 |
@@ -742,6 +742,12 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    arnold e2e on Qwen3-4B Q8_0 kept 105 drafts over 4 requests). Open: DFlash beside device parts
    (the parts must hand back hidden rows, which an MTP head beside a GPU part needs too, 5-265),
    DFlash 2 and DSpark heads (refused at load), and speed against llama.cpp's draft-dflash.)
+   (**2026-12-22**, rows 3-113, 5-265: a DFlash draft and Qwen4's MTP layer run beside a GPU
+   part: CPU, CUDA and Vulkan parts hand back the hidden rows at the draft's tap layers, and the
+   draft runs on the CPU's threads. There it is slower than no drafting (thor, RTX PRO 4000:
+   0.72-0.91x of `--spec off`), so beside a GPU part it drafts only for a request that sends
+   `"speculative": true`; every other request runs at `--spec off`'s speed (DFlash 1.000/0.998/
+   0.999x at 1/4/16 requests) and `/v1/config` says so. Open: the draft on the device (3-134).)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M) (**2026-11-22**: `--engines N` built: each
