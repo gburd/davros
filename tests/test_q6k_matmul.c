@@ -79,6 +79,10 @@ static void check_batched(int nb, int d, int nt, unsigned long long seed) {
 }
 
 #if defined(__linux__)
+/* Without ASan's fake stack, as test_q4k_batch_tokens.c says why. */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "detect_stack_use_after_return=0"; }
+
 /* Like test_q4k_batch_tokens.c's test_tokens_scratch_kept(): the Q8K
  * activations of a 512-token call stay in a per-thread buffer, so the third
  * call of one shape faults in no new scratch. */

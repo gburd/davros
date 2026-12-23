@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: the scratch-kept checks run without ASan's fake stack (wip/w9-small6, row 1-82)
+
+- What: test_q4k_batch_tokens and test_q6k_matmul define __asan_default_options() as
+  "detect_stack_use_after_return=0" (on Linux, where their test_tokens_scratch_kept() counts
+  minor faults); the bound stays 32.
+- Why: on meh (Xeon E5-2697 v2, AVX only) the Q6_K check took 44-57 faults on the third call
+  under make test's gcc ASan build, 0 with detect_stack_use_after_return=0, still 46-57 with
+  quarantine_size_mb=0; a release build keeps its scratch (0 faults, w9-small5's probe). ASan's
+  fake stack gives each call of a function with addressable locals a frame in a per-thread
+  region, so the scalar kernels' many small calls fault in new pages each GEMM. The Q4_K check
+  took 1-3 there. Skipping the check under ASan would leave it to release builds no target runs.
+- Tests: meh gcc 14 ASan, master's binaries: q6k 51/44/51 faults by default, 0/0/0 with the
+  option (meh-out/a1.log); with the change, both binaries pass under make test's flags.
+- Affected: tests/test_q4k_batch_tokens.c, tests/test_q6k_matmul.c.
+
 ### 2026-12-23: master builds on Windows again (MSVC, clang-cl)
 
 - What: api_engine_state_call (engine_child.c) waits for its proc's answer on an xtc_notify with a

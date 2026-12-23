@@ -75,6 +75,16 @@ static void check(int n_blocks, int d, int n_tokens, ThreadPool *tp) {
 }
 
 #if defined(__linux__)
+/* ASan's fake stack (detect_stack_use_after_return, on by default in the
+ * runtime make test links) gives each call of a function with addressable
+ * locals the next frame of a per-thread region, so a GEMM's many small
+ * calls fault in new fake-stack pages call after call: 44-57 on the third
+ * call of test_tokens_scratch_kept's Q6_K shape on meh's scalar kernels,
+ * 0 with it off. make test runs the tests only under ASan, and the check
+ * counts scratch pages, so these binaries run without it. */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "detect_stack_use_after_return=0"; }
+
 /* Minor page faults this process has taken so far. */
 static long minor_faults(void) {
     struct rusage ru;
