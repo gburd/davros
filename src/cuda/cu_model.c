@@ -4725,6 +4725,9 @@ static void record_attn(CuModel *m, int l, int n) {
     float eps = cfg->rms_norm_eps;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
     const int *blocks = idx + R, *rest = blocks + 2 * R;
+    /* A DFlash draft's block rows attend to every row of their block (cu_model_draft_block's
+     * attention ends, by device row): K, V and RoPE stay at the rows' positions. */
+    const int *apos = m->dfc.q ? m->ctx_d + 3 * R : pos;
     float *part = m->attn_split > 1 && m->n_rest <= CU_GEMV_MAX_ROWS ? m->attn_part : NULL;
     const int *rmap = m->n_blocks > 0 ? rest : NULL;
     const CuW *qkv[3] = { &y->wq, &y->wk, &y->wv };
@@ -4769,9 +4772,9 @@ static void record_attn(CuModel *m, int l, int n) {
     if (own_kv)
         CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, ksc, pos, slot, n, nk, hd, m->max_seq,
                         kv_ofs, m->pos_elems));
-    CHK(cu_attention_rows(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, blocks, m->n_blocks,
+    CHK(cu_attention_rows(st, m->q, m->kc, m->vc, ksc, apos, slot, m->att, blocks, m->n_blocks,
                           m->nq, nk, hd, m->max_seq, kv_ofs, m->pos_elems, scale, &ao));
-    CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, pos, slot, m->att, part, m->n_rest, m->nq,
+    CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, apos, slot, m->att, part, m->n_rest, m->nq,
                      nk, hd, m->max_seq, kv_ofs, m->pos_elems, scale, m->n_split,
                      m->attn_chunk, rmap, &ao));
     /* Qwen4's sparse attention: rows past the indexer's budget attend to their
@@ -6792,6 +6795,62 @@ int cu_model_draft_ctx(CuModel *tg, const int *rows, const int *pos, const int *
     /* The pinned lists are rewritten by the next call: wait for their copy. */
     if (cudaEventSynchronize(m->ctx_ev) != cudaSuccess) m->failed = 1;
     return m->failed ? -1 : 0;
+}
+
+int cu_model_draft_block(CuModel *tg, const int *anchor, const int *pos0, const int *slot,
+                         const int *want, int nb, int greedy, int *ids, float *logits) {
+    CuModel *m = tg ? tg->draft : NULL;
+    if (!m || tg->pending || nb <= 0 || (greedy ? !ids : !logits)) return -1;
+    const struct DflashWeights *df = m->w->dflash;
+    const int B = df->block_size, n = nb * B, R = m->max_rows;
+    if (n > R) return -1;
+    /* The step's rows, block by block: the anchor at pos0, then masks; rows 1 .. want of a
+     * block want logits (2: its id alone). */
+    int *tok = m->blk_h, *pos = tok + R, *sl = pos + R;
+    unsigned char *wt = (unsigned char *)(void *)(sl + R);
+    int nw = 0;
+    for (int b = 0; b < nb; b++) {
+        if (pos0[b] < 0 || pos0[b] + B > m->max_seq || slot[b] < 0 || slot[b] >= m->n_slots ||
+            want[b] < 0 || want[b] >= B)
+            return -1;
+        for (int j = 0; j < B; j++) {
+            const int r = b * B + j;
+            tok[r] = j == 0 ? anchor[b] : df->mask_token;
+            pos[r] = pos0[b] + j;
+            sl[r] = slot[b];
+            wt[r] = j >= 1 && j <= want[b] ? (unsigned char)(greedy ? 2 : 1) : 0;
+            nw += wt[r] != 0;
+        }
+    }
+    if (nw == 0) return 0;
+    const DvStep st = { n, tok, NULL, pos, sl, wt, NULL, NULL };
+    cudaSetDevice(m->dev->index);
+    if (stage_meta(m, &st) != nw) return -1;
+    /* Each row's attention end, by device row (stage_meta's ord): its block's last
+     * position, or its own for a causal draft; the split covers the longest. */
+    const int *ord = (const int *)(void *)(m->meta_h + (size_t)R * m->dim * 4) + 6 * R;
+    int *aend = m->ctx_h + 3 * R;
+    for (int r = 0; r < n; r++)
+        aend[ord[r]] = df->causal ? pos[r] : pos0[r / B] + B - 1;
+    const int *rest = (const int *)(void *)(m->meta_h + (size_t)R * m->dim * 4) + 5 * R;
+    plan_attn_split(m, aend, rest);
+    cudaStream_t s = m->dev->stream;
+    m->failed = 0;
+    if (cudaMemcpyAsync(m->ctx_d + 3 * R, aend, (size_t)n * 4, cudaMemcpyHostToDevice, s) !=
+        cudaSuccess)
+        return -1;
+    /* Graphed as the target's steps (the key holds the rows' shape); the stream's order
+     * puts the pass after the target's step and its own context rows. */
+    cudaGraphExec_t ge = graph_for(m, n, nw);
+    if (ge) {
+        if (cudaGraphLaunch(ge, s) != cudaSuccess) m->failed = 1;
+    } else {
+        record_step(m, n, nw);
+    }
+    if (m->failed || cudaStreamSynchronize(s) != cudaSuccess) return -1;
+    if (greedy) memcpy(ids, m->ids_h, (size_t)nw * sizeof(int));
+    else memcpy(logits, m->out_h, (size_t)nw * (size_t)m->vocab * sizeof(float));
+    return nw;
 }
 
 int cu_model_draft_kv(CuModel *m, int slot, int l, int pos, float *k, float *v) {

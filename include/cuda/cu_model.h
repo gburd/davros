@@ -209,8 +209,8 @@ const float *cu_model_end_taps(const CuModel *m);
 
 /* cu_model_create_split with a DFlash draft on the part's device (row 3-134; dc NULL:
  * none): its layers, fc and norms beside the model's weights, F16 KV for the part's slots
- * and positions, on the part's stream, made before the F16 copies take half of what is
- * free; its block pass ends in the part's head. dc, dw (dflash_bind's: the model's
+ * and positions, on the part's stream, made after the part's F16 copies, which leave its
+ * bytes free; its block pass ends in the part's head. dc, dw (dflash_bind's: the model's
  * embedding and head) and dmc must outlive the part, which must hold the whole model (no
  * split, not Qwen4). NULL with the reason in err when the part or its draft cannot be
  * made. cu_model_free frees both. */
@@ -228,6 +228,14 @@ size_t cu_model_draft_bytes(const Config *dc, const TransformerWeights *dw, cons
  * row rows[k] into slot slot[k]'s draft KV at position pos[k]. Queued on the stream; 0,
  * or -1 (no draft, no taps from the last step, a row out of range, a device error). */
 int cu_model_draft_ctx(CuModel *m, const int *rows, const int *pos, const int *slot, int n);
+/* One block pass for each of nb slots (dflash_propose's): block b is anchor[b] at
+ * position pos0[b] of slot slot[b] and block_size - 1 masks after it, through the draft
+ * and m's head; its rows 1 .. want[b] (want[b] < block_size) give, in block order, their
+ * argmax into ids (greedy) or their logits [vocab] into logits. Waits for the pass.
+ * Returns the rows given, or -1. The block's K and V stay in the draft's KV at pos0 ..
+ * pos0 + block_size - 1 until the next context step or block writes over them. */
+int cu_model_draft_block(CuModel *m, const int *anchor, const int *pos0, const int *slot,
+                         const int *want, int nb, int greedy, int *ids, float *logits);
 /* Tests: layer l's draft K and V rows (n_kv_heads x head width floats each) of slot at
  * pos, after the stream's work. */
 int cu_model_draft_kv(CuModel *m, int slot, int l, int pos, float *k, float *v);

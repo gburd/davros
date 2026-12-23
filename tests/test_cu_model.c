@@ -2799,6 +2799,49 @@ static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     printf("  DFlash draft: %d layers, %d context rows: K/V worst relative L2 %.2e vs the CPU\n",
            D.config.n_layers, NK, worst);
     TEST_ASSERT(ok && worst < 2e-2, "draft context: the device's draft KV is dflash_inject's");
+    /* The block after the context: the anchor at position NK of slot 1, through the draft
+     * and the head; each row's logits against dflash_propose's, and the device's argmax
+     * where the CPU's top two logits are more than 1% of the row's largest apart. */
+    const int B = df->block_size, V = c->vocab_size, anchor = 1234, p0 = NK, s1 = 1;
+    const int want = B - 1;
+    float *glo = (float *)malloc((size_t)want * V * sizeof(float));
+    float *clo = (float *)malloc((size_t)want * V * sizeof(float));
+    int gid[64], cid[64];
+    SpecBatchScratch bsb;
+    memset(&bsb, 0, sizeof(bsb));
+    ok = ok && glo && clo && want <= 64 && spec_batch_scratch_alloc(&bsb, &D.config, B) == TN_OK;
+    if (ok) {
+        RunState *bst[1] = { &ds };
+        run_state_kv_reserve(&ds, &D.config, p0 + B);
+        ok = dflash_propose(&anchor, &p0, &want, bst, 1, &bsb, &D.config, &bw, &D.moe_config, tp,
+                            clo, cid) == TN_OK &&
+             cu_model_draft_block(g, &anchor, &p0, &s1, &want, 1, 0, NULL, glo) == want &&
+             cu_model_draft_block(g, &anchor, &p0, &s1, &want, 1, 1, gid, NULL) == want;
+    }
+    double bworst = 0;
+    int compared = 0, same = 0;
+    for (int j = 0; ok && j < want; j++) {
+        const float *cr = clo + (size_t)j * V;
+        const double e = rel_l2(glo + (size_t)j * V, cr, V);
+        if (e > bworst) bworst = e;
+        float top = -INFINITY, second = -INFINITY, amax = 0;
+        for (int i = 0; i < V; i++) {
+            if (cr[i] > top) { second = top; top = cr[i]; }
+            else if (cr[i] > second) second = cr[i];
+            if (fabsf(cr[i]) > amax) amax = fabsf(cr[i]);
+        }
+        if (top - second > 1e-2f * amax) {
+            compared++;
+            same += gid[j] == cid[j];
+        }
+    }
+    printf("  DFlash draft: block of %d, logits worst relative L2 %.2e vs the CPU; argmax "
+           "%d of %d clear rows the CPU's\n", B, bworst, same, compared);
+    TEST_ASSERT(ok && bworst < 2e-2, "draft block: each row's logits are dflash_propose's");
+    TEST_ASSERT(ok && compared > 0 && same == compared,
+                "draft block: the device's drafts are the CPU's where the margin is clear");
+    spec_batch_scratch_free(&bsb);
+    free(glo); free(clo);
     run_state_free_model(&s, c, &M->moe_config);
     run_state_free_model(&ds, &D.config, &D.moe_config);
     spec_batch_scratch_free(&sb);
