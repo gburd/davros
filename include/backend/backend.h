@@ -116,7 +116,7 @@
 /* The ABI that added DvPartSpec.draft, draft_bytes, draft_ctx and
  * draft_block (row 3-134: a DFlash draft on its target's device part). The
  * lead renumbers ABIs in merge order: code names this constant only. */
-#define DV_ABI_DEVICE_DRAFT 32
+#define DV_ABI_DEVICE_DRAFT 30
 #define DV_BACKEND_ABI DV_ABI_DEVICE_DRAFT
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
