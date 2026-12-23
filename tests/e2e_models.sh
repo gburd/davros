@@ -276,8 +276,25 @@ spec_text() {   # extra: the completion's text
 print(json.load(sys.stdin)["choices"][0]["text"])'
 }
 drafts() { curl -s "$URL/metrics" | awk '/^davros_spec_proposed_total /{print $2}'; }
-plain=$(spec_text ',"speculative":false') d0=$(drafts)
-spec=$(spec_text ',"speculative":true') d1=$(drafts)
+# Under --isolate-engine /metrics reads the engine process's last snapshot,
+# sent every 0.1 s while the engine holds work, so a read right after a
+# reply may miss its last step (1 read in 30 on a c7i). The first snapshot
+# after a reply follows within one interval (the engine was busy at the
+# last), so a counter read for a comparison waits until two reads 0.5 s
+# apart agree.
+settled() {   # counter function: its value once it holds still
+    local a b i
+    a=$($1)
+    for i in 1 2 3 4 5 6 7 8; do
+        sleep 0.5
+        b=$($1)
+        [ "$a" = "$b" ] && break
+        a=$b
+    done
+    echo "$b"
+}
+plain=$(spec_text ',"speculative":false') d0=$(settled drafts)
+spec=$(spec_text ',"speculative":true') d1=$(settled drafts)
 [ -n "$plain" ] && [ "$spec" = "$plain" ] && [ "${d1:-0}" -gt "${d0:-0}" ] \
     && pass "a served model drafts with \"speculative\": true ($((d1 - d0)) drafts), same text" \
     || fail "served drafts: drafts ${d0:-?} -> ${d1:-?}, plain '${plain:0:40}' spec '${spec:0:40}'"
@@ -306,8 +323,8 @@ free_text() {
         \"temperature\":0$1}" | $PY -c 'import json,sys
 print(json.load(sys.stdin)["choices"][0]["text"])'
 }
-plain=$(free_text ',"speculative":false') a0=$(accepted)
-dspec=$(free_text ',"speculative":true') a1=$(accepted)
+plain=$(free_text ',"speculative":false') a0=$(settled accepted)
+dspec=$(free_text ',"speculative":true') a1=$(settled accepted)
 served() {   # field: the "second" entry's field in /v1/models
     curl -s "$URL/v1/models" | $PY -c 'import json,sys
 print([m.get(sys.argv[1]) for m in json.load(sys.stdin)["data"] if m["id"] == "second"][0])' "$1"
@@ -332,8 +349,9 @@ c = (j.get("choices") or [{}])[0]
 print(code, j.get("usage", {}).get("completion_tokens"), c.get("finish_reason"),
       len(c.get("text", "")))'
 }
-r0=$(accepted) e_plain=$(eos_first ',"speculative":false') e_spec=$(eos_first ',"speculative":true')
-r1=$(accepted)
+r0=$(settled accepted) e_plain=$(eos_first ',"speculative":false')
+e_spec=$(eos_first ',"speculative":true')
+r1=$(settled accepted)
 read -r ec _ _ el <<<"$e_spec"
 { [ "$e_plain" = "$e_spec" ] && [ "$ec" = 200 ] && [ "$el" -gt 0 ]; } ||
     { [ "$e_plain" = "$e_spec" ] && [ "$e_spec" = "200 0 stop 0" ] && [ "$r1" = "$r0" ]; } \

@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: e2e_models reads the spec counters once they hold still (wip/w9-small6, row 1-88)
+
+- What: tests/e2e_models.sh's settled() reads a counter until two reads 0.5 s apart agree (at
+  most 4 s); the served-draft, draft-model and end-first checks read davros_spec_proposed_total
+  and davros_spec_accepted_total through it.
+- Why: under --isolate-engine the parent's /metrics reads the engine process's last snapshot,
+  sent every 100 ms while it holds work (EP_SNAPSHOT_NS), so a read right after a reply can miss
+  that reply's last step. The end-first check read r0 right after the drafted free_text reply:
+  w9-small5's 'accepted 15 -> 16' (1 in 6) is that reply's last accept arriving between r0 and
+  r1. A probe of 30 drafted replies, each followed by an immediate read and one 0.3 s later
+  (dilbert c7i): 1 of 30 differ isolated, 0 of 30 in process.
+- Affected: tests/e2e_models.sh.
+
 ### 2026-12-23: test_cu_model's CPU reference runs routed experts on F32 activations (wip/w9-small6, row 1-84)
 
 - What: cpu_weights' reference (experts_to_f32) holds every routed expert as an F32 copy, its
