@@ -631,6 +631,7 @@ section becomes the version's entry and is published as its release notes. Writi
 
 ### Changed
 
+- GPT-OSS prompts read about 1.35 times as fast on the CPU: each MXFP4 expert weight row is now decoded once for all of a prompt step's uses of that expert instead of once per use, with the same arithmetic per use, so the output is unchanged bit for bit. On a 2 x 56-core Xeon (48 threads on one socket), GPT-OSS-20B reads a 256-token prompt in one step at 242 tokens a second (178 before; llama.cpp's CPU build at the same config: 249) and a 512-token one at 231 (173; llama.cpp: 254). Decode is unchanged.
 - **Breaking:** Rename the binary to `pz` (was `adaptive_ai_engine`); `pz --version` prints `Project Zero <version>`.
 - **Breaking:** Rename release downloads to `project-zero-<version>-x86_64-unknown-linux-gnu.tar.gz`, unpacking into a directory of the same name (was `adaptive_ai_engine-<version>-x86_64-linux.tar.gz`).
 - Publish each GitHub release's notes from this changelog instead of an auto-generated commit list.

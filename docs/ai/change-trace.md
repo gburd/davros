@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: MXFP4 experts' multi-use row dot (row 5-256)
+
+- What: tn_dot_mxfp4_q8_0_multi (mxfp4_dot.c; EVEX VNNI, VEX VNNI and AVX2 forms) decodes a row's
+  MXFP4 codes once a block and runs each use's eight lane sums and FMAs in the row dot's order, four
+  uses a register pass. moe_experts takes it in phase 1 (gate and up, both MXFP4) and phase 2 (the
+  down rows) for an expert with two or more uses; the uses' Q8_0 vectors in use_of order (x0_of,
+  h0_of) beside the Q8K ones.
+- Why: GPT-OSS-20B's CPU prompt was 0.71x llama.cpp's on thor, 87% of it in the MXFP4 experts' row
+  dots, one decode a use (row 5-256's profile, floki).
+- Bits: unchanged (each use's arithmetic is the row dot's; all-logits equal master on thor and
+  arnold, chunk 1 and 32).
+- Measured: thor, 48 threads, 6 rounds: pp256 177.9 -> 242.4 tok/s (A/A 1.000), pp512 172.9 ->
+  231.5; tg64 20.7 both; llama.cpp CPU 249.4 / 254.3 / 19.8.
+- Tests: test_moe_experts: the multi-use dot gives each use the row dot's bits at 1 to 9 uses, both
+  forms; a GPT-OSS 3-row step gives each row the bits it has alone. A plant (the multi-use FMA as a
+  multiply and an add) fails both.
+- Affected: src/transformer/mxfp4_dot.c, include/transformer/mxfp4_dot.h,
+  src/transformer/moe_experts.c, tests/test_moe_experts.c, CHANGELOG.md.
+
 ### 2026-12-23: CUDA prompt and decode kernels, same bits (wip/w9-cudaprompt, rows 5-276, 5-244)
 
 - What: cu_moe_gemm's kq_gemm_kernel takes KQ_EXPERT_WR = 2 tiles of 16 weight rows a block and

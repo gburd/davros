@@ -718,6 +718,37 @@ static void test_gpt_oss_experts(void) {
         snprintf(msg, sizeof(msg), "MXFP4 dot: VNNI form %d = AVX2 form, bit for bit, every E8M0 "
                  "scale", vnni);
         TEST_ASSERT(same, msg);
+        /* The multi-use dot (an expert's uses in one pass over its row)
+         * gives each use the row dot's bits, at 1 to 9 uses (past one
+         * register pass of uses) and on either form. */
+        enum { NU = 9 };
+        TnQ8_0ActBlock au[NU][NBK];
+        const TnQ8_0ActBlock *ap[NU];
+        /* A row of ordinary scales (2^-4 to 2^3): the sweep's last row has
+         * E8M0 248-255, whose dots overflow to inf in every form. */
+        for (int i = 0; i < NBK * TN_MXFP4_BYTES; i++)
+            row[i] = (uint8_t)(unsigned)(rng_float(&r) * 256.0f);
+        for (int b = 0; b < NBK; b++) row[b * TN_MXFP4_BYTES] = (uint8_t)(124 + b);
+        for (int k = 0; k < NU; k++) {
+            for (int i = 0; i < NBK * 32; i++) x[i] = rng_float(&r) * 8.0f - 4.0f;
+            tn_quantize_q8_0_act(au[k], x, NBK);
+            ap[k] = au[k];
+        }
+        int multi_same = 1, finite = 1;
+        for (int f = 0; f < 2; f++) {
+            const int v = f ? vnni : 0;
+            for (int n = 1; n <= NU; n++) {
+                float got[NU];
+                tn_dot_mxfp4_q8_0_multi(row, ap, n, NBK, v, got);
+                for (int k = 0; k < n; k++) {
+                    const float want = tn_dot_mxfp4_q8_0(row, ap[k], NBK, v);
+                    multi_same &= memcmp(&want, &got[k], sizeof(want)) == 0;
+                    finite &= isfinite(want) && want != 0.0f;
+                }
+            }
+        }
+        TEST_ASSERT(finite, "MXFP4 multi-use dot: the test row's dots are finite and nonzero");
+        TEST_ASSERT(multi_same, "MXFP4 multi-use dot: each use's row-dot bits, 1 to 9 uses");
     }
 
     TnMoEExpertJob ex[GE];
@@ -768,6 +799,21 @@ static void test_gpt_oss_experts(void) {
     }
     printf("  GPT-OSS experts vs F32 reference: max |diff| %.3g of %.3g\n", (double)maxd, (double)maxr);
     TEST_ASSERT(maxr > 0.0f && maxd <= 0.02f * maxr, "GPT-OSS experts match the reference (activation rounding)");
+    /* Each expert has two uses in the 3-row step (the multi-use dots), one
+     * when its row runs alone (the row dot): the same bits either way. */
+    int alone_same = 1;
+    float all[3][GD];
+    memset(all, 0, sizeof(all));
+    TnMoERows ra = { &all[0][0], &x[0][0], GD, GD, NR, ex, GE, &pick[0][0], &wgt[0][0], NP };
+    TEST_ASSERT(moe_experts_forward_rows(&ra, GD, 3, NULL) == 0, "GPT-OSS experts run, 3 rows");
+    for (int k = 0; k < NR; k++) {
+        float one[GD];
+        memset(one, 0, sizeof(one));
+        TnMoERows r1 = { one, x[k], GD, GD, 1, ex, GE, pick[k], wgt[k], NP };
+        TEST_ASSERT(moe_experts_forward_rows(&r1, GD, 3, NULL) == 0, "GPT-OSS experts run, 1 row");
+        alone_same &= memcmp(one, all[k], sizeof(one)) == 0;
+    }
+    TEST_ASSERT(alone_same, "GPT-OSS experts: each row alone == the same row of a 3-row step");
     free(g); free(u); free(dn); free(bg); free(bu); free(bd); free(wg); free(wu); free(wd);
 }
 

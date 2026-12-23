@@ -29,6 +29,12 @@ float tn_e8m0_half_to_f32(uint8_t e);
  * same bits. */
 float tn_dot_mxfp4_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni);
 
+/* out[k] = row . acts[k] for k < n_acts: tn_dot_mxfp4_q8_0's bits for each,
+ * with the row's codes decoded once for several activations (an expert's
+ * uses in a prompt step). */
+void tn_dot_mxfp4_q8_0_multi(const uint8_t *row, const TnQ8_0ActBlock *const *acts, int n_acts,
+                             int n_blocks, int vnni, float *out);
+
 /* n_elems weights (a multiple of 32) to F32. */
 void tn_dequant_mxfp4(float *out, const void *data, size_t n_elems);
 

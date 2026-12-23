@@ -38,7 +38,7 @@ static TN_THREAD_LOCAL TnThreadBuf s_hq_off_buf;       /* [n_uses] byte offsets 
 static TN_THREAD_LOCAL TnThreadBuf s_dd_buf;           /* [n_uses][dim] down dots      */
 static TN_THREAD_LOCAL TnThreadBuf s_xg_buf;           /* a GEMM expert's x rows       */
 static TN_THREAD_LOCAL TnThreadBuf s_one_buf;          /* moe_experts_forward's picks  */
-static TN_THREAD_LOCAL TnThreadBuf s_kq_buf;           /* xk_of, hk_of                 */
+static TN_THREAD_LOCAL TnThreadBuf s_kq_buf;           /* xk_of, hk_of, x0_of, h0_of   */
 static TN_THREAD_LOCAL TnThreadBuf s_x8_buf;           /* x8u, x8d, ha_at, x8_first    */
 static TN_THREAD_LOCAL TnThreadBuf s_xa_buf, s_ha_buf; /* x8 experts' Q8K x, hidden    */
 static TN_THREAD_LOCAL TnThreadBuf s_x8s_buf;          /* tn_q4k_x8_unit scratch       */
@@ -76,6 +76,8 @@ typedef struct {
     const TnQ8KActBlock **hk_of;   /* [n_uses] in use_of order: its hidden vector as Q8K
                                     * (read only when the down matrix is a K-quant) */
     TnQ8_0ActBlock *x0;  /* [n_rows][dim / 32] */
+    const TnQ8_0ActBlock **x0_of;  /* [n_uses] in use_of order: the use's x row as Q8_0, and */
+    const TnQ8_0ActBlock **h0_of;  /* its hidden vector (read only for an MXFP4 down) */
     /* Experts in the x8 form (TN_MOE_TYPE_Q4K_X8): every use runs the x8
      * units (x8_task), never phase 1's or phase 2's row dots. */
     unsigned char *x8u;  /* [n_experts] 1: gate and up are x8 */
@@ -229,6 +231,15 @@ static int has_kq_multi(int type) {
     return type == GGUF_TYPE_Q4_K || type == GGUF_TYPE_Q6_K || type == GGUF_TYPE_IQ2_XXS;
 }
 
+/* Weight types with a multi-vector row dot over Q8_0 activations
+ * (mxfp4_multidot): GPT-OSS's MXFP4 experts. */
+static int has_q8_multi(int type) { return type == GGUF_TYPE_MXFP4; }
+
+static inline void mxfp4_multidot(const uint8_t *row, const TnQ8_0ActBlock *const *acts, int n,
+                                  int n_inner, int vq8, float *out) {
+    tn_dot_mxfp4_q8_0_multi(row, acts, n, n_inner / 32, vq8, out);
+}
+
 /* out[k] = row . acts[k] for k < n, a K-quant row decoded once for several
  * vectors; the same bits as rowdot() per vector. */
 static inline void kq_multidot(int type, const uint8_t *row, const TnQ8KActBlock *const *acts,
@@ -300,12 +311,19 @@ static void phase1_task(void *arg, int thread_id, int start, int end) {
             const size_t li = (size_t)(rr - base);
             const uint8_t *grow = jb->w_gate + li * gb, *urow = jb->w_up + li * ub;
             const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
-            if (i1 - i0 > 1 && has_kq_multi(jb->gate_type) && has_kq_multi(jb->up_type)) {
+            const int q8m = has_q8_multi(jb->gate_type) && has_q8_multi(jb->up_type);
+            const int kqm = has_kq_multi(jb->gate_type) && has_kq_multi(jb->up_type);
+            if (i1 - i0 > 1 && (q8m || kqm)) {
                 for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {
                     const int n = i1 - i < MOE_KQ_CHUNK ? i1 - i : MOE_KQ_CHUNK;
                     float dg[MOE_KQ_CHUNK], du[MOE_KQ_CHUNK];
-                    kq_multidot(jb->gate_type, grow, m->xk_of + i, n, m->dim, m->vq4, dg);
-                    kq_multidot(jb->up_type, urow, m->xk_of + i, n, m->dim, m->vq4, du);
+                    if (q8m) {
+                        mxfp4_multidot(grow, m->x0_of + i, n, m->dim, m->vq8, dg);
+                        mxfp4_multidot(urow, m->x0_of + i, n, m->dim, m->vq8, du);
+                    } else {
+                        kq_multidot(jb->gate_type, grow, m->xk_of + i, n, m->dim, m->vq4, dg);
+                        kq_multidot(jb->up_type, urow, m->xk_of + i, n, m->dim, m->vq4, du);
+                    }
                     for (int k = 0; k < n; k++) {
                         const size_t o = (size_t)m->use_off[m->use_of[i + k]] + li;
                         m->g[o] = dg[k];
@@ -443,8 +461,18 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
         const int i0 = m->act_uses[a], i1 = m->act_uses[a + 1];
         const int kq = i1 - i0 > 1 && has_kq_multi(jb->down_type);
+        const int q8m = i1 - i0 > 1 && has_q8_multi(jb->down_type);
         for (int o = start; o < end; o++) {
             const uint8_t *row = jb->w_down + (size_t)o * rb;
+            if (q8m) {
+                for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {
+                    const int n = i1 - i < MOE_KQ_CHUNK ? i1 - i : MOE_KQ_CHUNK;
+                    float dk[MOE_KQ_CHUNK];
+                    mxfp4_multidot(row, m->h0_of + i, n, jb->hdim, m->vq8, dk);
+                    for (int k = 0; k < n; k++) m->dd[(size_t)(i + k) * dim + (size_t)o] = dk[k];
+                }
+                continue;
+            }
             if (kq) {
                 for (int i = i0; i < i1; i += MOE_KQ_CHUNK) {
                     const int n = i1 - i < MOE_KQ_CHUNK ? i1 - i : MOE_KQ_CHUNK;
@@ -728,16 +756,20 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim, int threads) {
                                                        sizeof(TnQ8_0ActBlock));
     if (!(m->g && m->u && m->hq && m->dd && m->xg && m->xk && m->x0)) return -1;
 
-    /* Step 5: the Q8K vectors of each use, in use_of order, for the K-quant
-     * multi-vector dots (a use's x row; its hidden vector in hq). */
-    m->xk_of = (const TnQ8KActBlock **)tn_thread_buf(&s_kq_buf, 2 * (n_slots ? n_slots : 1) *
-                                                                 sizeof(TnQ8KActBlock *));
+    /* Step 5: the Q8K and Q8_0 vectors of each use, in use_of order, for
+     * the multi-vector dots (a use's x row; its hidden vector in hq). */
+    const size_t n_of = n_slots ? n_slots : 1;
+    m->xk_of = (const TnQ8KActBlock **)tn_thread_buf(&s_kq_buf, 4 * n_of * sizeof(void *));
     if (!m->xk_of) return -1;
-    m->hk_of = m->xk_of + n_slots;
+    m->hk_of = m->xk_of + n_of;
+    m->x0_of = (const TnQ8_0ActBlock **)(void *)(m->hk_of + n_of);
+    m->h0_of = m->x0_of + n_of;
     for (int i = 0; i < m->n_uses; i++) {
         const int us = m->use_of[i];
         m->xk_of[i] = m->xk + (size_t)m->use_row[us] * (size_t)(dim / 256);
         m->hk_of[i] = (const TnQ8KActBlock *)(m->hq + m->hq_off[us]);
+        m->x0_of[i] = m->x0 + (size_t)m->use_row[us] * (size_t)(dim / 32);
+        m->h0_of[i] = (const TnQ8_0ActBlock *)(m->hq + m->hq_off[us]);
     }
     return any_x8 ? x8_plan(m, threads) : 0;
 }
