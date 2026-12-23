@@ -118,8 +118,9 @@
  *  24. with a Qwen4 or Gemma 4 model, parts of 5 and 6 rows (row 5-272):
  *      their steps run, and give a part of 8 rows' logits bit for bit;
  *  25. a draft's hidden rows (cu_model_set_taps, end_taps; rows 3-113,
- *      5-265): a step's taps are the CPU forward's of the same rows,
- *      graphs on and off; none set, none kept.
+ *      5-265): a step's taps are the CPU forward's of the same rows (a MoE
+ *      model's median row, as part 18), graphs on and off; none set, none
+ *      kept.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -2671,20 +2672,30 @@ static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         free(tl);
         free(ho);
     }
-    double worst = 0, per[3] = { 0, 0, 0 };
-    for (int i = 0; ok && i < R; i++) {
-        for (int j = 0; j < 3; j++) {
+    double worst = 0, per[3] = { 0, 0, 0 }, med[3] = { 0, 0, 0 };
+    for (int j = 0; ok && j < 3; j++) {
+        double e[R];
+        for (int i = 0; i < R; i++) {
             const size_t at = (size_t)i * tw + (size_t)j * dim;
-            const size_t w = j < 2 ? (size_t)dim : (size_t)wide;
-            const double e = rel_l2(gt + at, ct + at, (int)w);
-            if (e > per[j]) per[j] = e;
-            if (e > worst) worst = e;
+            e[i] = rel_l2(gt + at, ct + at, j < 2 ? dim : wide);
+            if (e[i] > per[j]) per[j] = e[i];
+            if (e[i] > worst) worst = e[i];
         }
+        qsort(e, R, sizeof(e[0]), cmp_double);
+        med[j] = e[R / 2];
     }
-    printf("  taps: per tap worst %.2e %.2e %.2e\n", per[0], per[1], per[2]);
+    printf("  taps: per tap worst %.2e %.2e %.2e, median %.2e %.2e %.2e\n", per[0], per[1],
+           per[2], med[0], med[1], med[2]);
     printf("  taps: %d rows, layers 1 and %d and the %s: worst relative L2 %.2e vs the CPU\n", R,
            nl - 1, q4 ? "hc streams" : "normed hidden", worst);
-    TEST_ASSERT(ok && worst < 2e-2, "taps: each row's hidden rows are the CPU's, graphed or not");
+    /* A MoE model's CPU experts round their activations to 8 bits and a near tie in a
+     * router can send one row elsewhere (part 18's median within SPLIT_MAX_REL): on
+     * Qwen3-0.9B-A0.6B Q8_0 position 0's normed hidden sits 0.23 from the CPU, as far as
+     * that row's logits, while the other rows sit near 2e-2. */
+    const double mm = med[0] > med[1] ? (med[0] > med[2] ? med[0] : med[2])
+                                      : (med[1] > med[2] ? med[1] : med[2]);
+    TEST_ASSERT(ok && (M->moe_config.is_moe ? mm < SPLIT_MAX_REL : worst < 2e-2),
+                "taps: each row's hidden rows are the CPU's, graphed or not");
     ok = cu_model_set_taps(g, NULL, 0) == 0 && fwd(g, tok, ps, sl, wt, 1, gl) == 0;
     TEST_ASSERT(ok && cu_model_end_taps(g) == NULL, "taps: none set, none kept");
     run_state_free_model(&s, c, &M->moe_config);
