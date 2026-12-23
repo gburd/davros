@@ -112,7 +112,7 @@
  * MTP draft beside a device part reads the part's hidden rows): for a
  * module of an older ABI the host drafts nothing with such a draft. The
  * lead renumbers ABIs in merge order: code names this constant only. */
-#define DV_ABI_HIDDEN_ROWS 30
+#define DV_ABI_HIDDEN_ROWS 29
 #define DV_BACKEND_ABI DV_ABI_HIDDEN_ROWS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
