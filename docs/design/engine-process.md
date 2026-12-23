@@ -557,10 +557,13 @@ too, section 5), `--placement single` (any placement), and the refusals of the M
 requiring: `--server` (or batch mode). `/v1/config`'s `isolate_engine` object keeps its name
 and reports the child's pid, restarts and state.
 
-**Windows** stays refused, as now: `xtc_xproc` is POSIX-only in practice (libxtc report 50:
-a Windows parent never receives a live child's `xtc_xproc_parent_send`), and row 2-17
-waits on it. The refusal message is the same one `dv_isolate_supported()` gives today, moved
-to the engine link's start.
+**Windows** runs it too since libxtc v2026.12.21 fixed report 50 (a Windows parent received a
+live child's `xtc_xproc_parent_send` only at the child's exit; row 2-17). The child is the same
+`davros.exe` started again by `xtc_xproc_spawn_entry`, and `xtc_xproc_destroy` ends it with
+TerminateProcess. libxtc has no crash handler on Windows (`xtc_crash_handler_install` is
+`XTC_E_NOSYS`), so an engine process that crashes there leaves no dump in the log, and an
+access violation ends it before its `EP_STARTED` reaches the server, so the next process is
+given the job too (the "died twice" 503 below).
 
 **Removed** in the last commit (section 9), once the new transport passes everything the old
 one did:
@@ -806,8 +809,9 @@ half the frames at c1 and a quarter at c16 wait 15 to 20 ms. Throughput and medi
 by under 1% either way (the A/A spread), so the old slice showed as per-token jitter, not as
 lost throughput.
 
-Windows stays refused because of report 50 (a Windows parent never receives a live
-child's `xtc_xproc_parent_send`), which this design does not change.
+Windows was refused then because of report 50 (a Windows parent never received a live
+child's `xtc_xproc_parent_send`); libxtc v2026.12.21 fixed it, and row 2-17 lifted the
+refusal.
 
 A third came up in phase 2, libxtc report 57: through v2026.12.18 `xtc_xproc_send` and
 `xtc_xproc_parent_send` from a fiber failed on a full socket instead of parking, because the wait

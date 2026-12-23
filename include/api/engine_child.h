@@ -24,11 +24,6 @@
 
 #include "api/api_server.h"
 
-/* 1 where the engine process can run; else 0 with *why set (Windows:
- * libxtc report 50, a Windows parent never receives a live child's
- * xtc_xproc_parent_send). */
-int engine_child_supported(const char **why);
-
 /* Registers the engine process's entry with libxtc. main() calls it before
  * xtc_xproc_win_child_maybe(), which runs the entry when this process is
  * the child (and then never returns). */

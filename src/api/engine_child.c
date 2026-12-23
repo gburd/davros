@@ -29,16 +29,6 @@
 
 #define ENGINE_CHILD_ENTRY "davros-engine"
 
-int engine_child_supported(const char **why) {
-#if defined(_WIN32)
-    *why = "--isolate-engine runs on Linux, macOS and the BSDs; not on Windows yet";
-    return 0;
-#else
-    *why = NULL;
-    return 1;
-#endif
-}
-
 /* ── The argument vector ──────────────────────────────────────────────── */
 
 /* The parent's prepared argv as NUL-separated strings, the spawn's
@@ -320,7 +310,7 @@ static void child_entry(void *arg) {
     /* The server's log is this process's stdout too, a file or a pipe:
      * line-buffered, so each notice lands when it is printed, in order with
      * the server's, and none is lost to an _exit(). */
-    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
     if (!arg) _exit(2);
     /* The spawn's bytes (engine_child_args_set): the count, then that many
      * NUL-terminated arguments. libxtc's copy lives as long as the root. */

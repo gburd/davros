@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: --isolate-engine on Windows (row 2-17)
+
+- What: engine_child_supported() and the Windows refusal are gone; the engine process's
+  setvbuf passes BUFSIZ (the MSVC CRT fastfails on a size of 0 with a buffered mode, which ended
+  every Windows engine process with exit 9 before its hello). e2e_engine_process runs under Git
+  Bash: engine processes by the logged pid and tasklist, command line and working set from
+  PowerShell, the crash-dump checks skipped where libxtc has no crash handler, and a segv whose
+  child dies before its STARTED (two deaths, "died twice") accepted when the log shows one job
+  armed in both children.
+- Why: libxtc v2026.12.21 fixed report 50 (a Windows parent got a live child's messages only at
+  its exit). Option B already put the whole engine in the child, so nothing else was POSIX-only.
+- Affected: src/api/engine_child.c, include/api/engine_child.h, src/cli/main.c,
+  tests/e2e_engine_process.sh, docs/design/engine-process.md.
+
 ### 2026-12-23: the Windows update check spawns curl through libxtc (row 4-11)
 
 - What: on Windows curl_fetch runs System32\curl.exe through xtc_osproc_spawn (with

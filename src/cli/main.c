@@ -765,10 +765,8 @@ static int davros_main(int argc, char **argv) {
     if (engine_child_is()) {
         args.server_mode = 1;   /* the server's engines, without its listener */
     } else if (args.isolate_engine) {
-        const char *why = NULL;
-        if (!engine_child_supported(&why) || (!args.server_mode && !batch
-                                              ? (why = "--isolate-engine needs --server") : NULL)) {
-            fprintf(stderr, "Error: %s\n", why);
+        if (!args.server_mode && !batch) {
+            fprintf(stderr, "Error: --isolate-engine needs --server\n");
             return 1;
         }
         if (engine_child_args_set(argc, argv) != 0) {

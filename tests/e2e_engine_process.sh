@@ -50,10 +50,6 @@ cleanup() {
 trap cleanup EXIT
 ulimit -c 0   # each fault leaves a dead engine process; its core is not looked at
 
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) echo "  (skipped: --isolate-engine is POSIX only)"; exit 0;;
-esac
-
 start_server() {  # start_server [env assignments...] -- [extra flags]
     local envs=()
     while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
@@ -80,8 +76,37 @@ chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
         -d "$body" > "$3.code"
 }
 
+# Git Bash on Windows has no pgrep, and no /proc entry for a native process:
+# there the engine processes are the pids the server logged ("engine process
+# started (pid N)", Windows pids), each looked up with tasklist, and a
+# process's command line and memory come from PowerShell.
+WIN=
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WIN=1;; esac
+win_alive() {  # win_alive <winpid>: davros.exe runs at that Windows pid
+    tasklist //NH //FI "PID eq $1" 2>/dev/null | grep -qi davros
+}
+win_ps() {  # win_ps <winpid> <property expression>
+    local q="\$p = Get-CimInstance Win32_Process -Filter 'ProcessId=$1'; $2"
+    powershell.exe -NoProfile -Command "$q" | tr -d '\r'
+}
+
 engine_kids() {  # the server's engine processes still running
-    pgrep -P "$1" 2>/dev/null | wc -l
+    if [ -z "$WIN" ]; then pgrep -P "$1" 2>/dev/null | wc -l; return; fi
+    local n=0 p
+    for p in $(sed -n 's/.*engine process started (pid \([0-9]*\)).*/\1/p' "$TMP/server.log"); do
+        win_alive "$p" && n=$((n + 1))
+    done
+    echo $n
+}
+
+engine_kid() {  # the server's running engine process (an OS pid)
+    if [ -z "$WIN" ]; then pgrep -P "$SERVER_PID" | head -1; return; fi
+    sed -n 's/.*engine process started (pid \([0-9]*\)).*/\1/p' "$TMP/server.log" | tail -1
+}
+
+kid_rss_kb() {  # kid_rss_kb <pid>: its resident set (Windows: working set) in kB
+    if [ -z "$WIN" ]; then awk '/VmRSS/{print $2}' "/proc/$1/status"; return; fi
+    win_ps "$1" '[int64]($p.WorkingSetSize / 1024)'
 }
 
 stop_server() {  # stop_server <what>: SIGTERM, expect exit 0 and no engine process left
@@ -128,7 +153,19 @@ one_fault() {  # one_fault <name> <marker> <env> [extra flags]
     chat 'What is the capital of France?' 16 "$TMP/b" &
     local B=$!
     wait $A $F $B
-    if [ "$(cat "$TMP/a.code")" = 503 ] && grep -qi '^Retry-After:' "$TMP/a.hdr" &&
+    # A child that dies before the server saw the marked job start leaves it
+    # unstarted: the next child is given it again and arms the fault from its
+    # messages too (engine-process.md section 3), and the job gets the
+    # "died twice" 503. Windows does that often (an access violation ends the
+    # child at once); then the log shows the same job armed in both children.
+    local twice=; [ "$f" != hang ] && [ "$(restarts)" = 2 ] &&
+        [ "$(grep -c 'test fault armed by job ' "$TMP/server.log")" = 2 ] &&
+        [ "$(sed -n 's/.*test fault armed by job //p' "$TMP/server.log" | sort -u | wc -l)" = 1 ] &&
+        twice=1
+    if [ -n "$twice" ] && [ "$(cat "$TMP/a.code")" = 503 ] &&
+       grep -q 'died twice while this request was queued' "$TMP/a.json"; then
+        pass "$f: the request whose step failed got a 503 (two engine processes ran it)"
+    elif [ "$(cat "$TMP/a.code")" = 503 ] && grep -qi '^Retry-After:' "$TMP/a.hdr" &&
        grep -q '"type":"engine_restarted","retryable":true' "$TMP/a.json"; then
         pass "$f: the request whose step failed got a retryable 503"
     else
@@ -143,14 +180,16 @@ one_fault() {  # one_fault <name> <marker> <env> [extra flags]
         && pass "$f: a new request is answered (Paris)" \
         || fail "$f: new request: $(cat "$TMP/c.code")"
     local r; r=$(restarts)
-    [ "$r" = 1 ] && pass "$f: /v1/config counts one engine process restart" \
+    [ "$r" = $((twice ? 2 : 1)) ] && pass "$f: /v1/config counts each engine process restart ($r)" \
         || fail "$f: restarts '$r'"
     local h rd
     h=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
     rd=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
     [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" \
         || fail "$f: health $h ready $rd"
-    if [ "$f" != hang ]; then
+    if [ "$f" != hang ] && grep -q 'crash handler unavailable' "$TMP/server.log"; then
+        echo "  ($f: crash dump not checked: libxtc has no crash handler on this platform)"
+    elif [ "$f" != hang ]; then
         grep -q '\*\*\* xtc fatal signal' "$TMP/server.log" &&
             grep -q 'thread backtrace' "$TMP/server.log" \
             && pass "$f: the engine process left libxtc's crash dump in the server's log" \
@@ -217,9 +256,16 @@ printf 'api-key = "%s"\n' "$KEY" > "$CFG"
 want argv && { PARALLEL_ARGS='' start_server DAVROS_CONFIG="$CFG" DAVROS_TEST_FAULT=abort -- ||
     fail "argv: server did not start"; }
 if want argv && [ -n "$SERVER_PID" ]; then
-    kid=$(pgrep -P "$SERVER_PID" | head -1)
-    if [ -n "$kid" ] && ! tr '\0' ' ' < "/proc/$kid/cmdline" | grep -q "$KEY" &&
-       ! tr '\0' '\n' < "/proc/$kid/environ" | grep -q "$KEY"; then
+    kid=$(engine_kid)
+    # Windows shows no other process's environment; the engine process gets
+    # the server's unchanged there (CreateProcessW with no environment block).
+    if [ -n "$WIN" ]; then
+        cmd=$(win_ps "$kid" '$p.CommandLine'); envv=
+    else
+        cmd=$(tr '\0' ' ' < "/proc/$kid/cmdline"); envv=$(tr '\0' '\n' < "/proc/$kid/environ")
+    fi
+    if [ -n "$kid" ] && [ -n "$cmd" ] && ! grep -q "$KEY" <<< "$cmd" &&
+       ! grep -q "$KEY" <<< "$envv"; then
         pass "argv: the API key is not in the engine process's command line or environment"
     else
         fail "argv: the engine process holds the API key"
@@ -331,7 +377,7 @@ fi
 # 4 MB after the first ten.
 want leak && { start_server -- || fail "leak: server did not start"; }
 if want leak && [ -n "$SERVER_PID" ]; then
-    kid=$(pgrep -P "$SERVER_PID" | head -1)
+    kid=$(engine_kid)
     big=$(head -c 60000 /dev/zero | tr '\0' a)
     printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":1}' "$big" > "$TMP/big.json"
     send_big() {
@@ -341,9 +387,9 @@ if want leak && [ -n "$SERVER_PID" ]; then
         done
     }
     send_big 10
-    rss0=$(awk '/VmRSS/{print $2}' "/proc/$kid/status")
+    rss0=$(kid_rss_kb "$kid")
     send_big 300
-    rss1=$(awk '/VmRSS/{print $2}' "/proc/$kid/status")
+    rss1=$(kid_rss_kb "$kid")
     [ -n "$rss0" ] && [ -n "$rss1" ] && [ $((rss1 - rss0)) -lt 4096 ] \
         && pass "leak: the engine process grew $((rss1 - rss0)) kB over 300 large requests" \
         || fail "leak: the engine process grew from ${rss0:-?} to ${rss1:-?} kB over 300 requests"
