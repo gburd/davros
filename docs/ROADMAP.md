@@ -900,6 +900,16 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     cublasGemmEx: every cuBLAS row runs 5-147's fixed plan, K-quant decode stays on the integer
     GEMV through 16 rows, and F16 decode runs a pipelined GEMV through 8 rows (5-8 row steps
     10-36% faster on a T4). Open: HIP (prompt rows on hipblasGemmEx).)
+    (**2026-12-23**, row 5-290: a prompt-cache hit leaves the cold run's prompt step shorter. On
+    CUDA a lone last row ran as a decode row on the decode kernels (stage_meta), against 5-147's
+    batch invariance for prompt rows; fixed: on device parts a hit leaves at least two prompt
+    rows, as the planner's chunk cut does (tests/e2e_prompt_cache_device.sh: thor, Gemma 4 26B
+    split and SmolLM2-1.7B whole, cached replies equal to cold; master 9/1 and 8/2). Vulkan picks
+    a prompt step's matmul kernels by the step's row count, so a hit that leaves a shorter step
+    moves bits; accepted under 3-29 (a GPU is invariant within one kernel choice) and listed
+    there. arnold llvmpipe, a 40-token prompt with 1 to 12 rows left uncached: SmolLM2-1.7B whole
+    1.7e-4 to 7.8e-4 in logprobs (text equal), the Qwen3-0.9B-A0.6B split 0.05 to 0.12 with its
+    greedy text flipping at some tails. Batch-invariant prompt rows on Vulkan are row 5-296.)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
@@ -1818,7 +1828,7 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | Question | Decision |
 |---|---|
 | 5.4's MoE split done-when (row 5-126) | Throughput at least the best of the CPU alone, the GPU alone and the in-turn split, and the planner moves experts to the GPU when VRAM allows. Not "both devices above 80% busy": the host's routed-expert work is about 2.4 times the GPU's on the measured hosts, so the CPU bounds any overlap. |
-| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. |
+| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. On Vulkan a prompt step's matmul kernels follow the step's row count, so a prompt-cache hit that shortens a prompt step can change its bits (row 5-290, 2026-12-23; batch-invariant Vulkan prompt rows are row 5-296). |
 | 3.9's multi-socket measurement (row 3-19) | One run on a 2-socket EC2 metal host, `--engines 2` one engine per node against `--engines 1`, in a report; done whatever the result, the default changed only on a measured gain. |
 | CI on Codeberg (row 4-01, Stage 4.0) | Not planned for Stages 1-5. Every merge is gated by the EC2 and LAN matrix instead. |
 | Jina encoders and rerankers (rows 3-35, 5-88) | Not planned (v2 is CC-BY-NC and the converter refuses v1). NeoBERT and EuroBERT stay in 5.13. |
