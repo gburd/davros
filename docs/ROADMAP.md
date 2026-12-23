@@ -161,7 +161,7 @@ report §2.1) or plan item that adds it.
 | NVFP4 checkpoints; FP8 and 4-bit kernels (FP8 loads as F16, AWQ/GPTQ as Q4_0/Q5_0/Q8_0); AWQ/GPTQ MoE experts | no (Hugging Face directories, FP8, AWQ and GPTQ load since 2026-11-30) | 5.10 |
 | GGUF quants without a fused kernel (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M; IQ4_XS, IQ4_NL, IQ1_S experts and TQ1_0 have native kernels since 2026-12-04) | load as F32 copies (4–8× the memory); BF16 stays BF16 since 2026-11-30 (DeepSeek-V2 attention still widens it); Q4_0, Q4_1, Q5_K, Q3_K and Q2_K run natively since 2026-11-21 (Qwen2.5-0.5B Q4_0 on floki 38 → 134 tok/s) | B23 |
 | ARM | NEON dotprod kernels for every legacy and k-quant since 2026-11-21 (wixa Qwen2.5-0.5B Q4_0 11 → 63 tok/s); i8mm prompt tiles for Q8_0, Q4_0 and Q5_0 since 2026-12-04, checked at run time; clang builds take `-mcpu=native` | SVE |
-| On the GPU: shared-expert MoE (DeepSeek), MLA, Mamba and Nemotron-H, IQ quants, Gemma 2, 3n and 4, Phi, Llama 4 | refused by `vk_model_supported` and `cu_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3, routed-expert MoE, Gemma 3 and GPT-OSS run, the last two since 2026-12-12; Qwen3.5/3.6 dense and MoE and Qwen4 run on both modules, whole and as the MoE split, since 2026-12-18, but not split by layers between the CPU and a GPU) | 5.2 (rows 5-13; Gemma 4 5-221, 5-243) |
+| On the GPU: Mamba and Nemotron-H, Granite-MoE, IQ quants, Gemma 3n, Phi, Llama 4, LFM2 | refused by `vk_model_supported` and `cu_model_supported` (dense F32/F16/Q8_0/Q4_K/Q6_K, and Q4_0/Q4_1/Q5_x/Q3_K/Q2_K converted to Q8_0 at upload; Qwen3, routed-expert MoE, Gemma 3 and GPT-OSS run, the last two since 2026-12-12; Qwen3.5/3.6 dense and MoE and Qwen4 run on both modules, whole and as the MoE split, since 2026-12-18, but not split by layers between the CPU and a GPU; SmolLM3, Gemma 2 and Gemma 4 since 2026-12-21; Granite 3.x and MLA with DeepSeek-V3 routing (DeepSeek-V2/V3, Kimi, GLM-4.7-Flash, GigaChat 3) since 2026-12-23, in the absorbed layout: the legacy fused layout, tensor parallel and MLA KV export stay on the CPU) | 5.2 (rows 5-13, 5-271, 5-293, 5-294, 5-295) |
 
 ds4 runs four families in seven fixed shapes, all MoE models with 42 GiB or more of resident
 weights (ds4 report §2).
@@ -182,7 +182,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | Zamba2, RWKV, LFM2 | 5.9 (B17, B18) |
 | Vision on `mmproj`; Whisper and audio | 5.16, 3.24 |
 | FP8, NVFP4, AWQ, GPTQ checkpoints; native IQ kernels; quantized KV on the GPU | 5.15 |
-| MLA, Qwen3.5, Mamba, encoders on the GPU; MoE on CUDA | 5.14 |
+| Mamba, encoders on the GPU | 5.14 |
 | Gemma 2, 3n and 4 (26B and E2B/E4B), Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12, Gemma 4 31B since 2026-12-14, Qwen3.5/3.6 and Qwen4 since 2026-12-18) | 5.2 (rows 5-13, 5-243) |
 | The REPL on a GPU `--device` (the CLI's `--prompt` runs there since 2026-12-11) | 5.2 (row 5-225) |
 | EAGLE-3, DFlash 2 and DSpark drafts, and a draft that runs on the GPU (MTP and nextn drafts done 2026-12-11, DFlash on the CPU 2026-12-21, beside GPU parts on request 2026-12-22) | 3.7 (rows 5-200, 3-113, 3-134) |

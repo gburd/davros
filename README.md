@@ -89,7 +89,7 @@ Tested end to end:
 | Falcon3-3B-Instruct-1.58bit | I2_S GGUF |
 | Ternary-Bonsai-27B (Qwen 3.5 hybrid) | Q2_0 GGUF |
 | DeepSeek-V2-Lite-Chat | Q4_K_S, Q2_K, Q4_K_M (current layout) GGUF |
-| GigaChat3.1-10B-A1.8B, GLM-4.7-Flash | Q4_K_M, Q4_K GGUF |
+| GigaChat3.1-10B-A1.8B, GLM-4.7-Flash | Q4_K_M, Q4_K, Q8_0 GGUF; CPU, CUDA and Vulkan (MLA whole on one GPU, or as the MoE split on CUDA) |
 | Qwen3.5-0.8B / 2B | Q8_0, Q4_K_M GGUF |
 | Qwen3-8B, Qwen3-0.6B, Qwen2.5-0.5B-Instruct | Q4_K_M, Q8_0 GGUF |
 | SmolLM2-135M / 1.7B-Instruct | F16, Q8_0, Q4_K_M GGUF |
@@ -99,7 +99,7 @@ Tested end to end:
 | Gemma 1.1 2B, Gemma 2 2B, Gemma 3 1B, Gemma 4 E2B / E4B | Q8_0 GGUF |
 | Gemma 3n E2B (E4B: same layout, not run) | Q8_0 GGUF; CPU; text only (vision and audio towers not run) |
 | Gemma 4 31B, Gemma 4 26B-A4B | Q4_K_M GGUF; CPU |
-| Phi-2, StarCoder2, Granite 3.x, OLMo 2, SmolLM3, Command R7B, Falcon-7B | GGUF (llama.cpp's converter); CPU |
+| Phi-2, StarCoder2, Granite 3.x, OLMo 2, SmolLM3, Command R7B, Falcon-7B | GGUF (llama.cpp's converter); CPU; Granite 3.x and SmolLM3 also CUDA and Vulkan |
 | OLMoE, Granite 3.x MoE, Phi-3.5-MoE, Qwen1.5-MoE, Qwen2-57B-A14B | GGUF; CPU |
 | Mamba-2, Granite-4.0-H, Falcon-H1, Jamba Reasoning 3B | GGUF; CPU, one request at a time |
 | LFM2 | GGUF; CPU |
