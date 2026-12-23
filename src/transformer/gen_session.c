@@ -525,7 +525,8 @@ int gen_session_start(GenSession *g, RunState *s, PrefixCache *pcache, PromptSto
              * state's caller loads before start, into blocks it holds. */
             if (g->kvs && !s->kv_table && !g->kv_dev)
                 lcp = kv_load(g, s, g->pcache, lcp, s->max_seq_len);
-            start_step = lcp < n_prompt - 1 ? lcp : n_prompt - 1;
+            const int keep = n_prompt - (g->min_tail > 1 ? g->min_tail : 1);
+            start_step = lcp < keep ? lcp : keep > 0 ? keep : 0;
             prefix_cache_truncate(g->pcache, start_step);
         } else {
             prefix_cache_reset(g->pcache);
@@ -624,10 +625,13 @@ void gen_session_rebind(GenSession *g, RunState *s, PrefixCache *pcache, int kv_
     /* Preempted mid-prompt with more of the prompt cached than it had
      * computed: start after the cached part, as gen_session_start does. */
     if (g->step < g->n_prompt - 1 && kv_valid > g->step) {
-        int st = kv_valid < g->n_prompt - 1 ? kv_valid : g->n_prompt - 1;
-        g->step = st;
-        g->prev_token = g->prompt_tokens[st];
-        g->next = g->prompt_tokens[st + 1];
+        const int keep = g->n_prompt - (g->min_tail > 1 ? g->min_tail : 1);
+        int st = kv_valid < keep ? kv_valid : keep;
+        if (st > g->step) {
+            g->step = st;
+            g->prev_token = g->prompt_tokens[st];
+            g->next = g->prompt_tokens[st + 1];
+        }
     }
     g->kv_pos = kv_valid < g->step ? kv_valid : g->step;
 }

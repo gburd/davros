@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: a prompt-cache hit on device parts leaves two prompt rows (wip/w9-small5, row 5-290)
+
+- What: GenSession.min_tail (the fewest prompt rows a cache hit leaves to compute; 0 or 1: the
+  last row, as before) is honored by gen_session_start and gen_session_rebind; the batch core sets
+  2 when it has device parts. tests/e2e_prompt_cache_device.sh sends a token-id prompt cold, then
+  after a request that shared all but its last k tokens (k = 1, 2, 3, 5, 9): the hit must reuse
+  n - max(k, 2) tokens; on CUDA the cached reply must be the cold one token for token (a model with
+  MoE layers on the device is reported, not required: 5-147's MoE half is open); on Vulkan its
+  logprobs must stay within 0.25 of the cold reply's. test_engine's data_prefix_test checks the
+  two-row tail on CPU parts.
+- Why: a hit that left one row ran it alone, as a decode row on a device part (cu_model.c
+  stage_meta: a wanted row without its slot's previous position in the step), on other kernels
+  than the cold run's prompt step gave it; the planner's chunk cut already refused that, a cache
+  hit did not. Gemma 4 26B's CUDA split (row 5-277) and SmolLM2-1.7B Q4_K_M whole on CUDA changed
+  greedy text. Vulkan picks a step's matmul kernels by its row count, so any shorter tail can
+  move bits there: accepted under 3-29 (a GPU is invariant within one kernel choice).
+- Tests: thor sm_120: e2e Gemma 4 26B split 10/0 and SmolLM2-1.7B whole 10/0; master 9/1 and 8/2
+  (the 1.7B's tail-1 reply 0.52 nats off, text changed). arnold llvmpipe: Qwen3-0.9B split and
+  SmolLM2-1.7B whole 10/0 (master 9/1 each). test_engine 211/211, plant (min_tail 1) 210/211.
+- Affected: include/transformer/gen_session.h, src/transformer/gen_session.c,
+  src/engine/batch_core.c, tests/e2e_prompt_cache_device.sh, tests/test_engine.c.
+
 ### 2026-12-22: e2e_tools' PERSON schema takes 4 tags (wip/w9-small5, row 5-273)
 
 - What: the tags array of tests/e2e_tools.py's PERSON schema has maxItems 4 (was 3); the comment

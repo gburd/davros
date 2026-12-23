@@ -1666,6 +1666,10 @@ static void admit(BatchCore *bc) {
                 j->g.kv_dev = bc->kvio_on;   /* the parts hold its KV (kvio) */
                 /* The prefill device off (row 5-48): the job is the CPU's. */
                 j->g.kv_cpu = bc->opt.prefill_ops && atomic_load(&bc->pf_off);
+                /* On device parts a cache hit leaves two prompt rows: a lone
+                 * last row would run as a decode row (cu_model.c stage_meta),
+                 * as the planner's chunk cut below also refuses (row 5-290). */
+                j->g.min_tail = bc->opt.n_parts ? 2 : 1;
                 if (fetch_leaves(bc, j)) continue;
             }
             bc->staged = j;

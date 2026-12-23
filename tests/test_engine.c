@@ -1344,6 +1344,10 @@ static void data_prefix_test(DvPart *part[2], PrefixCache *pc) {
     TEST_ASSERT(batch_core_take_done(bc) == &job[2], "data prefix: the repeat finished");
     TEST_ASSERT(batch_core_started(bc, 1) == 2, "data prefix: the repeat went to the route holding its prefix");
     TEST_ASSERT(st[2].cached_tokens > 0, "data prefix: the repeat reused the cached prefix");
+    /* On device parts a hit leaves two prompt rows: a lone last row would run
+     * as a decode row there, on other kernels than its prompt step (row 5-290). */
+    TEST_ASSERT_EQ(st[2].cached_tokens, st[2].prompt_tokens - 2,
+                   "data prefix: on parts the repeat leaves its last two prompt rows");
     for (int i = 0; i < 3; i++) free(job[i].out);
     batch_core_destroy(bc);
     prefix_cache_free(pc);

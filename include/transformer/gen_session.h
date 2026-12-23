@@ -88,6 +88,12 @@ typedef struct {
      * (gen_session_kv_key: KvKey.dev 0) and reused as on a server
      * without the device. */
     int kv_cpu;
+    /* The fewest prompt rows a cache hit leaves to compute (set before
+     * gen_session_start; 0 means 1, the last row, whose logits seed the
+     * first sample). The batch core sets 2 on device parts: a lone last
+     * prompt row runs there as a decode row, on other kernels than the
+     * cold run's prompt step gave it (row 5-290). */
+    int min_tail;
     int cache_eligible;
 
     const char *prompt_text;       /* the prompt as given (borrowed) */
