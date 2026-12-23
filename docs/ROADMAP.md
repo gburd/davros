@@ -191,7 +191,6 @@ it. "Not planned" is a decision, not a gap in this list.
 | OTLP traces | 3.26 |
 | `davros eval` (capability regression harness); context-length speed sweep | 1.8, 1.9 |
 | A routing-fixed MoE measurement; MoE priors fitted per model (`--fit-measure` and MoE in `--fit` done 2026-11-26) | 5.17 |
-| `--isolate-engine` on Windows (libxtc report 50) | 2.14, row 2-17 |
 | Encrypted inference (FHE): requests, activations and answers the server cannot read | Stage 6 |
 | Image generation; prefill/decode disaggregation across machines; TPUs; expert parallel | not planned |
 
@@ -500,8 +499,8 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     reply restarts the device process (five restarts, exit at the sixth failure); each child's step
     buffers are a fresh shared-memory object, named only until the child maps it. It implies `--placement single`
     (owner, 2026-12-01), so the isolated GPU runs every step. `--kv-type` reaches the child,
-    so a Vulkan GPU's 8-bit KV and its context are the same with and without the flag. Open:
-    Windows (row 2-17, libxtc report 50), isolation under other placements (later work; for
+    so a Vulkan GPU's 8-bit KV and its context are the same with and without the flag. (Windows since 2026-12-23,
+    row 2-17.) Open: isolation under other placements (later work; for
     Stages 1-5 it implies single, owner 2026-12-07); several GPUs of one backend run in the one
     device process since 2026-12-04; `child-segv` failed 2 of
     its 10 checks in two runs at load about 21 (the crashed request got 500, not the retryable
@@ -524,10 +523,10 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     run-time adapters load in the child and again in each new one. On floki's RTX 3070 Ti it
     served within 1-3% of the in-process server (Qwen3.5-0.8B, SmolLM2-1.7B and the Qwen3-30B-A3B
     split, c1/c4/c16, measured on the stack of 2026-12-20), where the proxy cost 9-16% on
-    Qwen3.5-0.8B; on a c7i CPU 0.990-0.997. Open: Windows (row 2-17, libxtc report 50); the
-    server maps the primary's weights too (about 400 MB of repacked rows a second time for
-    SmolLM2-1.7B: row 2-20); the frames' sends run on the blocking pool until libxtc
-    v2026.12.21's report-57 fix is adopted.)
+    Qwen3.5-0.8B; on a c7i CPU 0.990-0.997. Open: the server maps the primary's weights too
+    (about 400 MB of repacked rows a second time for SmolLM2-1.7B: row 2-20). (**2026-12-23**,
+    row 2-17: `--isolate-engine` runs on Windows, MSVC and clang-cl, on libxtc v2026.12.21's
+    report-50 fix; e2e_engine_process 47/47 and e2e_engine_restart 16/16 on wini.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
