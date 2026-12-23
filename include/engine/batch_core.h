@@ -153,6 +153,11 @@ typedef struct {
      * on another thread. NULL: the draft runs only where the plan thread
      * has the core's pool to itself. Must outlive the core. */
     ThreadPool               *draft_tp;
+    /* A DFlash draft that runs on the one part's device (row 3-134: the
+     * part's draft_create took it): its context rows and block passes go
+     * to the part's draft_ctx and draft_block instead of the CPU, and the
+     * slots keep no draft state of their own. 0: the CPU runs the draft. */
+    int                       draft_on_part;
     /* A prefill device (ROADMAP 5.7, engine/prefill_dev.h): with no device
      * parts (the CPU forward pass), a step's prompt chunk of at least the
      * floor's rows (one sequence, at most prefill_max_rows) runs on

@@ -130,7 +130,7 @@ static int place_n(Placement *pl, const DvBackendOps *ops, int l0, int l1, int s
     DvDevice *d = ops->open(dev_index(ops), err, sizeof(err));
     if (!d) { printf("  (%s: %s)\n", ops->name, err); return -1; }
     const char *why = ops->supported(d, &M.config, &M.weights, &M.moe_config);
-    DvPartSpec spec = { l0, l1, slots, SEQ, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD };
+    DvPartSpec spec = { l0, l1, slots, SEQ, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD, NULL };
     DvPart *p = why ? NULL : ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     if (!p) {
         printf("  (%s layers %d-%d: %s)\n", ops->name, l0, l1 - 1, why ? why : err);
@@ -284,7 +284,7 @@ static void test_cpu_refusals(void) {
         ci.ple_dim = cases[i].ple;
         ci.kv_layers = cases[i].kv_layers;
         wi.g3n = cases[i].g3n ? &g3n : NULL;
-        DvPartSpec spec = { cases[i].l0, cases[i].l1, 1, 16, 2, &mc, NULL, DV_ATTN_HEAD };
+        DvPartSpec spec = { cases[i].l0, cases[i].l1, 1, 16, 2, &mc, NULL, DV_ATTN_HEAD, NULL };
         err[0] = '\0';
         DvPart *p = cpu->part_create(d, &ci, &wi, &spec, err, sizeof(err));
         char what[128 + sizeof(err)];
@@ -704,7 +704,7 @@ static Trace moe_split_case_c(const DvBackendOps *vk, const Trace *a, size_t who
     rc.ffn.cache_used = &used;
     char err[256] = "";
     DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
-    DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &rc.ffn, DV_ATTN_HEAD };
+    DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &rc.ffn, DV_ATTN_HEAD, NULL };
     Placement split = { 0 };
     split.part[0] = d ? vk->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
     TEST_ASSERT(split.part[0] != NULL, "a GPU part with its experts on the host");
@@ -1112,7 +1112,7 @@ static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *w
     }
     size_t mem[2] = { 0, 0 };
     for (int i = 0; i < 2; i++) {
-        DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD };
+        DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD, NULL };
         DvPart *p = ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
         if (p) mem[i] = ops->part_memory(p);
         ops->part_free(p);
@@ -1245,7 +1245,7 @@ int main(void) {
             DvDevice *d = ops[i]->open(dev_index(ops[i]), err, sizeof(err));
             if (!d) { printf("  (%s: %s)\n", ops[i]->name, err); continue; }
             DvPartSpec spec = { k, M.config.n_layers, 1, SEQ, ROWS, &M.moe_config, NULL,
-                                DV_ATTN_HEAD };
+                                DV_ATTN_HEAD, NULL };
             err[0] = '\0';
             DvPart *p = ops[i]->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
             char what[160];

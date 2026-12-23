@@ -466,11 +466,16 @@ static char *config_json_here(const ApiContext *ctx) {
     const char *spec_no = ctx ? batch_core_spec_note(ctx->engine.core) : NULL;
     /* A hidden-state draft beside a GPU part: requests draft nothing unless
      * they ask, so spec is off and the note says how to ask. */
-    static char ask[224];
+    static char ask[384];
     if (!spec_no && ctx && batch_core_drafts_on_request(ctx->engine.core)) {
-        snprintf(ask, sizeof(ask), "the %s draft drafts on request (\"speculative\": true); "
-                 "slower than no drafting beside a GPU until the draft runs on the device "
-                 "(row 3-134)", batch_core_drafts_dflash(ctx->engine.core) ? "DFlash" : "MTP");
+        if (ctx->draft_on_part)
+            snprintf(ask, sizeof(ask), "the DFlash draft runs on the device and drafts on "
+                     "request (\"speculative\": true)");
+        else
+            snprintf(ask, sizeof(ask), "the %s draft drafts on request (\"speculative\": true); "
+                     "it runs on the CPU, slower than no drafting beside a GPU%s%s",
+                     batch_core_drafts_dflash(ctx->engine.core) ? "DFlash" : "MTP",
+                     ctx->draft_why ? ": " : "", ctx->draft_why ? ctx->draft_why : "");
         spec_no = ask;
     }
     jb_raw(&jb, ","); jb_key(&jb, "spec");

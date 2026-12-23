@@ -1256,6 +1256,7 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--parallel") == 0 && i + 1 < argc) {
             args->parallel = atoi(argv[++i]);
+            args->parallel_given = 1;
             if (args->parallel < 1 || args->parallel > DAVROS_PARALLEL_MAX) {
                 fprintf(stderr, "Error: --parallel must be 1..%d\n", DAVROS_PARALLEL_MAX);
                 return TN_ERR_INVALID_CONFIG;

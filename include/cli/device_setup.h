@@ -44,6 +44,7 @@ typedef struct {
     const GGUFHeader  *gguf_hdr;
     long               moe_cache_mib;   /* --moe-cache-mib (MOE_CACHE_AUTO: auto) */
     int                ctx_given;       /* --ctx-size was given: a part may not cut it */
+    int                slots_given;     /* --parallel was given */
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */
@@ -108,6 +109,7 @@ typedef struct {
     size_t file;
     int    attention;   /* device_attention's; the module's count sees it from ABI 20 */
     int    slots;       /* 0 counts as 1 */
+    const DvDraft *draft;   /* a DFlash draft the part holds (draft_bytes counts it); NULL: none */
 } GpuPartSize;
 
 /* What a part on (ops, gd) holds besides its KV: the backend's count

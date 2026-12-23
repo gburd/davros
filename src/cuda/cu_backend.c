@@ -54,8 +54,11 @@ static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     }
     CbPart *p = (CbPart *)calloc(1, sizeof(*p));
     if (!p) return NULL;
-    p->m = cu_model_create_split(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
-                                 spec->max_seq, spec->max_rows, spec->host_ffn, err, err_cap);
+    const DvDraft *dr = spec->draft;
+    p->m = cu_model_create_draft(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                                 spec->max_seq, spec->max_rows, spec->host_ffn,
+                                 dr ? dr->cfg : NULL, dr ? dr->w : NULL, dr ? dr->mc : NULL, err,
+                                 err_cap);
     if (!p->m) {
         free(p);
         return NULL;
@@ -242,6 +245,25 @@ static const float *cb_end_taps(DvPart *p) {
     return part(p)->tp ? NULL : cu_model_end_taps(part(p)->m);
 }
 
+static size_t cb_draft_bytes(const DvDevice *d, const DvPartSpec *spec) {
+    (void)d;
+    const DvDraft *dr = spec ? spec->draft : NULL;
+    return dr ? cu_model_draft_bytes(dr->cfg, dr->w, dr->mc, spec->n_slots, spec->max_seq,
+                                     spec->max_rows)
+              : 0;
+}
+
+static int cb_draft_ctx(DvPart *p, const int *rows, const int *pos, const int *slot, int n) {
+    return part(p)->tp ? -1 : cu_model_draft_ctx(part(p)->m, rows, pos, slot, n);
+}
+
+static int cb_draft_block(DvPart *p, const int *anchor, const int *pos0, const int *slot,
+                          const int *want, int nb, int *ids) {
+    return part(p)->tp ? -1
+                       : cu_model_draft_block(part(p)->m, anchor, pos0, slot, want, nb, 1, ids,
+                                              NULL);
+}
+
 static void cb_part_kernels(const DvPart *p, char *buf, size_t cap) {
     if (part(p)->tp) cu_tp_kernels(part(p)->tp, buf, cap);
     else cu_model_kernels(part(p)->m, buf, cap);
@@ -276,6 +298,7 @@ static const DvBackendOps g_ops = {
     cb_part_kernels,
     cb_step_extras,
     cb_set_taps, cb_end_taps,
+    cb_draft_bytes, cb_draft_ctx, cb_draft_block,
 };
 
 #if defined(_WIN32)

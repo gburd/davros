@@ -189,6 +189,7 @@ typedef struct {
     bool   isolate_engine;     /* --isolate-engine: the GPU module in a child process */
     int    encoder_max_tokens; /* --encoder-max-tokens <N>: systemone / rerank / encoder embeddings request budget (8192; 0 = none) */
     int    parallel;           /* --parallel <N>: chat requests served at once (1) */
+    int    parallel_given;     /* --parallel was on the command line */
     int    parallel_batch;     /* --max-batched-tokens (--parallel-batch) <N>: rows per batched pass (128) */
     int    max_seqs;           /* --max-seqs <N>: sequences per batched pass (0 = all running) */
     int    prefill_budget;     /* --prefill-budget <N>: rows of a decode step (-1 = auto) */

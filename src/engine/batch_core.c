@@ -294,6 +294,7 @@ struct BatchCore {
     /* Draft model passes (opt.draft_cfg): rows [max_batch_rows], the slot
      * of each, the drafting slots, scratch and logits [n_slots][vocab]. */
     int       *d_tok, *d_pos, *d_slot, *d_who;
+    int       *d_part;   /* a draft on the part: each context row's part slot (df_process) */
     RunState **d_state;
     unsigned char *d_want;
     SpecBatchScratch dsb;
@@ -327,6 +328,7 @@ struct BatchCore {
     float     *df_taps, *df_logits;
     int       *df_drafts, *df_anchor, *df_pos0, *df_want;
     SpecBatchScratch df_dsb;
+    int        df_seq;   /* the draft's positions a slot: its states', or the part's */
     /* The prefill device (opt.prefill_ops): rows it ran and rows it
      * declined, and the logits row of the chunk it ran this step. */
     atomic_llong prefill_rows, prefill_declined;
@@ -2089,7 +2091,11 @@ static void ctx_flush(BatchCore *bc) {
     if (n == 0) return;
     bc->ctx_n = 0;
     ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
-    const int failed = bc->mtp == MTP_DFLASH
+    /* A draft on the part reads the step's taps there: d_slot holds each
+     * row's step row and d_part its part slot (df_process). */
+    const int failed = bc->opt.draft_on_part
+        ? bc->opt.ops[0]->draft_ctx(bc->opt.part[0], bc->d_slot, bc->d_pos, bc->d_part, n) != 0
+        : bc->mtp == MTP_DFLASH
         ? dflash_inject(bc->df_taps, bc->cfg->dim, bc->d_pos, bc->d_state, n, &bc->dsb,
                         bc->opt.draft_cfg, &bc->df_w, bc->opt.draft_mc, tp) != TN_OK
         : mtp_pass(bc, n, 0) != 0;
@@ -2181,9 +2187,13 @@ static void df_process(BatchCore *bc, const Group *gr) {
             bc->d_pos[n] = gr->row_pos[r + k];
             bc->d_state[n] = sl->ds;
             prefix_cache_set(&sl->dpc, gr->row_pos[r + k], gr->row_tok[r + k]);
-            if (n != r + k)
+            if (bc->opt.draft_on_part) {
+                bc->d_slot[n] = r + k;   /* the step row (ctx_flush) */
+                bc->d_part[n] = gr->part_slot[r + k];
+            } else if (n != r + k) {
                 memcpy(bc->df_taps + (size_t)n * wide, bc->df_taps + (size_t)(r + k) * wide,
                        (size_t)wide * sizeof(float));
+            }
         }
         sl->mtp_n = gr->row_pos[r + kept - 1] + 1;
     }
@@ -2207,19 +2217,35 @@ static void df_propose(BatchCore *bc, int gi) {
         (void)gen_session_input(&sl->job->g, &tok, &pos);
         sl->d_want = spec_room(bc, gr, sl, pos, bs - 1);
         if (sl->mtp_n != pos && df_context_holds(sl, pos)) sl->mtp_n = pos;
-        if (sl->d_want <= 0 || sl->mtp_n != pos || pos + bs > sl->ds->max_seq_len) continue;
-        run_state_kv_reserve(sl->ds, bc->opt.draft_cfg, pos + bs);
+        if (sl->d_want <= 0 || sl->mtp_n != pos || pos + bs > bc->df_seq) continue;
+        if (!bc->opt.draft_on_part) run_state_kv_reserve(sl->ds, bc->opt.draft_cfg, pos + bs);
         bc->df_anchor[n] = tok;
         bc->df_pos0[n] = pos;
         bc->df_want[n] = sl->d_want;
         bc->d_state[n] = sl->ds;
         bc->d_slot[n] = i;
+        /* The part numbers a route's slots from 0 (gr->part_slot's rule). */
+        bc->d_part[n] = i - (bc->routes > 1 ? gr->s0 : 0);
         n++;
     }
+    if (n == 0) return;
+    if (bc->opt.draft_on_part) {
+        /* The ids come back packed, block by block (want[b] of each). */
+        const DvBackendOps *ops = bc->opt.ops[0];
+        if (ops->draft_block(bc->opt.part[0], bc->df_anchor, bc->df_pos0, bc->d_part,
+                             bc->df_want, n, bc->df_drafts) < 0)
+            return;
+        for (int b = 0, o = 0; b < n; o += bc->df_want[b], b++) {
+            Slot *sl = &bc->slots[bc->d_slot[b]];
+            memcpy(sl->dprop, bc->df_drafts + o, (size_t)bc->df_want[b] * sizeof(int));
+            sl->n_dprop = bc->df_want[b];
+        }
+        return;
+    }
     ThreadPool *tp = bc->opt.draft_tp ? bc->opt.draft_tp : bc->tp;
-    if (n == 0 || dflash_propose(bc->df_anchor, bc->df_pos0, bc->df_want, bc->d_state, n,
-                                 &bc->df_dsb, bc->opt.draft_cfg, &bc->df_w, bc->opt.draft_mc,
-                                 tp, bc->df_logits, bc->df_drafts) != TN_OK)
+    if (dflash_propose(bc->df_anchor, bc->df_pos0, bc->df_want, bc->d_state, n, &bc->df_dsb,
+                       bc->opt.draft_cfg, &bc->df_w, bc->opt.draft_mc, tp, bc->df_logits,
+                       bc->df_drafts) != TN_OK)
         return;
     for (int b = 0; b < n; b++) {
         Slot *sl = &bc->slots[bc->d_slot[b]];
@@ -2882,6 +2908,14 @@ static void stage_failed(BatchCore *bc, int gi, int p) {
  * time the spec policy learns from. */
 static void part_hidden_rows(BatchCore *bc, Group *gr, const float *taps) {
     ctx_flush(bc);
+    /* A draft on the part reads the taps where the step left them, which
+     * the next step overwrites: its context pass is queued now, ahead of
+     * that step on the device's stream. */
+    if (bc->opt.draft_on_part) {
+        df_process(bc, gr);
+        ctx_flush(bc);
+        return;
+    }
     const size_t wide = bc->mtp == MTP_DFLASH ? (size_t)bc->df_w.dflash->n_taps * bc->cfg->dim
                                               : (size_t)bc->mtp_wide;
     memcpy(bc->mtp == MTP_DFLASH ? bc->df_taps : bc->mtp_res, taps,
@@ -3792,6 +3826,7 @@ static void free_all(BatchCore *bc) {
     spec_batch_scratch_free(&bc->sb);
     spec_batch_scratch_free(&bc->dsb);
     free(bc->d_tok); free(bc->d_pos); free(bc->d_slot); free(bc->d_who); free(bc->d_state);
+    free(bc->d_part);
     free(bc->d_want); free(bc->d_logits);
     free(bc->mtp_res); free(bc->mtp_hin); free(bc->mtp_hout); free(bc->mtp_all);
     free(bc->mtp_logits);
@@ -3901,28 +3936,40 @@ static TernaryError df_alloc(BatchCore *bc, int max_seq) {
     dflash_bind(&bc->df_w, bc->opt.draft_w, bc->w);
     const struct DflashWeights *d = bc->df_w.dflash;
     const int n = bc->opt.n_slots, rows = bc->opt.max_batch_rows, bs = d->block_size;
+    const int here = !bc->opt.draft_on_part;   /* the CPU runs the draft */
     const size_t vocab = (size_t)dc->vocab_size;
-    bc->df_taps = (float *)malloc((size_t)rows * (size_t)d->n_taps * (size_t)dc->dim *
-                                  sizeof(float));
-    bc->df_logits = (float *)malloc((size_t)n * (size_t)(bs - 1) * vocab * sizeof(float));
+    if (here) {
+        bc->df_taps = (float *)malloc((size_t)rows * (size_t)d->n_taps * (size_t)dc->dim *
+                                      sizeof(float));
+        bc->df_logits = (float *)malloc((size_t)n * (size_t)(bs - 1) * vocab * sizeof(float));
+    }
     bc->df_drafts = (int *)malloc((size_t)n * (size_t)(bs - 1) * sizeof(int));
     bc->df_anchor = (int *)malloc((size_t)n * 3 * sizeof(int));
     bc->d_pos = (int *)malloc((size_t)rows * sizeof(int));
     bc->d_slot = (int *)malloc((size_t)rows * sizeof(int));
-    bc->d_state = (RunState **)malloc((size_t)(rows > n ? rows : n) * sizeof(RunState *));
-    if (!bc->df_taps || !bc->df_logits || !bc->df_drafts || !bc->df_anchor || !bc->d_pos ||
-        !bc->d_slot || !bc->d_state || spec_batch_scratch_alloc(&bc->dsb, dc, rows) != TN_OK ||
-        spec_batch_scratch_alloc(&bc->df_dsb, dc, n * bs) != TN_OK)
+    bc->d_part = (int *)malloc((size_t)rows * sizeof(int));
+    bc->d_state = (RunState **)calloc((size_t)(rows > n ? rows : n), sizeof(RunState *));
+    if ((here && (!bc->df_taps || !bc->df_logits)) || !bc->df_drafts || !bc->df_anchor ||
+        !bc->d_pos || !bc->d_slot || !bc->d_part || !bc->d_state ||
+        (here && (spec_batch_scratch_alloc(&bc->dsb, dc, rows) != TN_OK ||
+                  spec_batch_scratch_alloc(&bc->df_dsb, dc, n * bs) != TN_OK)))
         return TN_ERR_OOM;
     bc->df_pos0 = bc->df_anchor + n;
     bc->df_want = bc->df_pos0 + n;
-    if (max_seq > dc->seq_len) max_seq = dc->seq_len;
+    /* A draft on the part keeps its KV there, for the part's positions. */
+    if (here && max_seq > dc->seq_len) max_seq = dc->seq_len;
+    bc->df_seq = max_seq;
     for (int i = 0; i < n; i++) {
         Slot *sl = &bc->slots[i];
         sl->dprop = (int *)malloc((size_t)bs * sizeof(int));
-        sl->ds = (RunState *)calloc(1, sizeof(RunState));
         sl->mtp_n = -1;
-        if (!sl->dprop || !sl->ds) return TN_ERR_OOM;
+        if (!sl->dprop) return TN_ERR_OOM;
+        if (!here) {
+            if (prefix_cache_init(&sl->dpc, bc->df_seq) != 0) return TN_ERR_OOM;
+            continue;
+        }
+        sl->ds = (RunState *)calloc(1, sizeof(RunState));
+        if (!sl->ds) return TN_ERR_OOM;
         if (run_state_alloc_model(sl->ds, dc, bc->opt.draft_mc, max_seq) != TN_OK) {
             free(sl->ds);
             sl->ds = NULL;

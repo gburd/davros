@@ -1923,6 +1923,61 @@ static float *ov_end(DvPart *p) {
     return out;
 }
 
+/* Run 5's module: the CPU part with a draft "on the part" (row 3-134's ops): draft_ctx and
+ * draft_block run dflash_inject and dflash_propose on states of its own, one a part slot, from
+ * the taps of the part's last step, as a device module runs them on the device. */
+static struct {
+    const Config *dc;
+    TransformerWeights bw;
+    const MoEConfig *dmc;
+    RunState st[DFCN];
+    SpecBatchScratch sb, bsb;
+    const float *taps;      /* the last end's taps (end_taps) */
+    int wide, ctx_rows, blocks;
+    float logits[DFCN * 16 * DFV];
+    int drafts[DFCN * 16];
+} g_odd;
+
+static float *odd_end(DvPart *p) {
+    float *out = dv_backend_cpu()->end(p);
+    g_odd.taps = dv_backend_cpu()->end_taps(p);
+    return out;
+}
+
+static int odd_ctx(DvPart *p, const int *rows, const int *pos, const int *slot, int n) {
+    (void)p;
+    static float t[16][2 * DFT];
+    RunState *rs[16];
+    if (!g_odd.taps || n > 16) return -1;
+    for (int k = 0; k < n; k++) {
+        memcpy(t[k], g_odd.taps + (size_t)rows[k] * g_odd.wide, (size_t)g_odd.wide * 4);
+        rs[k] = &g_odd.st[slot[k]];
+    }
+    g_odd.ctx_rows += n;
+    return dflash_inject(&t[0][0], DFT, pos, rs, n, &g_odd.sb, g_odd.dc, &g_odd.bw, g_odd.dmc,
+                         NULL) == TN_OK ? 0 : -1;
+}
+
+static int odd_block(DvPart *p, const int *anchor, const int *pos0, const int *slot,
+                     const int *want, int nb, int *ids) {
+    (void)p;
+    RunState *rs[DFCN] = { NULL };
+    const int bs = g_odd.bw.dflash->block_size;
+    if (nb <= 0 || nb > DFCN) return -1;
+    for (int b = 0; b < nb; b++) {
+        rs[b] = &g_odd.st[slot[b]];
+        run_state_kv_reserve(rs[b], g_odd.dc, pos0[b] + bs);
+    }
+    if (dflash_propose(anchor, pos0, want, rs, nb, &g_odd.bsb, g_odd.dc, &g_odd.bw, g_odd.dmc,
+                       NULL, g_odd.logits, g_odd.drafts) != TN_OK)
+        return -1;
+    int o = 0;
+    for (int b = 0; b < nb; b++)
+        for (int j = 0; j < want[b]; j++) ids[o++] = g_odd.drafts[b * (bs - 1) + j];
+    g_odd.blocks += nb;
+    return o;
+}
+
 /* With every draft kept, a drafting step still loses to a depth-0 step once
  * it pays for the block pass: depth 0 has the best rate where both requests
  * drafted (2 drafting: bucket 1). */
@@ -1994,7 +2049,7 @@ static void dflash_beside_a_part(int slow) {
     cpu_backend_set_pool(tp);
     char err[256] = "";
     DvDevice *dev = loaded ? cpu->open(0, err, sizeof(err)) : NULL;
-    DvPartSpec spec = { 0, 3, DFCN, 64, 16, NULL, NULL, DV_ATTN_HEAD };
+    DvPartSpec spec = { 0, 3, DFCN, 64, 16, NULL, NULL, DV_ATTN_HEAD, NULL };
     DvPart *part = dev ? cpu->part_create(dev, &M.config, &M.weights, &spec, err, sizeof(err))
                        : NULL;
     TEST_ASSERT(part != NULL, "the target as one CPU part");
@@ -2041,14 +2096,17 @@ static void dflash_beside_a_part(int slow) {
     tok.vocab_size = DFV;
     tok.bos_token_id = tok.eos_token_id = -1;
     static char plain[DFCN][DFCT * 4];
-    DvBackendOps no_taps = *cpu, noted = *cpu;
+    DvBackendOps no_taps = *cpu, noted = *cpu, on_part = *cpu;
     no_taps.end_taps = NULL;
+    on_part.end = odd_end;
+    on_part.draft_ctx = odd_ctx;
+    on_part.draft_block = odd_block;
     noted.begin = ov_begin;
     noted.end = ov_end;
     noted.end_taps = ov_end_taps;
     noted.set_taps = ov_set_taps;
     g_ov_tp = threadpool_create(2);
-    for (int run = slow; part && run < (slow ? 2 : 5); run++) {
+    for (int run = slow; part && run < (slow ? 2 : 6); run++) {
         /* Run 0 without drafts, 1 with the draft, 2 with the draft on a part
          * whose module lacks end_taps; slow: run 1 only. Runs 3 and 4: the
          * draft on a pool of its own beside a part that notes its
@@ -2059,10 +2117,13 @@ static void dflash_beside_a_part(int slow) {
          * would weigh on a decode step the policy learns from). Run 4's
          * requests do not draft (a request beside a GPU part that did not
          * ask): the draft costs nothing, no taps read and no
-         * pass. */
+         * pass. Run 5: the draft on the part (draft_on_part: the module's
+         * draft_ctx and draft_block, here the CPU's passes from the part's
+         * taps): the text without drafts, and drafts kept. */
         static PrefixCache pc;
         prefix_cache_init(&pc, M.state->max_seq_len);
-        const DvBackendOps *ops[1] = { run == 2 ? &no_taps : run >= 3 ? &noted : cpu };
+        const DvBackendOps *ops[1] = { run == 2 ? &no_taps : run == 5 ? &on_part
+                                       : run >= 3 ? &noted : cpu };
         DvPart *const parts[1] = { part };
         BatchCoreOptions o;
         memset(&o, 0, sizeof(o));
@@ -2070,7 +2131,22 @@ static void dflash_beside_a_part(int slow) {
         o.ops = ops; o.part = parts; o.n_parts = 1;
         o.spec_tokens = run == 3 ? 0 : run ? DFB - 1 : 0;
         if (run) { o.draft_cfg = &Dm.config; o.draft_w = &Dm.weights; o.draft_mc = &Dm.moe_config; }
-        if (run >= 3) o.draft_tp = g_ov_tp;
+        if (run == 3 || run == 4) o.draft_tp = g_ov_tp;
+        o.draft_on_part = run == 5;
+        if (run == 5) {
+            memset(&g_odd, 0, sizeof(g_odd));
+            g_odd.dc = &Dm.config;
+            g_odd.dmc = &Dm.moe_config;
+            dflash_bind(&g_odd.bw, &Dm.weights, &M.weights);
+            g_odd.wide = Dm.weights.dflash->n_taps * DFT;
+            for (int i = 0; i < DFCN; i++) {
+                (void)run_state_alloc_model(&g_odd.st[i], &Dm.config, &Dm.moe_config, 64);
+                sw_init(&g_odd.st[i].sw, 64, 0);
+            }
+            (void)spec_batch_scratch_alloc(&g_odd.sb, &Dm.config, 16);
+            (void)spec_batch_scratch_alloc(&g_odd.bsb, &Dm.config,
+                                           DFCN * Dm.weights.dflash->block_size);
+        }
         g_ov_live = 0;
         BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, &pc, NULL,
                                           &M.moe_config, &tok, tp, &o);
@@ -2107,6 +2183,18 @@ static void dflash_beside_a_part(int slow) {
                         "a decode step's context pass runs while the next step is on the part");
             TEST_ASSERT(g_ov_pgap > 0, "a prompt step's context pass runs before the next step");
             TEST_ASSERT(g_ov_set == 1, "the part gets the draft's taps once, at the first step");
+        }
+        if (run == 5) {
+            printf("    the draft on the part: %lld drafts, %lld kept; %d context rows, %d blocks "
+                   "through its ops\n", prop, acc, g_odd.ctx_rows, g_odd.blocks);
+            TEST_ASSERT(same && !why && acc > 0 && acc <= prop && g_odd.blocks > 0 &&
+                            g_odd.ctx_rows > 0,
+                        "the draft on the part: the text without drafts, drafts kept through "
+                        "its ops");
+            for (int i = 0; i < DFCN; i++)
+                run_state_free_model(&g_odd.st[i], &Dm.config, &Dm.moe_config);
+            spec_batch_scratch_free(&g_odd.sb);
+            spec_batch_scratch_free(&g_odd.bsb);
         }
         if (run == 4) {
             printf("    requests that do not draft: %lld taps set, %lld steps kept taps, %lld "

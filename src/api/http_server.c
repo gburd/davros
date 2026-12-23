@@ -6812,6 +6812,7 @@ static void start_parallel(ApiContext *ctx) {
         o.draft_cfg = ctx->draft_cfg;
         o.draft_w = ctx->draft_w;
         o.draft_mc = ctx->draft_mc;
+        o.draft_on_part = ctx->draft_on_part;
         /* --draft-threads: a pool for the draft beside a CPU part, whose
          * forward pass holds the main pool on cpu0's thread. Only on cores
          * the main pool leaves free: sharing them would slow the CPU part

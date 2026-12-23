@@ -113,7 +113,11 @@
  * module of an older ABI the host drafts nothing with such a draft. The
  * lead renumbers ABIs in merge order: code names this constant only. */
 #define DV_ABI_HIDDEN_ROWS 29
-#define DV_BACKEND_ABI DV_ABI_HIDDEN_ROWS
+/* The ABI that added DvPartSpec.draft, draft_bytes, draft_ctx and
+ * draft_block (row 3-134: a DFlash draft on its target's device part). The
+ * lead renumbers ABIs in merge order: code names this constant only. */
+#define DV_ABI_DEVICE_DRAFT 32
+#define DV_BACKEND_ABI DV_ABI_DEVICE_DRAFT
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -374,7 +378,21 @@ typedef struct {
      * makes its buffers and part_fixed_bytes counts them. A part that
      * cannot run it (GQA past 8 query heads per KV head) keeps head. */
     int attention;
+    /* A DFlash draft for the part to hold beside the model (ABI
+     * DV_ABI_DEVICE_DRAFT, row 3-134; NULL: none): part_create makes it
+     * before the buffers it sizes from what is free, and fails when it
+     * cannot (the host then makes the part without it); draft_bytes counts
+     * it. Must outlive the part. */
+    const struct DvDraft *draft;
 } DvPartSpec;
+
+/* A DvPartSpec's DFlash draft: its Config, its weights with the model's
+ * embedding and head bound (dflash_bind), its MoEConfig. */
+typedef struct DvDraft {
+    const Config             *cfg;
+    const TransformerWeights *w;
+    const MoEConfig          *mc;
+} DvDraft;
 
 /* The token ids a greedy row's sample may not take (ignore_eos, or below
  * min_tokens: its end-of-generation ids), each in [0, vocab): its argmax is
@@ -719,6 +737,21 @@ typedef struct DvBackendOps {
      * failed or no taps are set. */
     int (*set_taps)(DvPart *p, const int *tap, int n);
     const float *(*end_taps)(DvPart *p);
+    /* A DFlash draft on the part's device (ABI DV_ABI_DEVICE_DRAFT; NULL
+     * where the backend has none; DvPartSpec.draft asks part_create for one).
+     * draft_bytes: the device memory spec->draft takes beside a part of
+     * spec's shape, its weights and its KV for the part's slots and
+     * positions (0: none). draft_ctx, after end of a step that
+     * kept the draft's taps (set_taps): the context rows of n of the step's
+     * rows, row k from step row rows[k] into slot slot[k] at position
+     * pos[k]; queued, 0 or -1. draft_block: dflash_propose's block pass for
+     * nb slots (anchor[b] at pos0[b] of slot[b], then masks) through the
+     * draft and p's head, the argmax of rows 1 .. want[b] of each into ids
+     * in block order; waits, returns the ids given or -1. */
+    size_t (*draft_bytes)(const DvDevice *d, const DvPartSpec *spec);
+    int (*draft_ctx)(DvPart *p, const int *rows, const int *pos, const int *slot, int n);
+    int (*draft_block)(DvPart *p, const int *anchor, const int *pos0, const int *slot,
+                       const int *want, int nb, int *ids);
 } DvBackendOps;
 
 /* DvBackendOps.set_taps' ids beside a layer-input index: Qwen4's hc streams

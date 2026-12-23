@@ -4,6 +4,44 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: A DFlash draft on its target's CUDA part (wip/w9-dflash-3134, row 3-134)
+
+- What: cu_model_draft_create puts a DFlash draft on the part that holds the whole model: a
+  CuModel of its own (model_create on the part's device and stream, F16 KV for the part's slots and
+  positions, no prompt run kernel) whose head is the part's (cls lent: no second copy of the
+  0.8 GB head; the embedding stays the host's), made after the part's F16 copies, which leave
+  its bytes free (made before them, it took the model's copies and the defaults lost 1.5%). cu_model_draft_ctx is dflash_inject on the device:
+  the kept rows' taps gathered from the step-order half of tap_d, fc, its norm, each draft layer's
+  K and V (K normed and rotated) into the draft's KV. cu_model_draft_block is dflash_propose's
+  block pass: the block rows through the stack (graphed, keyed by shape) with every row's
+  attention ending at its block's last position (a non-causal block; RoPE and KV at the true
+  positions), the part's head and the device argmax, one D2H of the ids. BF16 weights convert to
+  F16 at upload, a value past F16's range saturated and counted (dv_bf16_to_f16 returns the count;
+  z-lab's Qwen3-4B draft has none). ABI DV_ABI_DEVICE_DRAFT: draft_create, draft_bytes, draft_ctx,
+  draft_block (CUDA; CPU and Vulkan NULL). batch_core: BatchCoreOptions.draft_on_part sends
+  df_process's context rows to draft_ctx right after the step (tap_d is the next step's) and
+  df_propose's blocks to draft_block; the slots keep no draft state. device_setup: draft_room takes
+  draft_bytes out of the room the context is fitted to when the GPU part holds the whole model;
+  with --ctx-size and --parallel both given and no longer fitting, the draft stays on the CPU with
+  the reason (ApiContext.draft_why, /v1/config's spec_note); draft_create after placement.
+- Why: beside a GPU part the CPU draft cost more than it saved (thor opt-in 0.72-0.91x of --spec
+  off), while llama.cpp's GPU-resident DFlash draft gave 2.24x at one request.
+- Tests: test_cu_model part 24 (thor, sm_120, Qwen3-4B Q8_0 + z-lab bf16): draft KV vs
+  dflash_inject 9.75e-04, block logits vs dflash_propose 1.32e-02 (tolerance 2e-2), argmax 12 of 12
+  rows whose top two differ by more than 1%, a planted BF16 70144 saturated and counted. Plants:
+  context without K's norm (KV 4.87), a causal block (logits 1.30), the old BF16 conversion (count
+  0). test_gguf_loader_checks run 5: the batch core with draft_on_part over a CPU part whose module
+  runs the draft ops on its own states gives the text without drafts and keeps drafts; plants
+  ctx_flush without draft_ctx (0 context rows) and part_hidden_rows on the CPU path both fail.
+  e2e_gpu_spec E2E_DEVICE_DRAFT=1: the load line and the note say the draft is on the device.
+- Measured (thor RTX PRO 4000, Qwen3-4B Q8_0 + z-lab DFlash bf16, --parallel 16, ctx 4096,
+  256 in / 128 out, 16 requests a level; A/A of --spec off 0.2/0.4/0.6% at c1/c4/c16; medians of 6
+  rotated rounds): defaults (requests as sent) 1.001/1.000/1.001x of --spec off; opt-in 2.10x,
+  1.54x, 0.98x (at c16 the policy's depth is 0.01: the context pass of every step still runs). The
+  draft takes 2.7 GB of the GPU. The default stays opt-in: c16 is below 1.0x.
+- Not yet: Vulkan (no host with cooperative matrices); the draft's KV in the paged blocks of row
+  3-13; c16's cost (skip the context pass of a slot the policy will not draft for).
+
 ### 2026-12-23: MXFP4 experts' multi-use row dot (row 5-256)
 
 - What: tn_dot_mxfp4_q8_0_multi (mxfp4_dot.c; EVEX VNNI, VEX VNNI and AVX2 forms) decodes a row's

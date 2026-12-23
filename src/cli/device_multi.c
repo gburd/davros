@@ -220,7 +220,7 @@ static size_t part_fixed(const MultiDev *di, const Config *cfg, const Transforme
                          const MoEConfig *mc, size_t file, int l0, int l1, int max_seq, int rows,
                          int slots) {
     if (di->tp > 1) {   /* a run: its largest rank's share */
-        DvPartSpec s = { l0, l1, slots, max_seq, rows, mc, NULL, di->attention };
+        DvPartSpec s = { l0, l1, slots, max_seq, rows, mc, NULL, di->attention, NULL };
         size_t most = 0;
         for (int r = 0; r < di->tp; r++) {
             size_t b = di->ops->tp_fixed_bytes(cfg, w, &s, r, di->tp);
@@ -230,10 +230,10 @@ static size_t part_fixed(const MultiDev *di, const Config *cfg, const Transforme
         return most;
     }
     if (di->exact) {
-        DvPartSpec s = { l0, l1, slots, max_seq, rows, mc, NULL, di->attention };
+        DvPartSpec s = { l0, l1, slots, max_seq, rows, mc, NULL, di->attention, NULL };
         return di->ops->part_fixed_bytes(di->dev, cfg, w, &s);
     }
-    const GpuPartSize ps = { l0, l1, max_seq, rows, file, di->attention, slots };
+    const GpuPartSize ps = { l0, l1, max_seq, rows, file, di->attention, slots, NULL };
     return device_part_bytes(di->ops, di->dev, cfg, w, mc, &ps);
 }
 
@@ -324,7 +324,7 @@ static int probe_cost(const MultiDev *di, int first, int last, const Config *cfg
     double t[2] = { 0, 0 };
     for (int k = 0; k < 2; k++) {
         int l0 = last ? n - len[k] : first ? 0 : (n - len[k]) / 2;
-        DvPartSpec s = { l0, l0 + len[k], 1, 64, rows, mc, NULL, di->attention };
+        DvPartSpec s = { l0, l0 + len[k], 1, 64, rows, mc, NULL, di->attention, NULL };
         DvPart *p = part_on(di, cfg, w, &s, err, cap);
         if (!p) return -1;
         t[k] = step_best(di->ops, p, rows, cfg, l0 == 0);
@@ -552,7 +552,7 @@ static void warn_if_one_beats(ApiContext *ctx, const MultiDev *d0, const Config 
     }
     if (piped && groups * slowest > list) list = groups * slowest;
     char err[256] = "";
-    DvPartSpec s = { 0, n, 1, probe_ctx, rows, mc, NULL, d0->attention };
+    DvPartSpec s = { 0, n, 1, probe_ctx, rows, mc, NULL, d0->attention, NULL };
     DvPart *one = part_on(d0, cfg, w, &s, err, sizeof(err));
     double alone = one ? step_best(d0->ops, one, rows, cfg, 1) : 0;
     if (one) d0->ops->part_free(one);
@@ -577,7 +577,7 @@ static int make_parts(ApiContext *ctx, MultiDev *d, int nd, const int *layers, c
             continue;
         }
         DvPartSpec s = { l0, l0 + layers[i], o->slots, ctx_len, o->rows, mc, NULL,
-                         d[i].attention };
+                         d[i].attention, NULL };
         char err[256] = "";
         DvPart *p = part_on(&d[i], cfg, w, &s, err, sizeof(err));
         if (!p) {

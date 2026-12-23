@@ -17,6 +17,7 @@
 #include "core/hardware_profile.h"
 #include "core/src_tensor.h"
 #include "math/simd_dispatch.h"
+#include "transformer/dflash.h"
 #include "transformer/moe_stream.h"
 
 #include <stdatomic.h>
@@ -98,8 +99,9 @@ size_t device_part_bytes(const DvBackendOps *ops, DvDevice *gd, const Config *cf
     const int n = cfg->n_layers;
     if (dv_op_has(ops, part_fixed_bytes)) {
         DvPartSpec s = { ps->l0, ps->l1, ps->slots > 0 ? ps->slots : 1, ps->max_seq, ps->rows,
-                         mc, NULL, dv_spec_attention(ops, ps->attention) };
+                         mc, NULL, dv_spec_attention(ops, ps->attention), ps->draft };
         size_t b = ops->part_fixed_bytes(gd, cfg, w, &s);
+        if (b > 0 && ps->draft && dv_op_has(ops, draft_bytes)) b += ops->draft_bytes(gd, &s);
         if (b > 0) return b;
     }
     size_t total = ps->file / (size_t)n * (size_t)(ps->l1 - ps->l0);
@@ -325,6 +327,27 @@ static int add_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d, const
     }
     register_part(ctx, ops, d, spec, p);
     return 0;
+}
+
+/* add_part with spec's DFlash draft on the part; a part that cannot hold it is made without
+ * it (the draft then runs on the CPU, ctx->draft_why says why). */
+static int add_draft_part(ApiContext *ctx, const DvBackendOps *ops, DvDevice *d,
+                          const Config *cfg, const TransformerWeights *w, DvPartSpec *spec,
+                          const char *device) {
+    if (!spec->draft) return add_part(ctx, ops, d, cfg, w, spec, device);
+    char err[256] = "";
+    DvPart *p = ops->part_create(d, cfg, w, spec, err, sizeof(err));
+    if (p) {
+        register_part(ctx, ops, d, spec, p);
+        ctx->draft_part = 1;
+        return 0;
+    }
+    static char why[320];
+    snprintf(why, sizeof(why), "the device did not take the draft: %s", err);
+    ctx->draft_why = why;
+    fprintf(stderr, "[GPU] %s; it drafts on the CPU\n", why);
+    spec->draft = NULL;
+    return add_part(ctx, ops, d, cfg, w, spec, device);
 }
 
 /* p (layers spec->l0 .. on d) as the next part; the part list owns d. */
@@ -673,7 +696,7 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
                      PlacementEntry *e, int *cut) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
     char err[256] = "";
-    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc, NULL, DV_ATTN_HEAD };
+    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc, NULL, DV_ATTN_HEAD, NULL };
     DvPart *cp = cpu->part_create(cd, cfg, w, &spec, err, sizeof(err));
     PlacementFit f[PLACEMENT_PROBE_MAX];
     double g[PLACEMENT_PROBE_MAX][2], c[PLACEMENT_PROBE_MAX][2];
@@ -849,7 +872,7 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
         cpu->close(cd);
         return -1;
     }
-    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc, NULL, DV_ATTN_HEAD };
+    DvPartSpec cs = { 0, cfg->n_layers, o->slots, fit, o->rows, mc, NULL, DV_ATTN_HEAD, NULL };
     if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) return -1;
     if (fit < ctx_len) {
         cfg->seq_len = fit;
@@ -963,8 +986,8 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
     if (target >= 2) sizes[np++] = (target + 1) / 2;
     sizes[np++] = target;
     for (int i = 0; i < 2; i++) {
-        DvPartSpec gs = { n - len[i], n, 1, 64, rows, pp->mc, NULL, pp->attention };
-        DvPartSpec cs = { 0, n - len[i], 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD };
+        DvPartSpec gs = { n - len[i], n, 1, 64, rows, pp->mc, NULL, pp->attention, NULL };
+        DvPartSpec cs = { 0, n - len[i], 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD, NULL };
         DvPart *gp = ops->part_create(pp->gd, cfg, w, &gs, err, err_cap);
         DvPart *cp = cpu->part_create(pp->cd, cfg, w, &cs, err, err_cap);
         /* Largest first: an idle GPU clocks up on it (probe_parts). */
@@ -1004,7 +1027,7 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
 static double probe_cpu_all(const PartPlan *pp, const DvBackendOps *cpu, const Config *cfg,
                             const TransformerWeights *w, int rows) {
     char err[256] = "";
-    DvPartSpec cs = { 0, cfg->n_layers, 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD };
+    DvPartSpec cs = { 0, cfg->n_layers, 1, 64, rows, pp->mc, NULL, DV_ATTN_HEAD, NULL };
     DvPart *cp = cpu->part_create(pp->cd, cfg, w, &cs, err, sizeof(err));
     if (!cp) return 0;
     double t = probe_best(cpu, cp, 1, rows, cfg, 1);
@@ -1125,7 +1148,7 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
     if (p && strcmp(p, "layers") == 0) return pp->gl < n ? "layers" : "single";
     if (pp->gl < n) return "layers";            /* auto with an explicit --gpu-layers split */
     GpuPartSize ps = { 0, n, max_seq < 256 ? max_seq : 256, o->rows, file_bytes(o->model_path),
-                       device_attention(o), o->slots };
+                       device_attention(o), o->slots, NULL };
     /* An explicit --gpu-layers all (or n or more) keeps the whole model
      * on the GPU (plan_fit may still add the CPU's own copy); only an
      * unset one lets auto split it. */
@@ -1165,6 +1188,45 @@ static const char *choose_mode(const DeviceSetupOptions *o, const Config *cfg, i
  * fits, the GPU, the CPU or both (plan_fit; the CPU alone leaves no parts
  * and the host's context as it was); with a split, pipeline or serial
  * (plan_pipeline). Returns 0, or -1 with everything closed. */
+/* Row 3-134: a DFlash draft (--draft-model) goes on the GPU part that holds the whole model
+ * when the backend takes one (draft_bytes): ps->draft is set (device_part_bytes then counts
+ * the draft at each context tried) unless the draft runs on the CPU, ctx->draft_why saying
+ * why. An optional speed feature never cuts an explicit ask: with --ctx-size and --parallel
+ * both given and the context no longer fitting room with the draft, it stays on the CPU. */
+static void draft_room(ApiContext *ctx, const DvBackendOps *ops, DvDevice *gd,
+                       const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
+                       const DeviceSetupOptions *o, GpuPartSize *ps, size_t room, int whole) {
+    ctx->draft_why = NULL;
+    ps->draft = NULL;
+    if (!ctx->draft_w || !ctx->draft_w->dflash) return;
+    if (!whole) {
+        ctx->draft_why = "the draft runs on the device only beside a part that holds the whole "
+                         "model";
+    } else if (!dv_op_has(ops, draft_bytes)) {
+        ctx->draft_why = "this device's module has no device draft";
+    } else {
+        dflash_bind(&ctx->draft_bound, ctx->draft_w, w);
+        ctx->draft_dev = (DvDraft){ ctx->draft_cfg, &ctx->draft_bound, ctx->draft_mc };
+        GpuPartSize at = *ps;
+        at.draft = &ctx->draft_dev;
+        const int fit = device_part_ctx(ops, gd, cfg, w, mc, &at, room, o->slots);
+        if (fit == 0) ctx->draft_why = "the draft does not fit beside the model on the device";
+        else if (fit < ps->max_seq && o->ctx_given && o->slots_given)
+            ctx->draft_why = "--ctx-size and --parallel leave no room for the draft on the device";
+        else ps->draft = &ctx->draft_dev;
+    }
+    if (ctx->draft_why) printf("[GPU] the DFlash draft runs on the CPU: %s\n", ctx->draft_why);
+}
+
+/* After placement: whether the one part holds the draft draft_room made room for (the part
+ * was made with it, add_part). */
+static void draft_placed(ApiContext *ctx) {
+    ctx->draft_on_part = ctx->draft_room > 0 && ctx->n_parts == 1 && ctx->draft_part;
+    if (ctx->draft_room > 0 && !ctx->draft_on_part && !ctx->draft_why)
+        ctx->draft_why = "the draft runs on the device only beside a part that holds the whole "
+                         "model";
+}
+
 static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                        int max_seq, const DeviceSetupOptions *o, PartPlan pp) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = pp.ops;
@@ -1175,9 +1237,17 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     int ctx_len = max_seq;
     {
         size_t dev = device_room(ops, gd), room = device_part_room(ops, gd, dev);
-        const GpuPartSize ps = { n_layers - gl, n_layers, max_seq, o->rows,
-                                 file_bytes(o->model_path), device_attention(o), o->slots };
+        GpuPartSize ps = { n_layers - gl, n_layers, max_seq, o->rows,
+                           file_bytes(o->model_path), device_attention(o), o->slots, NULL };
+        draft_room(ctx, ops, gd, cfg, w, mc, o, &ps, room, gl == n_layers && !data);
         ctx_len = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots);
+        if (ps.draft) {
+            const DvPartSpec ds = { ps.l0, ps.l1, o->slots, ctx_len, o->rows, mc, NULL,
+                                    dv_spec_attention(ops, ps.attention), ps.draft };
+            ctx->draft_room = ops->draft_bytes(gd, &ds);
+            printf("[GPU] the DFlash draft goes on the device: %.2f GB of its memory (weights and "
+                   "KV)\n", (double)ctx->draft_room / 1e9);
+        }
         if (ctx_len == 0) {
             fprintf(stderr, "Error: --device %s (%s): %d layer%s and the KV of %d request%s of 256 "
                     "positions need more than the %.2f GB the device has free; use a smaller "
@@ -1237,15 +1307,15 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
 
     /* Step 2: the parts, in layer order. */
     if (cd && !pp.auto_fit) {
-        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc, NULL, DV_ATTN_HEAD };
+        DvPartSpec cs = { 0, cpu_layers, o->slots, ctx_len, o->rows, mc, NULL, DV_ATTN_HEAD, NULL };
         if (add_part(ctx, cpu, cd, cfg, w, &cs, o->device) != 0) {
             ops->close(gd);
             return -1;
         }
     }
     DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows, mc, NULL,
-                      pp.attention };
-    if (add_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
+                      pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL };
+    if (add_draft_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
         device_teardown(ctx);
         return -1;
     }
@@ -1610,7 +1680,7 @@ static int probe_prompt_line(const Config *cfg, const TransformerWeights *w, con
     DvDevice *cd = cpu->open(0, err, sizeof(err));
     if (!cd) return -1;
     DvPartSpec cs = { 0, cfg->n_layers, 1, PREFILL_PROBE_ROWS[1], PREFILL_PROBE_ROWS[1], mc, NULL,
-                      DV_ATTN_HEAD };
+                      DV_ATTN_HEAD, NULL };
     DvPart *cp = cpu->part_create(cd, cfg, w, &cs, err, sizeof(err));
     double t[2] = { 0, 0 };
     for (int i = 0; cp && i < 2; i++) t[i] = probe_prompt_rows(cpu, cp, cfg, PREFILL_PROBE_ROWS[i]);
@@ -1655,7 +1725,7 @@ static int prefill_setup(ApiContext *ctx, const DvBackendOps *ops, int index, co
      * (review F4): past the cap, a prompt's later chunks run on the CPU. */
     const double wb = (double)file_bytes(o->model_path);
     int past = prefill_graph_past(cfg, wb, o->rows, max_seq);
-    DvPartSpec spec = { 0, cfg->n_layers, 1, past, o->rows, mc, NULL, DV_ATTN_HEAD };
+    DvPartSpec spec = { 0, cfg->n_layers, 1, past, o->rows, mc, NULL, DV_ATTN_HEAD, NULL };
     DvPart *p = ops->part_create(d, cfg, w, &spec, err, sizeof(err));
     if (!p) {
         fprintf(stderr, "Error: --device %s (%s): %s\n", o->device, ops->device_name(d), err);
@@ -1763,7 +1833,7 @@ static double moe_split_fixed(const DvBackendOps *ops, DvDevice *gd, const Confi
         return 0;
     }
     if (h.stream_rows != 0) h.stream_rows = 1;   /* the buffers, not the measurement */
-    DvPartSpec spec = { 0, n, 1, 256, rows, mc, &h.ffn, dv_spec_attention(ops, attention) };
+    DvPartSpec spec = { 0, n, 1, 256, rows, mc, &h.ffn, dv_spec_attention(ops, attention), NULL };
     size_t free0 = dv_device_free(ops, gd);
     DvPart *p = ops->part_create(gd, cfg, w, &spec, err, err_cap);
     size_t free1 = dv_device_free(ops, gd);
@@ -2112,7 +2182,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
                                           o->slots, max_seq, least);
         if (ctx_len > 0) {
             DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn,
-                              dv_spec_attention(ops, attention) };
+                              dv_spec_attention(ops, attention), NULL };
             p = ops->part_create(gd, cfg, w, &gs, err, sizeof(err));
         } else {
             snprintf(err, sizeof(err), "the model less the experts of %d layer%s, with its step "
@@ -2137,7 +2207,7 @@ static int moe_split_setup(ApiContext *ctx, const DvBackendOps *ops, DvDevice *g
         return -1;
     }
     DvPartSpec gs = { 0, n, o->slots, ctx_len, rows, mc, &ctx->moe_split.ffn,
-                      dv_spec_attention(ops, attention) };
+                      dv_spec_attention(ops, attention), NULL };
     /* auto's fitted split with GPU expert layers, one request a slot: the
      * shape with every layer's experts on the host instead, if faster. */
     if (grow && !mask && ctx->moe_split_n < n && o->slots <= MOE_HOST_ALL_SLOTS &&
@@ -2285,7 +2355,7 @@ static int moe_split_wanted(const DvBackendOps *ops, DvDevice *gd, const Config 
      * does not fit whole (as choose_mode's test), or when the device runs
      * no experts at all. */
     const GpuPartSize ps = { 0, cfg->n_layers, max_seq < 256 ? max_seq : 256, o->rows,
-                             file_bytes(o->model_path), device_attention(o), o->slots };
+                             file_bytes(o->model_path), device_attention(o), o->slots, NULL };
     if (!ops->supported(gd, cfg, w, mc) &&
         gpu_layers_fit(ops, gd, cfg, w, mc, ps, o->slots) >= cfg->n_layers)
         return 0;
@@ -2538,7 +2608,10 @@ static int extras_check(ApiContext *ctx, const DeviceSetupOptions *o) {
 
 int device_setup(ApiContext *ctx, Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                  ThreadPool *tp, int max_seq, const DeviceSetupOptions *o) {
+    ctx->draft_room = 0;
+    ctx->draft_part = 0;
     if (device_place(ctx, cfg, w, mc, tp, max_seq, o) != 0) return -1;
+    draft_placed(ctx);
     return extras_check(ctx, o);
 }
 

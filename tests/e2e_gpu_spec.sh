@@ -169,7 +169,8 @@ fi
 # for MODEL, or MODEL's MTP sidecar (Qwen4's mtp-*.gguf). It drafts only for a
 # request that asks: by default /v1/config says spec off with the note and
 # nothing drafts; with "speculative": true the text is --spec off's and drafts
-# are kept.
+# are kept. E2E_DEVICE_DRAFT=1 (a DFlash draft on a module with a device draft,
+# row 3-134): the note and the load line say the draft runs on the device.
 if [ -n "${E2E_HIDDEN_DRAFT:-}" ]; then
     hn=$(basename "$E2E_HIDDEN_DRAFT")
     start_server --draft-model "$E2E_HIDDEN_DRAFT" --spec-tokens 8 || exit 1
@@ -178,6 +179,12 @@ if [ -n "${E2E_HIDDEN_DRAFT:-}" ]; then
 p = json.load(sys.stdin)["features"]["parallel"]
 note = p.get("spec_note") or ""
 print(p["spec"], "on-request" if "on request" in note else note or None)')
+    hnote=$(curl -s "http://127.0.0.1:$PORT/v1/config" |
+            python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["parallel"].get("spec_note"))')
+    hdev=$(echo "$hnote" | grep -c "draft runs on the device")
+    grep -q "the DFlash draft goes on the device" "$TMP/server.log" || hdev=0
+    cp "$TMP/server.log" "$TMP/server-hidden-default.log"
     run_cases "$TMP/hidden-default.txt"
     hprop=$(curl -s "http://127.0.0.1:$PORT/metrics" |
             awk '/^davros_spec_proposed_total /{print $2}')
@@ -190,6 +197,14 @@ print(p["spec"], "on-request" if "on request" in note else note or None)')
     hkept=$(curl -s "http://127.0.0.1:$PORT/metrics" |
             awk '/^davros_spec_accepted_total /{print $2}')
     stop_server
+    if [ "${E2E_DEVICE_DRAFT:-0}" = 1 ]; then
+        if [ "$hdev" = 1 ]; then pass "$hn runs on the device (load line, /v1/config note)"
+        else
+            fail "$hn: no load line or /v1/config note says the draft runs on the device:"
+            grep -a '\[GPU\]' "$TMP/server-hidden-default.log" | head -4
+            echo "  /v1/config spec_note: $hnote"
+        fi
+    fi
     if [ "$hk" = "off on-request" ] && [ "${hprop:-1}" = 0 ] &&
        cmp -s "$TMP/off.txt" "$TMP/hidden-default.txt"; then
         pass "$hn beside the GPU, default requests: spec off with the on-request note, no drafts,\

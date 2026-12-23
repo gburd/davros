@@ -277,6 +277,17 @@ typedef struct {
     const TransformerWeights *draft_w;
     const MoEConfig          *draft_mc;
     const char               *draft_name;
+    /* Row 3-134: a DFlash draft on the one GPU part (device_setup): the
+     * device bytes placement kept for it (0: none), the draft's weights
+     * with the model's embedding and head (dflash_bind; the part reads
+     * them), draft_on_part once the one part holds it, and why it stays on
+     * the CPU when a draft is given but not on the device (NULL: none). */
+    size_t                    draft_room;
+    TransformerWeights        draft_bound;
+    DvDraft                   draft_dev;       /* the part's DvPartSpec.draft */
+    int                       draft_part;      /* the GPU part was made with the draft */
+    int                       draft_on_part;
+    const char               *draft_why;
     /* The "update" xtc_svr (GET /v1/update); main sets it up with
      * update_svr_init. Zero = no update checker. */
     UpdateSvr        update;
