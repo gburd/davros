@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: the Q8_0 16-row form under the x8 experts' KV rule (wip/w9-small6, row 5-289)
+
+- What: weights_gguf_r16_realize calls ex8_kv_ok (now taking the copies' freed mapped bytes and a
+  RepackName for its [GGUF] lines) in place of its own test, which kept GGUF rows on any change of
+  select_kv_strategy()'s tier or context. r16_freed measures what dropping the projections' pages
+  takes off loader_mapped_bytes (dense tensors count as the 2 MiB granules they touch, so a sum of
+  their sizes would overcount); ex8_need returns the experts' share-weighted bytes in its place.
+- Why: the two repacks gave different answers to one question (row 5-255's rule, ruled
+  2026-12-22): the strict test refused a Full F32 to Quantized I8 tier change at the same context,
+  and a RAM-bound cut of a context of hundreds of thousands of tokens, while it ignored the
+  --parallel pool.
+- Tests: test_gguf_loader_checks' test_r16_kv_rule (a dense Q8_0 fixture, D 256, trained for
+  65536, through ex8_load): the tier case, the sliding-window case, an explicit --ctx-size, the
+  floor from both sides, the --parallel 4 pool with and without --ctx-size, and the deferred realize;
+  the [GGUF] line's prediction equals the sizing after the load. r16_tier_child (the 1024 -> 512
+  window) still keeps rows. Plants on the c7i (8488C): the old strict test fails 8 cases, the
+  deferred refusal skipped fails its case, a summed freed count fails 5.
+- Affected: src/core/gguf_loader.c, tests/test_gguf_loader_checks.c, CHANGELOG.md.
+
 ### 2026-12-23: the scratch-kept checks run without ASan's fake stack (wip/w9-small6, row 1-82)
 
 - What: test_q4k_batch_tokens and test_q6k_matmul define __asan_default_options() as

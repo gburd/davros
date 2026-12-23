@@ -4663,10 +4663,11 @@ static void r16_room_child(void) {
     unsetenv("DAVROS_TEST_FREE_RAM");
 }
 
-/* The copies fit, but would move the KV sizing over a tier boundary (review w8-cpuk-3 F1):
+/* The copies fit, but would cut the KV sizing over a tier boundary (review w8-cpuk-3 F1):
  * select_kv_strategy gives the fixture (4096 positions) 1024 tokens above 2 GiB of room and
- * 512 at or below it. Just above 2 GiB by less than the copies' bytes the projections stay
- * GGUF rows; above 2 GiB by twice them they are repacked. */
+ * 512 at or below it, a cut below the floor of ex8_kv_ok's rule. Just above 2 GiB by less
+ * than the copies' bytes the projections stay GGUF rows; above 2 GiB by twice them they are
+ * repacked. */
 static void r16_tier_child(void) {
     map_with_room("1073741824");
     const long long need = (long long)(2 * dv_q8_0_r16_bytes(D, D) +
@@ -4747,7 +4748,7 @@ static void test_q8_0_projections_r16(void) {
     TEST_ASSERT(r16_in_child(r16_tight_child) == 0, "no R16 where it does not fit (child)");
     TEST_ASSERT(r16_in_child(r16_room_child) == 0, "no R16 where its copies do not fit (child)");
     TEST_ASSERT(r16_in_child(r16_tier_child) == 0,
-                "no R16 where its copies change the KV context (child)");
+                "no R16 where its copies cut the KV context below the floor (child)");
     TEST_ASSERT(r16_in_child(r16_defer_child) == 0, "deferred R16 (child)");
     D = 8;
 #endif
@@ -4896,13 +4897,19 @@ static long long g_ex8_last_mapped;   /* the last ex8_load's */
  * and start_parallel give it from the free count less the copies: the
  * context and the pool of kv_strategy_slots() requests. */
 static long long g_ex8_post_ctx, g_ex8_post_pool;
+/* Row 5-289: the same loads of a dense Q8_0 file whose projections take
+ * the 16-row form (test_r16_kv_rule): its path (g_ex8_path then holds
+ * it), and the copies' bytes. NULL: the x8 experts' file. */
+static const char *g_r16_path;
+static long long g_r16_need;
 
 /* Loads g_ex8_path at free_b bytes free with the true room holding pos
  * positions (0: no bound but the free count), deferred (the realize after
  * the load, as a --device CPU part) or not. Returns the routed experts'
  * type slot, the load's stdout in out. */
 static int ex8_load(long long free_b, long long pos, int defer, char *out, size_t cap) {
-    const char *path = g_ex8_cfg.seq_len == EX8T_SMALL ? g_ex8_small : g_ex8_path;
+    const char *path = g_r16_path ? g_r16_path
+                     : g_ex8_cfg.seq_len == EX8T_SMALL ? g_ex8_small : g_ex8_path;
     const long long per = (long long)kv_strategy_bytes_per_token(&g_ex8_cfg, &g_ex8_mc);
     const long long scratch = (long long)spec_batch_scratch_bytes(&g_ex8_cfg, &g_ex8_mc, 128);
     const long long mine = defer ? 0 : g_ex8_rows_mapped;
@@ -4923,10 +4930,10 @@ static int ex8_load(long long free_b, long long pos, int defer, char *out, size_
     g_ex8_post_ctx = g_ex8_post_pool = 0;
     if (load_gguf_model(&M, path, false, 8, NULL, false) == TN_OK) {
         if (defer) (void)weights_gguf_r16_realize(M.gguf_store, 0, 1);
-        type = M.weights.expert_w13_quant_per_layer[0];
+        type = g_r16_path ? M.weights.wq_type[0] : M.weights.expert_w13_quant_per_layer[0];
         g_ex8_last_mapped = (long long)kv_strategy_mapped() - base;
-        if (type == TN_MOE_TYPE_Q4K_X8) {
-            const long long left = free_b - EX8T_NEED;
+        if (type == (g_r16_path ? WEIGHT_TYPE_Q8_0_R16 : TN_MOE_TYPE_Q4K_X8)) {
+            const long long left = free_b - (g_r16_path ? g_r16_need : EX8T_NEED);
             g_ex8_post_ctx = select_kv_strategy(&g_ex8_cfg, left, &g_ex8_mc).max_seq_len;
             const long long b = kv_strategy_budget_tokens(&g_ex8_cfg, &g_ex8_mc, left);
             const long long all = g_ex8_post_ctx * kv_strategy_slots();
@@ -4953,16 +4960,20 @@ static int ex8_load(long long free_b, long long pos, int defer, char *out, size_
 /* Whether a kept x8 load's [GGUF] line in out predicted no more context
  * and pool than the sizing after the load gives (g_ex8_post_*): a
  * prediction above it would take the copies and leave the server below
- * the floor. 1 when out has no such line. */
+ * the floor. The 16-row form's prediction measures the mapped bytes the
+ * copies release (r16_freed), so there it must be the sizing itself
+ * (g_pred_exact). 1 when out has no such line. */
+static int g_pred_exact;
 static int ex8_pred_ok(const char *out) {
-    const char *l = strstr(out, "x8 form: max context ");
+    const char *l = strstr(out, " form: max context ");
     long long a = 0, b = 0, pa = 0, pb = 0;
     if (!l) return 1;
-    if (sscanf(l, "x8 form: max context %lld -> %lld tokens, pool %lld -> %lld", &a, &b, &pa,
+    if (sscanf(l, " form: max context %lld -> %lld tokens, pool %lld -> %lld", &a, &b, &pa,
                &pb) != 4)
         return 0;
     printf("  predicted context %lld pool %lld; after the load %lld, %lld\n", b, pb,
            g_ex8_post_ctx, g_ex8_post_pool);
+    if (g_pred_exact) return b == g_ex8_post_ctx && pb == g_ex8_post_pool;
     return b <= g_ex8_post_ctx && pb <= g_ex8_post_pool;
 }
 
@@ -5074,6 +5085,87 @@ static void test_x8_experts_kv_rule(void) {
                 "the x8 experts' copies follow the KV rule (child)");
     unlink(path);
     unlink(small);
+    free_bufs();
+    free(h);
+    D = 8;
+}
+
+/* Row 5-289: the 16-row form's cases of ex8_kv_ok's rule, on a dense
+ * fixture whose six Q8_0 projections (attn_q and attn_output 256 x 256,
+ * attn_k and attn_v 128 x 256, gate and up 16 x 256) take g_r16_need bytes
+ * in the form, trained for 65536 tokens of 1024 bytes a position. Each
+ * case is one of test_x8_experts_kv_rule's. */
+static void r16_kv_rule_child(void) {
+    map_with_room("1073741824");
+    setenv("DAVROS_TEST_RECLAIM", "0", 1);
+    const long long gib = 1024LL * 1024 * 1024, need = g_r16_need;
+    static char out[16384];
+    const int rows = WEIGHT_TYPE_Q8_0, r16 = WEIGHT_TYPE_Q8_0_R16;
+    g_pred_exact = 1;
+    TEST_ASSERT(ex8_load(need, 0, 0, out, sizeof(out)) == rows,
+                "r16: rows where the copies do not fit");
+    g_ex8_rows_mapped = g_ex8_last_mapped;
+    TEST_ASSERT(ex8_load(32 * gib + need / 2, 0, 0, out, sizeof(out)) == r16 &&
+                    strstr(out, "sizing tier Full F32 -> Quantized I8: kept") && ex8_pred_ok(out),
+                "r16: the sizing tier's label changes at one context: R16, both tiers printed");
+    TEST_ASSERT(ex8_load(8 * gib + need / 2, 0, 0, out, sizeof(out)) == rows &&
+                    strstr(out, "the trained context would no longer fit"),
+                "r16: the copies would leave a sliding window of 1024: GGUF rows kept");
+    KVStrategyOptions ko = { 40000, 0.0f, KV_TYPE_F32, NULL, 0 };
+    kv_strategy_set_options(&ko);
+    TEST_ASSERT(ex8_load(16 * gib, 40000 + 1, 0, out, sizeof(out)) == rows &&
+                    strstr(out, "the --ctx-size asked would be cut"),
+                "r16: an explicit --ctx-size is never cut: GGUF rows kept");
+    kv_strategy_set_options(NULL);
+    TEST_ASSERT(ex8_load(16 * gib, 50000, 0, out, sizeof(out)) == r16 &&
+                    strstr(out, "16-row form: max context 50000 -> ") && ex8_pred_ok(out),
+                "r16: a RAM-bound context cut above the floor: R16, the cut printed");
+    TEST_ASSERT(ex8_load(16 * gib, 32768 + 1, 0, out, sizeof(out)) == rows &&
+                    strstr(out, "the cut falls below the floor"),
+                "r16: a RAM-bound context cut below 32768 tokens: GGUF rows kept");
+    kv_strategy_set_slots(4);
+    TEST_ASSERT(ex8_load(16 * gib, 4 * 65536 + 1, 0, out, sizeof(out)) == r16 &&
+                    strstr(out, "pool 262144 -> ") && ex8_pred_ok(out),
+                "r16: --parallel 4 trained contexts, no --ctx-size: R16, the pool cut printed");
+    ko.ctx_size = 40000;
+    kv_strategy_set_options(&ko);
+    TEST_ASSERT(ex8_load(16 * gib, 4 * 40000 + 1, 0, out, sizeof(out)) == rows &&
+                    strstr(out, "the --ctx-size x --parallel asked would no longer fit"),
+                "r16: --ctx-size 40000 --parallel 4 fit only without the copies: GGUF rows kept");
+    kv_strategy_set_options(NULL);
+    kv_strategy_set_slots(1);
+    TEST_ASSERT(ex8_load(16 * gib, 50000, 1, out, sizeof(out)) == rows &&
+                    strstr(out, "the KV cache was sized before the copies"),
+                "r16: a deferred realize (sized from the rows) cuts nothing: GGUF rows kept");
+    unsetenv("DAVROS_TEST_RECLAIM");
+}
+
+static void test_r16_kv_rule(void) {
+    if (!tn_q8_0_r16_ok() || !kv_strategy_counts_mapped()) {
+        printf("  (no AVX-512 VNNI R16 kernels, or the free count leaves mapped pages out) "
+               "skipped\n");
+        return;
+    }
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                         "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" };
+    D = 256;
+    GGUFHeader *h = build_llama("llama", 0);
+    for (int i = 0; i < 6; i++) to_q8_0(h, proj[i]);
+    set_meta(h, "context_length", 65536);
+    g_r16_need = (long long)(2 * dv_q8_0_r16_bytes(D, D) + 2 * dv_q8_0_r16_bytes(D, D / H) +
+                             2 * dv_q8_0_r16_bytes(D, FF));
+    TEST_ASSERT(config_from_gguf(&g_ex8_cfg, h) == TN_OK &&
+                    moe_config_from_gguf(&g_ex8_mc, h) == TN_OK &&
+                    kv_strategy_bytes_per_token(&g_ex8_cfg, &g_ex8_mc) == 1024,
+                "r16 KV fixture's config (1024 KV bytes a position)");
+    const char *path = tn_test_tmp("r16_kv_rule.gguf");
+    TEST_ASSERT(write_header(h, path) == 0, "r16 KV fixture written");
+    g_r16_path = path;
+    TEST_ASSERT(r16_in_child(r16_kv_rule_child) == 0,
+                "the 16-row copies follow the KV rule (child)");
+    g_r16_path = NULL;
+    unlink(path);
     free_bufs();
     free(h);
     D = 8;
@@ -10299,6 +10391,7 @@ int main(void) {
 #if defined(__linux__)
     RUN_TEST(test_q4k_x8_releases_file_pages);
     RUN_TEST(test_x8_experts_kv_rule);
+    RUN_TEST(test_r16_kv_rule);
 #endif
     RUN_TEST(test_llama_fixture_loads);
     RUN_TEST(test_wrong_projection_shape_fails);
