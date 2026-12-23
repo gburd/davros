@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-23: test_cu_model's CPU reference runs routed experts on F32 activations (wip/w9-small6, row 1-84)
+
+- What: cpu_weights' reference (experts_to_f32) holds every routed expert as an F32 copy, its
+  types GGUF_TYPE_F32, when the model has quantized experts, as test_vk_model's cpu_weights does.
+- Why: the CPU's fused expert executor dots Q8_0, Q5 and K-quant experts on 8-bit activations,
+  while moe_split and moe_device run the device part with q8_act off (F32 activations), so the
+  reference measured the activations' rounding: GigaChat3.1-10B-A1.8B Q8_0 failed part 18's
+  clear-row argmax on that alone (w9-gpufam6).
+- Cost and guard: the copies are 4 bytes a weight (37.7 GB for GigaChat3.1's 9.4 B expert
+  weights). f32_experts_fit makes them only when 1.5x their bytes are free (tn_get_free_ram);
+  otherwise the parts that compare a MoE model's rows with the CPU (part 18's rows, parts 21 and
+  22, taps) skip and print the bytes and the free memory, and the device-only checks still run.
+  The MoE split's rows compare against the CPU's own experts (cpu_weights_host_experts), since
+  the split's host layers run them as the server does.
+- Tests: thor (RTX PRO 4000, sm_120), GigaChat3.1 Q8_0: master 282/284 (part 18's clear-row
+  argmax 4 of 5, median 2.66e-2; taps fail), this test passes (median 5.12e-4, argmax 8/8);
+  Qwen3-0.9B-A0.6B Q4_K_M master 288/289 (taps), this one passes. A plant that skips the copies
+  fails part 18 on GigaChat; one that reads 16 GB free skips with the reason.
+- Affected: tests/test_cu_model.c.
+
 ### 2026-12-23: --isolate-engine on Windows (row 2-17)
 
 - What: engine_child_supported() and the Windows refusal are gone; the engine process's

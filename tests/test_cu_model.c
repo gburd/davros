@@ -7,8 +7,10 @@
  * The CPU reference runs F32 activations for Q8_0 (tn_q8_0_f32_activations),
  * the Q8_0 the GPU converts Q4_0..Q5_1 and Q2_K..Q5_K to (dv_to_q8_0), and
  * Q4_K and Q6_K projections dequantized to F32 (its K-quant kernels round
- * activations to 8 bits; the GPU does not), and rounds each position it
- * stores in its KV cache to F16, as the GPU's cache holds it. Checked:
+ * activations to 8 bits; the GPU does not), and a MoE model's routed experts
+ * dequantized to F32 (its fused expert executor rounds them so too), and rounds
+ * each position it stores in its KV cache to F16, as the GPU's cache holds it.
+ * Checked:
  *   1. single rows (GEMV), positions 0..7: every logit within
  *      KV16_MAX_DIFF of the CPU's range, same argmax;
  *   2. an 8-row prefill (cuBLAS, f16 inputs) of another slot: its last
@@ -290,8 +292,9 @@ static void cpu_kv_to_f16(RunState *s, const Config *cfg, int pos) {
         }
 }
 
-/* The CPU reference weights: the model's own, but K-quant projections
- * dequantized to F32 (see the header). R's arrays are freed at exit. */
+/* The CPU reference weights: the model's own, but K-quant projections and
+ * routed experts dequantized to F32 (see the header). R's arrays are freed
+ * at exit. */
 static TransformerWeights R;
 
 /* One projection set's reference copy (cpu_weights): *fs and *ts become
@@ -342,6 +345,70 @@ static int converted_type(int t) {
            dv_q8_0_source_type(t) >= 0;
 }
 
+/* R's routed experts as F32 copies, their types GGUF_TYPE_F32, as test_vk_model's
+ * cpu_weights makes them: the CPU's fused executor dots Q8_0, Q5 and K-quant experts on
+ * 8-bit activations, while the device's parts run them on F32 ones once a test turns
+ * q8_act off (moe_split's and moe_device's rows), so a reference that kept the file's
+ * experts would measure the activations' rounding. The copies take 4 bytes a weight. */
+static void experts_to_f32(LoadedModel *M) {
+    const TransformerWeights *w = &M->weights;
+    const MoEConfig *mc = &M->moe_config;
+    const int L = M->config.n_layers, ne = mc->num_experts;
+    const size_t e = (size_t)M->config.dim * mc->expert_hidden_dim;
+    tn_i8 ****es[3] = { &R.moe_w1, &R.moe_w3, &R.moe_w2 };
+    tn_i8 ***src[3] = { w->moe_w1, w->moe_w3, w->moe_w2 };
+    const int *st[3] = { w->expert_w13_quant_per_layer, w->expert_w13_quant_per_layer,
+                         w->expert_w2_quant_per_layer };
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        *es[i] = (tn_i8 ***)calloc((size_t)L, sizeof(tn_i8 **));
+        ok = ok && *es[i];
+        for (int l = 0; *es[i] && l < L; l++) {
+            /* DeepSeek's leading dense layers have no experts. */
+            if (!src[i][l] || !moe_layer_is_moe(mc, l)) continue;
+            (*es[i])[l] = (tn_i8 **)calloc((size_t)ne, sizeof(tn_i8 *));
+            ok = ok && (*es[i])[l];
+            for (int x = 0; (*es[i])[l] && x < ne; x++) {
+                float *f = (float *)malloc(e * sizeof(float));
+                ok = ok && f && gguf_dequant(f, src[i][l][x], st[i][l], e) == 0;
+                (*es[i])[l][x] = (tn_i8 *)f;
+            }
+        }
+    }
+    TEST_ASSERT(ok, "the F32 reference experts");
+    R.expert_w13_quant_per_layer = (int *)calloc((size_t)L, sizeof(int));   /* F32 == 0 */
+    R.expert_w2_quant_per_layer = (int *)calloc((size_t)L, sizeof(int));
+    R.expert_w13_quant_type = R.expert_w2_quant_type = GGUF_TYPE_F32;
+}
+
+/* Why the CPU reference has no F32 experts (experts_to_f32 did not fit the host's free
+ * memory), or NULL: then the parts that compare a MoE model's rows against the CPU skip
+ * with it, and their rounding of 8-bit expert activations does not pass for a device
+ * error (GigaChat3.1-10B Q8_0's copies take 37.7 GB; a 16 GB host OOM-killed
+ * test_vk_model's). */
+static char g_no_f32_experts[160];
+
+static int cpu_ref_skips(const char *what) {
+    if (!g_no_f32_experts[0]) return 0;
+    printf("  (%s) %s skipped\n", g_no_f32_experts, what);
+    return 1;
+}
+
+/* Whether experts_to_f32's copies fit: their bytes and half again (the host's own
+ * copy of the model, the KV, the device's staging) within the free memory. */
+static int f32_experts_fit(const LoadedModel *M) {
+    const MoEConfig *mc = &M->moe_config;
+    int moe_layers = 0;
+    for (int l = 0; l < M->config.n_layers; l++) moe_layers += moe_layer_is_moe(mc, l);
+    const double need = 3.0 * 4.0 * (double)M->config.dim * mc->expert_hidden_dim *
+                        mc->num_experts * moe_layers;
+    const double fr = (double)tn_get_free_ram();
+    if (fr < 0 || need * 1.5 <= fr) return 1;
+    snprintf(g_no_f32_experts, sizeof(g_no_f32_experts),
+             "the F32 reference experts take %.1f GB, %.1f GB free", need / 1e9, fr / 1e9);
+    return 0;
+}
+
 static const TransformerWeights *cpu_weights(LoadedModel *M) {
     static int built;
     TransformerWeights *w = &M->weights;
@@ -364,8 +431,14 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             kq |= converted_type(w->g4->gate_type[l]) || converted_type(w->g4->proj_type[l]);
     }
     if (c->ple_dim > 0 && w->g4) kq |= converted_type(w->g4->model_proj_type[0]);
+    const int moe = mc->is_moe && w->has_expert_quant && w->expert_w13_quant_per_layer &&
+                    w->expert_w2_quant_per_layer;
+    for (int l = 0; moe && l < L; l++)
+        kq |= w->expert_w13_quant_per_layer[l] != GGUF_TYPE_F32 ||
+              w->expert_w2_quant_per_layer[l] != GGUF_TYPE_F32;
     if (!kq) return w;
     R = *w;
+    if (moe && f32_experts_fit(M)) experts_to_f32(M);
     tn_i8 ***fs[7] = { &R.wq, &R.wk, &R.wv, &R.wo, &R.w1, &R.w2, &R.w3 };
     int **ts[7] = { &R.wq_type, &R.wk_type, &R.wv_type, &R.wo_type, &R.w1_type, &R.w2_type, &R.w3_type };
     for (int i = 0; i < 7; i++) {
@@ -452,10 +525,38 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     return &R;
 }
 
-static const float *cpu_step(LoadedModel *M, ThreadPool *tp, int tok, int pos) {
-    const float *l = transformer_forward(tok, pos, &M->config, cpu_weights(M), M->state, &M->moe_config, tp);
+/* cpu_step() on the reference weights w. */
+static const float *cpu_step_with(LoadedModel *M, ThreadPool *tp, const TransformerWeights *w,
+                                  int tok, int pos) {
+    const float *l = transformer_forward(tok, pos, &M->config, w, M->state, &M->moe_config, tp);
     cpu_kv_to_f16(M->state, &M->config, pos);
     return l;
+}
+
+static const float *cpu_step(LoadedModel *M, ThreadPool *tp, int tok, int pos) {
+    return cpu_step_with(M, tp, cpu_weights(M), tok, pos);
+}
+
+/* cpu_weights' set with the model's own routed experts: the MoE split's reference,
+ * whose host layers run the CPU's experts as the server does (8-bit activations),
+ * not the device's F32-activation ones. */
+static const TransformerWeights *cpu_weights_host_experts(LoadedModel *M) {
+    static TransformerWeights RH;
+    static int built;
+    const TransformerWeights *w = &M->weights, *r = cpu_weights(M);
+    if (r == w) return w;
+    if (!built) {
+        built = 1;
+        RH = *r;
+        RH.moe_w1 = w->moe_w1;
+        RH.moe_w3 = w->moe_w3;
+        RH.moe_w2 = w->moe_w2;
+        RH.expert_w13_quant_per_layer = w->expert_w13_quant_per_layer;
+        RH.expert_w2_quant_per_layer = w->expert_w2_quant_per_layer;
+        RH.expert_w13_quant_type = w->expert_w13_quant_type;
+        RH.expert_w2_quant_type = w->expert_w2_quant_type;
+    }
+    return &RH;
 }
 
 /* cpu_weights' set with the Q4_K and Q6_K projections kept as the model's
@@ -2319,7 +2420,7 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
             unsigned char w1 = 1;
             e[pos] = 1;
             TEST_ASSERT(fwd(p, &toks[pos], &pos, &slot, &w1, 1, gl) == 0, "a MoE split step");
-            const float *cl = cpu_step(M, tp, toks[pos], pos);
+            const float *cl = cpu_step_with(M, tp, cpu_weights_host_experts(M), toks[pos], pos);
             e[pos] = rel_l2(gl, cl, V);
             printf(" %.1e/%.1e", e[pos], max_diff(gl, cl, V));
             same_top += argmax(gl, V) == argmax(cl, V);
@@ -2530,6 +2631,7 @@ static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp);
 static void recurrent_slots(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     enum { S = 4, P = 23, C = 5 };
     if (!M->moe_config.has_linear_attn) return;
+    if (M->moe_config.is_moe && cpu_ref_skips("recurrent slots")) return;
     char err[256] = "";
     const int V = M->config.vocab_size;
     CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
@@ -2609,6 +2711,7 @@ static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     const Config *c = &M->config;
     const int q4 = M->weights.q4 != NULL, nl = c->n_layers, dim = c->dim;
     if (nl < 3) return;
+    if (M->moe_config.is_moe && cpu_ref_skips("taps")) return;
     const int wide = q4 ? M->weights.q4->hc * dim : dim;
     char err[256] = "";
     CuModel *g = cu_model_create(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 1, 64, R, err,
@@ -3016,6 +3119,7 @@ static void qsa_sparse(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         printf("  (no indexer whose budget a %d-token prompt passes) part 22 skipped\n", P);
         return;
     }
+    if (mc->is_moe && cpu_ref_skips("part 22")) return;
     char err[256] = "";
     const int V = M->config.vocab_size;
     CuModel *g = cu_model_create(d, &M->config, &M->weights, mc, 0, M->config.n_layers, 2, 128, 16,
@@ -3111,39 +3215,43 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     check_part_bytes("MoE on the device", want, cu_model_device_bytes(p), f0 > f1 ? f0 - f1 : 0,
                      cu_model_arena_unused(p), cu_model_small_allocs(p));
     cu_model_set_q8_activations(p, 0);
-    static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
-    double e[8];
-    int same_top = 0, clear = 0, clear_same = 0;
-    M->state->current_pos = 0;
-    for (int pos = 0; pos < 8; pos++) {
-        int slot = 0;
-        unsigned char w1 = 1;
-        TEST_ASSERT(fwd(p, &toks[pos], &pos, &slot, &w1, 1, one) == 0,
-                    "a MoE step on the device");
-        const float *cl = cpu_step(M, tp, toks[pos], pos);
-        e[pos] = rel_l2(one, cl, V);
-        same_top += argmax(one, V) == argmax(cl, V);
-        /* A row whose CPU top two are farther apart than SPLIT_MAX_REL of
-         * its logits' RMS (the error the median bound accepts, spread over
-         * every logit) must keep its argmax; a closer pair may part. */
-        const int top = argmax(cl, V);
-        double ss = 0, second = -1e30;
-        for (int i = 0; i < V; i++) {
-            ss += (double)cl[i] * cl[i];
-            if (i != top && cl[i] > second) second = cl[i];
+    if (!cpu_ref_skips("part 18's rows against the CPU")) {
+        static const int toks[8] = { 1, 504, 3458, 314, 260, 3575, 282, 4649 };
+        double e[8];
+        int same_top = 0, clear = 0, clear_same = 0;
+        M->state->current_pos = 0;
+        for (int pos = 0; pos < 8; pos++) {
+            int slot = 0;
+            unsigned char w1 = 1;
+            TEST_ASSERT(fwd(p, &toks[pos], &pos, &slot, &w1, 1, one) == 0,
+                        "a MoE step on the device");
+            const float *cl = cpu_step(M, tp, toks[pos], pos);
+            e[pos] = rel_l2(one, cl, V);
+            same_top += argmax(one, V) == argmax(cl, V);
+            /* A row whose CPU top two are farther apart than SPLIT_MAX_REL of
+             * its logits' RMS (the error the median bound accepts, spread over
+             * every logit) must keep its argmax; a closer pair may part. */
+            const int top = argmax(cl, V);
+            double ss = 0, second = -1e30;
+            for (int i = 0; i < V; i++) {
+                ss += (double)cl[i] * cl[i];
+                if (i != top && cl[i] > second) second = cl[i];
+            }
+            if (cl[top] - second > SPLIT_MAX_REL * sqrt(ss / V)) {
+                clear++;
+                clear_same += argmax(one, V) == top;
+            }
         }
-        if (cl[top] - second > SPLIT_MAX_REL * sqrt(ss / V)) {
-            clear++;
-            clear_same += argmax(one, V) == top;
-        }
+        qsort(e, 8, sizeof(e[0]), cmp_double);
+        printf("  MoE on the device, single rows vs the CPU: relative L2 median %.2e, worst %.2e; "
+               "argmax the same at %d of 8 (%d of the %d without a near tie)\n", e[4], e[7],
+               same_top, clear_same, clear);
+        TEST_ASSERT(e[4] < SPLIT_MAX_REL,
+                    "MoE on the device: the median row within SPLIT_MAX_REL");
+        TEST_ASSERT(clear >= 3 && clear_same == clear,
+                    "MoE on the device: the CPU's argmax at every row without a near tie, "
+                    "3 or more");
     }
-    qsort(e, 8, sizeof(e[0]), cmp_double);
-    printf("  MoE on the device, single rows vs the CPU: relative L2 median %.2e, worst %.2e; "
-           "argmax the same at %d of 8 (%d of the %d without a near tie)\n", e[4], e[7],
-           same_top, clear_same, clear);
-    TEST_ASSERT(e[4] < SPLIT_MAX_REL, "MoE on the device: the median row within SPLIT_MAX_REL");
-    TEST_ASSERT(clear >= 3 && clear_same == clear,
-                "MoE on the device: the CPU's argmax at every row without a near tie, 3 or more");
     int S = cu_model_same_kernel_rows(p, 1);
     if (S > S_MAX) S = S_MAX;   /* the slots */
     TEST_ASSERT(S >= 1 && S <= S_MAX, "MoE on the device: same_kernel_rows within the part's rows");
