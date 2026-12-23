@@ -185,7 +185,7 @@ it. "Not planned" is a decision, not a gap in this list.
 | Mamba, encoders on the GPU | 5.14 |
 | Gemma 2, 3n and 4 (26B and E2B/E4B), Phi, Llama 4, Mamba and Nemotron-H on the GPU (GPT-OSS and Gemma 3 run there since 2026-12-12, Gemma 4 31B since 2026-12-14, Qwen3.5/3.6 and Qwen4 since 2026-12-18) | 5.2 (rows 5-13, 5-243) |
 | The REPL on a GPU `--device` (the CLI's `--prompt` runs there since 2026-12-11) | 5.2 (row 5-225) |
-| EAGLE-3, DFlash 2 and DSpark drafts, and a draft that runs on the GPU (MTP and nextn drafts done 2026-12-11, DFlash on the CPU 2026-12-21, beside GPU parts on request 2026-12-22) | 3.7 (rows 5-200, 3-113, 3-134) |
+| EAGLE-3, DFlash 2 and DSpark drafts, and a draft on Vulkan (MTP and nextn drafts done 2026-12-11, DFlash on the CPU 2026-12-21, beside GPU parts on request 2026-12-22, on the CUDA part 2026-12-23) | 3.7 (rows 5-200, 3-113, 3-134) |
 | Audio endpoints (`/v1/rerank` and `/v1/systemone` done 2026-11-25) | 3.24 |
 | HTTP keep-alive; a bind address for HTTPS off-host | 3.20 |
 | OTLP traces | 3.26 |
@@ -748,6 +748,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    0.72-0.91x of `--spec off`), so beside a GPU part it drafts only for a request that sends
    `"speculative": true`; every other request runs at `--spec off`'s speed (DFlash 1.000/0.998/
    0.999x at 1/4/16 requests) and `/v1/config` says so. Open: the draft on the device (3-134).)
+   (**2026-12-23**, row 3-134: with `--device cuda` the DFlash draft runs on the GPU part beside the
+   target: its weights and per-slot KV live in the part, sharing the target's embedding and head,
+   and the block pass, head and argmax run there after the host's verify. thor, Qwen3-4B Q8_0 with
+   z-lab's draft at 16 slots: a request that sends `"speculative": true` runs 2.10x / 1.54x / 0.98x
+   `--spec off` at 1 / 4 / 16 requests; default requests 1.000x. The draft adds 2.7 GB of GPU memory
+   and stays opt-in while the 16-request cell is below 1.0x. Open: Vulkan, the draft's KV in paged
+   blocks, and the context pass skipped for slots the policy does not draft.)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M) (**2026-11-22**: `--engines N` built: each
