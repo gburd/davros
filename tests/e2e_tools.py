@@ -74,13 +74,19 @@ def check(ok, label, detail=""):
         print(f"  [FAIL] {label} {detail}")
 
 
+# tags takes up to 4: with "maxItems": 3 Gemma 4 26B-A4B (on the CPU and every device) wants
+# a fourth tag after the third, and the schema's last property and additionalProperties false
+# leave it nothing but the tail: 'ist' (-17.05) just above '"]' (-17.34), so greedy repeated
+# "minimalististist..." to max_tokens. The grammar was right (llama.cpp closes the array
+# there, 0.3 nats apart 17 nats down); a cap of 3 tested only that tail. Without a cap
+# Qwen3-0.6B lists tags until max_tokens, so the cap stays.
 PERSON = {
     "type": "object",
     "properties": {
         "name": {"type": "string", "minLength": 1, "maxLength": 40},
         "age": {"type": "integer"},
         "city": {"type": "string", "enum": ["Paris", "London", "Tokyo"]},
-        "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+        "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
     },
     "required": ["name", "age", "city"],
     "additionalProperties": False,

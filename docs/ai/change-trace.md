@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-22. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-22: e2e_tools' PERSON schema takes 4 tags (wip/w9-small5, row 5-273)
+
+- What: the tags array of tests/e2e_tools.py's PERSON schema has maxItems 4 (was 3); the comment
+  says why. Without a cap Qwen3-0.6B lists tags until max_tokens.
+- Why: Gemma 4 26B-A4B on the CPU, CUDA and Vulkan wants a fourth tag after the third; with
+  maxItems 3 the schema's last property and additionalProperties false leave it only tail
+  tokens, 'ist' (-17.05) just above '"]' (-17.34), so greedy repeated "minimalististist..." to
+  max_tokens. The grammar is right (w9-p0ev's probe: it takes '"]', '"]}' and refuses '"],');
+  llama.cpp closes the array there, a 0.3-nat difference 17 nats down the tail.
+- Tests: arnold CPU, Gemma 4 26B-A4B UD-Q4_K_M, `e2e_tools.sh schema`, --ctx-size 4096
+  --parallel 2: master's test 3/2 (the loop, finish length), this one 5/0; `schema tools
+  reasoning` on Qwen3-0.6B and Qwen3.5-0.8B 30/0 each.
+- Affected: tests/e2e_tools.py.
+
 ### 2026-12-22: E2E_KEEP_LOGS, and e2e_models counts a crash request's deaths (wip/w9-small5, row 1-79)
 
 - What: tests/e2e_keep.sh (sourced by e2e_server_io and e2e_models) copies $TMP/server.log to
