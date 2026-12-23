@@ -3416,15 +3416,38 @@ static __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + ex
 
 /* A block per (row, stream): out's stream s = rmsnorm(x's stream s) by
  * gamma's stream s (qwen4.c hc_norm). out may be x. */
+/* As rmsnorm_kernel, four of a thread's loads in flight and its squares
+ * summed in index order: the one-at-a-time loop's bits. */
 __global__ void hc_norm_kernel(const float *x, const float *gamma, float *out, int hc, int dim,
                                float eps) {
     const size_t o = (size_t)blockIdx.x * dim;   /* block = row * hc + stream */
     const float *g = gamma + (size_t)(blockIdx.x % hc) * dim;
+    const float *xr = x + o;
+    const int B = (int)blockDim.x;
     float ss = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += x[o + i] * x[o + i];
+    int i = threadIdx.x;
+    for (; i + 3 * B < dim; i += 4 * B) {
+        const float a = xr[i], b = xr[i + B], c = xr[i + 2 * B], e = xr[i + 3 * B];
+        ss += a * a;
+        ss += b * b;
+        ss += c * c;
+        ss += e * e;
+    }
+    for (; i < dim; i += B) ss += xr[i] * xr[i];
     ss = block_sum(ss);
     const float sc = 1.0f / sqrtf(ss / (float)dim + eps);
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) out[o + i] = x[o + i] * sc * g[i];
+    i = threadIdx.x;
+    for (; i + 3 * B < dim; i += 4 * B) {
+        float v[4], w[4];
+#pragma unroll
+        for (int t = 0; t < 4; t++) {
+            v[t] = xr[i + t * B];
+            w[t] = g[i + t * B];
+        }
+#pragma unroll
+        for (int t = 0; t < 4; t++) out[o + i + t * B] = v[t] * sc * w[t];
+    }
+    for (; i < dim; i += B) out[o + i] = xr[i] * sc * g[i];
 }
 
 extern "C" int cu_hc_norm(void *st, const float *x, const float *gamma, float *out, int rows,

@@ -59,7 +59,8 @@
  *   8. the norm and the SiLU-multiply with F16 outputs (cu_rmsnorm_h,
  *      cu_act_mul_h): the F16 has cu_f32_to_f16's bits of cu_rmsnorm's and
  *      cu_act_mul's F32, saturated at 65504, and the F32 they write (only
- *      the rows or elements asked for) has those functions' bits;
+ *      the rows or elements asked for) has those functions' bits; cu_rmsnorm
+ *      and cu_hc_norm against a host model of their summation order;
  *  10. the Gated DeltaNet scan (cu_q35_delta, a block per v-head and slot)
  *      and short conv (cu_q35_conv, the rows in parallel) on a step of
  *      three slots: the outputs, states and histories of cu_q35_delta_ref
@@ -1716,6 +1717,23 @@ static void f16_out_parts(void) {
             model &= memcmp(m, a + (size_t)r * N, sizeof(m)) == 0;
         }
         TEST_ASSERT(model, "cu_rmsnorm: each row has the one-at-a-time loop's bits");
+        /* cu_hc_norm (Qwen4's stream norm) the same, its rows as 5 streams
+         * of one row, each with w as its gamma. */
+        float *gm = (float *)malloc((size_t)R * N * 4), *hn = (float *)malloc(E * 4);
+        float *gm_d = NULL, *hn_d = (float *)dev_copy(NULL, E * 4);
+        int hc_ok = gm && hn && hn_d;
+        for (int r = 0; hc_ok && r < R; r++) memcpy(gm + (size_t)r * N, w, N * 4);
+        hc_ok = hc_ok && (gm_d = (float *)dev_copy(gm, (size_t)R * N * 4)) != NULL &&
+                cu_hc_norm(NULL, x_d, gm_d, hn_d, 1, R, N, 1e-5f) == 0 &&
+                cudaMemcpy(hn, hn_d, E * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int r = 0; hc_ok && r < R; r++) {
+            float m[N];
+            rmsnorm_model(x + (size_t)r * N, w, m, N, 1e-5f);
+            hc_ok &= memcmp(m, hn + (size_t)r * N, sizeof(m)) == 0;
+        }
+        TEST_ASSERT(hc_ok, "cu_hc_norm: each stream has the one-at-a-time loop's bits");
+        cudaFree(gm_d); cudaFree(hn_d);
+        free(gm); free(hn);
         for (size_t i = (size_t)R32 * N; i < E; i++) {
             uint32_t v;
             memcpy(&v, &b[i], 4);
