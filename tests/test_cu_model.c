@@ -137,6 +137,7 @@
 #include "core/run_state.h"
 #include "kv_cache/sliding_window.h"
 #include "speculative/spec_scratch.h"
+#include "transformer/dflash.h"
 #include "engine/host_ffn.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
@@ -2704,6 +2705,125 @@ static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     cu_model_free(g);
 }
 
+/* Part 24 (row 3-134): a DFlash draft on the part's device (DAVROS_TEST_DFLASH, a draft for
+ * the test's model). A step of R rows keeps the draft's taps; cu_model_draft_ctx writes the
+ * context rows of rows 1, 3 and 4 (the rows a verify kept) into slot 1 at positions 0..2, and
+ * every draft layer's K and V there match dflash_inject's from the CPU's taps of the same
+ * rows within F16's rounding and the GPU-CPU distance. A planted BF16 weight past F16's range
+ * saturates and is counted. */
+static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
+    enum { R = 8, NK = 3 };
+    const char *path = getenv("DAVROS_TEST_DFLASH");
+    if (!path) {
+        printf("  (no DAVROS_TEST_DFLASH) the device's DFlash draft skipped\n");
+        return;
+    }
+    const Config *c = &M->config;
+    static LoadedModel D;
+    int ok = load_gguf_model(&D, path, false, 64, tp, false) == TN_OK && D.weights.dflash &&
+             dflash_check(&D.config, &D.weights, c) == NULL;
+    TEST_ASSERT(ok, "load the DFlash draft for the model");
+    if (!ok) return;
+    const struct DflashWeights *df = D.weights.dflash;
+    TransformerWeights bw;
+    dflash_bind(&bw, &D.weights, &M->weights);
+    const int hd = D.moe_config.attn_head_dim > 0 ? D.moe_config.attn_head_dim
+                                                  : D.config.dim / D.config.n_heads;
+    char err[256] = "";
+    CuModel *g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 2, 64,
+                                       R, NULL, &D.config, &bw, &D.moe_config, err, sizeof(err));
+    ok = g != NULL;
+    if (!ok) printf("  %s\n", err);
+    TEST_ASSERT(ok, "the DFlash draft goes on the part");
+    TEST_ASSERT(!ok || cu_model_bf16_saturated(g) == 0,
+                "z-lab's draft has no BF16 weight past F16's range");
+    cu_model_set_q8_activations(g, 0);   /* the CPU reference's F32 activations */
+    const int tdim = c->dim, wide = df->n_taps * tdim;
+    ok = ok && cu_model_set_taps(g, df->tap_layer, df->n_taps) == 0;
+    int tok[R], ps[R], sl[R];
+    unsigned char wt[R];
+    for (int i = 0; i < R; i++) {
+        tok[i] = 5 + (31 * i + 7) % 900; ps[i] = i; sl[i] = 0; wt[i] = i == R - 1;
+    }
+    float *gl = (float *)malloc((size_t)c->vocab_size * sizeof(float));
+    ok = ok && gl && fwd(g, tok, ps, sl, wt, R, gl) == 0;
+    const int keep[NK] = { 1, 3, 4 }, kp[NK] = { 0, 1, 2 }, ks[NK] = { 1, 1, 1 };
+    ok = ok && cu_model_draft_ctx(g, keep, kp, ks, NK) == 0;
+    TEST_ASSERT(cu_model_draft_ctx(g, keep, kp, ks, R + 1) == -1 || !ok,
+                "draft context: more rows than the draft holds are refused");
+    /* The CPU: the same rows' taps (transformer_forward_multi_ex), then dflash_inject of the
+     * kept rows into a draft state. */
+    RunState s, ds;
+    SpecBatchScratch sb, dsb;
+    memset(&s, 0, sizeof(s)); memset(&ds, 0, sizeof(ds));
+    memset(&sb, 0, sizeof(sb)); memset(&dsb, 0, sizeof(dsb));
+    float *taps = (float *)malloc((size_t)R * wide * sizeof(float));
+    float *cl = (float *)malloc((size_t)c->vocab_size * sizeof(float));
+    ok = ok && taps && cl && run_state_alloc_model(&s, c, &M->moe_config, 64) == TN_OK &&
+         spec_batch_scratch_alloc(&sb, c, R) == TN_OK &&
+         run_state_alloc_model(&ds, &D.config, &D.moe_config, 64) == TN_OK &&
+         spec_batch_scratch_alloc(&dsb, &D.config, NK) == TN_OK;
+    if (ok) {
+        sw_init(&s.sw, 64, 0);
+        sw_init(&ds.sw, 64, 0);
+        RunState *st[R], *dst[NK];
+        for (int i = 0; i < R; i++) st[i] = &s;
+        for (int i = 0; i < NK; i++) dst[i] = &ds;
+        sb.tap_layer = df->tap_layer;
+        sb.n_taps = df->n_taps;
+        sb.tap_out = taps;
+        ok = transformer_forward_multi_ex(tok, ps, st, R, wt, c, cpu_weights(M), &sb,
+                                          &M->moe_config, tp, cl) == TN_OK;
+        sb.tap_out = NULL;
+        for (int k = 0; ok && k < NK; k++)
+            memmove(taps + (size_t)k * wide, taps + (size_t)keep[k] * wide,
+                    (size_t)wide * sizeof(float));
+        ok = ok && dflash_inject(taps, tdim, kp, dst, NK, &dsb, &D.config, &bw, &D.moe_config,
+                                 tp) == TN_OK;
+    }
+    const int nkv = D.config.n_kv_heads, kvw = nkv * hd;
+    float gk[1024], gv[1024], ck[1024], cv[1024];
+    double worst = 0;
+    for (int l = 0; ok && l < D.config.n_layers; l++)
+        for (int k = 0; ok && k < NK; k++) {
+            ok = kvw <= 1024 && cu_model_draft_kv(g, 1, l, kp[k], gk, gv) == 0;
+            for (int h = 0; ok && h < nkv; h++) {
+                const size_t at = ((size_t)h * (size_t)ds.max_seq_len + (size_t)kp[k]) * hd;
+                memcpy(ck + h * hd, ds.qwen3moe_key_cache[l] + at, (size_t)hd * sizeof(float));
+                memcpy(cv + h * hd, ds.qwen3moe_value_cache[l] + at, (size_t)hd * sizeof(float));
+            }
+            const double ek = ok ? rel_l2(gk, ck, kvw) : 1, ev = ok ? rel_l2(gv, cv, kvw) : 1;
+            if (ek > worst) worst = ek;
+            if (ev > worst) worst = ev;
+        }
+    printf("  DFlash draft: %d layers, %d context rows: K/V worst relative L2 %.2e vs the CPU\n",
+           D.config.n_layers, NK, worst);
+    TEST_ASSERT(ok && worst < 2e-2, "draft context: the device's draft KV is dflash_inject's");
+    run_state_free_model(&s, c, &M->moe_config);
+    run_state_free_model(&ds, &D.config, &D.moe_config);
+    spec_batch_scratch_free(&sb);
+    spec_batch_scratch_free(&dsb);
+    free(taps); free(cl); free(gl);
+    cu_model_free(g);
+    /* A planted BF16 value past F16's range in the first layer's wq (a copy: the file is
+     * mapped read-only) saturates on a part of its own and is counted. */
+    const size_t qn = (size_t)D.config.dim * (size_t)D.config.n_heads * (size_t)hd;
+    uint16_t *wq0 = bw.wq_type[0] == WEIGHT_TYPE_BF16 ? (uint16_t *)malloc(qn * 2) : NULL;
+    if (wq0) {
+        memcpy(wq0, bw.wq[0], qn * 2);
+        wq0[7] = 0x4789;   /* 70144 in BF16 */
+        bw.wq[0] = (tn_i8 *)(void *)wq0;
+        g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 1, 64, R,
+                                  NULL, &D.config, &bw, &D.moe_config, err, sizeof(err));
+        ok = g != NULL;
+        TEST_ASSERT(ok && cu_model_bf16_saturated(g) == 1,
+                    "a BF16 draft weight past F16's range saturates, counted");
+        cu_model_free(g);
+        free(wq0);
+    }
+    loaded_model_free(&D);
+}
+
 /* Part 23 (row 5-260): a recurrent model's draft undo (cu_model_seq_arm, seq_settle), as the
  * Vulkan module's part 21. Slot 0 reads a P-token prompt, then one step runs its decode row
  * and D draft rows, armed; settle keeps `keep` of them. The next step (one more token on slot
@@ -4030,9 +4150,10 @@ int main(void) {
         int seq24[24];
         for (int i = 0; i < 24; i++) seq24[i] = toks[i % 8];
         row_extras(d, &M, tp, seq24);
-        /* DAVROS_CU_TEST_PART=extras: that case alone. */
+        /* DAVROS_CU_TEST_PART=extras (or dflash): that case alone. */
         const char *only = getenv("DAVROS_CU_TEST_PART");
-        if (only && strcmp(only, "extras") == 0) {
+        if (only && strcmp(only, "dflash") == 0) dflash_draft(d, &M, tp);
+        if (only && (strcmp(only, "extras") == 0 || strcmp(only, "dflash") == 0)) {
             cu_model_free(gm); loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
             TEST_SUMMARY();
         }
@@ -4088,6 +4209,7 @@ int main(void) {
         if (room_for_copy(gm, "draft undo")) draft_undo(d, &M);
         if (room_for_copy(gm, "odd max_rows")) odd_rows(d, &M);
         if (room_for_copy(gm, "taps")) taps_check(d, &M, tp);
+        if (room_for_copy(gm, "DFlash draft")) dflash_draft(d, &M, tp);
         if (room_for_copy(gm, "8-bit KV")) {
             tp_kv16_ref = gm;
             kv8(d, &M, tp, toks);

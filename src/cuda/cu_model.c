@@ -788,6 +788,22 @@ struct CuModel {
      * the last end's step kept them. */
     int tap[DFLASH_MAX_TAPS], n_tap, tap_w, taps_ok;
     float *tap_d, *tap_h;
+    int step_rows;            /* the last step's rows (tap_d's step-order half holds them) */
+    /* A DFlash draft on the part's device (row 3-134, cu_model_create_draft): draft is a
+     * model of its own on the same stream with F16 KV, whose head is this part's (cls_lent:
+     * the draft frees none) and whose context rows come from this part's taps. In the
+     * draft: dfc and dfc_norm, its fc and fc's norm; ctx_in [max_rows][n_taps * target
+     * dim], the context rows' taps; ctx_h (pinned) and ctx_d [4][max_rows], their step
+     * rows, positions and slots, then a block step's attention ends by device row
+     * (record_attn); ctx_ev after their copy in; blk_h, a block step's tokens, positions,
+     * slots and wants (host). */
+    struct CuModel *draft;
+    int cls_lent;
+    CuW dfc;
+    float *dfc_norm, *ctx_in;
+    int *ctx_h, *ctx_d, *blk_h;
+    cudaEvent_t ctx_ev;
+    size_t bf16_sat;          /* BF16 weights past F16's range, saturated at upload */
     int pending, pending_n;   /* a step in flight; its output rows */
     int pending_ids;          /* its greedy rows (n_greedy at begin): end_ids has ids */
     int end_failed;           /* the last end's step failed (cu_model_step_failed) */
@@ -909,6 +925,7 @@ static int part_ws(CuModel *m, int i, CuW **ws) {
         k = CU_LAYER_WS;
     } else if (m->head) {
         ws[k++] = &m->cls;
+        if (m->dfc.q) ws[k++] = &m->dfc;   /* a DFlash draft's fc, beside its lent head */
     }
     if (i == 0 && m->g4_pw > 0 && m->g4_mp.wt != CU_WT_F32) ws[k++] = &m->g4_mp;
     if (!m->q4) return k;
@@ -1774,6 +1791,11 @@ static size_t tp_slice_bytes(int t, int n, int d, int cols, int dj, int c0, int 
  * src is that layout already); returns what to copy, NULL on failure.
  * into (NULL: none) takes the layout instead, plain_bytes(wt, n, d) of
  * it, and is returned (*h NULL). */
+/* BF16 weights past F16's range that plain_host saturated since model_create began (the
+ * part's load line prints the count). Not per thread: two parts created at once on two
+ * devices would share it, and only the message would be off. */
+static size_t s_bf16_sat;
+
 static const void *plain_host(const void *src, int t, int wt, int n, int d, unsigned char **hp,
                               unsigned char *into) {
     size_t e = (size_t)n * (size_t)d;
@@ -1784,7 +1806,8 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
         if (t == WEIGHT_TYPE_BF16) {
             h = into ? into : (unsigned char *)malloc(bytes);
             if (!h) return NULL;
-            dv_bf16_to_f16((uint16_t *)(void *)h, (const uint16_t *)src, e);
+            const size_t sat = dv_bf16_to_f16((uint16_t *)(void *)h, (const uint16_t *)src, e);
+            if (!into) s_bf16_sat += sat;   /* an upload's: st_fill_task's run on threads */
         }
     } else if (wt == CU_WT_Q4_0 || wt == CU_WT_Q5_0 || wt == CU_WT_Q5_1) {
         /* GGUF blocks [scale f16, (Q5_1: min f16,) (Q5_0, Q5_1: qh u32,) 16
@@ -2045,10 +2068,15 @@ static int dequant_w(void *st, const CuW *o, void *dst) {
  * none). Every layer's in order, then the classifier, while the budget
  * lasts. A weight without one is dequantized into wtmp before a GEMM;
  * wtmp is sized for the largest projection without a copy. */
-static void make_f16_copies(CuModel *m) {
+static void make_f16_copies(CuModel *m, size_t keep) {
     const size_t reserve = 512u << 20;
     size_t fr = 0, tot = 0, budget = 0;
     if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr / 2 > reserve) budget = fr / 2 - reserve;
+    /* keep: what the part still makes after its copies (a DFlash draft) stays free. */
+    if (budget > 0 && fr > keep + reserve && fr - keep - reserve < budget)
+        budget = fr - keep - reserve;
+    else if (fr <= keep + reserve)
+        budget = 0;
     const char *cap = getenv("DAVROS_CU_F16_COPIES_MB");
     if (cap && *cap && (size_t)atoll(cap) * (1u << 20) < budget) budget = (size_t)atoll(cap) * (1u << 20);
     size_t need_tmp = 0;
@@ -2110,7 +2138,12 @@ void cu_model_free(CuModel *m) {
     free_w(&m->ple_key);
     free_w(&m->ple_val);
     free_w(&m->g4_mp);
-    free_w(&m->cls);
+    cu_model_free(m->draft);
+    if (!m->cls_lent) free_w(&m->cls);
+    free_w(&m->dfc);
+    free(m->blk_h);
+    cudaFreeHost(m->ctx_h);
+    if (m->ctx_ev) cudaEventDestroy(m->ctx_ev);
     free(m->L);
     free(m->lt);
     void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v, m->st_dev,
@@ -2684,6 +2717,7 @@ static int alloc_buffers(CuModel *m) {
     if ((size_t)m->vd > wide) wide = (size_t)m->vd;
     if ((size_t)m->wide > wide) wide = (size_t)m->wide;
     if ((size_t)m->ple_w > wide) wide = (size_t)m->ple_w;
+    if (m->dfc.q && (size_t)m->dfc.n > wide) wide = (size_t)m->dfc.n;   /* a draft's fc input */
     m->xh = dev_take(m, R * wide * 2);
     m->xq = dev_take(m, R * wide + R * (wide / 32) * 4);
     if (m->head) m->logits = (float *)dev_take(m, R * (size_t)m->cls_vn * 4 + R * 4);
@@ -2764,6 +2798,15 @@ static int alloc_buffers(CuModel *m) {
     }
     if (m->host && cudaMallocHost((void **)&m->hx_h, R * dim * 4) != cudaSuccess) m->hx_h = NULL;
     if (m->host && !m->hx_h) return -1;
+    if (m->dfc.q) {   /* a DFlash draft's context rows (cu_model_draft_ctx) */
+        m->ctx_in = (float *)dev_take(m, R * (size_t)m->dfc.n * 4);
+        m->ctx_d = (int *)dev_take(m, 4 * R * 4);
+        if (cudaMallocHost((void **)&m->ctx_h, 4 * R * 4) != cudaSuccess) m->ctx_h = NULL;
+        m->blk_h = (int *)calloc(4 * R + R / sizeof(int) + 1, sizeof(int));
+        if (!m->ctx_in || !m->ctx_d || !m->ctx_h || !m->blk_h ||
+            cudaEventCreateWithFlags(&m->ctx_ev, cudaEventDisableTiming) != cudaSuccess)
+            return -1;
+    }
     return m->kc && (m->vc || m->mla) && m->x && m->xb && m->q && m->k && m->v && m->att &&
            m->hb && m->hb2 && m->xh && m->xq &&
            (m->tr_wide == 0 || m->xr) &&
@@ -2803,10 +2846,14 @@ typedef struct {
     unsigned *flags;
 } TpRank;
 
+/* A DFlash draft a part makes beside its model (cu_model_create_draft), NULL: none. */
+typedef struct { const Config *cfg; const TransformerWeights *w; const MoEConfig *mc; } CuDraftIn;
+
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
                              const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                             int max_rows, const TpRank *tp, const DvHostFfn *host, char *err,
-                             size_t err_cap);
+                             int max_rows, const TpRank *tp, const DvHostFfn *host,
+                             const CuDraftIn *draft, char *err, size_t err_cap);
+static int draft_attach(CuModel *m, const CuDraftIn *in, char *err, size_t err_cap);
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int n_slots, int max_seq, int max_rows, int rank, int n,
                           const unsigned char *host, int stream, size_t *tmp);
@@ -2875,21 +2922,31 @@ static void rope_setup(CuModel *m, const Config *cfg, const MoEConfig *mc) {
 
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, err,
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, NULL, err,
                         err_cap);
 }
 
 CuModel *cu_model_create_split(CuDev *d, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
                                int max_rows, const DvHostFfn *host, char *err, size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, host, err,
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, host, NULL, err,
                         err_cap);
+}
+
+CuModel *cu_model_create_draft(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                               int max_rows, const DvHostFfn *host, const Config *dc,
+                               const TransformerWeights *dw, const MoEConfig *dmc, char *err,
+                               size_t err_cap) {
+    const CuDraftIn in = { dc, dw, dmc };
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, host,
+                        dc ? &in : NULL, err, err_cap);
 }
 
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
                              const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                             int max_rows, const TpRank *tp, const DvHostFfn *host, char *err,
-                             size_t err_cap) {
+                             int max_rows, const TpRank *tp, const DvHostFfn *host,
+                             const CuDraftIn *draft, char *err, size_t err_cap) {
     if (!d || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || n_slots < 1 ||
         max_seq < 1 || max_rows < 1 || (host && (!host->layers || !host->run || tp))) {
         if (err && err_cap) snprintf(err, err_cap, "bad part: layers %d-%d", l0, l1 - 1);
@@ -2924,6 +2981,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     }
     CuModel *m = (CuModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
+    s_bf16_sat = 0;
     m->dev = d; m->cfg = cfg; m->w = w; m->host = host;
     /* The split's prompt steps stream the host layers' experts to the
      * device where its expert kernels run them (st_setup sets what the
@@ -3001,6 +3059,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         for (int l = l0; l < l1; l++)
             m->mixed |= layer_hd(cfg, mc, l) != m->hd || layer_nk(cfg, mc, l) != m->nk;
     }
+    if (w->dflash) m->kv_q8 = 0;   /* a draft's KV is F16 (draft_kv_bytes_per_pos) */
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0;
     m->g4_pw = cfg->ple_dim > 0 ? cfg->n_layers * cfg->ple_dim : 0;   /* a first part's */
     m->last = l1 == cfg->n_layers && m->tp_rank == 0;
@@ -3039,12 +3098,20 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         if (upload_layer(m, y, mc, l0 + i) != 0) FAIL("out of device memory uploading the weights");
     }
     if (m->q4 && upload_q4(m) != 0) FAIL("out of device memory uploading the weights");
+    if (w->dflash) {
+        /* A DFlash draft's fc and its norm (part_layout counts them after the layers). */
+        const struct DflashWeights *df = w->dflash;
+        if (upload_weight(m, &m->dfc, df->fc, df->fc_type, df->n_taps * df->target_dim,
+                          m->dim) != 0 ||
+            !(m->dfc_norm = (float *)dev_upload(m, df->fc_norm, (size_t)m->dim * 4)))
+            FAIL("out of device memory uploading the draft's input projection");
+    }
     if (m->g4_pw > 0 && upload_g4_ple(m) != 0)
         FAIL("out of device memory uploading the per-layer embedding projection");
     if (m->head) {
         /* Qwen4 has no output norm: the head's mixer is it (record_out). */
         if (!m->q4) m->rms_final = (float *)dev_upload(m, w->rms_final_weight, (size_t)m->dim * 4);
-        if ((!m->q4 && !m->rms_final) || upload_cls(m) != 0)
+        if ((!m->q4 && !m->rms_final) || (!w->dflash && upload_cls(m) != 0))
             FAIL("out of device memory uploading the classifier");
     }
     rope_setup(m, cfg, mc);
@@ -3074,7 +3141,15 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
      * buffer is counted in the part's fixed bytes (part_layout). */
     if (stream) *host->stream_rows = st_setup(m, mc);
     hc_setup(m, mc);
-    make_f16_copies(m);
+    m->bf16_sat = s_bf16_sat;   /* the draft's model_create counts its own */
+    /* A draft after the copies, which leave its bytes free: so the model gets the copies it
+     * gets without one (the draft's bytes are in the room the host fitted the context to). */
+    make_f16_copies(m, draft ? cu_model_draft_bytes(draft->cfg, draft->w, draft->mc, n_slots,
+                                                    max_seq, max_rows) : 0);
+    if (draft && draft_attach(m, draft, err, err_cap) != 0) {
+        cu_model_free(m);
+        return NULL;
+    }
 #if !defined(DAVROS_HIP)
     lt_plans(m);
 #endif
@@ -3085,6 +3160,10 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
            "%s KV and scratch %.2f GB\n", d->name, l0, l1 - 1, (double)m->weight_bytes / 1e9,
            (double)m->copies_bytes / 1e9, (double)m->copies_want / 1e9, m->kv_q8 ? "8-bit" : "F16",
            (double)(m->device_bytes - m->weight_bytes - m->copies_bytes) / 1e9);
+    if (!draft) m->bf16_sat = s_bf16_sat;
+    if (m->bf16_sat)
+        fprintf(stderr, "[GPU] %zu BF16 weights past F16's range saturated to +-65504\n",
+                m->bf16_sat);
     if (!m->kv_q8 && g_host && g_host->kv_type && g_host->kv_type() != 0 && m->hd % 32)
         fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 "
                 "(this model: %d): F16 KV\n", m->hd);
@@ -3426,10 +3505,22 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             map_type(g4->model_proj_type[0]) != CU_WT_F16 && dim * pw * 2 > *tmp)
             *tmp = dim * pw * 2;
     }
-    /* Step 2: the head and the RoPE table. */
+    /* Step 2: the head and the RoPE table. A DFlash draft's head is its target's (lent by
+     * cu_model_create_draft); it has its fc and fc's norm, and the context rows' taps and
+     * lists instead. */
+    if (w->dflash) {
+        const struct DflashWeights *df = w->dflash;
+        const size_t fb = weight_bytes(df->fc, df->fc_type, df->n_taps * df->target_dim,
+                                       (int)dim);
+        if (fb == 0) return 0;
+        PIECE(fb);
+        PIECE(dim * 4);
+        PIECE(R * (size_t)df->n_taps * (size_t)df->target_dim * 4);
+        PIECE(4 * R * 4);
+    }
     if (head) {
         if (!q4) PIECE(dim * 4);
-        PIECE(cls_bytes(w, (int)dim, tv.vn));
+        if (!w->dflash) PIECE(cls_bytes(w, (int)dim, tv.vn));
     }
     PIECE(rope_rot(cfg, mc, head_width(cfg, mc)) / 2 * 4);
     if (w->rope_freq_swa) PIECE((size_t)swa_width(cfg, mc) / 2 * 4);
@@ -3506,6 +3597,10 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         if (ple_w > wide) wide = ple_w;
     }
     if (q35vd > wide) wide = q35vd;
+    if (w->dflash) {
+        const size_t fn = (size_t)w->dflash->n_taps * (size_t)w->dflash->target_dim;
+        if (fn > wide) wide = fn;
+    }
     PIECE(R * wide * 2);
     PIECE(R * wide + R * (wide / 32) * 4);
     if (head) PIECE(R * (size_t)tv.vn * 4 + R * 4);   /* the logits, then the greedy ids */
@@ -6494,6 +6589,7 @@ static int model_begin(CuModel *m, const DvStep *st, int *fence_fd) {
     /* One step in flight; a TP rank steps with its group. */
     if (m->pending || m->tp_n > 1) return -1;
     int n = st->n, nw = stage_meta(m, st);
+    m->step_rows = n;
     if (nw < 0) return -1;
     plan_rb(m, st);
     queue_step(m, n, nw);
@@ -6585,6 +6681,148 @@ const int *cu_model_end_ids(const CuModel *m) {
     for (int i = 0; i < m->pending_n; i++)
         if (!m->greedy[i]) m->ids_h[i] = -1;
     return m->ids_h;
+}
+
+/* ── A DFlash draft on the part's device (row 3-134) ────────────────────── */
+
+/* A draft's KV bytes a position: K and V of every draft layer, F16. */
+static size_t draft_kv_bytes_per_pos(const Config *dc, const MoEConfig *dmc) {
+    return (size_t)dc->n_layers * 2u * (size_t)dc->n_kv_heads * (size_t)head_width(dc, dmc) * 2u;
+}
+
+/* A draft's rows a step: n_slots blocks of block_size, or its part's rows if more (a
+ * context step of a prompt chunk). */
+static int draft_rows(const TransformerWeights *dw, int n_slots, int max_rows) {
+    const int rows = n_slots * dw->dflash->block_size;
+    return rows > max_rows ? rows : max_rows;
+}
+
+size_t cu_model_draft_bytes(const Config *dc, const TransformerWeights *dw, const MoEConfig *dmc,
+                            int n_slots, int max_seq, int max_rows) {
+    if (!dc || !dw || !dw->dflash) return 0;
+    const size_t fixed = fixed_bytes(dc, dw, dmc, 0, dc->n_layers, n_slots, max_seq,
+                                     draft_rows(dw, n_slots, max_rows), 0, 1, NULL);
+    return fixed == 0 ? 0
+                      : fixed + (size_t)n_slots * (size_t)max_seq * draft_kv_bytes_per_pos(dc, dmc);
+}
+
+static int draft_attach(CuModel *m, const CuDraftIn *in, char *err, size_t err_cap) {
+    const Config *dc = in->cfg;
+    const TransformerWeights *dw = in->w;
+    const MoEConfig *dmc = in->mc;
+    const char *why = !m || !dc || !dw || !dw->dflash ? "not a DFlash draft"
+                      : m->draft ? "the part has a draft already"
+                      : !m->last || !m->first || m->tp_n > 1 || m->host || m->q4
+                          ? "the draft goes on a part that holds the whole model"
+                      : dw->dflash->target_dim != m->dim
+                          ? "its input projection does not take the model's width"
+                      : dc->vocab_size != m->vocab ? "its vocabulary is not the model's"
+                      : cu_model_supported(dc, dw, dmc);
+    if (why) {
+        if (err && err_cap) snprintf(err, err_cap, "%s", why);
+        return -1;
+    }
+    const int rows = draft_rows(dw, m->n_slots, m->max_rows);
+    CuModel *g = model_create(m->dev, dc, dw, dmc, 0, dc->n_layers, m->n_slots, m->max_seq, rows,
+                              NULL, NULL, NULL, err, err_cap);
+    if (!g) return -1;
+    /* Every block row takes cu_attention (a run kernel reads its rows causally). */
+    g->attn_rows_min = 0;
+    /* The head is m's: its weights, its F16 copy and, where the draft's rows stay within
+     * the rows m's fixed algorithm was picked for, that algorithm. */
+    g->cls = m->cls;
+    g->cls_lent = 1;
+    if (g->max_rows > m->max_rows) g->cls.lt = NULL;
+    m->draft = g;
+    return 0;
+}
+
+int cu_model_draft_ctx(CuModel *tg, const int *rows, const int *pos, const int *slot, int n) {
+    /* CHK marks m: here the draft, whose stream is the target's. */
+    CuModel *m = tg ? tg->draft : NULL;
+    if (!m || tg->pending || n < 0 || n > m->max_rows || !tg->taps_ok || tg->end_failed)
+        return -1;
+    if (n == 0) return 0;
+    const int R = m->max_rows, tw = m->dfc.n;
+    if (tw != tg->tap_w) return -1;
+    for (int k = 0; k < n; k++) {
+        if (rows[k] < 0 || rows[k] >= tg->step_rows || pos[k] < 0 || pos[k] >= m->max_seq ||
+            slot[k] < 0 || slot[k] >= m->n_slots)
+            return -1;
+        m->ctx_h[k] = rows[k];
+        m->ctx_h[R + k] = pos[k];
+        m->ctx_h[2 * R + k] = slot[k];
+    }
+    cudaSetDevice(m->dev->index);
+    cudaStream_t s = m->dev->stream;
+    void *st = (void *)s;
+    const float eps = m->cfg->rms_norm_eps;
+    const int *rd = m->ctx_d, *pd = rd + R, *sd = pd + R;
+    m->failed = 0;
+    /* The step-order taps of the kept rows (record_taps_out's half of tap_d), through fc and
+     * its norm: the context vector, one a row, in x. */
+    const float *step = tg->tap_d + (size_t)tg->max_rows * tg->tap_w;
+    if (cudaMemcpyAsync(m->ctx_d, m->ctx_h, 3 * (size_t)R * 4, cudaMemcpyHostToDevice, s) !=
+            cudaSuccess ||
+        cudaEventRecord(m->ctx_ev, s) != cudaSuccess)
+        return -1;
+    CHK(cu_gather_rows(st, step, m->ctx_in, rd, n, tw));
+    m->n_gr = n;   /* every row by its count (mm) */
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    mm(m, &m->dfc, m->ctx_in, m->x, n, 0);
+    CHK(cu_rmsnorm(st, m->x, m->dfc_norm, m->x, m->dim, n, eps));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    /* Each layer's K and V of that one vector: K normed per head and rotated at the row's
+     * position, V as projected, into the draft's KV (dflash_inject's inject_layer). */
+    for (int l = 0; l < m->n_layers; l++) {
+        const CuLayer *y = &m->L[l];
+        mm(m, &y->wk, m->x, m->k, n, 0);
+        if (y->no_wv) {
+            CHK(cudaMemcpyAsync(m->v, m->k, (size_t)n * y->kvd * 4, cudaMemcpyDeviceToDevice, s)
+                    == cudaSuccess ? 0 : -1);
+        } else {
+            mm(m, &y->wv, m->x, m->v, n, 0);
+        }
+        if (y->kn) CHK(cu_qk_norm(st, NULL, m->k, NULL, NULL, y->kn, n, 0, y->nk, 0, y->hd, eps));
+        CHK(cu_rope(st, NULL, m->k, pd, m->freq, n, 0, y->nk, y->hd, &m->rope));
+        CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, NULL, pd, sd, n, y->nk, y->hd, m->max_seq,
+                        y->kv_ofs, m->pos_elems));
+    }
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    /* The pinned lists are rewritten by the next call: wait for their copy. */
+    if (cudaEventSynchronize(m->ctx_ev) != cudaSuccess) m->failed = 1;
+    return m->failed ? -1 : 0;
+}
+
+int cu_model_draft_kv(CuModel *m, int slot, int l, int pos, float *k, float *v) {
+    CuModel *g = m ? m->draft : NULL;
+    if (!g || m->pending || slot < 0 || slot >= g->n_slots || l < 0 || l >= g->n_layers ||
+        pos < 0 || pos >= g->max_seq)
+        return -1;
+    const CuLayer *y = &g->L[l];
+    const size_t hd = (size_t)y->hd;
+    uint16_t h[2][1024];
+    if (y->kvd > 1024 || cudaSetDevice(g->dev->index) != cudaSuccess ||
+        cudaStreamSynchronize(g->dev->stream) != cudaSuccess)
+        return -1;
+    for (int h_ = 0; h_ < y->nk; h_++) {
+        const size_t e = ((size_t)slot * (size_t)g->pos_elems + (size_t)y->kv_ofs + h_ * hd) *
+                             (size_t)g->max_seq + (size_t)pos * hd;
+        if (cudaMemcpy(h[0] + h_ * hd, (const uint16_t *)g->kc + e, hd * 2,
+                       cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(h[1] + h_ * hd, (const uint16_t *)g->vc + e, hd * 2,
+                       cudaMemcpyDeviceToHost) != cudaSuccess)
+            return -1;
+    }
+    for (int i = 0; i < y->kvd; i++) {
+        k[i] = half_to_float(h[0][i]);
+        v[i] = half_to_float(h[1][i]);
+    }
+    return 0;
+}
+
+size_t cu_model_bf16_saturated(const CuModel *m) {
+    return m ? m->bf16_sat + (m->draft ? m->draft->bf16_sat : 0) : 0;
 }
 
 /* ── Tensor-parallel groups (2026-11-30, ROADMAP 5.6) ─────────────────── */
@@ -6745,7 +6983,7 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
             return NULL;
         }
         g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, &tr, NULL,
-                                  err, err_cap);
+                                  NULL, err, err_cap);
         if (!g->rank[r]) {
             cu_tp_free(g);
             return NULL;

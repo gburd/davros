@@ -65,15 +65,23 @@ static inline uint16_t dv_float_to_half(float f) {
 }
 
 /* n BF16 values as f16 into dst, for the GPU modules' F16 copy of a BF16
- * projection (2026-11-29). A value past f16's range becomes +-inf, as
- * torch's bfloat16 -> float16 does. */
-static inline void dv_bf16_to_f16(uint16_t *dst, const uint16_t *src, size_t n) {
+ * projection (2026-11-29). A finite value past f16's range saturates to
+ * +-65504 (a weight of +-inf would make every product it meets inf or
+ * NaN); returns how many did. */
+static inline size_t dv_bf16_to_f16(uint16_t *dst, const uint16_t *src, size_t n) {
+    size_t sat = 0;
     for (size_t i = 0; i < n; i++) {
         const uint32_t u = (uint32_t)src[i] << 16;
         float f;
         memcpy(&f, &u, 4);
-        dst[i] = dv_float_to_half(f);
+        uint16_t h = dv_float_to_half(f);
+        if ((h & 0x7fffu) == 0x7c00u && (u & 0x7f800000u) != 0x7f800000u) {
+            h = (uint16_t)((h & 0x8000u) | 0x7bffu);
+            sat++;
+        }
+        dst[i] = h;
     }
+    return sat;
 }
 
 typedef int (*DvDequantFn)(float *out, const void *data, int gguf_type, size_t n_elems);

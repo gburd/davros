@@ -206,6 +206,33 @@ const int *cu_model_end_ids(const CuModel *m);
  * DV_TAP_HC_OUT off Qwen4 or DV_TAP_NORM_OUT on it, or a step in flight. */
 int cu_model_set_taps(CuModel *m, const int *tap, int n);
 const float *cu_model_end_taps(const CuModel *m);
+
+/* cu_model_create_split with a DFlash draft on the part's device (row 3-134; dc NULL:
+ * none): its layers, fc and norms beside the model's weights, F16 KV for the part's slots
+ * and positions, on the part's stream, made before the F16 copies take half of what is
+ * free; its block pass ends in the part's head. dc, dw (dflash_bind's: the model's
+ * embedding and head) and dmc must outlive the part, which must hold the whole model (no
+ * split, not Qwen4). NULL with the reason in err when the part or its draft cannot be
+ * made. cu_model_free frees both. */
+CuModel *cu_model_create_draft(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                               const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                               int max_rows, const DvHostFfn *host, const Config *dc,
+                               const TransformerWeights *dw, const MoEConfig *dmc, char *err,
+                               size_t err_cap);
+/* The device memory cu_model_create_draft's draft takes for a part of n_slots x max_seq and
+ * max_rows rows: its fixed bytes (cu_model_fixed_bytes) and its KV. 0: not a draft. */
+size_t cu_model_draft_bytes(const Config *dc, const TransformerWeights *dw, const MoEConfig *dmc,
+                            int n_slots, int max_seq, int max_rows);
+/* After cu_model_end of a step that kept taps (cu_model_set_taps with the draft's
+ * tap_layer): the context rows of n of its rows (dflash_inject's), row k from the step's
+ * row rows[k] into slot slot[k]'s draft KV at position pos[k]. Queued on the stream; 0,
+ * or -1 (no draft, no taps from the last step, a row out of range, a device error). */
+int cu_model_draft_ctx(CuModel *m, const int *rows, const int *pos, const int *slot, int n);
+/* Tests: layer l's draft K and V rows (n_kv_heads x head width floats each) of slot at
+ * pos, after the stream's work. */
+int cu_model_draft_kv(CuModel *m, int slot, int l, int pos, float *k, float *v);
+/* BF16 weights past F16's range m's upload and its draft's saturated to +-65504. */
+size_t cu_model_bf16_saturated(const CuModel *m);
 /* After a failed step: 1 when m's device (any rank's, for a group) holds a
  * sticky error, which leaves its context unusable for the process
  * (cudaErrorIllegalAddress, cudaErrorLaunchFailure, ...): the error is
