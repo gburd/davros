@@ -3098,7 +3098,8 @@ extern "C" int cu_list_rows(void *st, const float *src, float *dst, const int *l
 #define Q35_SS 128
 
 /* A thread per channel walks the step's rows in order, the history in
- * registers (q35_conv.comp). */
+ * registers (q35_conv.comp). cu_q35_conv_ref: the bits q35_conv_rows_kernel
+ * must give. */
 __global__ void q35_conv_kernel(const float *x, float *out, float *hist, const float *kern,
                                 const int *pos, const int *slot, const int *ord, int rows, int C,
                                 int K, int li, int nlin) {
@@ -3125,13 +3126,82 @@ __global__ void q35_conv_kernel(const float *x, float *out, float *hist, const f
     }
 }
 
+extern "C" int cu_q35_conv_ref(void *st, const float *x, float *out, float *hist, const float *kern,
+                               const int *pos, const int *slot, const int *ord, int rows,
+                               int c, int k, int li, int nlin) {
+    if (rows <= 0) return 0;
+    if (k < 1 || k > Q35_KMAX) return -1;
+    q35_conv_kernel<<<(unsigned)((c + 255) / 256), 256, 0, ST(st)>>>(x, out, hist, kern, pos, slot,
+                                                                    ord, rows, c, k, li, nlin);
+    return LAUNCHED();
+}
+
+/* q35_conv_kernel's conv with the rows in parallel: a block takes 32
+ * channels (x) and 8 lanes of rows (y). A row's taps are the inputs of its
+ * slot's previous rows in the step, or before the slot's first row its
+ * stored history (zeros at position 0); each output's sum runs in
+ * q35_conv_kernel's order, so its bits are that kernel's. Once every row
+ * has read the stored history, each slot's last row writes the new one. */
+#define Q35_CONV_RY 8
+__global__ void __launch_bounds__(32 * Q35_CONV_RY) q35_conv_rows_kernel(
+    const float *x, float *out, float *hist, const float *kern, const int *pos, const int *slot,
+    const int *ord, int rows, int C, int K, int li, int nlin) {
+    const int c = blockIdx.x * 32 + threadIdx.x, nh = K - 1;
+    const int cc = c < C ? c : C - 1;   /* threads past C compute a copy and store nothing */
+    float w[Q35_KMAX];
+    for (int i = 0; i < K; i++) w[i] = kern[(size_t)cc * K + i];
+    /* The slot run of step row k: m rows of it before k (at most nh). */
+    for (int k = threadIdx.y; k < rows; k += Q35_CONV_RY) {
+        const int r = ord[k], sl = slot[r];
+        int m = 0;
+        while (m < nh && k - m - 1 >= 0 && slot[ord[k - m - 1]] == sl) m++;
+        const float *hs = hist + ((size_t)sl * nlin + li) * nh * C;
+        const int fresh = m < nh && pos[ord[k - m]] == 0;
+        float acc = 0.0f;
+        for (int i = 0; i < nh; i++) {
+            /* Tap i is the sequence element nh - i rows back. */
+            const int back = nh - i;
+            const float h = back <= m ? x[(size_t)ord[k - back] * C + cc]
+                            : fresh ? 0.0f : hs[(size_t)(i + m) * C + cc];
+            acc += w[i] * h;
+        }
+        const float xv = x[(size_t)r * C + cc];
+        acc += w[nh] * xv;
+        if (c < C) out[(size_t)r * C + c] = acc / (1.0f + expf(-acc));
+    }
+    __syncthreads();   /* every row's reads of the stored histories are done */
+    /* Each slot's last row in the step: the history its next step reads. */
+    for (int k = threadIdx.y; k < rows; k += Q35_CONV_RY) {
+        const int r = ord[k], sl = slot[r];
+        if (c >= C || (k + 1 < rows && slot[ord[k + 1]] == sl)) continue;
+        int m = 0;
+        while (m < nh && k - m - 1 >= 0 && slot[ord[k - m - 1]] == sl) m++;
+        float *hs = hist + ((size_t)sl * nlin + li) * nh * C;
+        const int fresh = m < nh && pos[ord[k - m]] == 0;
+        float h[Q35_KMAX - 1];
+        /* The run's last nh inputs, row k's own the newest. */
+        for (int i = 0; i < nh; i++) {
+            const int back = nh - 1 - i;
+            h[i] = back <= m ? x[(size_t)ord[k - back] * C + c]
+                   : fresh ? 0.0f : hs[(size_t)(i + m + 1) * C + c];
+        }
+        for (int i = 0; i < nh; i++) hs[(size_t)i * C + c] = h[i];
+    }
+}
+
 extern "C" int cu_q35_conv(void *st, const float *x, float *out, float *hist, const float *kern,
                            const int *pos, const int *slot, const int *ord, int rows, int c,
                            int k, int li, int nlin) {
     if (rows <= 0) return 0;
     if (k < 1 || k > Q35_KMAX) return -1;
-    q35_conv_kernel<<<(unsigned)((c + 255) / 256), 256, 0, ST(st)>>>(x, out, hist, kern, pos, slot,
-                                                                    ord, rows, c, k, li, nlin);
+    /* Both kernels give the same bits; a decode-sized step is faster as one
+     * pass a channel (3.9 against 4.3 us at 1 to 4 rows, Qwen4 on sm_120). */
+    if (rows < Q35_CONV_RY)
+        q35_conv_kernel<<<(unsigned)((c + 255) / 256), 256, 0, ST(st)>>>(
+            x, out, hist, kern, pos, slot, ord, rows, c, k, li, nlin);
+    else
+        q35_conv_rows_kernel<<<(unsigned)((c + 31) / 32), dim3(32, Q35_CONV_RY), 0, ST(st)>>>(
+            x, out, hist, kern, pos, slot, ord, rows, c, k, li, nlin);
     return LAUNCHED();
 }
 

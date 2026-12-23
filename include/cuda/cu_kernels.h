@@ -373,6 +373,12 @@ int cu_list_rows(void *st, const float *src, float *dst, const int *list, int ca
 int cu_q35_conv(void *st, const float *x, float *out, float *hist, const float *kern,
                 const int *pos, const int *slot, const int *ord, int rows, int c, int k, int li,
                 int nlin);
+/* Tests: cu_q35_conv a thread per channel over the step's rows in turn at
+ * every row count: the bits cu_q35_conv (the rows in parallel from 8 rows)
+ * must give. */
+int cu_q35_conv_ref(void *st, const float *x, float *out, float *hist, const float *kern,
+                    const int *pos, const int *slot, const int *ord, int rows, int c, int k,
+                    int li, int nlin);
 /* The recurrence of nv v-heads of state width 128 (a block per v-head and slot)
  * over xc [rows][(2 nk + nv) * 128] ([q | k | v], the conv's output):
  * per row q and k of the row's k-head L2-normed, beta = sigmoid(beta),

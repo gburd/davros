@@ -60,9 +60,10 @@
  *      cu_act_mul_h): the F16 has cu_f32_to_f16's bits of cu_rmsnorm's and
  *      cu_act_mul's F32, saturated at 65504, and the F32 they write (only
  *      the rows or elements asked for) has those functions' bits;
- *   9. the Gated DeltaNet scan (cu_q35_delta, a block per v-head and slot)
- *      on a step of three slots: the outputs and states of
- *      cu_q35_delta_ref (a block per v-head), bit for bit.
+ *  10. the Gated DeltaNet scan (cu_q35_delta, a block per v-head and slot)
+ *      and short conv (cu_q35_conv, the rows in parallel) on a step of
+ *      three slots: the outputs, states and histories of cu_q35_delta_ref
+ *      and cu_q35_conv_ref, bit for bit.
  * The KV cache has two slots and two layers and the rows use slot 1,
  * layer 1, so the cache offsets are exercised.
  */
@@ -597,7 +598,7 @@ static void rope_parts(void) {
 
 /* ── Part 4: the tensor-parallel all-reduce ────────────────────────────── */
 
-/* Part 9: cu_q35_delta (a block per v-head and slot, row 5-276) against
+/* Part 10: cu_q35_delta (a block per v-head and slot, row 5-276) against
  * cu_q35_delta_ref (a block per v-head, the step's rows one after another)
  * on a step of three slots: slot 0 a decode row, slot 2 a 40-row prompt
  * continuing its state, slot 3 a new sequence of 9 rows (position 0), slot
@@ -661,6 +662,45 @@ static void q35_scan_parts(void) {
     TEST_ASSERT(ok, "Gated DeltaNet scan steps");
     TEST_ASSERT(same_out, "cu_q35_delta: the outputs of cu_q35_delta_ref, bit for bit");
     TEST_ASSERT(same_state, "cu_q35_delta: the states of cu_q35_delta_ref, bit for bit");
+    /* The short conv on the same step (the rows in parallel, row 5-276)
+     * against cu_q35_conv_ref: outputs and every slot's history, bit for
+     * bit; 4 taps, the q | k | v width as channels. */
+    enum { CK = 4 };
+    const size_t hn = (size_t)NS * NL * (CK - 1) * C;
+    float *kw = (float *)malloc((size_t)C * CK * 4), *h0 = (float *)malloc(hn * 4);
+    float *c1 = (float *)malloc((size_t)R * C * 4), *c2 = (float *)malloc((size_t)R * C * 4);
+    float *g1 = (float *)malloc(hn * 4), *g2 = (float *)malloc(hn * 4);
+    int cok = ok && kw && h0 && c1 && c2 && g1 && g2;
+    for (size_t i = 0; cok && i < (size_t)C * CK; i++) kw[i] = frand();
+    for (size_t i = 0; cok && i < hn; i++) h0[i] = frand();
+    float *kw_d = cok ? (float *)dev_copy(kw, (size_t)C * CK * 4) : NULL;
+    float *h_d = (float *)dev_copy(NULL, hn * 4);
+    float *co_d = (float *)dev_copy(NULL, (size_t)R * C * 4);
+    cok = cok && kw_d && h_d && co_d;
+    /* The whole step (the rows kernel), then its first 3 step rows alone
+     * (slot 0's decode row and two of slot 2's: the one-pass kernel). */
+    int conv_out = cok, conv_hist = cok;
+    for (int nr = R; cok && nr > 0; nr = nr == R ? 3 : 0) {
+        for (int pass = 0; cok && pass < 2; pass++) {
+            cok = cudaMemcpy(h_d, h0, hn * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemset(co_d, 0, (size_t)R * C * 4) == cudaSuccess &&
+                  (pass ? cu_q35_conv(NULL, xc_d, co_d, h_d, kw_d, p_d, s_d, ord_d, nr, (int)C,
+                                      CK, LI, NL)
+                        : cu_q35_conv_ref(NULL, xc_d, co_d, h_d, kw_d, p_d, s_d, ord_d, nr,
+                                          (int)C, CK, LI, NL)) == 0 &&
+                  cudaMemcpy(pass ? c2 : c1, co_d, (size_t)R * C * 4, cudaMemcpyDeviceToHost) ==
+                      cudaSuccess &&
+                  cudaMemcpy(pass ? g2 : g1, h_d, hn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+        conv_out &= cok && memcmp(c1, c2, (size_t)R * C * 4) == 0;
+        conv_hist &= cok && memcmp(g1, g2, hn * 4) == 0;
+    }
+    printf("  short conv, %d and 3 rows: outputs %s, histories %s cu_q35_conv_ref's\n", R,
+           conv_out ? "equal" : "differ from", conv_hist ? "equal" : "differ from");
+    TEST_ASSERT(conv_out, "cu_q35_conv: the outputs of cu_q35_conv_ref, bit for bit");
+    TEST_ASSERT(conv_hist, "cu_q35_conv: the histories of cu_q35_conv_ref, bit for bit");
+    cudaFree(kw_d); cudaFree(h_d); cudaFree(co_d);
+    free(kw); free(h0); free(c1); free(c2); free(g1); free(g2);
     cudaFree(xc_d); cudaFree(z_d); cudaFree(bt_d); cudaFree(al_d); cudaFree(st_d); cudaFree(o_d);
     cudaFree(a_d); cudaFree(dt_d); cudaFree(nw_d); cudaFree(p_d); cudaFree(s_d); cudaFree(ord_d);
     free(xc); free(z); free(bt); free(al); free(s0); free(o1); free(o2); free(t1); free(t2);

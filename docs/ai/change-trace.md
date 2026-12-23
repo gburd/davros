@@ -150,12 +150,14 @@
   Qwen3-Coder c16 run (L2-bound: every 16-row block reread its entries' activations), Gemma 4
   31B's 245 norms a token at 12 us each, and Qwen4's prompt scan at 640 us a layer (llama.cpp's
   chunked scan 97 us). Every change keeps each sum's order, so the logits are master's bit for
-  bit (tools/kl_divergence --save on three models, byte-identical).
+  bit (tools/kl_divergence --save on three models, byte-identical). Then (2026-12-23) the
+  short conv's prompt rows in parallel (q35_conv_rows_kernel from 8 rows, cu_q35_conv_ref the
+  old kernel): Qwen4's prompt conv 229 -> 71 us a layer, same bits.
 - Tests: test_cu_ops part 7 (cu_moe_gemm entries = cu_kq_gemm's row bits), part 8 (cu_rmsnorm
   against a host model of its order, a row where pairing the squares changes the sum), part 9
   (the scan against cu_q35_delta_ref on three slots, outputs and states).
-- Left: the chunked tensor-core scan (changes bits: KL), Qwen4's F32 GEMVs, the decode
-  attention of row 5-247 (attn_kernel, coordinated with the paged-KV stream).
+- Left: the chunked scan (an FP32 form gained 5% and moved bits: parked), Qwen4's F32 GEMVs,
+  the decode attention of row 5-247 (attn_kernel, coordinated with the paged-KV stream).
 - Affected: src/cuda/cu_kernels.cu, src/cuda/cu_model.c, include/cuda/cu_kernels.h,
   tests/test_cu_ops.c.
 
