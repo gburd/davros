@@ -2205,8 +2205,18 @@ static void kv8(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *toks) {
     }
     if (cpu8) run_state_free(&s8);
     setenv("DAVROS_CU_KV", "q8", 1);
+    /* Without F16 copies, which change no bits (part 19): with gm's and g's copies, one
+     * RTX PRO 4000 had 4.48 GB free for Qwen3-4B Q8_0's 4.41 GB tensor-parallel group below,
+     * whose drop in free memory then fell short of its allocations, and no room for the
+     * second group. */
+    const char *cp_old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char cp_keep[32] = "";
+    if (cp_old) snprintf(cp_keep, sizeof(cp_keep), "%s", cp_old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
     CuModel *g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0,
                                  M->config.n_layers, 2, 64, 8, err, sizeof(err));
+    if (cp_old) setenv("DAVROS_CU_F16_COPIES_MB", cp_keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
     size_t kvb = cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, M->config.n_layers);
     unsetenv("DAVROS_CU_KV");
     size_t kvb16 = cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, M->config.n_layers);

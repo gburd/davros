@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: test_cu_model's 8-bit-KV part leaves room for its tensor-parallel group (wip/w9-tests5, row 1-89)
+
+- What: kv8() makes its 8-bit-KV part without F16 copies (DAVROS_CU_F16_COPIES_MB=0 around
+  cu_model_create), so the two-rank tensor_parallel() it runs on that cache has room.
+- Why: on thor's RTX PRO 4000 with Qwen3-4B Q8_0, gm (8.18 GB of copies) and kv8's part (3.39
+  GB) left 4.39 GB free for a 4.41 GB group: 32 MB stayed free after it, the drop in free memory
+  fell 38 MB short of the group's allocations ("counted 4408016896, held 4399824896, free memory
+  fell 4362076160"), and the second group could not upload ("out of device memory uploading the
+  weights"). The counts are right: with the part's copies off the same group's drop is 12.4 MB
+  under the count, within its granules, and both checks pass. Copies change no bits (part 19).
+- Affected: tests/test_cu_model.c.
+
 ### 2026-12-24: test_cu_ops' reference checks fail on a non-finite error (wip/w9-tests5, row 1-92)
 
 - What: rel_l2() and rel_l2f() return infinity when an output element or the error is not
