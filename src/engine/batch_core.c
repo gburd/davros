@@ -3249,7 +3249,7 @@ static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     int p = gr->stage;
     part_taps_on(bc, gr);
     DvStep st = { gr->rows, p == gr->p0 ? gr->row_tok : NULL, p == gr->p0 ? NULL : gr->x, gr->row_pos,
-                  gr->part_slot, gr->row_want, gr->row_mask, step_extras(gr), NULL };
+                  gr->part_slot, gr->row_want, gr->row_mask, step_extras(gr), NULL, NULL };
     if (bc->paged) {
         for (int r = 0; r < gr->rows; r++) gr->row_table[r] = bc->slots[gr->row_slot[r]].table;
         st.table = gr->row_table;

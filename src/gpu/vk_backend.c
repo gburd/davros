@@ -220,6 +220,7 @@ static const DvBackendOps g_ops = {
     NULL, NULL, NULL,   /* draft_*: the device draft is CUDA's only so far (row 3-134) */
     vb_kv_blocks,
     vb_kv_block_copy,
+    NULL, NULL,   /* kv_blocks_swa, kv_bytes_per_pos_swa */
 };
 
 #if defined(_WIN32)

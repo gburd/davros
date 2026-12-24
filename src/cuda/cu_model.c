@@ -7528,7 +7528,7 @@ int cu_model_draft_block(CuModel *tg, const int *anchor, const int *pos0, const 
         }
     }
     if (nw == 0) return 0;
-    const DvStep st = { n, tok, NULL, pos, sl, wt, NULL, NULL, NULL };
+    const DvStep st = { n, tok, NULL, pos, sl, wt, NULL, NULL, NULL, NULL };
     cudaSetDevice(m->dev->index);
     if (stage_meta(m, &st) != nw) return -1;
     /* Each row's attention end, by device row (stage_meta's ord): its block's last

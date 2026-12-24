@@ -137,7 +137,7 @@ static int place_n(Placement *pl, const DvBackendOps *ops, int l0, int l1, int s
     if (!d) { printf("  (%s: %s)\n", ops->name, err); return -1; }
     const char *why = ops->supported(d, &M.config, &M.weights, &M.moe_config);
     DvPartSpec spec = { l0, l1, slots, SEQ, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD, NULL,
-                        pl->kv_blocks };
+                        pl->kv_blocks, 0 };
     DvPart *p = why ? NULL : ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
     if (!p) {
         printf("  (%s layers %d-%d: %s)\n", ops->name, l0, l1 - 1, why ? why : err);
@@ -208,7 +208,7 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
     static const unsigned char wt[9] = { 0, 0, 0, 0, 0, 1, 0, 0, 1 };
     const int *rt[9];
     for (int r = 0; r < 9; r++) rt[r] = TBLS[sl[r]];
-    DvStep s = { 9, tk, NULL, ps, sl, wt, NULL, NULL, pl->kv_blocks ? rt : NULL };
+    DvStep s = { 9, tk, NULL, ps, sl, wt, NULL, NULL, pl->kv_blocks ? rt : NULL, NULL };
     float *l = run(pl, &s);
     if (!l) return t;
     memcpy(t.prefill, l, (size_t)2 * V * sizeof(float));
@@ -217,7 +217,7 @@ static Trace trace_rows(const Placement *pl, int both, const Trace *force) {
     for (int i = 0; i < DECODE; i++) {
         int pos[2] = { 6 + i, 3 + i }, slot[2] = { 0, 1 };
         DvStep d = { both ? 2 : 1, tok, NULL, pos, slot, NULL, NULL, NULL,
-                     pl->kv_blocks ? TBLS : NULL };
+                     pl->kv_blocks ? TBLS : NULL, NULL };
         l = run(pl, &d);
         if (!l) return t;
         memcpy(t.decode + (size_t)i * V, l, (size_t)V * sizeof(float));
@@ -301,7 +301,8 @@ static void test_cpu_refusals(void) {
         ci.ple_dim = cases[i].ple;
         ci.kv_layers = cases[i].kv_layers;
         wi.g3n = cases[i].g3n ? &g3n : NULL;
-        DvPartSpec spec = { cases[i].l0, cases[i].l1, 1, 16, 2, &mc, NULL, DV_ATTN_HEAD, NULL, 0 };
+        DvPartSpec spec = { cases[i].l0, cases[i].l1, 1, 16, 2, &mc, NULL, DV_ATTN_HEAD, NULL,
+                            0, 0 };
         err[0] = '\0';
         DvPart *p = cpu->part_create(d, &ci, &wi, &spec, err, sizeof(err));
         char what[128 + sizeof(err)];
@@ -454,7 +455,7 @@ static int greedy_text(const Placement *pl, const int *prompt, int n, int *out, 
             pos[r] = p0 + r;
             want[r] = p0 + r == n - 1;
         }
-        DvStep s = { m, prompt + p0, NULL, pos, slot, want, NULL, NULL, NULL };
+        DvStep s = { m, prompt + p0, NULL, pos, slot, want, NULL, NULL, NULL, NULL };
         l = run(pl, &s);
         if (p0 + m < n) continue;
         if (!l) return -1;
@@ -464,7 +465,7 @@ static int greedy_text(const Placement *pl, const int *prompt, int n, int *out, 
         if (gap) gap[i] = top2_gap(l, V);
         if (i + 1 == DECODE) break;
         int p = n + i;
-        DvStep d = { 1, &out[i], NULL, &p, slot, NULL, NULL, NULL, NULL };
+        DvStep d = { 1, &out[i], NULL, &p, slot, NULL, NULL, NULL, NULL, NULL };
         if (!(l = run(pl, &d))) return -1;
     }
     return 0;
@@ -755,7 +756,7 @@ static Trace moe_split_case_c(const DvBackendOps *vk, const Trace *a, size_t who
     rc.ffn.cache_used = &used;
     char err[256] = "";
     DvDevice *d = vk->open(dev_index(vk), err, sizeof(err));
-    DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &rc.ffn, DV_ATTN_HEAD, NULL, 0 };
+    DvPartSpec spec = { 0, n, 2, SEQ, ROWS, &M.moe_config, &rc.ffn, DV_ATTN_HEAD, NULL, 0, 0 };
     Placement split = { 0 };
     split.part[0] = d ? vk->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
     TEST_ASSERT(split.part[0] != NULL, "a GPU part with its experts on the host");
@@ -1001,7 +1002,7 @@ static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *w
     }
     static const int tk[6] = { 1, 504, 3458, 314, 260, 3575 }, ps[6] = { 0, 1, 2, 3, 4, 5 };
     static const int s0[6] = { 0 };
-    DvStep pre = { 6, tk, NULL, ps, s0, NULL, NULL, NULL, NULL };
+    DvStep pre = { 6, tk, NULL, ps, s0, NULL, NULL, NULL, NULL, NULL };
     int ok = run(&a, &pre) != NULL;
     for (int i = 0; i < a.n && ok; i++) {
         DvKvIo io;
@@ -1033,8 +1034,8 @@ static void test_kv_io(const DvBackendOps *ops, int k, double tol, const char *w
     }
     TEST_ASSERT(ok, "kv_io: a range inside the prompt moves those positions and no others");
     int tok = 9690, pa = 6, sa = 0, sb = 1;
-    DvStep da = { 1, &tok, NULL, &pa, &sa, NULL, NULL, NULL, NULL };
-    DvStep db = { 1, &tok, NULL, &pa, &sb, NULL, NULL, NULL, NULL };
+    DvStep da = { 1, &tok, NULL, &pa, &sa, NULL, NULL, NULL, NULL, NULL };
+    DvStep db = { 1, &tok, NULL, &pa, &sb, NULL, NULL, NULL, NULL, NULL };
     float *la = ok ? run(&a, &da) : NULL, *ka = la ? malloc((size_t)V * sizeof(float)) : NULL;
     if (ka) memcpy(ka, la, (size_t)V * sizeof(float));
     float *lb = ka ? run(&b, &db) : NULL;
@@ -1112,7 +1113,7 @@ static void test_kv_io_layout(void) {
     TEST_ASSERT(ok && memcmp(doc, back, (size_t)P * io.bytes_per_pos) == 0,
                 "kv_io layout: the CPU part reads back the documented order it was written");
     int tok = 9690, pa = P, sl = 1;
-    DvStep st = { 1, &tok, NULL, &pa, &sl, NULL, NULL, NULL, NULL };
+    DvStep st = { 1, &tok, NULL, &pa, &sl, NULL, NULL, NULL, NULL, NULL };
     float *want = ok ? transformer_forward(tok, P, &M.config, &M.weights, &rs, wide ? mc : NULL,
                                            TP)
                      : NULL;
@@ -1163,7 +1164,8 @@ static void test_kv_bytes(const DvBackendOps *ops, int l0, int l1, const char *w
     }
     size_t mem[2] = { 0, 0 };
     for (int i = 0; i < 2; i++) {
-        DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD, NULL, 0 };
+        DvPartSpec spec = { l0, l1, 2, SEQ << i, ROWS, &M.moe_config, NULL, DV_ATTN_HEAD, NULL,
+                            0, 0 };
         DvPart *p = ops->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
         if (p) mem[i] = ops->part_memory(p);
         ops->part_free(p);
@@ -1190,14 +1192,14 @@ static double bench(const Placement *pl, int rows) {
     for (int r = 0; r < rows; r++) { tk[r] = 504 + r; sl[r] = r; ps[r] = 0; }
     for (int p = 0; p < 4; p++) {
         for (int r = 0; r < rows; r++) ps[r] = p;
-        DvStep s = { rows, tk, NULL, ps, sl, NULL, NULL, NULL, NULL };
+        DvStep s = { rows, tk, NULL, ps, sl, NULL, NULL, NULL, NULL, NULL };
         if (!run(pl, &s)) return 0;
     }
     int steps = 0;
     double t0 = now_s();
     while (now_s() - t0 < 3.0 && 4 + steps < SEQ) {
         for (int r = 0; r < rows; r++) ps[r] = 4 + steps;
-        DvStep s = { rows, tk, NULL, ps, sl, NULL, NULL, NULL, NULL };
+        DvStep s = { rows, tk, NULL, ps, sl, NULL, NULL, NULL, NULL, NULL };
         if (!run(pl, &s)) return 0;
         steps++;
     }
@@ -1299,7 +1301,7 @@ int main(void) {
             DvDevice *d = ops[i]->open(dev_index(ops[i]), err, sizeof(err));
             if (!d) { printf("  (%s: %s)\n", ops[i]->name, err); continue; }
             DvPartSpec spec = { k, M.config.n_layers, 1, SEQ, ROWS, &M.moe_config, NULL,
-                                DV_ATTN_HEAD, NULL, 0 };
+                                DV_ATTN_HEAD, NULL, 0, 0 };
             err[0] = '\0';
             DvPart *p = ops[i]->part_create(d, &M.config, &M.weights, &spec, err, sizeof(err));
             char what[160];

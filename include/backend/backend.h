@@ -128,7 +128,13 @@
  * runs every shared expert itself. The lead renumbers ABIs in merge order:
  * code names this constant only. */
 #define DV_ABI_SHARED_EXPERT_ROWS 32
-#define DV_BACKEND_ABI DV_ABI_SHARED_EXPERT_ROWS
+/* The ABI that added DvPartSpec.kv_blocks_swa, DvStep.table_swa and the
+ * kv_blocks_swa op (row 5-274, docs/design/sliding-window-kv.md): a paged
+ * part keeps its sliding-window layers' KV in blocks of their own, which
+ * the host gives back once they fall behind every coming row's window. The
+ * lead renumbers ABIs in merge order: code names this constant only. */
+#define DV_ABI_SWA_BLOCKS 33
+#define DV_BACKEND_ABI DV_ABI_SWA_BLOCKS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -421,11 +427,22 @@ typedef struct {
      * (today's capacity). A part that cannot page keeps the fixed table
      * (the kv_blocks op says which). */
     int kv_blocks;
+    /* With kv_blocks > 0 (ABI DV_ABI_SWA_BLOCKS): the blocks of DV_KV_BLOCK
+     * positions that the part's sliding-window layers share, named by
+     * DvStep.table_swa; kv_blocks then counts the blocks of its other
+     * layers only. 0: every layer in kv_blocks. A part with only one kind
+     * of layer keeps one kind of block (the kv_blocks_swa op says which). */
+    int kv_blocks_swa;
 } DvPartSpec;
 
 /* Positions a KV block holds (DvPartSpec.kv_blocks; the host's KvPool
  * block size whenever there are parts). */
 #define DV_KV_BLOCK 16
+
+/* The positions below a row's window (cfg->swa_window) that a prompt
+ * attention kernel's first tile may still load: a sliding table's entries
+ * are valid from (pos + 1 - window - DV_SWA_MARGIN) / DV_KV_BLOCK on. */
+#define DV_SWA_MARGIN 64
 
 /* A DvPartSpec's DFlash draft: its Config, its weights with the model's
  * embedding and head bound (dflash_bind), its MoEConfig. */
@@ -487,6 +504,12 @@ typedef struct {
                                    * begin only. Set only for a part whose
                                    * kv_blocks op is non-zero; NULL: the fixed
                                    * table of slot[r]. ABI DV_ABI_PAGED_KV */
+    const int *const    *table_swa;   /* [n] or NULL: as table, for the sliding
+                                   * layers' blocks; entries below the row's
+                                   * window less DV_SWA_MARGIN may be -1 (given
+                                   * back). Set only for a part whose
+                                   * kv_blocks_swa op is non-zero. ABI
+                                   * DV_ABI_SWA_BLOCKS */
 } DvStep;
 
 typedef enum { DV_ATTN_HEAD = 0, DV_ATTN_GQA = 1 } DvAttention;
@@ -812,6 +835,17 @@ typedef struct DvBackendOps {
      * step (the caller holds it). 0, or -1 (src or dst out of range, or a
      * failed copy). ABI DV_ABI_PAGED_KV; NULL: no such hit. */
     int (*kv_block_copy)(DvPart *p, int src, int dst, int n);
+    /* The sliding layers' blocks part p holds when it pages them apart
+     * (DvPartSpec.kv_blocks_swa > 0 and the part took it), 0 when every
+     * layer is in its kv_blocks. The host makes no kv_block_copy call to
+     * such a part. ABI DV_ABI_SWA_BLOCKS; NULL: 0. */
+    int (*kv_blocks_swa)(const DvPart *p);
+    /* The share of kv_bytes_per_pos that layers [l0, l1)'s sliding-window
+     * layers take, when a part of them would keep those in blocks of their
+     * own (DvPartSpec.kv_blocks_swa); 0 when it would keep one kind. ABI
+     * DV_ABI_SWA_BLOCKS; NULL: 0. */
+    size_t (*kv_bytes_per_pos_swa)(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
+                                   int l0, int l1);
 } DvBackendOps;
 
 /* DvBackendOps.set_taps' ids beside a layer-input index: Qwen4's hc streams

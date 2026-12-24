@@ -593,6 +593,7 @@ static const DvBackendOps g_cpu_ops = {
     NULL, NULL, NULL,   /* draft_*: a CPU part's draft runs in the batch core */
     cpu_kv_blocks,
     cpu_kv_block_copy,
+    NULL, NULL,   /* kv_blocks_swa, kv_bytes_per_pos_swa: one kind of block */
 };
 
 const DvBackendOps *dv_backend_cpu(void) { return &g_cpu_ops; }

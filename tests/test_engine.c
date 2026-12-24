@@ -1401,7 +1401,7 @@ static void cow_prefix_test(PrefixCache *pc) {
     char err[256] = "";
     for (int i = 0; i < 2; i++) {
         DvPartSpec spec = { i == 0 ? 0 : k, i == 0 ? k : n, 3, 256, 64, NULL, NULL,
-                            DV_ATTN_HEAD, NULL, blocks };
+                            DV_ATTN_HEAD, NULL, blocks, 0 };
         dev[i] = cpu->open(0, err, sizeof(err));
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err))
                          : NULL;
@@ -1833,7 +1833,7 @@ static void paged_pipeline_test(ThreadPool *tp1, PrefixCache *pc, int blocks, co
     char err[256] = "";
     for (int i = 0; i < 2; i++) {
         DvPartSpec spec = { i == 0 ? 0 : k, i == 0 ? k : n, N_PIPE, 256, N_PIPE * 8, NULL, NULL,
-                            DV_ATTN_HEAD, NULL, blocks };
+                            DV_ATTN_HEAD, NULL, blocks, 0 };
         cpu_backend_set_pool(i == 0 ? TP : tp1);
         dev[i] = cpu->open(0, err, sizeof(err));
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err))
@@ -1899,7 +1899,7 @@ static void pipeline_phase(PrefixCache *pc) {
     ThreadPool *tp1 = threadpool_create(2);
     for (int i = 0; i < 2; i++) {
         DvPartSpec spec = { i == 0 ? 0 : k, i == 0 ? k : n, N_PIPE, 256, N_PIPE * 8, NULL, NULL,
-                             DV_ATTN_HEAD, NULL, 0 };
+                             DV_ATTN_HEAD, NULL, 0, 0 };
         cpu_backend_set_pool(i == 0 ? TP : tp1);
         dev[i] = cpu->open(0, err, sizeof(err));
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
@@ -1967,7 +1967,7 @@ static void pipeline_phase(PrefixCache *pc) {
     /* Data mode: two whole-model parts, each a route with N_PIPE slots on
      * its own device thread; route 1 probed 3x slower than route 0. */
     for (int i = 0; i < 2; i++) {
-        DvPartSpec spec = { 0, n, N_PIPE, 256, N_PIPE * 8, NULL, NULL, DV_ATTN_HEAD, NULL, 0 };
+        DvPartSpec spec = { 0, n, N_PIPE, 256, N_PIPE * 8, NULL, NULL, DV_ATTN_HEAD, NULL, 0, 0 };
         cpu_backend_set_pool(i == 0 ? TP : tp1);
         dev[i] = cpu->open(0, err, sizeof(err));
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
@@ -2141,7 +2141,7 @@ static void three_part_phase(PrefixCache *pc) {
     char err[256] = "";
     for (int i = 0; i < 3; i++) {
         DvPartSpec spec = { b[i], b[i + 1], N_PIPE, 256, N_PIPE * 8, NULL, NULL, DV_ATTN_HEAD,
-                            NULL, 0 };
+                            NULL, 0, 0 };
         cpu_backend_set_pool(pools[i]);
         dev[i] = cpu->open(0, err, sizeof(err));
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
@@ -2436,7 +2436,7 @@ static void lost_phase(PrefixCache *pc) {
     int n = M.config.n_layers, b[3] = { 0, n / 2, n };
     char err[256] = "";
     for (int i = 0; i < 2; i++) {
-        DvPartSpec spec = { b[i], b[i + 1], 2, 256, 16, NULL, NULL, DV_ATTN_HEAD, NULL, 0 };
+        DvPartSpec spec = { b[i], b[i + 1], 2, 256, 16, NULL, NULL, DV_ATTN_HEAD, NULL, 0, 0 };
         cpu_backend_set_pool(i == 0 ? TP : tp1);
         dev[i] = cpu->open(0, err, sizeof(err));
         part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err,

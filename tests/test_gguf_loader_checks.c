@@ -2180,7 +2180,7 @@ static void dflash_beside_a_part(int slow) {
     cpu_backend_set_pool(tp);
     char err[256] = "";
     DvDevice *dev = loaded ? cpu->open(0, err, sizeof(err)) : NULL;
-    DvPartSpec spec = { 0, 3, DFCN, 64, 16, NULL, NULL, DV_ATTN_HEAD, NULL, 0 };
+    DvPartSpec spec = { 0, 3, DFCN, 64, 16, NULL, NULL, DV_ATTN_HEAD, NULL, 0, 0 };
     DvPart *part = dev ? cpu->part_create(dev, &M.config, &M.weights, &spec, err, sizeof(err))
                        : NULL;
     TEST_ASSERT(part != NULL, "the target as one CPU part");
@@ -2190,7 +2190,7 @@ static void dflash_beside_a_part(int slow) {
         const int tap[2] = { 2, 1 }, layer[2] = { 2, 1 };
         int t[DFCP], ps[DFCP], sl[DFCP];
         for (int i = 0; i < DFCP; i++) { t[i] = 1 + i % (DFV - 1); ps[i] = i; sl[i] = 0; }
-        DvStep st = { DFCP, t, NULL, ps, sl, NULL, NULL, NULL, NULL };
+        DvStep st = { DFCP, t, NULL, ps, sl, NULL, NULL, NULL, NULL, NULL };
         int fd = -1;
         int tok_ok = cpu->set_taps(part, tap, 2) == 0 && cpu->begin(part, &st, &fd) == 0 &&
                      cpu->end(part) != NULL;
