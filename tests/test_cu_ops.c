@@ -852,8 +852,10 @@ static void put_half(unsigned char *p, float f) {
 /* A K-quant matrix [FD][GN] as GGUF blocks (bs bytes each) of random
  * bytes, then its f16 fields set to small scales (Q4_K: d and dmin at
  * bytes 0 and 2; Q6_K: d at byte 208); wf gets the dequantized values. */
+/* Random K-quant blocks for [FD][GN] in GGUF's layout and their dequantized
+ * values in wf: q4 1 Q4_K, 0 Q6_K, 5 Q5_K (Q4_K's header and scales). */
 static unsigned char *kq_make(int q4, float *wf) {
-    const size_t e = (size_t)FD * GN, nb = e / 256, bs = q4 ? 144 : 210;
+    const size_t e = (size_t)FD * GN, nb = e / 256, bs = q4 == 5 ? 176 : q4 ? 144 : 210;
     unsigned char *g = (unsigned char *)malloc(nb * bs);
     if (!g) return NULL;
     for (size_t i = 0; i < nb * bs; i++) g[i] = (unsigned char)(int)((frand() + 1.0f) * 127.5f);
@@ -862,7 +864,8 @@ static unsigned char *kq_make(int q4, float *wf) {
         put_half(blk + (q4 ? 0 : 208), 0.002f + 0.001f * frand());
         if (q4) put_half(blk + 2, 0.001f + 0.0005f * frand());
     }
-    if (q4) gguf_dequant_q4_k(wf, g, e);
+    if (q4 == 5) gguf_dequant_q5_k(wf, g, e);
+    else if (q4) gguf_dequant_q4_k(wf, g, e);
     else gguf_dequant_q6_k(wf, g, e);
     return g;
 }
@@ -918,9 +921,9 @@ static int fw_make(int wt, void **dev, float *wf) {
                 wf[b * 32 + 16 + i] = (float)(hi - off) * s;
             }
         }
-    } else if (wt == CU_WT_Q4K) {
-        bytes = nb * 144;
-        h = kq_make(1, wf);
+    } else if (wt == CU_WT_Q4K || wt == CU_WT_Q5K) {
+        bytes = nb * (wt == CU_WT_Q5K ? 176 : 144);
+        h = kq_make(wt == CU_WT_Q5K ? 5 : 1, wf);
     } else {   /* Q6_K: 192 bytes of codes a block, then 16 scales and an f32 d a block */
         bytes = nb * 212;
         unsigned char *g = kq_make(0, wf);
@@ -1057,7 +1060,8 @@ static void kq8_type(int wt, const char *name, const float *x, const float *x_d,
  * row on its expert's weights. */
 static void moe_kq8_type(int wt, const char *name, float *wf) {
     enum { QE = 5, QK = 3, QE_ROWS = GR * QK };
-    const size_t one = (size_t)FD * GN / 256 * (wt == CU_WT_Q4K ? 144 : 212);
+    const size_t bs = wt == CU_WT_Q4K ? 144 : wt == CU_WT_Q5K ? 176 : 212;
+    const size_t one = (size_t)FD * GN / 256 * bs;
     const size_t stride = (one + 255) / 256 * 256, xqb = (size_t)QE_ROWS * (GN + GN / 256 * 4);
     unsigned char *w_d = (unsigned char *)dev_copy(NULL, stride * QE);
     float *x = (float *)malloc((size_t)QE_ROWS * GN * 4), *x_d = NULL;
@@ -1175,13 +1179,16 @@ static void fgemv_parts(void) {
         fgemv_type(CU_WT_Q8_0, "Q8_0", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q4K, "Q4_K", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q6K, "Q6_K", x, x_d, out_d, wf, one, out);
+        fgemv_type(CU_WT_Q5K, "Q5_K", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q4_0, "Q4_0", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q5_0, "Q5_0", x, x_d, out_d, wf, one, out);
         kq8_type(CU_WT_Q4K, "Q4_K", x, x_d, out_d, wf, one, out);
         kq8_type(CU_WT_Q6K, "Q6_K", x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q5K, "Q5_K", x, x_d, out_d, wf, one, out);
         kq8_segs(x_d, wf);
         moe_kq8_type(CU_WT_Q4K, "Q4_K", wf);
         moe_kq8_type(CU_WT_Q6K, "Q6_K", wf);
+        moe_kq8_type(CU_WT_Q5K, "Q5_K", wf);
     }
     cudaFree(x_d); cudaFree(out_d);
     free(wf); free(x); free(one); free(out);
@@ -1256,6 +1263,7 @@ static void kq_parts(void) {
     if (ok) {
         kq_type(CU_WT_Q4K, "Q4_K", xh, xh_d, out_d, wf, one, out);
         kq_type(CU_WT_Q6K, "Q6_K", xh, xh_d, out_d, wf, one, out);
+        kq_type(CU_WT_Q5K, "Q5_K", xh, xh_d, out_d, wf, one, out);
         kq_type(CU_WT_Q8_0, "Q8_0", xh, xh_d, out_d, wf, one, out);
         kq_type(CU_WT_Q4_0, "Q4_0", xh, xh_d, out_d, wf, one, out);
         kq_type(CU_WT_Q5_0, "Q5_0", xh, xh_d, out_d, wf, one, out);

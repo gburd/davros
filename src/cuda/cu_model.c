@@ -1088,6 +1088,7 @@ static int expert_type(int gguf) {
     case GGUF_TYPE_F16: return CU_WT_F16;
     case GGUF_TYPE_Q8_0: return CU_WT_Q8_0;
     case GGUF_TYPE_Q4_K: return CU_WT_Q4K;
+    case GGUF_TYPE_Q5_K: return CU_WT_Q5K;
     case GGUF_TYPE_Q6_K: return CU_WT_Q6K;
     case GGUF_TYPE_MXFP4: return CU_WT_MXFP4;
     case GGUF_TYPE_Q5_0: return CU_WT_Q5_0;
@@ -1095,6 +1096,10 @@ static int expert_type(int gguf) {
     default: return -1;
     }
 }
+
+/* Whether expert type t (expert_type) is a 256-element K-quant block, which the
+ * 8-bit GEMV (cu_moe_gemv_kq8) runs. */
+static int expert_kq(int t) { return t == CU_WT_Q4K || t == CU_WT_Q5K || t == CU_WT_Q6K; }
 
 /* A layer whose experts the device runs: neither the MoE split's host
  * layer nor a dense one. */
@@ -1267,10 +1272,9 @@ static const char *moe_unsupported(const Config *cfg, const TransformerWeights *
         int a = expert_type(w->expert_w13_quant_per_layer[l]);
         int b = expert_type(w->expert_w2_quant_per_layer[l]);
         if (a < 0 || b < 0)
-            return "only F16, Q8_0, Q5_0, Q5_1, Q4_K, Q6_K and MXFP4 expert weights run on " CU_API
-                   " so far";
-        if (((a == CU_WT_Q4K || a == CU_WT_Q6K) && cfg->dim % 256) ||
-            ((b == CU_WT_Q4K || b == CU_WT_Q6K) && mc->expert_hidden_dim % 256))
+            return "only F16, Q8_0, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K and MXFP4 expert weights run "
+                   "on " CU_API " so far";
+        if ((expert_kq(a) && cfg->dim % 256) || (expert_kq(b) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";
         if (has_shared(w, mc, l)) {
             const char *why = shared_unsupported(cfg, w, mc, l);
@@ -1631,6 +1635,7 @@ static size_t plain_bytes(int wt, int n, int d) {
     case CU_WT_Q5_0: return e / 2 + (size_t)d * ((size_t)n / 32) * 6;
     case CU_WT_Q5_1: return e / 2 + (size_t)d * ((size_t)n / 32) * 8;
     case CU_WT_Q4K: return e / 256 * 144;
+    case CU_WT_Q5K: return e / 256 * 176;
     case CU_WT_MXFP4: return e / 2 + e / 32;
     default: return e / 256 * 212;   /* CU_WT_Q6K */
     }
@@ -1917,6 +1922,7 @@ static int expert_loader_type(int gguf) {
     case GGUF_TYPE_F16: return WEIGHT_TYPE_F16;
     case GGUF_TYPE_Q8_0: return WEIGHT_TYPE_Q8_0;
     case GGUF_TYPE_Q4_K: return WEIGHT_TYPE_Q4K;
+    case GGUF_TYPE_Q5_K: return WEIGHT_TYPE_Q5K;
     case GGUF_TYPE_Q5_0: return WEIGHT_TYPE_Q5_0;
     case GGUF_TYPE_Q5_1: return WEIGHT_TYPE_Q5_1;
     default: return WEIGHT_TYPE_Q6K;
@@ -4844,8 +4850,7 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
         /* K-quant experts on 8-bit activations, as mm()'s cu_gemv_kq8: the
          * rows of xb (quantized once a buffer, m->xq_of), and down's input
          * into u's buffer, which act_mul is done with. */
-        const int q13 = m->q8_act && (ex->t13 == CU_WT_Q4K || ex->t13 == CU_WT_Q6K);
-        const int q2 = m->q8_act && (ex->t2 == CU_WT_Q4K || ex->t2 == CU_WT_Q6K);
+        const int q13 = m->q8_act && expert_kq(ex->t13), q2 = m->q8_act && expert_kq(ex->t2);
         if (q13 && (m->xq_of != xb || m->xq_rows != rows || !m->xq_k)) {
             CHK(cu_quant_q8k(st, xb, m->xq, dim, rows));
             m->xq_of = xb;
@@ -6193,6 +6198,7 @@ static const char *cu_wt_name(int t) {
     case CU_WT_F16: return "f16";
     case CU_WT_Q8_0: return "q8_0";
     case CU_WT_Q4K: return "q4_k";
+    case CU_WT_Q5K: return "q5_k";
     case CU_WT_Q6K: return "q6_k";
     case CU_WT_F32: return "f32";
     case CU_WT_Q4_0: return "q4_0";
@@ -6210,7 +6216,7 @@ static const char *cu_wt_name(int t) {
 static const char *cu_expert_kind(const CuModel *m, int t13, int prompt) {
     if (prompt && m->dev->kq_gemm && !m->kq_off && m->max_rows >= CU_MOE_GEMM_ROWS)
         return "gemm";
-    if (m->q8_act && (t13 == CU_WT_Q4K || t13 == CU_WT_Q6K)) return "kq8";
+    if (m->q8_act && expert_kq(t13)) return "kq8";
     return "gemv";
 }
 

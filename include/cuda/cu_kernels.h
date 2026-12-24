@@ -22,6 +22,8 @@
  *               half scales.
  *   CU_WT_Q5_1 (routed experts only, row 5-239): Q5_0's nibbles and fifth
  *               bits, then [d][n / 32] x (half scale, half min).
+ *   CU_WT_Q5K (routed experts only, row 5-300): GGUF Q5_K blocks unchanged,
+ *               176 bytes per 256 elements.
  * The KV cache is F16, [slot][layer][kv head][pos][hd] for K and for V.
  *
  * Every launcher takes the stream as a void * (a cudaStream_t) so this
@@ -42,7 +44,7 @@ const char *cu_kernels_check(void);
 /* Weight types; F32 is only for MoE routers. Q4_0 and Q5_0 (AWQ, GPTQ) stay in 4 and 5 bits
  * (cu_gemv_q4_0 and load16) with the codes of their exact Q8_0 conversion. */
 enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 5, CU_WT_Q4_0 = 6,
-       CU_WT_Q5_0 = 7, CU_WT_MXFP4 = 8, CU_WT_Q5_1 = 9 };
+       CU_WT_Q5_0 = 7, CU_WT_MXFP4 = 8, CU_WT_Q5_1 = 9, CU_WT_Q5K = 10 };
 
 /* Most rows one GEMV launch takes (cu_gemv loops over chunks of this). */
 #define CU_GEMV_MAX_ROWS 16
@@ -82,9 +84,9 @@ int cu_gemv_q4_0(void *st, const void *w, int wt, const void *xq, float *out, in
  * 127, round to nearest even, as the CPU's tn_quantize_q8k) into xq:
  * [rows][n] int8, then [rows][n / 256] float scales. */
 int cu_quant_q8k(void *st, const float *x, void *xq, int n, int rows);
-/* cu_gemv for Q4_K or Q6_K weights (wt CU_WT_Q4K or CU_WT_Q6K) on
- * cu_quant_q8k activations: integer dots per sub-block, as the CPU's
- * Q4_K and Q6_K row dots. A row's bits do not depend on rows. */
+/* cu_gemv for Q4_K, Q5_K or Q6_K weights (wt CU_WT_Q4K, CU_WT_Q5K or
+ * CU_WT_Q6K) on cu_quant_q8k activations: integer dots per sub-block, as
+ * the CPU's K-quant row dots. A row's bits do not depend on rows. */
 int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n, int d, int rows,
                 int acc);
 /* cu_gemv_kq8 (acc 0) of n_segs (at most CU_KQ8_SEGS) weights on one
@@ -241,7 +243,7 @@ int cu_moe_sort(void *st, const int *pick, int *eid, int *er, int *ofs, int entr
 int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const float *in, float *out,
                 const int *ofs, const int *er, int n, int d, int ne, int k, int entries,
                 int gather, int scatter);
-/* cu_moe_gemv for Q4_K or Q6_K experts on cu_quant_q8k activations xq
+/* cu_moe_gemv for Q4_K, Q5_K or Q6_K experts on cu_quant_q8k activations xq
  * (rows_all rows of n): out[scatter ? er[i] : i] = W_e . xq[gather ? er[i]
  * / k : i] for sorted entry i of expert e = eid[i]. Each entry's result has
  * the bits of cu_gemv_kq8 of its row on its expert's weights, so it does

@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: Q5_K routed experts on CUDA (row 5-300)
+
+- What: CU_WT_Q5K (10), the GGUF Q5_K blocks unchanged on the device. load16 reads its fifth bits
+  over Q4_K's nibbles (the F32 GEMV, cu_moe_gemv and the tensor-core cu_moe_gemm/cu_kq_gemm);
+  kq_quarter<5> (q5k_fifth) does the same for the 8-bit GEMVs (cu_gemv_kq8, cu_moe_gemv_kq8), so
+  record_moe's decode rows take kq8 as Q4_K and Q6_K experts do. expert_type, expert_loader_type,
+  plain_bytes, expert_kq and cu_wt_name know it; moe_unsupported takes it on 256-wide inputs.
+- Why: unsloth's Qwen3.6-35B-A3B UD-Q4_K_M keeps its down experts in Q5_K (37 of 40 layers), so
+  only the MoE split ran it. Converting them to Q8_0 at upload would need 25.3 GB, more than the
+  24 GB card; in their own blocks the whole model takes 23.1 GB.
+- Affected: src/cuda/cu_kernels.cu, include/cuda/cu_kernels.h, src/cuda/cu_model.c,
+  tests/test_cu_ops.c, tests/test_cu_model.c.
+
 ### 2026-12-24: F32 Gated DeltaNet alpha and beta on CUDA (row 5-300)
 
 - What: q35_unsupported takes F32 ssm_alpha and ssm_beta; upload_linear stores them as they are
