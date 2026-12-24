@@ -502,6 +502,9 @@ long long batch_core_started(const BatchCore *bc, int g);
 
 /* Positions held by all slots, and the budget. */
 long long batch_core_kv_committed(const BatchCore *bc);
+/* With sliding blocks (batch_core_swa): the positions the sequences' held
+ * sliding blocks cover (0 without). Boundary thread or idle core. */
+long long batch_core_kv_committed_swa(const BatchCore *bc);
 long long batch_core_kv_budget(const BatchCore *bc);
 
 /* Jobs preempted since create (paged KV: the pool ran out of blocks for a
@@ -534,6 +537,23 @@ unsigned batch_core_trace_id(const BatchCore *bc);
  * slots keep contiguous KV and always reserve). Decided from the model and
  * the options alone, before a core exists. */
 int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt);
+
+/* 1 when the options' parts all keep cfg's sliding-window layers' KV in
+ * blocks of their own (DvBackendOps.kv_blocks_swa, row 5-274): a paged core
+ * then gives those blocks back behind each sequence's window, and serves no
+ * block cache hits. */
+int batch_core_swa(const Config *cfg, const BatchCoreOptions *opt);
+
+/* With sliding blocks: the most of them a sequence of up to max_seq positions holds after
+ * a step, for a window of `window` positions: blocks [lo, n) with lo = (next + 1 - window -
+ * DV_SWA_MARGIN) / DV_KV_BLOCK and n at most next / DV_KV_BLOCK + 1 (swa_trim, spec_trim). A
+ * core takes parts holding one more than that at least (or a context's, when that is less);
+ * the planner sizes parts by it, so it is inline: the planner links without the core. */
+static inline int batch_core_swa_keep(int window, int max_seq) {
+    const int bs = DV_KV_BLOCK, per_ctx = (max_seq + bs - 1) / bs;
+    const int keep = (window + DV_SWA_MARGIN - 1 + bs - 1) / bs + 1;
+    return keep < per_ctx ? keep : per_ctx;
+}
 
 /* Why options with device parts cannot keep disk checkpoints (a short
  * reason: a part's module lacks the KV ops, or data mode), or NULL when

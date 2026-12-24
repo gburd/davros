@@ -123,6 +123,12 @@ typedef struct {
     int          tail_blk, tail_gen, tail_n, tail_parent, tail_pgen;
     int         *tail_tok;     /* [block_size] */
     KvKey        tail_key;
+    /* Sliding-window blocks (BatchCore.swa): the sequence's sliding block
+     * ids, block for block beside table's (n_blocks of them), the first
+     * swa_lo given back (-1) since every coming row's window starts past
+     * them (swa_trim). */
+    int         *table_swa;    /* [max_seq / block_size] */
+    int          swa_lo;
 } Slot;
 
 /* One group of active jobs (groups 2 or more: the layer pipeline). Its step moves
@@ -138,6 +144,7 @@ typedef struct {
     int       *row_slot;                   /* core slot of each row */
     int       *part_slot;                  /* the slot as the route's parts number it */
     const int **row_table;                 /* paged parts: each row's slot's table (DvStep.table) */
+    const int **row_table_swa;             /* and its sliding table (DvStep.table_swa), with swa */
     unsigned char *row_want;
     DvMask        *row_mask;      /* a want-2 row's EOS-masked ids (gen_session_greedy_mask) */
     DvRowExtras   *row_extras;    /* each row's adapter and steering, for the parts (stage_begin) */
@@ -276,6 +283,15 @@ struct BatchCore {
      * none, and a preempted job recomputes from its first position. */
     int    recurrent;
     KvPool pool;
+    /* Paged parts that all keep their sliding-window layers' KV in blocks
+     * of their own (DvBackendOps.kv_blocks_swa, row 5-274): pool_swa hands
+     * out those ids (no storage), a slot takes one beside each of its
+     * full blocks, and swa_trim gives them back behind the window.
+     * swa_keep: the most sliding blocks a sequence holds after a step
+     * (batch_core_swa_keep). No block cache then (job_cache), since a
+     * cached chain's sliding blocks are gone. */
+    int    swa, swa_keep;
+    KvPool pool_swa;
     /* Preemption by recompute (ROADMAP 3.3c): started jobs whose blocks
      * were taken back, oldest preempted first, ahead of every waiting job;
      * and how often it happened. */
@@ -517,6 +533,14 @@ int batch_core_paged(const MoEConfig *mc, const BatchCoreOptions *opt) {
     return 1;
 }
 
+int batch_core_swa(const Config *cfg, const BatchCoreOptions *opt) {
+    if (!cfg || cfg->swa_window <= 0 || !opt || !opt->n_parts || !opt->ops || !opt->part) return 0;
+    for (int p = 0; p < opt->n_parts; p++)
+        if (!dv_op_has(opt->ops[p], kv_blocks_swa) || opt->ops[p]->kv_blocks_swa(opt->part[p]) <= 0)
+            return 0;
+    return 1;
+}
+
 const char *batch_core_kv_disk(const BatchCoreOptions *opt) {
     /* Data mode: the CPU's route and the GPU's compute a prompt's KV with
      * different arithmetic but would share its checkpoint. */
@@ -590,6 +614,11 @@ long long batch_core_kv_committed(const BatchCore *bc) {
     return t;
 }
 
+long long batch_core_kv_committed_swa(const BatchCore *bc) {
+    if (!bc || !bc->swa) return 0;
+    return (long long)(bc->pool_swa.n_blocks - bc->pool_swa.n_free) * bc->pool_swa.block_size;
+}
+
 long long batch_core_kv_budget(const BatchCore *bc) { return bc ? bc->opt.kv_budget_tokens : 0; }
 
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? atomic_load(&bc->preemptions) : 0; }
@@ -659,8 +688,11 @@ static long long slot_free_kv(BatchCore *bc, Slot *sl) {
     cow_release(bc, sl);
     /* Tail first: the cached free list then evicts a prefix's last blocks
      * before its first ones. */
-    for (int b = sl->n_blocks - 1; b >= 0; b--) (void)kv_pool_unref(&bc->pool, sl->table[b]);
-    sl->n_blocks = sl->n_hashed = 0;
+    for (int b = sl->n_blocks - 1; b >= 0; b--) {
+        (void)kv_pool_unref(&bc->pool, sl->table[b]);
+        if (bc->swa && b >= sl->swa_lo) (void)kv_pool_unref(&bc->pool_swa, sl->table_swa[b]);
+    }
+    sl->n_blocks = sl->n_hashed = sl->swa_lo = 0;
     sl->chain = -1;
     return n;
 }
@@ -710,7 +742,7 @@ static int dev_cold_end(const BatchCore *bc, const GenSession *g) {
  * prefill device reuses none (gen_session_start's own match would need
  * dev_align too); the server's prefill device always runs paged. */
 static int job_cache(const BatchCore *bc, const BatchCoreJob *job) {
-    return job->use_cache && !bc->recurrent && (bc->paged || !dev_chunk(bc, NULL));
+    return job->use_cache && !bc->recurrent && !bc->swa && (bc->paged || !dev_chunk(bc, NULL));
 }
 
 /* How much of job's prompt slot sl's prefix record can give it: none when
@@ -831,6 +863,12 @@ static long long blocks_at_end(const BatchCore *bc, const BatchCoreJob *job) {
     return (kv_need(&job->g, bc->cfg) + bs - 1) / bs;
 }
 
+/* With sliding blocks: the most of them a sequence of n full blocks holds
+ * after a step (0 without). */
+static long long swa_need(const BatchCore *bc, long long n) {
+    return !bc->swa ? 0 : n < bc->swa_keep ? n : bc->swa_keep;
+}
+
 /* Paged, after a step: offers slot sl's newly full blocks to the cache,
  * keyed by the tokens its prefix record holds for them. A block whose
  * parent is not cached (another slot registered the same prefix first)
@@ -903,15 +941,37 @@ static void slot_job_ended(BatchCore *bc, Slot *sl) {
     prefix_cache_reset(sl->pc);
 }
 
+/* Paged: one more block for slot sl's next positions, and with sliding
+ * blocks (bc->swa) its sliding block beside it; 0, or -1 when a pool has
+ * none free (then neither is taken). */
+static int slot_take_block(BatchCore *bc, Slot *sl) {
+    const int w = bc->swa ? kv_pool_alloc(&bc->pool_swa) : 0;
+    if (w < 0) return -1;
+    const int b = kv_pool_alloc(&bc->pool);
+    if (b < 0) {
+        if (bc->swa) (void)kv_pool_unref(&bc->pool_swa, w);
+        return -1;
+    }
+    sl->table[sl->n_blocks] = b;
+    if (bc->swa) sl->table_swa[sl->n_blocks] = w;
+    sl->n_blocks++;
+    return 0;
+}
+
+/* Paged: gives slot sl's last block back (both kinds). */
+static void slot_drop_block(BatchCore *bc, Slot *sl) {
+    sl->n_blocks--;
+    (void)kv_pool_unref(&bc->pool, sl->table[sl->n_blocks]);
+    if (bc->swa && sl->n_blocks >= sl->swa_lo)
+        (void)kv_pool_unref(&bc->pool_swa, sl->table_swa[sl->n_blocks]);
+    if (sl->swa_lo > sl->n_blocks) sl->swa_lo = sl->n_blocks;
+}
+
 /* Paged: blocks for slot sl's positions [0, n_pos), as far as the pool
  * has free blocks. Returns the positions the slot now covers. */
 static int slot_grow(BatchCore *bc, Slot *sl, int n_pos) {
     int bs = bc->pool.block_size;
-    while (sl->n_blocks * bs < n_pos) {
-        int b = kv_pool_alloc(&bc->pool);
-        if (b < 0) break;
-        sl->table[sl->n_blocks++] = b;
-    }
+    while (sl->n_blocks * bs < n_pos && slot_take_block(bc, sl) == 0) {}
     return sl->n_blocks * bs;
 }
 
@@ -944,7 +1004,7 @@ static int slot_load_disk(BatchCore *bc, Slot *sl, BatchCoreJob *job, int matche
     }
     int keep = (m + bs - 1) / bs;
     if (keep < have_blocks) keep = have_blocks;
-    while (sl->n_blocks > keep) (void)kv_pool_unref(&bc->pool, sl->table[--sl->n_blocks]);
+    while (sl->n_blocks > keep) slot_drop_block(bc, sl);
     return m;
 }
 
@@ -1085,16 +1145,22 @@ static int kv_make_room(BatchCore *bc, int idx, int match, const BatchCoreJob *j
          * as estimate's would, and the pool (at least one context) holds
          * it. */
         const int reserve = bc->opt.admission == BATCH_CORE_ADMIT_RESERVE;
-        long long spoken = 0;
+        long long spoken = 0, spoken_swa = 0;
         for (int i = 0; i < bc->opt.n_slots; i++) {
             const Slot *sl = &bc->slots[i];
             if (!sl->job) continue;
-            long long want = (reserve ? blocks_at_end(bc, sl->job) : blocks_to_start(bc, sl->job)) -
-                             sl->n_blocks;
+            const long long end =
+                reserve ? blocks_at_end(bc, sl->job) : blocks_to_start(bc, sl->job);
+            long long want = end - sl->n_blocks;
             spoken += (want > 0 ? want : 0) + (reserve ? 0 : 1);
+            /* Sliding blocks: a sequence holds at most swa_keep of them. */
+            want = swa_need(bc, end) - (sl->n_blocks - sl->swa_lo);
+            spoken_swa += (want > 0 ? want : 0) + (reserve ? 0 : 1);
         }
         long long need = reserve ? blocks_at_end(bc, job) : blocks_to_start(bc, job);
-        return need + spoken <= bc->pool.n_free || atomic_load(&bc->n_active) == 0;
+        if (atomic_load(&bc->n_active) == 0) return 1;
+        return need + spoken <= bc->pool.n_free &&
+               (!bc->swa || swa_need(bc, need) + spoken_swa <= bc->pool_swa.n_free);
     }
     if (budget <= 0) return 1;
     long long need = blocks_pos(bc, kv_need(&job->g, bc->cfg));
@@ -2136,11 +2202,8 @@ static int spec_depth_max(const BatchCore *bc) {
  * draft never preempts a request. Returns the draft rows covered. */
 static int spec_blocks(BatchCore *bc, Slot *sl, int pos, int n_draft) {
     int bs = bc->pool.block_size, reserve = atomic_load(&bc->n_active);
-    while (sl->n_blocks * bs < pos + 1 + n_draft && bc->pool.n_free > reserve) {
-        int b = kv_pool_alloc(&bc->pool);
-        if (b < 0) break;
-        sl->table[sl->n_blocks++] = b;
-    }
+    while (sl->n_blocks * bs < pos + 1 + n_draft && bc->pool.n_free > reserve &&
+           (!bc->swa || bc->pool_swa.n_free > reserve) && slot_take_block(bc, sl) == 0) {}
     int covered = sl->n_blocks * bs - pos - 1;
     return covered < n_draft ? (covered > 0 ? covered : 0) : n_draft;
 }
@@ -2558,8 +2621,28 @@ static void spec_trim(BatchCore *bc, Slot *sl) {
     if (!sl->job) return;
     const GenSession *g = &sl->job->g;
     int keep = (g->step + g->pos_offset) / bc->pool.block_size + 1;
-    while (sl->n_blocks > keep && sl->n_blocks > sl->n_hashed)
-        (void)kv_pool_unref(&bc->pool, sl->table[--sl->n_blocks]);
+    while (sl->n_blocks > keep && sl->n_blocks > sl->n_hashed) slot_drop_block(bc, sl);
+}
+
+/* Sliding blocks (bc->swa), after a step that completed: gives back slot
+ * sl's sliding blocks that lie wholly below every coming row's window.
+ * The next row to compute is at kv_pos (a preempted job's recompute
+ * starts below step) and sees (next - window, next]; a prompt kernel's
+ * first tile may load DV_SWA_MARGIN positions below that, and later rows'
+ * windows start later still. So blocks below (next + 1 - window -
+ * DV_SWA_MARGIN) / block_size are never read again by this sequence.
+ * A step already begun on a part read its tables at begin and has rows
+ * at or past next, so it reads none of them either. */
+static void swa_trim(BatchCore *bc, Slot *sl) {
+    if (!bc->swa || !sl->job) return;
+    const GenSession *g = &sl->job->g;
+    const int lo = g->kv_pos + g->pos_offset + 1 - bc->cfg->swa_window - DV_SWA_MARGIN;
+    int keep = lo > 0 ? lo / bc->pool_swa.block_size : 0;
+    if (keep > sl->n_blocks) keep = sl->n_blocks;
+    for (; sl->swa_lo < keep; sl->swa_lo++) {
+        (void)kv_pool_unref(&bc->pool_swa, sl->table_swa[sl->swa_lo]);
+        sl->table_swa[sl->swa_lo] = -1;
+    }
 }
 
 /* The most rows a step of group gr may have with draft rows, when it has
@@ -2921,6 +3004,7 @@ static void prefill_end_step(BatchCore *bc, PrefillDevRun *run, int idx, int n, 
     if (bc->paged) {
         slot_register_blocks(bc, sl);
         spec_trim(bc, sl);
+        swa_trim(bc, sl);
     }
 }
 
@@ -3047,6 +3131,7 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
         if (atomic_load(&sl->cow_left) == 0) cow_release(bc, sl);   /* every part copied */
         slot_register_blocks(bc, sl);
         spec_trim(bc, sl);
+        swa_trim(bc, sl);
     }
     if (pf >= 0 && f.fn) {
         /* The CPU's rows are done and the chunk may still run: the step
@@ -3165,6 +3250,7 @@ static void stage_collect(BatchCore *bc, int gi) {
             if (atomic_load(&sl->cow_left) == 0) cow_release(bc, sl);   /* every part copied */
             slot_register_blocks(bc, sl);
             spec_trim(bc, sl);
+            swa_trim(bc, sl);
         }
         if (g_st.on) {
             g_st.consume += now_s() - t1;
@@ -3253,6 +3339,11 @@ static int stage_begin(BatchCore *bc, int gi, DvFence *f) {
     if (bc->paged) {
         for (int r = 0; r < gr->rows; r++) gr->row_table[r] = bc->slots[gr->row_slot[r]].table;
         st.table = gr->row_table;
+    }
+    if (bc->swa) {
+        for (int r = 0; r < gr->rows; r++)
+            gr->row_table_swa[r] = bc->slots[gr->row_slot[r]].table_swa;
+        st.table_swa = gr->row_table_swa;
     }
     /* No row may write a registered block, which other slots may read
      * (reuse_limit): counted, for the tests. */
@@ -4038,6 +4129,7 @@ static void free_all(BatchCore *bc) {
             free(sl->table);
             free(sl->bhash);
             free(sl->tail_tok);
+            free(sl->table_swa);
         }
         for (int i = 0; i < bc->opt.n_slots; i++) {
             Slot *sl = &bc->slots[i];
@@ -4053,6 +4145,7 @@ static void free_all(BatchCore *bc) {
     free(bc->dm.gen);
     free(bc->dm.tokens);
     kv_pool_free(&bc->pool);
+    kv_pool_free(&bc->pool_swa);
     spec_batch_scratch_free(&bc->sb);
     spec_batch_scratch_free(&bc->dsb);
     free(bc->d_tok); free(bc->d_pos); free(bc->d_slot); free(bc->d_who); free(bc->d_state);
@@ -4067,6 +4160,7 @@ static void free_all(BatchCore *bc) {
         Group *gr = &bc->grp[g];
         free(gr->row_tok); free(gr->row_pos); free(gr->row_state); free(gr->row_slot);
         free(gr->row_table);
+        free(gr->row_table_swa);
         free(gr->part_slot); free(gr->row_want); free(gr->row_spec); free(gr->order); free(gr->count); free(gr->x);
         free(gr->row_pool); free(gr->pool_x); free(gr->row_mask); free(gr->row_extras);
         free(gr->row0); free(gr->out0);
@@ -4105,6 +4199,24 @@ static TernaryError pool_create(BatchCore *bc, int max_seq) {
     return kv_pool_create_shaped(&bc->pool, bc->cfg, &ps, &shape);
 }
 
+/* Sliding blocks (bc->swa): pool_swa, the ids of the fewest sliding blocks
+ * any part holds, storage-free. It must hold one more than a sequence keeps
+ * after a step (swa_keep), so that a request alone always finds its next
+ * block, as pool_create's one context. */
+static TernaryError pool_swa_create(BatchCore *bc, int max_seq) {
+    const int bs = bc->pool.block_size, per_ctx = (max_seq + bs - 1) / bs;
+    int n_blocks = 0;
+    for (int p = 0; p < bc->opt.n_parts; p++) {
+        const int have = bc->opt.ops[p]->kv_blocks_swa(bc->opt.part[p]);
+        if (p == 0 || have < n_blocks) n_blocks = have;
+    }
+    bc->swa_keep = batch_core_swa_keep(bc->cfg->swa_window, max_seq);
+    const int least = bc->swa_keep < per_ctx ? bc->swa_keep + 1 : per_ctx;
+    if (n_blocks < least) return TN_ERR_INVALID_CONFIG;
+    KvPoolSpec ps = { 0, n_blocks, bs, KV_TYPE_F32, NULL, 1 };
+    return kv_pool_create(&bc->pool_swa, bc->cfg, &ps);
+}
+
 /* Paged: slot sl's RunState without KV of its own, reading the pool
  * through the slot's block table. Frees nothing on failure (free_all). */
 static TernaryError slot_attach(BatchCore *bc, Slot *sl, int max_seq) {
@@ -4114,7 +4226,9 @@ static TernaryError slot_attach(BatchCore *bc, Slot *sl, int max_seq) {
     sl->bhash = (uint64_t *)calloc(n, sizeof(uint64_t));
     sl->tail_tok = (int *)calloc((size_t)bs, sizeof(int));
     sl->cow_src = sl->tail_blk = -1;
-    if (!sl->table || !sl->bhash || !sl->tail_tok) return TN_ERR_OOM;
+    if (bc->swa) sl->table_swa = (int *)calloc(n, sizeof(int));
+    if (!sl->table || !sl->bhash || !sl->tail_tok || (bc->swa && !sl->table_swa))
+        return TN_ERR_OOM;
     TernaryError e = run_state_alloc_ex(sl->s, bc->cfg, max_seq, true);
     if (e == TN_OK) e = qwen3moe_run_state_alloc_ex(sl->s, bc->cfg, bc->mc, max_seq, 0);
     if (e == TN_OK) e = mla_run_state_alloc_ex(sl->s, bc->cfg, bc->mc, max_seq, 0);
@@ -4141,6 +4255,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     gr->row_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->part_slot = (int *)malloc((size_t)rows * sizeof(int));
     gr->row_table = (const int **)malloc((size_t)rows * sizeof(const int *));
+    gr->row_table_swa = (const int **)malloc((size_t)rows * sizeof(const int *));
     gr->row_want = (unsigned char *)malloc((size_t)rows);
     gr->row_mask = (DvMask *)calloc((size_t)rows, sizeof(DvMask));
     gr->row_extras = (DvRowExtras *)calloc((size_t)rows, sizeof(DvRowExtras));
@@ -4157,7 +4272,7 @@ static int group_alloc(BatchCore *bc, int gi, int rows, int n) {
     scale_set(&gr->scale, 1.0);
     spec_policy_init(&gr->spec);
     return gr->row_tok && gr->row_pos && gr->row_state && gr->row_slot && gr->part_slot &&
-           gr->row_table &&
+           gr->row_table && gr->row_table_swa &&
            gr->row_want && gr->row_mask && gr->row_extras && gr->row_pool && gr->pool_x &&
            gr->row_spec &&
            gr->order && gr->count && gr->row0 && gr->out0 &&
@@ -4377,6 +4492,8 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     bc->cow = bc->paged && opt->n_parts > 0 && opt->routes <= 1;
     for (int p = 0; bc->cow && p < opt->n_parts; p++)
         bc->cow = dv_op_has(opt->ops[p], kv_block_copy);
+    bc->swa = batch_core_swa(cfg, opt) && bc->paged;
+    if (bc->swa) bc->cow = 0;   /* a block copy names one id space (DvBackendOps.kv_blocks_swa) */
     /* Snapshots copy contiguous KV rows; the block cache replaces them,
      * holding at most the snapshot store's budget in blocks no request
      * uses (--prompt-cache-mb; no store: no limit). */
@@ -4388,6 +4505,7 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
     const int pool_seq = opt->n_parts && cfg->seq_len < slot0->max_seq_len ? cfg->seq_len
                                                                            : slot0->max_seq_len;
     if (ok && bc->paged) ok = pool_create(bc, pool_seq) == TN_OK;
+    if (ok && bc->swa) ok = pool_swa_create(bc, pool_seq) == TN_OK;
     if (ok && bc->paged && opt->admit_second) ok = kv_pool_admit_second(&bc->pool) == 0;
     /* With parts a cached block costs no memory beyond the parts' own. */
     if (ok && bc->paged && pstore && !opt->n_parts) {

@@ -1464,6 +1464,136 @@ static void cow_prefix_test(PrefixCache *pc) {
     }
 }
 
+/* Row 5-274: sliding-window blocks. A fake of the CPU part that answers kv_blocks_swa and
+ * checks, in each step's begin, what a device part with two block kinds would read: every
+ * row's table_swa entry from its window's first block less DV_SWA_MARGIN up to its own is
+ * a live id (in range, and in no other entry of its own or another sequence's table in the
+ * same step), and entries below it may be -1. The CPU part itself keeps every layer in its
+ * own blocks, so the text is the one-kind core's. */
+#define SWA_WIN 32
+static struct {
+    int blocks;                       /* the sliding blocks the fake holds */
+    long long steps, bad, released;   /* steps checked, rows that broke a rule, -1 entries seen */
+    int max_held;                     /* the most sliding entries a row's sequence held */
+} g_swa;
+
+static int swa_fake_kv_blocks_swa(const DvPart *p) {
+    (void)p;
+    return g_swa.blocks;
+}
+
+static int swa_fake_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    g_swa.steps++;
+    for (int r = 0; s->table_swa && r < s->n; r++) {
+        const int *t = s->table_swa[r], last = s->pos[r] / DV_KV_BLOCK;
+        const int lo = s->pos[r] + 1 - SWA_WIN - DV_SWA_MARGIN;
+        const int first = lo > 0 ? lo / DV_KV_BLOCK : 0;
+        int held = 0;
+        for (int i = 0; i <= last; i++) {
+            held += t[i] >= 0;
+            g_swa.released += i < first && t[i] < 0;
+            if (i >= first && (t[i] < 0 || t[i] >= g_swa.blocks)) g_swa.bad++;
+            for (int q = 0; i >= first && q < s->n; q++) {
+                for (int j = 0; j <= s->pos[q] / DV_KV_BLOCK; j++)
+                    if (s->table_swa[q][j] == t[i] && t[i] >= 0 &&
+                        (s->table_swa[q] != t || j != i))
+                        g_swa.bad++;
+            }
+        }
+        if (held > g_swa.max_held) g_swa.max_held = held;
+    }
+    if (!s->table_swa) g_swa.bad++;
+    return dv_backend_cpu()->begin(p, s, fence_fd);
+}
+
+/* N_REQ requests over one paged CPU part of every layer, with a window of SWA_WIN on every
+ * other layer, run with the plain CPU ops, with the fake, and with the fake holding the
+ * fewest sliding blocks a core takes (one more than a sequence keeps after a step, so the
+ * sliding pool runs dry first and preempts): the greedy text is the same, every step's
+ * sliding tables follow the rules above, entries behind the windows were given back, a
+ * sequence held at most what it keeps and a step's rows, and at the end both pools are
+ * empty. */
+static void swa_blocks_test(PrefixCache *pc) {
+    DvBackendOps fake = *dv_backend_cpu();
+    fake.kv_blocks_swa = swa_fake_kv_blocks_swa;
+    fake.begin = swa_fake_begin;
+    const int n = M.config.n_layers, blocks = N_REQ * 256 / DV_KV_BLOCK;
+    const int win = M.config.swa_window, pat = M.config.swa_pattern, seq_len = M.config.seq_len;
+    M.config.swa_window = SWA_WIN;
+    M.config.swa_pattern = 2;
+    M.config.seq_len = 256;
+    /* A sequence keeps swa_keep after a step and adds a step's rows (64) during it; the
+     * dry pass's pool is the least a core takes. */
+    const int keep = batch_core_swa_keep(SWA_WIN, 256), span = keep + 64 / DV_KV_BLOCK + 1;
+    static char text[3][N_REQ][4096];
+    long long left[3] = { -1, -1, -1 }, pre = 0;
+    char err[256] = "";
+    for (int k = 0; k < 3; k++) {
+        const DvBackendOps *ops[1] = { k ? &fake : dv_backend_cpu() };
+        g_swa.blocks = k == 1 ? blocks : keep + 1;
+        static const int device[1] = { 0 };
+        DvPartSpec spec = { 0, n, N_REQ, 256, 64, NULL, NULL, DV_ATTN_HEAD, NULL, blocks, 0 };
+        DvDevice *dev = dv_backend_cpu()->open(0, err, sizeof(err));
+        DvPart *part = dev ? dv_backend_cpu()->part_create(dev, &M.config, &M.weights, &spec, err,
+                                                            sizeof(err))
+                           : NULL;
+        prefix_cache_init(pc, M.state->max_seq_len);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = N_REQ; o.max_batch_rows = 64; o.ops = ops; o.part = &part; o.n_parts = 1;
+        o.device = device; o.groups = 1;
+        TEST_ASSERT(batch_core_swa(&M.config, &o) == (k > 0),
+                    "sliding blocks: on with the fake only");
+        BatchCore *bc = part ? batch_core_create(&M.config, &M.weights, M.state, pc, NULL,
+                                                 &M.moe_config, &T, TP, &o)
+                             : NULL;
+        TEST_ASSERT(bc != NULL, "sliding blocks: a paged core on one CPU part");
+        static BatchCoreJob job[N_REQ];
+        static GenerationParams gp[N_REQ];
+        static atomic_int ab[N_REQ];
+        for (int i = 0; bc && i < N_REQ; i++) {
+            core_job(&job[i], &gp[i], &ab[i], i);
+            job[i].use_cache = 1;   /* asked for; a core with sliding blocks serves none */
+            gp[i].max_tokens = 140;
+            gp[i].ignore_eos = 1;
+            batch_core_add(bc, &job[i]);
+        }
+        if (bc) (void)drive(bc, -1, 20000);
+        while (bc && batch_core_take_done(bc)) {}
+        for (int i = 0; bc && i < N_REQ; i++) {
+            snprintf(text[k][i], sizeof(text[k][i]), "%.*s", (int)job[i].out_len,
+                     job[i].out ? job[i].out : "");
+            free(job[i].out);
+        }
+        if (bc) left[k] = batch_core_kv_committed(bc) + batch_core_kv_committed_swa(bc);
+        if (bc && k == 2) pre = batch_core_preemptions(bc);
+        batch_core_destroy(bc);
+        prefix_cache_free(pc);
+        if (part) dv_backend_cpu()->part_free(part);
+        if (dev) (dv_backend_cpu()->close)(dev);
+    }
+    int same = 1;
+    for (int i = 0; i < N_REQ; i++)
+        same &= text[0][i][0] && strcmp(text[0][i], text[1][i]) == 0 &&
+                strcmp(text[0][i], text[2][i]) == 0;
+    printf("  sliding blocks: %lld steps, %lld rows broke a rule, %lld entries given back, "
+           "at most %d held (span %d), %lld preempted on %d sliding blocks, text %s\n",
+           g_swa.steps, g_swa.bad, g_swa.released, g_swa.max_held, span, pre, keep + 1,
+           same ? "same" : "differs");
+    TEST_ASSERT(g_swa.steps > 0 && g_swa.bad == 0,
+                "sliding blocks: every row's table_swa is live from its window less the margin");
+    TEST_ASSERT(g_swa.released > 0, "sliding blocks: blocks behind the window were given back");
+    TEST_ASSERT(g_swa.max_held <= span,
+                "sliding blocks: a sequence holds at most what it keeps and a step's rows");
+    TEST_ASSERT(same, "sliding blocks: greedy text == the one-kind core's, every request");
+    TEST_ASSERT(pre > 0, "sliding blocks: a dry sliding pool preempts");
+    TEST_ASSERT(left[0] == 0 && left[1] == 0 && left[2] == 0,
+                "sliding blocks: both pools empty at the end");
+    M.config.swa_window = win;
+    M.config.swa_pattern = pat;
+    M.config.seq_len = seq_len;
+}
+
 /* ── KV I/O queued at an engine restart (review w8-api8c-3 F9) ─────────── */
 
 /* What kvio_reset_driver needs: the pipeline's two CPU parts, a prefix
@@ -1963,6 +2093,7 @@ static void pipeline_phase(PrefixCache *pc) {
     paged_pipeline_test(tp1, pc, N_PIPE * 256 / DV_KV_BLOCK, "every context's blocks");
     paged_pipeline_test(tp1, pc, 256 / DV_KV_BLOCK, "one context's blocks");
     cow_prefix_test(pc);
+    swa_blocks_test(pc);
 
     /* Data mode: two whole-model parts, each a route with N_PIPE slots on
      * its own device thread; route 1 probed 3x slower than route 0. */
