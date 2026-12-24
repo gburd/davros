@@ -155,6 +155,15 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
                                int max_rows, int kv, int attn, int kv_blocks,
                                const DvHostFfn *host, char *err, size_t err_cap);
+/* vk_model_create_split with its sliding-window layers' KV in blocks of their own (row
+ * 5-274): kv_blocks[0] blocks for its other layers, kv_blocks[1] for its sliding ones
+ * (DvPartSpec.kv_blocks, kv_blocks_swa), each kind named by its own tables
+ * (vk_model_set_tables, vk_model_set_tables_swa). A part without both kinds of layer, or
+ * kv_blocks[1] 0, keeps one kind (vk_model_kv_blocks_swa 0). */
+VkModel *vk_model_create_swa(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
+                             const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                             int max_rows, int kv, int attn, const int kv_blocks[2],
+                             const DvHostFfn *host, char *err, size_t err_cap);
 void vk_model_free(VkModel *m);
 /* The block tables the next vk_model_forward_begin_x reads (DvStep.table: [n] pointers,
  * row r's sequence's block ids), for a model made with kv_blocks > 0; NULL: the fixed
@@ -165,6 +174,17 @@ int vk_model_kv_blocks(const VkModel *m);
 /* The buffers each of the model's KV arrays takes: 1, or more where one would pass the
  * device's largest buffer (vk_max_buffer); 0 for NULL. */
 int vk_model_kv_buffers(const VkModel *m);
+/* The same for its sliding blocks' arrays (row 5-274); 0 when it keeps one kind. */
+int vk_model_kv_buffers_swa(const VkModel *m);
+/* The KV shaders' KV_SPLIT constant the model's pipelines were made with (common.glsl kv_buf:
+ * the buffers' block shift plus one), with its table of buffer addresses built; 0 when every KV
+ * array is one buffer. A model whose KV takes several buffers must answer non-zero. */
+int vk_model_kv_split(const VkModel *m);
+/* The sliding tables the next vk_model_forward_begin_x reads (DvStep.table_swa), for a
+ * model with sliding blocks; an entry below a row's window less DV_SWA_MARGIN is not read. */
+void vk_model_set_tables_swa(VkModel *m, const int *const *table);
+/* The sliding blocks it holds; 0 when it keeps one kind. */
+int vk_model_kv_blocks_swa(const VkModel *m);
 /* Copies block src's rows into block dst of a paged model (DvBackendOps kv_block_copy,
  * the first n positions of which a copy-on-write reads), blocking. 0 or -1. */
 int vk_model_kv_block_copy(VkModel *m, int src, int dst, int n);
@@ -251,6 +271,14 @@ int vk_model_device_lost(VkModel *m);
  * elements vk_model_create_range picks for kv (VK_KV_*, DAVROS_VK_KV), scales
  * included. */
 size_t vk_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1, int kv);
+/* The share of it that layers [l0, l1)'s sliding-window layers take when a paged part keeps
+ * them in blocks of their own (vk_model_create_swa); 0 when it would keep one kind. */
+size_t vk_model_kv_bytes_per_pos_swa(const Config *cfg, const MoEConfig *mc, int l0, int l1,
+                                     int kv);
+/* What such a part holds beyond vk_model_fixed_bytes besides its KV: the second tables
+ * region. 0 when it keeps one kind. */
+size_t vk_model_swa_fixed_bytes(const Config *cfg, const MoEConfig *mc, int l0, int l1,
+                                int n_slots, int max_seq, int max_rows);
 /* The device bytes vk_model_create_split would take for layers [l0, l1)
  * with n_slots sequences at max_seq positions and max_rows rows a step, all but the KV
  * (vk_model_kv_bytes_per_pos's): each buffer it makes, at its size

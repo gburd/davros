@@ -62,17 +62,25 @@ static int paged_request(const DvPartSpec *spec) {
     return h && h->abi >= DV_ABI_PAGED_KV && spec->kv_blocks > 0 ? spec->kv_blocks : 0;
 }
 
+/* The sliding blocks it asks for beside them (DvPartSpec.kv_blocks_swa, a host of ABI
+ * DV_ABI_SWA_BLOCKS or later); 0: one kind. */
+static int swa_request(const DvPartSpec *spec) {
+    const DvHost *h = vk_model_host();
+    return paged_request(spec) > 0 && h->abi >= DV_ABI_SWA_BLOCKS && spec->kv_blocks_swa > 0
+               ? spec->kv_blocks_swa : 0;
+}
+
 static DvPart *vb_part_create(DvDevice *d, const Config *cfg, const TransformerWeights *w,
                               const DvPartSpec *spec, char *err, size_t err_cap) {
     if (!spec) {
         if (err && err_cap) snprintf(err, err_cap, "no part spec");
         return NULL;
     }
-    return (DvPart *)(void *)vk_model_create_split(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
-                                                   spec->n_slots, spec->max_seq, spec->max_rows,
-                                                   kv_request(), attn_request(spec),
-                                                   paged_request(spec), spec->host_ffn, err,
-                                                   err_cap);
+    const int kb[2] = { paged_request(spec), swa_request(spec) };
+    return (DvPart *)(void *)vk_model_create_swa(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
+                                                 spec->n_slots, spec->max_seq, spec->max_rows,
+                                                 kv_request(), attn_request(spec), kb,
+                                                 spec->host_ffn, err, err_cap);
 }
 
 /* Every routed-expert layer's FFN on the host (the MoE split). */
@@ -97,14 +105,23 @@ static size_t vb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
     return vk_model_kv_bytes_per_pos(cfg, mc, l0, l1, kv_request());
 }
 
+static size_t vb_kv_bytes_per_pos_swa(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
+                                      int l0, int l1) {
+    (void)d;
+    return vk_model_kv_bytes_per_pos_swa(cfg, mc, l0, l1, kv_request());
+}
+
 static size_t vb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                   const DvPartSpec *spec) {
-    return spec ? vk_model_fixed_bytes(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
-                                       spec->n_slots, spec->max_seq, spec->max_rows,
-                                       attn_request(spec),
-                                       spec->host_ffn ? spec->host_ffn->layers : NULL,
-                                       vk_device_is_host_memory(ctx(d)))
-                : 0;
+    if (!spec) return 0;
+    const size_t b = vk_model_fixed_bytes(ctx(d), cfg, w, spec->mc, spec->l0, spec->l1,
+                                          spec->n_slots, spec->max_seq, spec->max_rows,
+                                          attn_request(spec),
+                                          spec->host_ffn ? spec->host_ffn->layers : NULL,
+                                          vk_device_is_host_memory(ctx(d)));
+    if (b == 0 || swa_request(spec) == 0) return b;
+    return b + vk_model_swa_fixed_bytes(cfg, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                                        spec->max_seq, spec->max_rows);
 }
 
 static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
@@ -115,6 +132,7 @@ static int vb_begin(DvPart *p, const DvStep *s, int *fence_fd) {
      * DV_ABI_PAGED_KV has the field. */
     const DvHost *h = vk_model_host();
     vk_model_set_tables(model(p), h && h->abi >= DV_ABI_PAGED_KV ? s->table : NULL);
+    vk_model_set_tables_swa(model(p), h && h->abi >= DV_ABI_SWA_BLOCKS ? s->table_swa : NULL);
     return vk_model_forward_begin_x(model(p), s->tokens, s->x, s->pos, s->slot, s->want, s->n, fence_fd);
 }
 
@@ -162,6 +180,8 @@ static int vb_seq_settle(DvPart *p, int slot, int keep) {
 
 /* KV by position (ABI DV_ABI_KV_IO): vk_model_kv_read's canonical layout. */
 static int vb_kv_blocks(const DvPart *p) { return vk_model_kv_blocks(model(p)); }
+static int vb_kv_blocks_swa(const DvPart *p) { return vk_model_kv_blocks_swa(model(p)); }
+
 static int vb_kv_block_copy(DvPart *p, int src, int dst, int n) {
     return vk_model_kv_block_copy(model(p), src, dst, n);
 }
@@ -220,7 +240,8 @@ static const DvBackendOps g_ops = {
     NULL, NULL, NULL,   /* draft_*: the device draft is CUDA's only so far (row 3-134) */
     vb_kv_blocks,
     vb_kv_block_copy,
-    NULL, NULL,   /* kv_blocks_swa, kv_bytes_per_pos_swa */
+    vb_kv_blocks_swa,
+    vb_kv_bytes_per_pos_swa,
 };
 
 #if defined(_WIN32)

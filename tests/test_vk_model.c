@@ -2775,6 +2775,8 @@ static void part23b_kv_split(LoadedModel *M) {
             TEST_ASSERT(vk_model_kv_buffers(g[0]) == 1 && vk_model_kv_buffers(g[1]) == nbuf,
                         per == 4 ? "KV split: 16 blocks at 4 a buffer take 4 buffers, unlimited 1"
                                  : "KV split: 16 blocks at 1 a buffer take 16 buffers");
+            TEST_ASSERT(vk_model_kv_split(g[0]) == 0 && vk_model_kv_split(g[1]) > 0,
+                        "KV split: the split model's pipelines take the split, the other's not");
             float *out[2] = { (float *)malloc((size_t)2 * V * sizeof(float)),
                               (float *)malloc((size_t)2 * V * sizeof(float)) };
             int same = 1, ok = out[0] && out[1];
@@ -2949,6 +2951,134 @@ static void part23b_kv_split(LoadedModel *M) {
     }
     setenv("DAVROS_VK_KV", "f32", 1);
     vk_close(vk);
+}
+
+/* Part 23c (row 5-274): a model with its sliding-window layers' KV in blocks of their own
+ * (vk_model_create_swa) against the one-kind paged model, with each attention kernel, over
+ * the test model with a window of SW_WIN on every other layer. Two sequences run SW_POS
+ * positions each, as prompt chunks of 16 and 12 rows beside the other's rows, then one-row
+ * steps. The sliding tables follow the host's rule (batch_core's swa_trim): after a step a
+ * sequence gives back its sliding blocks wholly below its next row + 1 - window -
+ * DV_SWA_MARGIN, and a block given back is the next one either sequence takes; its entry
+ * is then SW_POISON, an id far past the cache. The logits are bit-identical in every step,
+ * and the model reports both kinds and takes no block copy. */
+#define SW_WIN 24
+#define SW_POS 224
+#define SW_FULL 256           /* full blocks of either model: more than the run takes */
+#define SW_SLIDE 20           /* sliding blocks: more than two windows and a step need */
+#define SW_POISON (1 << 28)
+static void part23c_paged_swa(VkCtx *vk, LoadedModel *M) {
+    const int V = M->config.vocab_size, win = M->config.swa_window, pat = M->config.swa_pattern;
+    const int L = M->config.n_layers;
+    if (M->moe_config.has_linear_attn || M->moe_config.has_mla) {
+        printf("  (Qwen3.5's and MLA's models keep one kind of block) sliding blocks skipped\n");
+        return;
+    }
+    M->config.swa_window = SW_WIN;
+    /* Gemma 4's pattern sets each layer's head width and KV heads: it keeps its own. */
+    if (M->moe_config.attn_head_dim_swa <= 0 && M->config.kv_heads_global <= 0)
+        M->config.swa_pattern = 2;
+    float *out[2] = { (float *)malloc((size_t)32 * V * sizeof(float)),
+                      (float *)malloc((size_t)32 * V * sizeof(float)) };
+    /* The third leg (head attention) makes the two-kind model on a context whose advisory
+     * limit holds one block of the larger kind but not two (row 5-283's split at shift 0):
+     * every KV array then takes a buffer a block, which the pipelines must know. */
+    char err[256] = "", lim[32];
+    /* A K block of the larger kind, in the caller's KV type (DAVROS_VK_KV, which the
+     * models' kv_kind follows). */
+    const char *kt = getenv("DAVROS_VK_KV");
+    const int kv = kt && strcmp(kt, "f32") == 0 ? VK_KV_F32 : VK_KV_DEFAULT;
+    const size_t pp = vk_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, L, kv);
+    const size_t ps = vk_model_kv_bytes_per_pos_swa(&M->config, &M->moe_config, 0, L, kv);
+    const size_t big = (pp - ps > ps ? pp - ps : ps) / 2 * DV_KV_BLOCK;
+    snprintf(lim, sizeof(lim), "%zu", big + big / 2);
+    VkCtx *vl = open_limited(lim, NULL, err, sizeof(err));
+    for (int leg = 0; leg < 3 && out[0] && out[1]; leg++) {
+        const int kind = leg == 1 ? VK_ATTN_GQA : VK_ATTN_HEAD, kb[2] = { SW_FULL, SW_SLIDE };
+        VkCtx *vt = leg == 2 ? vl : vk;
+        if (!vt) continue;
+        VkModel *one = vk_model_create_split(vk, &M->config, &M->weights, &M->moe_config, 0, L,
+                                             2, SW_POS, 32, VK_KV_DEFAULT, kind, SW_FULL, NULL,
+                                             err, sizeof(err));
+        VkModel *two = one ? vk_model_create_swa(vt, &M->config, &M->weights, &M->moe_config, 0,
+                                                 L, 2, SW_POS, 32, VK_KV_DEFAULT, kind, kb, NULL,
+                                                 err, sizeof(err))
+                           : NULL;
+        if (!one || !two) {
+            printf("  (sliding blocks, attention %d: %s) skipped\n", kind, err);
+            vk_model_free(one);
+            vk_model_free(two);
+            continue;
+        }
+        TEST_ASSERT(vk_model_kv_blocks_swa(one) == 0 && vk_model_kv_blocks_swa(two) == SW_SLIDE &&
+                        vk_model_kv_blocks(two) == SW_FULL,
+                    "sliding blocks: the model reports both kinds");
+        if (leg < 2)
+            TEST_ASSERT(vk_model_device_bytes(two) < vk_model_device_bytes(one),
+                        "sliding blocks: the model holds less than one kind of as many blocks");
+        else
+            TEST_ASSERT(vk_model_kv_buffers(two) > 1 && vk_model_kv_buffers_swa(two) > 1 &&
+                            vk_model_kv_split(two) > 0,
+                        "sliding blocks: several KV buffers, and the pipelines take the split");
+        int full[2][SW_POS / 16], sw[2][SW_POS / 16], fl[SW_SLIDE], nf = 0;
+        int held[2] = { 0, 0 }, lo[2] = { 0, 0 }, at[2] = { 0, 0 };
+        for (int i = SW_SLIDE - 1; i >= 0; i--) fl[nf++] = i;
+        for (int s = 0; s < 2; s++)
+            for (int i = 0; i < SW_POS / 16; i++) full[s][i] = 2 * i + s;
+        int same = 1, ok = 1, steps = 0, given = 0;
+        while (ok && (at[0] < SW_POS || at[1] < SW_POS)) {
+            int tk[32], ps[32], sl[32], n = 0;
+            unsigned char wt[32];
+            const int *tf[32], *ts[32];
+            for (int s = 0; s < 2; s++) {
+                const int k = at[s] >= SW_POS ? 0 : at[s] < 192 ? 16 - 4 * s : 1;
+                for (int j = 0; j < k; j++, n++) {
+                    const int p = at[s] + j;
+                    tk[n] = 100 + (13 * p + 7 * s) % 400; ps[n] = p; sl[n] = s;
+                    wt[n] = (unsigned char)(j == k - 1);
+                    tf[n] = full[s];
+                    ts[n] = sw[s];
+                }
+                /* The sliding blocks of the rows this step writes. */
+                while (k > 0 && held[s] * 16 < at[s] + k && nf > 0) sw[s][held[s]++] = fl[--nf];
+                ok &= held[s] * 16 >= at[s] + k;
+                at[s] += k;
+            }
+            for (int k = 0; k < 2 && ok; k++) {
+                vk_model_set_tables(k ? two : one, tf);
+                if (k) vk_model_set_tables_swa(two, ts);
+                ok = vk_model_forward(k ? two : one, tk, ps, sl, wt, n, out[k]) == 0;
+            }
+            int nw = 0;
+            for (int i = 0; i < n; i++) nw += wt[i];
+            if (ok) same &= memcmp(out[0], out[1], (size_t)nw * V * sizeof(float)) == 0;
+            steps++;
+            /* After the step: give back what every coming row's window has left behind. */
+            for (int s = 0; s < 2; s++) {
+                const int keep = (at[s] + 1 - SW_WIN - DV_SWA_MARGIN) / 16;
+                for (; lo[s] < keep && lo[s] < held[s]; lo[s]++, given++) {
+                    fl[nf++] = sw[s][lo[s]];
+                    sw[s][lo[s]] = SW_POISON;
+                }
+            }
+        }
+        printf("  sliding blocks, attention %s%s: %d steps, %d sliding blocks given back, %d "
+               "taken from %d, %s\n", kind ? "gqa" : "head", leg == 2 ? ", a buffer a block" : "",
+               steps, given, held[0] + held[1], SW_SLIDE, same ? "same bits" : "differ");
+        TEST_ASSERT(ok, "sliding blocks: both models ran every step");
+        TEST_ASSERT(given > 0 && held[0] + held[1] > SW_SLIDE,
+                    "sliding blocks: blocks given back were taken again");
+        TEST_ASSERT(same, "sliding blocks: logits bit-identical to the one-kind model");
+        TEST_ASSERT(vk_model_kv_block_copy(two, 0, 1, 4) != 0,
+                    "sliding blocks: a model with two kinds takes no block copy");
+        vk_model_free(one);
+        vk_model_free(two);
+    }
+    free(out[0]);
+    free(out[1]);
+    if (vl) vk_close(vl);
+    M->config.swa_window = win;
+    M->config.swa_pattern = pat;
 }
 
 /* Part 18 (2026-12-10, row 5-205): a prompt step of R rows (every row wanting logits, two
@@ -3782,12 +3912,14 @@ int main(void) {
     }
     printf("  prompt tokens: %d %d %d %d %d %d %d %d\n", toks[0], toks[1], toks[2], toks[3],
            toks[4], toks[5], toks[6], toks[7]);
-    /* DAVROS_VK_TEST_PART=extras: part 23 alone (llvmpipe takes over 25 minutes for all). */
+    /* DAVROS_VK_TEST_PART=extras: part 23 alone (llvmpipe takes over 25 minutes for all);
+     * =swa: part 23c alone. */
     const char *only = getenv("DAVROS_VK_TEST_PART");
-    if (only && strcmp(only, "extras") == 0) {
+    if (only && (strcmp(only, "extras") == 0 || strcmp(only, "swa") == 0)) {
         int seq[24];
         for (int i = 0; i < 24; i++) seq[i] = toks[i % 8];
-        part23_extras(vk, &M, tp, seq);
+        if (strcmp(only, "swa") == 0) part23c_paged_swa(vk, &M);
+        else part23_extras(vk, &M, tp, seq);
         cpu_weights_free(&M); loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
         TEST_SUMMARY();
     }
@@ -4375,6 +4507,7 @@ int main(void) {
         part16_gqa_ctx(vk, &M);
         part23_paged(vk, &M);
         part23b_kv_split(&M);
+        part23c_paged_swa(vk, &M);
         part18_submit_cuts(vk, &M);
         part20_recurrent_slots(vk, &M, tp);
         part21_draft_undo(vk, &M);
