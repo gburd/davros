@@ -1133,6 +1133,12 @@ static int expert_type(int gguf) {
  * 8-bit GEMV (cu_moe_gemv_kq8) runs. */
 static int expert_kq(int t) { return t == CU_WT_Q4K || t == CU_WT_Q5K || t == CU_WT_Q6K; }
 
+/* The fewest decode rows of a step whose routed experts of types t13 (gate and up) and t2
+ * (down) run on cu_moe_gemm (cu_moe_gemm_from: more for K-quants on 8-bit activations). */
+static int moe_gemm_from(const CuModel *m, int t13, int t2) {
+    return cu_moe_gemm_from(m->ne, m->top_k, m->q8_act && expert_kq(t13) && expert_kq(t2));
+}
+
 /* A layer whose experts the device runs: neither the MoE split's host
  * layer nor a dense one. */
 static int device_moe(const MoEConfig *mc, const unsigned char *host, int l) {
@@ -5077,8 +5083,8 @@ static void record_shared(CuModel *m, const CuExperts *ex, int n) {
  * experts (moe_rows), and the picks' outputs weighted into x in pick
  * order. The experts' kernel follows a row's role, as mm()'s (row 5-181):
  * the decode rows (the first n_gr, stage_meta's device order) take the
- * kernel of their own count, cu_moe_gemm from CU_MOE_GEMM_ROWS, and the
- * prompt rows cu_moe_gemm wherever the device runs it. So a decode row's
+ * kernel of their own count, cu_moe_gemm from moe_gemm_from()'s rows, and
+ * the prompt rows cu_moe_gemm wherever the device runs it. So a decode row's
  * bits do not depend on the step's prompt rows, and a prompt row's not on
  * how its prompt is chunked. A streamed step reads the picks between the
  * two halves (st_ffn). */
@@ -5096,12 +5102,13 @@ static void record_moe_route(CuModel *m, const CuExperts *ex, int n) {
 static void record_moe_experts(CuModel *m, const CuExperts *ex, int n) {
     void *st = (void *)m->dev->stream;
     const int gemm = m->dev->kq_gemm && !m->kq_off, nd = m->n_gr < n ? m->n_gr : n;
+    const int from = moe_gemm_from(m, ex->t13, ex->t2);
     /* By count where every row is a decode row, or where no step of the
      * part reaches cu_moe_gemm by count (as mm(): then a prompt's last row
      * run alone, as a decode row, takes its chunk's kernel). */
-    if (nd == n || !gemm || m->max_rows < CU_MOE_GEMM_ROWS) {
-        moe_rows(m, ex, 0, n, gemm && n >= CU_MOE_GEMM_ROWS);
-    } else if (nd == 0 || nd >= CU_MOE_GEMM_ROWS) {
+    if (nd == n || !gemm || m->max_rows < from) {
+        moe_rows(m, ex, 0, n, gemm && n >= from);
+    } else if (nd == 0 || nd >= from) {
         moe_rows(m, ex, 0, n, 1);
     } else {
         moe_rows(m, ex, 0, nd, 0);
@@ -6453,16 +6460,26 @@ int cu_model_same_kernel_rows(const CuModel *m, int rows) {
         if (l == m->n_layers) break;
         const CuLayer *y = &m->L[l];
         /* A device MoE layer's decode rows take cu_moe_gemm from
-         * CU_MOE_GEMM_ROWS rows where the device runs it (record_moe);
+         * moe_gemm_from()'s rows where the device runs it (record_moe);
          * neither expert kernel's bits depend on the other rows. */
-        if (y->ex.router && m->dev->kq_gemm && !m->kq_off && rows < CU_MOE_GEMM_ROWS &&
-            lim >= CU_MOE_GEMM_ROWS)
-            lim = CU_MOE_GEMM_ROWS - 1;
+        const int from = y->ex.router ? moe_gemm_from(m, y->ex.t13, y->ex.t2) : 0;
+        if (y->ex.router && m->dev->kq_gemm && !m->kq_off && rows < from && lim >= from)
+            lim = from - 1;
     }
     if (m->attn_split > 1 && rows <= CU_GEMV_MAX_ROWS && lim > CU_GEMV_MAX_ROWS) lim = CU_GEMV_MAX_ROWS;
     /* A streamed step runs the host layers' experts on the device. */
     if (m->st_rows > 0 && rows < m->st_rows && lim >= m->st_rows) lim = m->st_rows - 1;
     return lim > rows ? lim : rows;
+}
+
+int cu_model_moe_gemm_rows(const CuModel *m) {
+    int from = 0;
+    for (int l = 0; m && l < m->n_layers; l++) {
+        const CuExperts *ex = &m->L[l].ex;
+        const int r = ex->router ? moe_gemm_from(m, ex->t13, ex->t2) : 0;
+        if (r && (!from || r < from)) from = r;
+    }
+    return m && m->dev->kq_gemm && !m->kq_off ? from : 0;
 }
 
 /* part_kernels' names for mm_kind's kernels and for the weight types. */
@@ -6489,8 +6506,8 @@ static const char *cu_wt_name(int t) {
 /* The routed experts' kernel (moe_rows) for a step's prompt rows (prompt), or for a
  * one-row decode step: record_moe gives prompt rows cu_moe_gemm wherever a step of the
  * part reaches it, a decode row the GEMV, on 8-bit activations for K-quant gates. */
-static const char *cu_expert_kind(const CuModel *m, int t13, int prompt) {
-    if (prompt && m->dev->kq_gemm && !m->kq_off && m->max_rows >= CU_MOE_GEMM_ROWS)
+static const char *cu_expert_kind(const CuModel *m, int t13, int t2, int prompt) {
+    if (prompt && m->dev->kq_gemm && !m->kq_off && m->max_rows >= moe_gemm_from(m, t13, t2))
         return "gemm";
     if (m->q8_act && expert_kq(t13)) return "kq8";
     return "gemv";
@@ -6571,12 +6588,17 @@ void cu_model_kernels(const CuModel *m, char *buf, size_t cap) {
     /* The routed experts the part runs: its own layers', or the split's streamed ones. */
     char ep[32] = "", ed[32] = "";
     for (int l = 0; l < m->n_layers; l++) {
-        int t13 = -1;
-        if (m->L[l].ex.router) t13 = m->L[l].ex.t13;
-        else if (m->st_rows > 0 && m->st_lay && m->st_lay[l].bytes) t13 = m->st_lay[l].t13;
+        int t13 = -1, t2 = -1;
+        if (m->L[l].ex.router) {
+            t13 = m->L[l].ex.t13;
+            t2 = m->L[l].ex.t2;
+        } else if (m->st_rows > 0 && m->st_lay && m->st_lay[l].bytes) {
+            t13 = m->st_lay[l].t13;
+            t2 = m->st_lay[l].t2;
+        }
         if (t13 < 0) continue;
-        kinds_add(ep, sizeof(ep), cu_expert_kind(m, t13, 1));
-        if (m->L[l].ex.router) kinds_add(ed, sizeof(ed), cu_expert_kind(m, t13, 0));
+        kinds_add(ep, sizeof(ep), cu_expert_kind(m, t13, t2, 1));
+        if (m->L[l].ex.router) kinds_add(ed, sizeof(ed), cu_expert_kind(m, t13, t2, 0));
     }
     if (ep[0]) dv_kernels_add(buf, cap, "experts_prompt", ep);
     if (ed[0]) dv_kernels_add(buf, cap, "experts_decode", ed);

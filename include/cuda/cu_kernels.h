@@ -56,6 +56,25 @@ enum { CU_WT_F16 = 1, CU_WT_Q8_0 = 2, CU_WT_Q4K = 3, CU_WT_Q6K = 4, CU_WT_F32 = 
  * cu_moe_gemv (T4, Qwen3-0.9B-A0.6B Q4_K_M: 8 / 16 rows 13.0 / 19.7 ms
  * against 13.7 / 24.8 on the GEMV; a switch at 5 rows 11.4 against 11.2). */
 #define CU_MOE_GEMM_ROWS 8
+/* K-quant experts on 8-bit activations (cu_moe_gemv_kq8) keep a decode step
+ * on the GEMV while its entries per expert, rows x k / ne for ne experts of
+ * which a row picks k, average at most this many. rows x k / ne is a
+ * function of the rows for a given model, so the pick depends only on the
+ * device, the weight type, the rows and the rows' role (thor RTX PRO 4000,
+ * a layer's experts at Qwen3-Coder-30B-A3B's shapes, 128 experts top 8, on
+ * random picks: 16 rows 0.51 ms against 1.08 on cu_moe_gemm, 64 rows 0.87
+ * against 1.60, 128 rows 1.43 against 1.70; with a few experts picked far
+ * more often than the rest, 32 rows 0.35 against 0.46 and 64 rows 0.63
+ * against 0.59; Qwen4-35B-A3B's, 256 experts, 128 rows 1.27 against 2.19). */
+#define CU_MOE_KQ8_ENTRIES 4
+
+/* The fewest decode rows whose routed experts run on cu_moe_gemm, where the
+ * device runs it, for ne experts of which a row picks k; kq8: the layer's
+ * experts run on cu_moe_gemv_kq8 below it (K-quants on 8-bit activations). */
+static inline int cu_moe_gemm_from(int ne, int k, int kq8) {
+    const int r = kq8 && k > 0 ? CU_MOE_KQ8_ENTRIES * ne / k + 1 : 0;
+    return r > CU_MOE_GEMM_ROWS ? r : CU_MOE_GEMM_ROWS;
+}
 
 /* out[r][j] (+)= sum_i w[j][i] x[r][i] for rows r < rows, j < d, from f32
  * activations; acc: add into out (the residual add). */

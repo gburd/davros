@@ -49,6 +49,8 @@
  *      output is within float rounding of a double reference through its
  *      expert's dequantized Q4_K weights, and each row count 1..16 gives
  *      its entries the 16-row step's bits;
+ *   7a. decode steps' routed experts switch from the 8-bit GEMV to
+ *      cu_moe_gemm by entries per expert (cu_moe_gemm_from);
  *   7b. the router (cu_moe_route) has the thread-per-row kernel's
  *      (cu_moe_route_ref) picks and weights, bit for bit, for 8 to 512
  *      experts, top 1 to 8, all three gatings, with and without a bias,
@@ -1381,6 +1383,21 @@ static int moe_run(const void *w_d, size_t stride, const float *lg_d, const floa
                ? 0 : -1;
 }
 
+/* cu_moe_gemm_from (row 5-302): decode steps keep K-quant experts on the
+ * 8-bit GEMV while their entries average at most CU_MOE_KQ8_ENTRIES an
+ * expert, and switch at CU_MOE_GEMM_ROWS otherwise. */
+static void moe_gemm_from_parts(void) {
+    const int coder = cu_moe_gemm_from(128, 8, 1), qwen4 = cu_moe_gemm_from(256, 8, 1);
+    printf("  experts' GEMM from decode rows: 128 experts top 8 %d, 256 top 8 %d, 2 top 2 %d, "
+           "F32 activations %d\n", coder, qwen4, cu_moe_gemm_from(2, 2, 1),
+           cu_moe_gemm_from(128, 8, 0));
+    TEST_ASSERT(coder == 65 && qwen4 == 129,
+                "8-bit expert GEMV through 4 entries an expert (Qwen3-Coder, Qwen4 shapes)");
+    TEST_ASSERT(cu_moe_gemm_from(2, 2, 1) == CU_MOE_GEMM_ROWS &&
+                    cu_moe_gemm_from(128, 8, 0) == CU_MOE_GEMM_ROWS,
+                "cu_moe_gemm from CU_MOE_GEMM_ROWS rows for few experts or F32 activations");
+}
+
 static void moe_parts(void) {
     const size_t one = (size_t)MD * MN / 256 * 144;
     float *wf = (float *)malloc((size_t)ME * MD * MN * 4);
@@ -2157,6 +2174,7 @@ int main(void) {
     fgemv_parts();
     kq_parts();
     moe_parts();
+    moe_gemm_from_parts();
     route_parts();
     route_v3_parts();
     qsa_parts();

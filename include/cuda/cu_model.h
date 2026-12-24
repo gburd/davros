@@ -269,6 +269,10 @@ int cu_model_device_lost(CuModel *m);
 /* How far a step of `rows` decode rows may grow and run the same kernels
  * (DvBackendOps.same_kernel_rows, backend/backend.h). */
 int cu_model_same_kernel_rows(const CuModel *m, int rows);
+/* Tests: the fewest decode rows at which a device MoE layer of m runs its routed experts on
+ * cu_moe_gemm (the least over its layers), or 0 when none does (no device MoE layer, or
+ * no cu_moe_gemm on the device). */
+int cu_model_moe_gemm_rows(const CuModel *m);
 /* The kernels the part runs (DvBackendOps.part_kernels, backend/backend.h). */
 void cu_model_kernels(const CuModel *m, char *buf, size_t cap);
 /* begin and end, copying the result into out (NULL: discard). Returns 0 or

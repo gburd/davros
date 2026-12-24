@@ -2628,13 +2628,19 @@ static void moe_same_rows(CuDev *d, const LoadedModel *M) {
     float *hn = (float *)malloc((size_t)R * dim * sizeof(float));
     TEST_ASSERT(p && h8 && hn, "MoE: a headless part without copies (32 slots)");
     if (!p || !h8 || !hn) { printf("  %s\n", err); free(h8); free(hn); cu_model_free(p); return; }
-    const int S = cu_model_same_kernel_rows(p, 8);
-    /* Decode rows' experts switch to cu_moe_gemm at 8 rows where the device
-     * runs it (record_moe), so an 8-row step is already past the switch and
-     * may grow; a step of 1 to 7 rows may not reach it. */
-    if (cu_dev_kq_rows(d))
-        TEST_ASSERT(cu_model_same_kernel_rows(p, 1) == CU_MOE_GEMM_ROWS - 1,
-                    "MoE: same_kernel_rows(1) stops below the experts' switch");
+    const int S = cu_model_same_kernel_rows(p, 8), G = cu_model_moe_gemm_rows(p);
+    /* Decode rows' experts switch to cu_moe_gemm at G rows where the device
+     * runs it (record_moe: 8, or more for K-quant experts on 8-bit
+     * activations when a step of 8 rows gives each expert few entries), so a
+     * step of G rows is past the switch and may grow; a smaller one may not
+     * reach it. */
+    if (G > 0) {
+        const int s1 = cu_model_same_kernel_rows(p, 1);
+        printf("  MoE: decode steps take cu_moe_gemm from %d rows; same_kernel_rows(1) = %d\n", G,
+               s1);
+        TEST_ASSERT(s1 < G && s1 >= (G - 1 < 8 ? G - 1 : 8),
+                    "MoE: same_kernel_rows(1) stops below the experts' switch, not before");
+    }
     int tk[R], ps[R], sl[R];
     unsigned char wt[R];
     for (int i = 0; i < R; i++) { tk[i] = 1 + (29 * i) % 1000; ps[i] = 0; sl[i] = i; wt[i] = 1; }
@@ -3345,7 +3351,7 @@ static void qsa_sparse(CuDev *d, LoadedModel *M, ThreadPool *tp) {
  * 1-row steps, on F32 and on 8-bit activations, the same bits: an entry's
  * expert result does not depend on the step's other rows, the router runs
  * the GEMV at every row count, and the experts switch kernels at
- * CU_MOE_GEMM_ROWS, which same_kernel_rows reports. */
+ * cu_model_moe_gemm_rows, which same_kernel_rows reports. */
 static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     enum { S_MAX = 16, P = 6 };
     const Config *c = &M->config;
@@ -3417,9 +3423,6 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
                     "MoE on the device: the CPU's argmax at every row without a near tie, "
                     "3 or more");
     }
-    int S = cu_model_same_kernel_rows(p, 1);
-    if (S > S_MAX) S = S_MAX;   /* the slots */
-    TEST_ASSERT(S >= 1 && S <= S_MAX, "MoE on the device: same_kernel_rows within the part's rows");
     int tk[S_MAX], ps[S_MAX], sl[S_MAX];
     unsigned char wt[S_MAX];
     /* With F32 activations, then on 8-bit ones (the default: K-quant
@@ -3427,6 +3430,17 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
      * positions 0 .. P - 1 from the start. */
     for (int q8 = 0; q8 < 2; q8++) {
         cu_model_set_q8_activations(p, q8);
+        int S = cu_model_same_kernel_rows(p, 1);
+        if (S > S_MAX) S = S_MAX;   /* the slots */
+        TEST_ASSERT(S >= 1 && S <= S_MAX,
+                    "MoE on the device: same_kernel_rows within the part's rows");
+        /* Where a step of 8 decode rows gives each expert few entries, it
+         * stays on cu_moe_gemv_kq8 (cu_moe_gemm_from), so the experts leave S
+         * at 8 or more (other weights may stop it there) and the steps below
+         * hold an 8-row step to the 1-row steps' bits. */
+        if (cu_model_moe_gemm_rows(p) > CU_MOE_GEMM_ROWS)
+            TEST_ASSERT(S >= CU_MOE_GEMM_ROWS,
+                        "MoE on the device: 8-row decode steps keep the experts' GEMV");
         for (int q = 0; q < P; q++) {
             for (int s = 0; s < S; s++) {
                 tk[s] = 1 + (37 * s + 11 * q) % 1000; ps[s] = q; sl[s] = s; wt[s] = 1;
