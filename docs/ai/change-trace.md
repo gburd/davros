@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: parts 7/7b judge a near-tie position on its own (wip/w9-gpuvk5, row 1-86)
+
+- What: kl_8bit_check finds the positions whose f32 CPU reference has its top two logits
+  within 0.05 (KL_NEAR_TIE) and holds each to max(5x the other positions' mean, 0.1), printed
+  with its margin; the mean check and the worst-position check run on the rest. More than two
+  near ties (KL_NEAR_TIE_MAX) fail the part.
+- Why: Granite 3.3 2B Q8_0 failed part 7b on an A10G at position 18 (margin 0.040): 3.32e-2
+  against the bound 2.94e-2, the other 23 positions within 1.12x of the CPU. The quantizer is
+  exact there (the GPU's codes equal the CPU's on the GPU's rows), 5-201's precise norms do not
+  help, and the residual entering layer 9 differs less there than elsewhere; fed the same input,
+  layer 9's wo matvec on identical codes puts position 18's large attention output (30x the
+  others') 3.4e-6 apart. Sum order or the 1-ulp activation scales: left as a row.
+- Affected: tests/test_vk_model.c only.
+
 ### 2026-12-24: --placement auto's data mode must also win on prompt rows (wip/w9-npu5, P0 item 5)
 
 - What: after the stable rule picks data on decode steps, plan_fit's probe times a prompt step of

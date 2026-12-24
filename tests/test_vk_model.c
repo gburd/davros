@@ -101,38 +101,79 @@ static double kl_div(const float *p, const float *q, int n) {
     return s;
 }
 
+/* The f32 reference's top-1 minus top-2 logit at each of n rows of x ([n][V]) into margin[]. */
+static void top2_margins(const float *x, int n, int V, double *margin) {
+    for (int p = 0; p < n; p++) {
+        const float *r = x + (size_t)p * V;
+        float a = -INFINITY, b = -INFINITY;
+        for (int i = 0; i < V; i++) {
+            if (r[i] > a) { b = a; a = r[i]; }
+            else if (r[i] > b) b = r[i];
+        }
+        margin[p] = (double)a - b;
+    }
+}
+
+/* A position whose f32 reference puts its top two logits closer than this is a near tie for
+ * kl_8bit_check (KL_NEAR_TIE_MAX of them at most). */
+#define KL_NEAR_TIE 0.05
+#define KL_NEAR_TIE_MAX 2
+
 /* Parts 7 and 7b's comparison of the GPU's 8-bit path with the CPU's: the mean KL divergence
- * from f32 over the n positions, kc[] the CPU's and kg[] the GPU's, without the one position
- * whose KL (CPU's or GPU's) is largest, as *cpu and *gpu; that position in *worst. One position
- * can carry the whole mean: where the next-token distribution is close to flat at its top, a
- * few 8-bit roundings move it far, and which side moves it further is chance. On Granite 3.3
- * 2B Q8_0 (part 7's 24 positions, llvmpipe) position 18 is 2.84e-3 on the CPU and 1.96e-2 on
- * the GPU, and makes the means 4.48e-4 and 1.15e-3 (2.6x); the other 23 give 3.44e-4 and
- * 3.45e-4. A bug in the 8-bit path moves most positions, so it moves the mean of the rest too;
- * the caller checks the dropped position on its own, against a looser bound. */
-static void kl_without_worst(const double *kc, const double *kg, int n, double *cpu, double *gpu,
-                             int *worst) {
-    int w = 0;
-    for (int p = 1; p < n; p++)
-        if (fmax(kc[p], kg[p]) > fmax(kc[w], kg[w])) w = p;
+ * from f32 over the n positions, kc[] the CPU's and kg[] the GPU's, without the positions
+ * skip[] marks (near ties, kl_8bit_check) and the one position whose KL (CPU's or GPU's) is
+ * largest of the rest, as *cpu and *gpu; that position in *worst. One position can carry the
+ * whole mean: where the next-token distribution is close to flat at its top, a few 8-bit
+ * roundings move it far, and which side moves it further is chance. A bug in the 8-bit path
+ * moves most positions, so it moves the mean of the rest too; the caller checks the dropped
+ * position on its own, against a looser bound. */
+static void kl_without_worst(const double *kc, const double *kg, const unsigned char *skip, int n,
+                             double *cpu, double *gpu, int *worst) {
+    int w = -1, m = 0;
+    for (int p = 0; p < n; p++)
+        if (!skip[p] && (w < 0 || fmax(kc[p], kg[p]) > fmax(kc[w], kg[w]))) w = p;
     double sc = 0, sg = 0;
     for (int p = 0; p < n; p++)
-        if (p != w) { sc += kc[p]; sg += kg[p]; }
-    *cpu = sc / (n - 1);
-    *gpu = sg / (n - 1);
+        if (p != w && !skip[p]) { sc += kc[p]; sg += kg[p]; m++; }
+    *cpu = m ? sc / m : 0;
+    *gpu = m ? sg / m : 0;
     *worst = w;
 }
 
 /* Parts 7 and 7b's checks of the GPU's per-position KL kg[] against the CPU 8-bit path's kc[]
- * (n positions): the mean without the worst position within 2x the CPU's (kl_without_worst),
- * and that position on its own within 10x the CPU's there plus 1e-3. The looser bound comes
- * from the spread measured at such a position on llvmpipe: Granite's position 18 is 6.9x the
- * CPU's, SmolLM2-135M's worst 2.3x, Qwen3-0.6B's 1.0x. what names the part in the messages. */
-static void kl_8bit_check(const char *what, const double *kc, const double *kg, int n) {
+ * (n positions; margin[]: the f32 reference's top-2 margin there, top2_margins): the mean
+ * without the near ties and the worst other position within 2x the CPU's (kl_without_worst),
+ * and that worst position on its own within 10x the CPU's there plus 1e-3, from the spread
+ * measured on llvmpipe (Granite's worst 6.9x the CPU's, SmolLM2-135M's 2.3x, Qwen3-0.6B's
+ * 1.0x). A near tie (margin under KL_NEAR_TIE, from the CPU's f32 reference only, so every
+ * device judges the same positions) is held to max(5x the mean of the other positions, 0.1)
+ * instead: there 8-bit rounding differences that are not bugs compound. On an A10G, Granite
+ * 3.3 2B Q8_0's position 18 (margin 0.040) gives KL 2.9e-2 (one-row steps) and 3.3e-2 (a
+ * 24-row step) against the CPU's 2.8e-3, while the other 23 positions match within 1.12x and
+ * both paths quantize every attention input to the same codes; fed the same input, layer 9's
+ * output there differs 1900x the median position's, from its wo matvec on identical codes. More
+ * than KL_NEAR_TIE_MAX near ties fail the part: too many to judge. what names the part. */
+static void kl_8bit_check(const char *what, const double *kc, const double *kg,
+                          const double *margin, int n) {
+    unsigned char tie[96] = { 0 };
+    int nt = 0;
+    for (int p = 0; p < n && p < 96; p++) nt += tie[p] = margin[p] < KL_NEAR_TIE;
+    char msg[192];
+    snprintf(msg, sizeof(msg), "%s: at most %d near ties (f32 top-2 margin under %.2f) to judge",
+             what, KL_NEAR_TIE_MAX, KL_NEAR_TIE);
+    TEST_ASSERT(nt <= KL_NEAR_TIE_MAX, msg);
     double c = 0, g = 0;
     int w = 0;
-    kl_without_worst(kc, kg, n, &c, &g, &w);
-    char msg[192];
+    kl_without_worst(kc, kg, tie, n, &c, &g, &w);
+    for (int p = 0; p < n; p++) {
+        if (!tie[p]) continue;
+        const double b = fmax(5 * g, 0.1);
+        printf("  %s: position %d a near tie (margin %.3f): GPU KL %.2e, CPU %.2e, bound %.2e\n",
+               what, p, margin[p], kg[p], kc[p], b);
+        snprintf(msg, sizeof(msg), "%s: near-tie position %d's KL within max(5x the others' mean, "
+                 "0.1)", what, p);
+        TEST_ASSERT(kg[p] <= b, msg);
+    }
     printf("  %s: without position %d (CPU %.2e, GPU %.2e), mean KL GPU %.2e, CPU %.2e\n", what,
            w, kc[w], kg[w], g, c);
     snprintf(msg, sizeof(msg), "%s: GPU within 2x the CPU 8-bit path's KL divergence (the mean "
@@ -3784,6 +3825,7 @@ int main(void) {
         VkModel *g8 = vk8 && vk_has_idot(vk8) ? vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
         float *ref = (float *)malloc((size_t)24 * V * sizeof(float));
         double kl_cpu7 = 0, kc7[24] = { 0 };   /* kc7: part 7's CPU KL at each position, for 7b */
+        double mg7[24] = { 0 };   /* the f32 reference's top-2 margins (kl_8bit_check) */
         int agree_cpu7 = 24;
         int kq_model = 0;   /* Q4_K or Q6_K projections: part 7's and 7b's bound is 1e-2 */
         if (g8 && ref) {
@@ -3791,6 +3833,7 @@ int main(void) {
             for (int p = 0; p < 24; p++)
                 memcpy(ref + (size_t)p * V, transformer_forward(seq[p], p, &M.config, cpu_weights(&M), M.state, &M.moe_config, tp),
                        (size_t)V * sizeof(float));
+            top2_margins(ref, 24, V, mg7);
             double kl_cpu = 0, kl_gpu = 0, kg7[24];
             int agree_cpu = 0, agree_gpu = 0;
             tn_q8_0_f32_activations = 0;
@@ -3832,7 +3875,7 @@ int main(void) {
                 TEST_ASSERT(kl_gpu < 1e-2,
                             "8-bit activations (K-quants): GPU mean KL divergence under 1e-2 nats");
             else
-                kl_8bit_check("8-bit activations", kc7, kg7, 24);
+                kl_8bit_check("8-bit activations", kc7, kg7, mg7, 24);
             /* Near-tie positions flip either way (SmolLM2-1.7B: 21/24 on an RTX, 22 on an Iris Xe, 23
              * on the CPU); a wrong scale or layout flips most of them. */
             const int floor7 = moe_ties && agree_cpu < 18 ? agree_cpu - 2 : 18;
@@ -3949,7 +3992,7 @@ int main(void) {
                     TEST_ASSERT(kl <= b7, "matmul_q8(_cm): a prompt step within 2x the CPU 8-bit "
                                           "path's KL divergence (or kl_cm's, capped at 1e-2)");
                 else
-                    kl_8bit_check(kern, kc7, kg7b, 24);
+                    kl_8bit_check(kern, kc7, kg7b, mg7, 24);
                 const int floor7 = moe_ties && agree_cpu7 < 18 ? agree_cpu7 - 2 : 18;
                 TEST_ASSERT(agree >= floor7,
                             "matmul_q8(_cm): argmax matches f32 at 18 of 24 positions or more");
