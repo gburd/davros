@@ -54,7 +54,9 @@ typedef struct {
 
 /* A proc's text or state call to the link (engine_link_text,
  * engine_link_state), its body after it, and the answer the link sends
- * it: the bytes after the kind byte and the tag. */
+ * it: the bytes after the kind byte and the tag. LINK_TEXT_NONE answers a
+ * call no child took or answered, at once (the caller returns NULL). */
+#define LINK_TEXT_NONE 0x0C
 #define LINK_TEXT_REQ 0x0E
 #define LINK_TEXT_ANS 0x0F
 /* A served model's engine joining or leaving the link (engine_link_set_engine). */
@@ -233,7 +235,8 @@ typedef struct { uint64_t tag, ref; xtc_pid_t link; } TextMatch;
 static int match_text(const xtc_msg_info_t *msg, void *ud) {
     const TextMatch *tm = (const TextMatch *)ud;
     const uint8_t *d = (const uint8_t *)msg->data;
-    if (msg->data_size >= 1 + sizeof(uint64_t) && d[0] == LINK_TEXT_ANS) {
+    if (msg->data_size >= 1 + sizeof(uint64_t) &&
+        (d[0] == LINK_TEXT_ANS || d[0] == LINK_TEXT_NONE)) {
         uint64_t tag;
         memcpy(&tag, d + 1, sizeof(tag));
         return tag == tm->tag;
@@ -246,15 +249,27 @@ static int match_text(const xtc_msg_info_t *msg, void *ud) {
 
 static atomic_ullong g_text_tag;
 
+/* The link decides every call, child or none (link_handle() answers one
+ * it cannot forward at once), so a call never waits on a child that is
+ * gone. A state call waits out a restart of the link itself, within its
+ * timeout; a text call asks only a link that runs now. */
 static char *link_call(EngineLink *l, uint8_t what, const void *body, size_t n,
                        int64_t timeout_ns) {
-    if (!atomic_load(&l->child_up) || !l->n_eng) return NULL;
-    xtc_pid_t link = engine_lookup(l->eng[0]);
+    if (!l->n_eng) return NULL;
+    const int64_t t0 = xtc_clock_mono();
+    xtc_pid_t link = XTC_PID_NONE;
+    EngineShared *sh = l->eng[0];
+    /* After the app's drain no next link comes: none is waited for. */
+    const int wait = what >= EP_STATE_FIRST && !atomic_load(&sh->shutdown);
+    if (!sh->reg || xtc_reg_whereis_wait(sh->reg, engine_name(sh), XTC_PID_NONE,
+                                         wait ? timeout_ns : XTC_NOWAIT, &link) != XTC_OK)
+        link = xtc_atomic_pid_load(&sh->pid);
+    timeout_ns -= xtc_clock_mono() - t0;
     TextMatch tm = { atomic_fetch_add(&g_text_tag, 1) + (1ULL << 62), 0, link };
     uint64_t mark = 0;
     unsigned char *qb = (unsigned char *)malloc(sizeof(LinkTextReq) + n);
     if (!qb) return NULL;
-    if (xtc_pid_is_none(link) || xtc_recv_mark(&mark) != XTC_OK ||
+    if (timeout_ns <= 0 || xtc_pid_is_none(link) || xtc_recv_mark(&mark) != XTC_OK ||
         xtc_monitor(link, &tm.ref) != XTC_OK) {
         free(qb);
         return NULL;
@@ -841,6 +856,17 @@ static void replay_send(EngineLinkState *s) {
     }
 }
 
+/* Sends the call tag of to its answer: kind LINK_TEXT_ANS with the text
+ * (n bytes), or LINK_TEXT_NONE with none. */
+static void call_answer(xtc_pid_t to, uint8_t kind, uint64_t tag, const void *p, size_t n) {
+    char *m = (char *)xtc_malloc(n + 1 + sizeof(tag));
+    if (!m) return;
+    m[0] = (char)kind;
+    memcpy(m + 1, &tag, sizeof(tag));
+    if (n) memcpy(m + 1 + sizeof(tag), p, n);
+    if (xtc_send_owned(to, m, n + 1 + sizeof(tag)) != XTC_OK) xtc_free(m);
+}
+
 static void on_text(EngineLinkState *s, uint64_t tag, const unsigned char *p, size_t n) {
     for (int i = 0; i < s->n_calls; i++) {
         if (s->calls[i].tag != tag) continue;
@@ -849,16 +875,75 @@ static void on_text(EngineLinkState *s, uint64_t tag, const unsigned char *p, si
             else free(s->calls[i].state);
             s->calls[i].state = NULL;
         }
-        char *m = (char *)xtc_malloc(n + 1 + sizeof(tag));
-        if (m) {
-            m[0] = LINK_TEXT_ANS;
-            memcpy(m + 1, &tag, sizeof(tag));
-            memcpy(m + 1 + sizeof(tag), p, n);
-            if (xtc_send_owned(s->calls[i].reply_to, m, n + 1 + sizeof(tag)) != XTC_OK) xtc_free(m);
-        }
+        call_answer(s->calls[i].reply_to, LINK_TEXT_ANS, tag, p, n);
         s->calls[i] = s->calls[--s->n_calls];
         return;
     }
+}
+
+static int is_unload(uint8_t what) {
+    return what == EP_STATE_LORA_UNLOAD || what == EP_STATE_MODEL_UNLOAD;
+}
+
+/* An unload no child ran (none serves, or the one it went to died): done
+ * by the replay list alone, since every later child runs that list before
+ * its first request and so never has what the unload undoes (or unloads
+ * it, for one its arguments load). Answered as done when answer is set. */
+static void unload_by_replay(EngineLinkState *s, xtc_pid_t to, uint64_t tag, LinkReplay *st,
+                             int answer) {
+    replay_keep(s, st);
+    if (answer) call_answer(to, LINK_TEXT_ANS, tag, "+", 1);
+}
+
+/* The child died with these calls unanswered: each unload is done by the
+ * replay list, and answered when answer is set. Every other caller sees
+ * the link's DOWN, which follows at once (the link ends with its child);
+ * so did every caller of a link that was killed (answer 0). */
+static void calls_end(EngineLinkState *s, int answer) {
+    for (int i = 0; i < s->n_calls; i++) {
+        LinkReplay *st = s->calls[i].state;
+        if (!st || !is_unload(st->what)) continue;
+        s->calls[i].state = NULL;
+        unload_by_replay(s, s->calls[i].reply_to, s->calls[i].tag, st, answer);
+    }
+}
+
+/* A proc's text or state call (LINK_TEXT_REQ). Every call is answered:
+ * by the child, through on_text(), or here at once when no child said
+ * hello (an unload by the replay list, anything else LINK_TEXT_NONE, which
+ * a load's caller answers as a retry) or too many calls are in flight. */
+static void on_call(EngineLinkState *s, const unsigned char *msg, size_t sz) {
+    LinkTextReq q;
+    memcpy(&q, msg, sizeof(q));
+    const size_t n = sz - sizeof(q);
+    LinkReplay *st = NULL;
+    if (q.what >= EP_STATE_FIRST) {   /* kept until its answer says whether to replay it */
+        st = (LinkReplay *)malloc(sizeof(*st) + n);
+        if (!st) { call_answer(q.reply_to, LINK_TEXT_NONE, q.tag, NULL, 0); return; }
+        st->what = q.what;
+        st->n = n;
+        st->next = NULL;
+        memcpy(st->body, msg + sizeof(q), n);
+    }
+    if (!s->hello && st && is_unload(q.what)) {
+        unload_by_replay(s, q.reply_to, q.tag, st, 1);
+        return;
+    }
+    unsigned char *rec = s->hello && s->n_calls < (int)(sizeof(s->calls) / sizeof(s->calls[0]))
+                             ? (unsigned char *)malloc(1 + n) : NULL;
+    if (!rec) {
+        free(st);
+        call_answer(q.reply_to, LINK_TEXT_NONE, q.tag, NULL, 0);
+        return;
+    }
+    rec[0] = q.what;
+    memcpy(rec + 1, msg + sizeof(q), n);
+    s->calls[s->n_calls].tag = q.tag;
+    s->calls[s->n_calls].reply_to = q.reply_to;
+    s->calls[s->n_calls].state = st;
+    s->n_calls++;
+    out_add(s, EP_TEXT_CALL, 0, q.tag, rec, 1 + n);
+    free(rec);
 }
 
 static void on_rec(const EpRec *r, const unsigned char *p, void *ud) {
@@ -1115,6 +1200,7 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
         if (xtc_pid_eq(di.pid, s->child)) {
             DLOG_WARN("[engine-link] the engine process ended (down kind {}, exit {}, signal {})",
                       (int)di.kind, di.exit_code, di.signal);
+            calls_end(s, 1);
             on_child_death(l);
             return 1;
         }
@@ -1153,29 +1239,7 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
         return 0;
     }
     if (sz >= sizeof(LinkTextReq) && ((const uint8_t *)msg)[0] == LINK_TEXT_REQ) {
-        LinkTextReq q;
-        memcpy(&q, msg, sizeof(q));
-        const size_t n = sz - sizeof(q);
-        if (!s->hello || s->n_calls >= (int)(sizeof(s->calls) / sizeof(s->calls[0]))) return 0;
-        LinkReplay *st = NULL;
-        if (q.what >= EP_STATE_FIRST) {   /* kept until its answer says whether to replay it */
-            st = (LinkReplay *)malloc(sizeof(*st) + n);
-            if (!st) return 0;
-            st->what = q.what;
-            st->n = n;
-            st->next = NULL;
-            memcpy(st->body, (const unsigned char *)msg + sizeof(q), n);
-        }
-        unsigned char *rec = (unsigned char *)malloc(1 + n);
-        if (!rec) { free(st); return 0; }
-        rec[0] = q.what;
-        memcpy(rec + 1, (const unsigned char *)msg + sizeof(q), n);
-        s->calls[s->n_calls].tag = q.tag;
-        s->calls[s->n_calls].reply_to = q.reply_to;
-        s->calls[s->n_calls].state = st;
-        s->n_calls++;
-        out_add(s, EP_TEXT_CALL, 0, q.tag, rec, 1 + n);
-        free(rec);
+        on_call(s, (const unsigned char *)msg, sz);
         return 0;
     }
     if (sz >= sizeof(EngineCancelMsg)) {
@@ -1193,6 +1257,7 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
  * again. */
 static void recover(EngineLink *l) {
     EngineLinkState *s = l->state;
+    calls_end(s, 0);
     if (s->child_live) on_child_death(l);
     EngineJob *next;
     for (EngineJob *j = s->jobs; j; j = next) {

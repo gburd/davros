@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the engine link answers every call between an engine-process death and its successor's hello (wip/w9-iso3, row 2-40)
+
+- What: link_call() no longer returns NULL on its own while no engine process said hello; it
+  sends every call to the link (a state call first waits out a restart of the link proc, within
+  its timeout), and link_handle() (on_call()) answers each: forwarded to a child that said
+  hello, else at once. An unload is done by the replay list alone (replay_keep, so the next
+  child loads the replayed state without it, or unloads a startup one) and answers "+"; any
+  other call gets LINK_TEXT_NONE (NULL to the caller). An unload in flight when the child dies
+  is done the same way (calls_end(), also in recover() for a killed link). A LoRA load that no
+  engine process answered is a 503 with Retry-After 1 (engine_restarted), not a 500.
+  DAVROS_TEST_HELLO_MS holds the engine process's hello for tests.
+- Why: master dropped a call with no hello silently, so a caller that raced a death waited its
+  whole timeout (60 s for an unload); and link_call() answered NULL at once while no child
+  served, so an unload in that gap (a LoRA unload, or the registry's unload of an evicted
+  served model) was lost: the next child replayed the adapter or model the server had dropped
+  (the next load of the adapter: 500, already loaded). tests/e2e_engine_process.sh 'loragap':
+  in the gap an unload answers 200 and a load 503 + Retry-After at once, then both load. Plants
+  on a c7i: the link's silent drop fails both checks (unload 500 after 60008 ms); the
+  caller-side check, and master's src, fail both (unload 500, alpha reloads 500).
+- Affected: src/engine/engine_link.c, include/engine/engine_link.h, src/api/engine_child.c,
+  src/api/lora_endpoint.c, src/api/http_server.c, tests/e2e_engine_process.sh, CHANGELOG.md.
+
 ### 2026-12-24: the CUDA MoE split polls for a segment's end (wip/w9-splitdec, row 5-305)
 
 - What: queue_step's split loop waits for each segment through seg_wait: cudaEventQuery for up

@@ -332,6 +332,12 @@ static void child_entry(void *arg) {
         const int code = atomic_load(&cp->exit_code);
         _exit(code ? code : 1);
     }
+    /* DAVROS_TEST_HELLO_MS=N: the engine process says hello N ms after it
+     * loaded, so the server's gap between an engine process's death and
+     * the next one's hello is long enough to act in (tests/
+     * e2e_engine_process.sh). */
+    const char *hold = getenv("DAVROS_TEST_HELLO_MS");
+    if (hold && atoi(hold) > 0) (void)xtc_proc_sleep((int64_t)atoi(hold) * 1000000LL);
     engine_child_root(&cp->ec);
     /* Every job is answered and the engines have drained (or the parent
      * link died): the engines' app stops, and main() returns on its thread
@@ -477,10 +483,10 @@ int api_engine_lora_call(ApiContext *ctx, int load, const char *name, const char
     body[n++] = (char)(replace != 0);
     char *a = engine_link_state(&ctx->elink, load ? EP_STATE_LORA_LOAD : EP_STATE_LORA_UNLOAD,
                                 body, n, 60LL * 1000 * 1000 * 1000);
-    int ok = a && a[0] == '+';
+    int ok = a && a[0] == '+', answered = a != NULL;
     if (!ok) snprintf(why, why_cap, "the engine process: %s", a ? a : "did not answer");
     free(a);
-    return ok ? 0 : -1;
+    return ok ? 0 : answered ? -1 : -2;
 }
 
 /* The adapters of a body's model: the primary's, or a served model's

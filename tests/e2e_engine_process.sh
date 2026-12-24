@@ -19,6 +19,8 @@
 #   - /health is not answered before the engine process has loaded the model
 #     (the listener waits for its hello), and /ready is 503 between a death
 #     and the next hello;
+#   - an adapter unload asked in that gap is done at once, a load is a
+#     retryable 503 at once, and both load after the hello;
 #   - a config file's model-side setting is the start-time value in a
 #     restarted engine process, though the file changed on disk meanwhile;
 #   - no secret reaches the engine process's command line or arguments;
@@ -239,6 +241,67 @@ if want ready && [ -n "$SERVER_PID" ]; then
     wait_ready && pass "ready: /ready is 200 again after the next hello" \
         || fail "ready: not 200 again"
     stop_server ready
+fi
+
+# Adapter calls between an engine process's death and the next one's hello
+# (DAVROS_TEST_HELLO_MS holds the hello) are answered at once, never after
+# the call's 60 s timeout: an unload is done (the next engine process
+# replays the adapters without it), a load is a retryable 503. After the
+# hello the load succeeds, and the unloaded adapter loads again (the next
+# engine process does not have it). The adapter: rank 8 on down, of the
+# model's shape (the server log names it after a probe of the wrong one).
+mk_lora() {  # mk_lora <out> <n_layers> <dim> <q_dim> <kv_dim> <hidden_dim>
+    python3 - "$@" <<'PY'
+import random, struct, sys
+out = sys.argv[1]
+L, dim, q_dim, kv, hid = map(int, sys.argv[2:7])
+rank, mask = 8, 1 << 6
+rnd = random.Random(7)
+def blk(n): return struct.pack("<%de" % n, *[rnd.uniform(-0.05, 0.05) for _ in range(n)])
+with open(out, "wb") as f:
+    f.write(struct.pack("<IIiifiiiii", 0x41524F4C, 1, L, rank, 16.0, dim, hid, mask, kv, q_dim))
+    f.write(b"\0" * 24)
+    for _ in range(L): f.write(blk(rank * hid) + blk(dim * rank))
+PY
+}
+lora_post() {  # lora_post <load|unload> <body> <out>: the status; the time in <out>.t
+    local t0; t0=$(date +%s%N)
+    curl -s -m 90 -D "$3.hdr" -o "$3.json" -w '%{http_code}' -X POST \
+        "http://127.0.0.1:$PORT/v1/lora/$1" -d "$2"
+    echo $(( ($(date +%s%N) - t0) / 1000000 )) > "$3.t"
+}
+if want loragap; then
+    mkdir -p "$TMP/loras"
+    mk_lora "$TMP/loras/probe.lora.bin" 1 1 1 1 1
+    start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_HELLO_MS=8000 -- \
+        --lora-dir "$TMP/loras" || fail "loragap: server did not start"
+fi
+if want loragap && [ -n "$SERVER_PID" ]; then
+    lora_post load '{"name":"probe","path":"probe.lora.bin"}' "$TMP/lp" > /dev/null
+    shape=$(grep -o 'model: n_layers=.* hidden_dim=[0-9]*' "$TMP/server.log" | tail -1 |
+        grep -o '=[0-9]*' | tr -d = | tr '\n' ' ')
+    # shellcheck disable=SC2086  # five numbers
+    mk_lora "$TMP/loras/a.lora.bin" $shape && cp "$TMP/loras/a.lora.bin" "$TMP/loras/b.lora.bin"
+    l0=$(lora_post load '{"name":"alpha","path":"a.lora.bin"}' "$TMP/l0")
+    chat 'Hello @@davros-crash-engine@@' 8 "$TMP/r"
+    # The marked request's 503 comes once the server saw the death (twice
+    # when the next engine process was given it again); the gap follows.
+    u1=$(lora_post unload '{"name":"alpha"}' "$TMP/u1")
+    l1=$(lora_post load '{"name":"beta","path":"b.lora.bin"}' "$TMP/l1")
+    rd=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
+    t="$(cat "$TMP/u1.t") and $(cat "$TMP/l1.t")"
+    [ "$l0" = 200 ] && [ "$u1" = 200 ] && [ "$(cat "$TMP/u1.t")" -lt 5000 ] &&
+        [ "$l1" = 503 ] && [ "$(cat "$TMP/l1.t")" -lt 5000 ] && [ "$rd" = 503 ] &&
+        grep -qi '^Retry-After:' "$TMP/l1.hdr" \
+        && pass "loragap: in the gap an unload is done, a load a retryable 503 ($t ms)" \
+        || fail "loragap: load $l0, then in the gap unload $u1, load $l1 ($t ms), /ready $rd"
+    wait_ready || fail "loragap: /ready not 200 within 30 s"
+    l2=$(lora_post load '{"name":"beta","path":"b.lora.bin"}' "$TMP/l2")
+    l3=$(lora_post load '{"name":"alpha","path":"a.lora.bin"}' "$TMP/l3")
+    [ "$l2" = 200 ] && [ "$l3" = 200 ] \
+        && pass "loragap: after the hello the load succeeds and the unloaded adapter loads again" \
+        || fail "loragap: after the hello load beta $l2, alpha $l3 $(head -c 80 "$TMP/l3.json")"
+    stop_server loragap
 fi
 
 # The engine process gets the server's arguments as prepared at start: the

@@ -242,7 +242,10 @@ char *engine_link_text(EngineLink *l, uint8_t what, int64_t timeout_ns);
  * >= EP_STATE_FIRST: load or unload a LoRA adapter or a served model; body
  * the request, n bytes) and waits up to timeout_ns for its answer, the
  * malloc'd text engine_child_state wrote, or NULL when no child serves or
- * it did not answer in time. One that succeeded (the answer starts with
+ * it did not answer in time; NULL comes at once while no child serves,
+ * never after the whole timeout. An unload made while no child serves, or
+ * whose child died before answering, is done by the replay list alone and
+ * answers "+". One that succeeded (the answer starts with
  * '+') is kept on the link's replay list with that body, and every later
  * child runs the list, in order, before its first request (replay_drop
  * names the earlier call a later one undoes, by its what and key, a

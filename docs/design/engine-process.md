@@ -835,7 +835,10 @@ Where the implementation departs from the sections above:
 - **State calls** (sections 2 and 5). Adapter and served-model loads and unloads are
   `engine_link_state()` calls: the link keeps each one that succeeded on a replay list (an
   unload drops the load it undoes) and sends the list to every new child before its first job,
-  so a request held over a restart that names a run-time model or adapter finds it.
+  so a request held over a restart that names a run-time model or adapter finds it. The link
+  answers every call: one that comes while no child said hello (or whose child died before it
+  answered) gets no text at once, a load's caller answers that as a retryable 503, and an
+  unload is done by the replay list alone and answers as done.
 - **Served models** (section 5). The server keeps the registry and a shell of each model (its
   mapped file, tokenizer, config, adapters' names and an `EngineShared` at a link index from 16
   up); the engine process loads the model whole and runs its engine at that index. The engine

@@ -745,8 +745,19 @@ static int handle_lora(Conn *c, const char *body_start, size_t body_len, ApiCont
     PoolCall pc = { ctx, body, 500, NULL, unload };
     int busy = unload ? (pool_lora(&pc), 0) : run_on_pool(pool_lora, &pc);
     /* --isolate-engine: the engine process follows the server's registry. */
-    if (!busy && isolated_parent(ctx) &&
-        api_lora_engine_follow(ctx, body, !unload, pc.status) != pc.status) {
+    int follow = pc.status;
+    if (!busy && isolated_parent(ctx))
+        follow = api_lora_engine_follow(ctx, body, !unload, pc.status);
+    char hdrs[640];   /* the caller's 512 plus the Retry-After line */
+    if (follow == 503 && pc.status == 200) {
+        /* No engine process answered: one is starting, and a retry finds it. */
+        free(pc.json);
+        pc.status = 503;
+        pc.json = strdup("{\"error\":{\"message\":\"The engine is restarting; retry the "
+                         "request\",\"type\":\"engine_restarted\",\"retryable\":true}}");
+        snprintf(hdrs, sizeof(hdrs), "%sRetry-After: 1\r\n", extra_headers ? extra_headers : "");
+        extra_headers = hdrs;
+    } else if (follow != pc.status) {
         free(pc.json);
         pc.status = 500;
         pc.json = strdup("{\"error\":{\"message\":\"the engine process could not load the "

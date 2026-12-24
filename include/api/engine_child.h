@@ -62,8 +62,10 @@ void engine_child_ready(ApiContext *ctx);
 /* The parent under --isolate-engine: has the engine process load (load 1:
  * from path, replace as the endpoint's "replace") or unload (load 0) the
  * adapter name of model ("" or the primary's id: the primary's). 0 when it
- * did, and always when the server is not isolated; -1 with why. Kept for
- * every later engine process (engine_link_state()'s replay). */
+ * did, and always when the server is not isolated; -1 with why when it
+ * refused; -2 with why when no engine process answered (it is restarting:
+ * a retry may load it). Kept for every later engine process
+ * (engine_link_state()'s replay). */
 int api_engine_lora_call(ApiContext *ctx, int load, const char *name, const char *model,
                          const char *path, int replace, char *why, size_t why_cap);
 

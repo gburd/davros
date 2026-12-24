@@ -47,8 +47,9 @@ char *api_lora_unload(ApiContext *ctx, const char *body, int *status);
 char *api_lora_list(ApiContext *ctx);
 /* --isolate-engine: after a load or unload answered status, has the engine
  * process make the same change (from a proc: it waits for the answer).
- * Returns status, or 500 when the engine process refused a load, which the
- * server's registry then drops as well. */
+ * Returns status, or 500 when the engine process refused a load, 503 when
+ * no engine process answered it (one is restarting); the server's registry
+ * then drops the load as well. */
 int api_lora_engine_follow(ApiContext *ctx, const char *body, int load, int status);
 
 #endif /* DAVROS_API_LORA_ENDPOINT_H */

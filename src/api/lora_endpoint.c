@@ -203,5 +203,5 @@ int api_lora_engine_follow(ApiContext *ctx, const char *body, int load, int stat
     free(name);
     free(model);
     free(file);
-    return rc == 0 ? 200 : 500;
+    return rc == 0 ? 200 : rc == -2 && load ? 503 : 500;
 }
