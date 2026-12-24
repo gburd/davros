@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the portable build's MXFP4 kernels have copies (wip/w9-cpumoe4-dist, row 4-56)
+
+- What: transformer/mxfp4_dot joins KERNEL_TUS (Makefile) and DAVROS_KERNEL_SRCS (CMake):
+  `make dist` compiles it at the baseline, with ISA_AVX2 and with ISA_AVX512, kernel_copies.h
+  renames its four external functions, and kernel_dispatch.c's wrappers call the CPU's copy.
+- Why: the TU picks its AVX2 and VNNI paths at compile time (TN_HAS_AVX2) and was compiled once at
+  x86-64-v2, so every dist binary ran the scalar MXFP4 dot: GPT-OSS-20B decoded at 7.46 tok/s
+  against release's 28.5 on a c7i (16 threads), with other bits than release's.
+- Copies: each copy defines its own renamed globals; the VNNI functions with target attributes
+  and the E8M0 table are statics, one set in each of the AVX2 and AVX-512 copies (the baseline
+  copy has no AVX path), so nothing collides.
+- Sweep of the other TUs with compile-time AVX guards outside the kernel copies, AVX2_TUS,
+  AVX512_TUS and DISPATCH_DEFS: core/calibration overrides its macros under
+  TN_FORCE_DISPATCH_ALL itself; math/batched_matmul (the ternary batch's unpack) and
+  math/batched_matmul_f16 (F16 batches under 8 rows), sampling/temperature and
+  multimodal/vision_encoder and vision_projector run scalar in dist. Measured on arnold (shared,
+  ratios only): F16 batches of 4 rows (SmolLM2-135M F16 pp64 at --chunk 4) 41-45 tok/s in dist
+  against 132-135 in release, same bits; BitNet I2_S pp64 within noise. Filed as rows, not
+  changed here.
+- Affected: Makefile, CMakeLists.txt, include/math/kernel_copies.h, src/math/kernel_dispatch.c,
+  CHANGELOG.md.
+
 ### 2026-12-24: the --isolate-engine server reads its models' headers, not their weights (wip/w9-iso3, rows 2-20, 2-39)
 
 - What: model_load_set_lite() makes every later load_gguf_model*() of the process lite:

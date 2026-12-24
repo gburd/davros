@@ -53,6 +53,7 @@ int tn_kernel_copy_level(void) { return 0; }
 #include "math/q8_0_act.h"
 #include "math/quantize_i8.h"
 #include "quant/rht.h"
+#include "transformer/mxfp4_dot.h"
 #include "quant/trellis.h"
 
 /* Until the constructor runs, the baseline copy, which runs anywhere. */
@@ -218,6 +219,28 @@ float tn_dot_nvfp4_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
 KCOPY_DECL(tn_dot_nvfp4_q8_0_scalar);
 float tn_dot_nvfp4_q8_0_scalar(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
     return KCOPY_PICK(tn_dot_nvfp4_q8_0_scalar)(row, a, nb);
+}
+
+/* ── mxfp4_dot ── */
+KCOPY_DECL(tn_e8m0_half_to_f32);
+float tn_e8m0_half_to_f32(uint8_t e) {
+    return KCOPY_PICK(tn_e8m0_half_to_f32)(e);
+}
+
+KCOPY_DECL(tn_dequant_mxfp4);
+void tn_dequant_mxfp4(float *out, const void *data, size_t n_elems) {
+    KCOPY_PICK(tn_dequant_mxfp4)(out, data, n_elems);
+}
+
+KCOPY_DECL(tn_dot_mxfp4_q8_0);
+float tn_dot_mxfp4_q8_0(const uint8_t *row, const TnQ8_0ActBlock *a, int n_blocks, int vnni) {
+    return KCOPY_PICK(tn_dot_mxfp4_q8_0)(row, a, n_blocks, vnni);
+}
+
+KCOPY_DECL(tn_dot_mxfp4_q8_0_multi);
+void tn_dot_mxfp4_q8_0_multi(const uint8_t *row, const TnQ8_0ActBlock *const *acts, int n_acts,
+                             int n_blocks, int vnni, float *out) {
+    KCOPY_PICK(tn_dot_mxfp4_q8_0_multi)(row, acts, n_acts, n_blocks, vnni, out);
 }
 
 /* ── matmul_q2_0 ── */

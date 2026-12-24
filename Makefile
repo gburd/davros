@@ -182,7 +182,7 @@ KERNEL_TUS := math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_
               math/matmul_q5_0 math/matmul_q5_1 math/matmul_q2_0 math/matmul_f16 \
               math/quantize_i8 math/parallel_matmul math/matmul_q6k math/q8_0_act \
               math/matmul_nvfp4 math/matmul_iq2xxs math/matmul_iq23 math/matmul_kq \
-              math/matmul_trellis \
+              math/matmul_trellis transformer/mxfp4_dot \
               quant/rht quant/trellis_enc quant/trellis_ldlq
 KERNEL_OBJS := $(addprefix build/,$(addsuffix .o,$(KERNEL_TUS)))
 # KERNEL_COPIES=1 (set by `make dist` on x86-64 and Linux AArch64): three

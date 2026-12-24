@@ -870,7 +870,7 @@ set(DAVROS_KERNEL_SRCS
     src/math/matmul_q5_0.c src/math/matmul_q5_1.c src/math/matmul_q2_0.c src/math/matmul_f16.c
     src/math/quantize_i8.c src/math/parallel_matmul.c src/math/matmul_q6k.c src/math/q8_0_act.c
     src/math/matmul_nvfp4.c src/math/matmul_iq2xxs.c src/math/matmul_iq23.c src/math/matmul_kq.c
-    src/math/matmul_trellis.c
+    src/math/matmul_trellis.c src/transformer/mxfp4_dot.c
     src/quant/rht.c src/quant/trellis_enc.c src/quant/trellis_ldlq.c)
 set(DAVROS_KCOPY_OBJS "")
 set(DAVROS_KCOPY_ARM OFF)
