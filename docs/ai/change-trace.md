@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: an isolated server gives an evicted model's repacked rows back (wip/w9-iso2, row 1-90)
+
+- What: served_model_unload()'s --isolate-engine branch calls malloc_trim(0) after it frees the
+  server's shell of the model, as served_models_collect() does for an in-process model.
+- Why: the shell loads the model as in process, so on an AVX-512 VNNI host it repacks its Q8_0
+  projections (210 and 168 for the two SmolLM2 files of e2e_models), and glibc kept each freed
+  copy in the loading thread's arena. On a dilbert c7i the parent's RSS grew from 2.53 to 6.58
+  GB over e2e_models' 20 swaps; the KV sizer then read the lower free RAM and cut the 21st load
+  of 'first' to a 1024-token context (180 MiB of KV instead of 1440), so both models fit the
+  one-model budget, nothing was evicted, and 'second' stayed mapped ("evicted model: mappings
+  1"). The parent's mapping is unmapped on eviction; the eviction did not happen. arnold (AVX2)
+  does not repack Q8_0 and passed. The shell's repack itself is row 2-20's.
+- Affected: src/api/served_model.c.
+
 ### 2026-12-24: --serve-model models follow an engine-process restart (wip/w9-iso2, row 2-38)
 
 - What: served_models_link() gives each --serve-model shell the app registry (sh.reg), as

@@ -1176,6 +1176,11 @@ static int served_model_unload(void *ud, void *model) {
         api_engine_state_post(ctx, EP_STATE_MODEL_UNLOAD, body, n);
         link_k_give(ctx, m->link_k);
         served_free(m);
+#ifdef __GLIBC__
+        /* The shell's repacked rows go back to the host, as in
+         * served_models_collect(). */
+        (void)malloc_trim(0);
+#endif
         return MODEL_UNLOAD_DONE;
     }
     if (atomic_load(&m->started) != 1 || !m->sh.reg || !ctx->app) {
