@@ -45,7 +45,8 @@ Installer options, manual install and `davros config` (saved settings):
 [docs/INSTALL.md](docs/INSTALL.md).
 
 From source, davros builds and passes its tests on Linux (x86-64, aarch64, and riscv64 with
-vector kernels), FreeBSD 15 (clang, `gmake`; Vulkan through Mesa), illumos (gcc, `gmake`), and
+vector kernels), FreeBSD 15 (clang, `gmake`; Vulkan through Mesa), illumos (gcc or clang, `gmake`;
+it does not build on the current libxtc pin until libxtc fixes report 62, row 4-51), and
 Windows (MSVC with CMake; Vulkan on Intel Arc, CUDA on NVIDIA, and `--quantize` writes the same
 bytes as on Linux), and macOS on Apple silicon (CPU only; no Metal yet). Details:
 [docs/reports/platforms-2026-11-24.md](docs/reports/platforms-2026-11-24.md).

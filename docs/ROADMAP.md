@@ -1031,6 +1031,11 @@ to follow.
    `expf`/`sinf`/`powf` differently in the last bit and flips a near tie;
    [report](reports/platforms-2026-11-24.md). Open: libxtc unpoisoning the fiber stack after
    fault recovery under ASan (three test_server_procs cases skip under ASan on FreeBSD).)
+   (**2026-12-24**, row 4-51: illumos does not build since the libxtc v2026.12.21 pin, whose
+   io_net.c asserts that `xtc_net_addr_t` holds illumos's 256-byte `sockaddr_storage` (libxtc
+   report 62). With that patched locally, `gmake test` passes 175 binaries on illumos with gcc
+   15.3 and clang 23, and on FreeBSD 15.1 with clang 19; FreeBSD's ports gcc14 needs ASLR off
+   and `-lexecinfo` (row 4-53).)
 3. Windows: the thread pool, sockets and process spawn through libxtc (it builds with MinGW
    and MSVC), the console-control shutdown path, and a `CreateProcess` agent sandbox. Hosts:
    wina and wini. (M–L)
