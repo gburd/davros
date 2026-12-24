@@ -3370,9 +3370,10 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     TEST_ASSERT(p != NULL, "a MoE model's part with its experts on the device");
     float *gl = (float *)malloc((size_t)S_MAX * P * V * sizeof(float));
     float *one = (float *)malloc((size_t)V * sizeof(float));
-    if (!p || !gl || !one) {
+    float *f32 = (float *)malloc((size_t)V * sizeof(float));
+    if (!p || !gl || !one || !f32) {
         printf("  %s\n", err);
-        free(gl); free(one); cu_model_free(p);
+        free(gl); free(one); free(f32); cu_model_free(p);
         return;
     }
     want += (size_t)S_MAX * 320 * cu_model_kv_bytes_per_pos(c, mc, 0, L);
@@ -3444,6 +3445,13 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         printf("  MoE on the device, %s activations: %d-row vs 1-row steps, %d/%d bit-identical\n",
                q8 ? "8-bit" : "F32", S, exact, S * P);
         TEST_ASSERT(exact == S * P, "MoE on the device: S-row and 1-row steps give the same bits");
+        /* The last 1-row step of each pass: the 8-bit pass must run its own
+         * kernels, not the F32 pass's recorded graphs. */
+        if (q8)
+            TEST_ASSERT(memcmp(one, f32, (size_t)V * sizeof(float)) != 0,
+                        "MoE on the device: the 8-bit pass runs 8-bit kernels");
+        else
+            memcpy(f32, one, (size_t)V * sizeof(float));
     }
     cu_model_set_q8_activations(p, 0);
     /* A 24-row prompt step takes the experts on tensor cores (cu_moe_gemm)
@@ -3467,7 +3475,7 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         TEST_ASSERT(e < GEMM_MAX_REL, "MoE prompt step: within GEMM_MAX_REL of one-row steps");
         free(lp);
     }
-    free(gl); free(one);
+    free(gl); free(one); free(f32);
     cu_model_free(p);
     moe_same_rows(d, M);
     /* shortcut: Gemma 4's dense branch beside its experts does not stream (cu_model.c

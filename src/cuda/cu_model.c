@@ -3860,7 +3860,16 @@ size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, in
 
 void cu_model_set_graphs(CuModel *m, int on) { if (m) m->graphs_on = on; }
 int cu_model_kv_q8(const CuModel *m) { return m ? m->kv_q8 : 0; }
-void cu_model_set_q8_activations(CuModel *m, int on) { if (m) m->q8_act = on; }
+void cu_model_set_q8_activations(CuModel *m, int on) {
+    if (!m || m->q8_act == on) return;
+    m->q8_act = on;
+    /* Graphs recorded before ran the other activations' kernels. */
+    for (int i = 0; i < CU_GRAPH_CACHE; i++) {
+        if (m->graph[i].exec) cudaGraphExecDestroy(m->graph[i].exec);
+        m->graph[i].exec = NULL;
+        m->graph[i].used = 0;
+    }
+}
 
 void cu_model_graph_stats(const CuModel *m, unsigned long long *replays, unsigned long long *captures) {
     *replays = m ? m->graph_replays : 0;

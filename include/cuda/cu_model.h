@@ -338,7 +338,7 @@ size_t cu_tp_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, in
 
 /* Tests: whether Q8_0, Q4_0, Q5_0, Q4_K and Q6_K GEMVs round activations
  * to 8 bits (on by default, as the CPU's paths for them; off: F32
- * activations). */
+ * activations). A change drops the part's recorded graphs. */
 void cu_model_set_q8_activations(CuModel *m, int on);
 /* Tests: whether steps replay CUDA graphs (on by default). */
 void cu_model_set_graphs(CuModel *m, int on);
