@@ -175,7 +175,8 @@ void print_usage(const char *prog_name) {
     printf("                      and on the CPU with 0.\n");
     printf("  --placement <p>     With a GPU --device, how the CPU and the GPU share the\n");
     printf("                      model: auto (default: when the model fits, the faster of\n");
-    printf("                      the GPU and the CPU, or both serving their own requests,\n");
+    printf("                      the GPU and the CPU, or both serving their own requests\n");
+    printf("                      when they beat it on decode steps and on prompt rows,\n");
     printf("                      by a startup probe; when it does not fit, a layer split\n");
     printf("                      sized by memory and measured speed, or the CPU alone\n");
     printf("                      when that is faster), single (the GPU\n");

@@ -21,7 +21,8 @@ static int cmp_eq(const PlacementCmp *x, const PlacementCmp *y) {
 }
 
 static int choice_eq(const PlacementChoice *x, const PlacementChoice *y) {
-    return x->pick == y->pick && cmp_eq(&x->cpu, &y->cpu) && cmp_eq(&x->data, &y->data) && x->tps[0] == y->tps[0] &&
+    return x->pick == y->pick && cmp_eq(&x->cpu, &y->cpu) && cmp_eq(&x->data, &y->data) &&
+           cmp_eq(&x->prompt, &y->prompt) && x->tps[0] == y->tps[0] &&
            x->tps[1] == y->tps[1] && x->tps[2] == y->tps[2] && x->cpu_rows == y->cpu_rows && x->rounds == y->rounds;
 }
 
@@ -683,6 +684,62 @@ static void test_pick_stable_tie(void) {
     TEST_ASSERT(!placement_tie(&c.data), "no tie");
 }
 
+/* Data's second test (placement_pick_prompts): data on decode steps must
+ * also beat the device alone on prompt rows. */
+static void test_pick_prompts(void) {
+    /* wini, SmolLM2-135M Q8_0 at --parallel 16: the probe's three rounds
+     * (Arc 140V 2.7 / 9.4 ms at 1 and 16 rows, the CPU 2.7 / 10.3, both at
+     * once GPU x1.05-1.21, CPU x1.25-1.30) read data +36% on decode. */
+    const double x[3][6] = { { 2.7, 11.2, 2.7, 11.4, 1.05, 1.25 },
+                             { 2.7, 9.4, 2.7, 10.5, 1.06, 1.30 },
+                             { 2.8, 9.4, 2.7, 10.3, 1.21, 1.27 } };
+    PlacementFit r[3];
+    for (int k = 0; k < 3; k++) {
+        PlacementFit f = { 16, 1, placement_cost_fit(1, x[k][0] / 1e3, 16, x[k][1] / 1e3),
+                           placement_cost_fit(1, x[k][2] / 1e3, 16, x[k][3] / 1e3), x[k][4],
+                           x[k][5], 0 };
+        r[k] = f;
+    }
+    PlacementChoice c;
+    TEST_ASSERT_EQ(placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &c), PLACEMENT_DATA,
+                   "wini 135M decode: data");
+    TEST_ASSERT(c.data.gain > 0.3 && c.prompt.a < 0,
+                "data +36% on decode; prompts not compared yet");
+    PlacementChoice d = c;
+    /* Its prompt rows (served, c1 TTFT against the prompt length): the Arc
+     * 0.048 ms a row, the CPU 0.69; together, each slowed by its drag, 12%
+     * below the Arc. The Arc alone. */
+    PlacementPrompt wini = { 0.048e-3, 0.69e-3, 1.21, 1.30 };
+    TEST_ASSERT_EQ(placement_pick_prompts(&c, &wini, PLACEMENT_DATA_MARGIN), PLACEMENT_GPU,
+                   "wini 135M: the CPU's prompt rows are 14x the Arc's: the GPU alone");
+    TEST_ASSERT(c.pick == PLACEMENT_GPU && c.prompt.a == PLACEMENT_DATA &&
+                c.prompt.b == PLACEMENT_GPU && !c.prompt.won && c.prompt.gain < 0 && c.data.won,
+                "the prompt comparison lost, decode won");
+    /* Two devices as fast on prompts as on decode keep data. */
+    c = d;
+    PlacementPrompt even = { 0.1e-3, 0.12e-3, 1.21, 1.30 };
+    TEST_ASSERT_EQ(placement_pick_prompts(&c, &even, PLACEMENT_DATA_MARGIN), PLACEMENT_DATA,
+                   "prompt rows of about one speed: data");
+    TEST_ASSERT(c.prompt.won && c.prompt.gain > 0.4, "data +46% on prompt rows");
+    /* Against the CPU alone the CPU's rate is the base. */
+    c = d;
+    c.data.b = PLACEMENT_CPU;
+    PlacementPrompt cpu_fast = { 2e-3, 0.5e-3, 1.0, 1.0 };
+    TEST_ASSERT_EQ(placement_pick_prompts(&c, &cpu_fast, PLACEMENT_DATA_MARGIN), PLACEMENT_DATA,
+                   "against the CPU alone: data +25% on prompt rows");
+    TEST_ASSERT(fabs(c.prompt.gain - 0.25) < 1e-9, "the GPU adds a quarter of the CPU's rate");
+    /* A prompt step that failed (0) loses; a choice that is not data stays. */
+    c = d;
+    PlacementPrompt failed = { 0, 0.69e-3, 1.0, 1.0 };
+    TEST_ASSERT_EQ(placement_pick_prompts(&c, &failed, PLACEMENT_DATA_MARGIN), PLACEMENT_GPU,
+                   "a prompt step not measured: the GPU alone");
+    c = d;
+    c.pick = PLACEMENT_GPU;
+    TEST_ASSERT_EQ(placement_pick_prompts(&c, &even, PLACEMENT_DATA_MARGIN), PLACEMENT_GPU,
+                   "not data: unchanged");
+    TEST_ASSERT(c.prompt.a == d.prompt.a, "and not compared");
+}
+
 /* Rewrites the cache line at path with its field i (0-based, by spaces)
  * replaced by v. */
 static void edit_field(const char *path, int i, const char *v) {
@@ -732,6 +789,10 @@ static void test_cache(void) {
     PlacementEntry e, back;
     memset(&e, 0, sizeof(e));
     (void)placement_pick_stable(r, 3, PLACEMENT_DATA_MARGIN, &e.choice);
+    /* A prompt comparison as placement_pick_prompts fills one, so the
+     * round trip covers it. */
+    PlacementCmp prompt = { PLACEMENT_DATA, PLACEMENT_CPU, 0.25, 0, 0.13, 1 };
+    e.choice.prompt = prompt;
     e.t1[0] = 0.0777; e.tn[0] = 0.13; e.t1[1] = 0.240; e.tn[1] = 0.5; e.drag[0] = 1.0; e.drag[1] = 1.08;
     e.probe_rows = 4;
     char path[1200];
@@ -760,7 +821,7 @@ static void test_cache(void) {
     TEST_ASSERT(placement_cache_save(got_dir, key, &e) == 0 && placement_cache_load(got_dir, key, 4, &back) == 1,
                 "an unedited line still loads");
     FILE *f = fopen(path, "w");
-    if (f) { fputs("davros-placement 3 00000000 0 1\n", f); fclose(f); }
+    if (f) { fputs("davros-placement 4 00000000 0 1\n", f); fclose(f); }
     TEST_ASSERT(placement_cache_load(got_dir, key, 4, &back) == 0, "a truncated file: a miss");
     remove(path);
 
@@ -1201,6 +1262,7 @@ int main(void) {
     RUN_TEST(test_pick_stable);
     RUN_TEST(test_pick_stable_paired);
     RUN_TEST(test_pick_stable_tie);
+    RUN_TEST(test_pick_prompts);
     RUN_TEST(test_pick_stable_noise);
     RUN_TEST(test_route_step);
     RUN_TEST(test_pick_route);

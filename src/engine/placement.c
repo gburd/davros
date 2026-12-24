@@ -318,8 +318,25 @@ int placement_pick_stable(const PlacementFit *rounds, int n, double margin, Plac
     c.data = f->slots > 1 && !f->data_no_room ? compare(c.tps, t, n, PLACEMENT_DATA, alone, margin) : none;
     settle_tie(&c.data, n);
     c.pick = c.data.won ? PLACEMENT_DATA : alone;
+    c.prompt = none;
     *out = c;
     return c.pick;
+}
+
+int placement_pick_prompts(PlacementChoice *c, const PlacementPrompt *pr, double margin) {
+    if (c->pick != PLACEMENT_DATA) return c->pick;
+    int alone = c->data.b;
+    double gain = -1;
+    if (pr->gpu > 0 && pr->cpu > 0) {
+        double g = 1.0 / pr->gpu, k = 1.0 / pr->cpu;
+        double both = g / scale_of(pr->drag_gpu) + k / scale_of(pr->drag_cpu);
+        gain = both / (alone == PLACEMENT_CPU ? k : g) - 1.0;
+    }
+    PlacementCmp p = { PLACEMENT_DATA, alone, gain, 0, margin + PLACEMENT_NOISE_FLOOR, 0 };
+    p.won = p.gain > p.need;
+    c->prompt = p;
+    if (!p.won) c->pick = alone;
+    return c->pick;
 }
 
 double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *cpu_rows) {

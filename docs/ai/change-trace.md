@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: --placement auto's data mode must also win on prompt rows (wip/w9-npu5, P0 item 5)
+
+- What: after the stable rule picks data on decode steps, plan_fit's probe times a prompt step of
+  min(64, --max-batched-tokens) rows of one sequence on each device, alone and both at once
+  (probe_prompts), and placement_pick_prompts takes data only if the two prompt rates added, each
+  slowed by its measured prompt drag, beat the device alone by the same 13% bar; else that device
+  alone. The decode drags first used here let 1 of 10 wini starts pass (CPU decode drag x1.37,
+  GPU x1.01), so the prompt steps' own drags are measured. The comparison
+  goes into PlacementChoice.prompt, the start log, /v1/config's comparisons (each now says
+  "steps": decode or prompt) and the placement cache (tag 4, so older decisions are probed again).
+- Why: on wini (Arc 140V, Lunar Lake CPU) auto picked data for SmolLM2-135M Q8_0 at --parallel 16
+  (decode probe +36% over the Arc), and served data was c1 -32%, c4 -7%, c16 a tie against the
+  Arc alone. Data serves each request on one device, prompt and decode, and the CPU reads that
+  model's prompt rows at 0.69 ms against the Arc's 0.05; the decode probe never saw them. Data's
+  gain over a device lies close to or between its decode-only and prompt-only gains whatever
+  the mix (a random-device model passing both at 13% kept 11.9% or more), so it must win both.
+- Not done: pick_route still wakes the idle route on decode rates alone (proposed row).
+- Affected: include/engine/placement.h, src/engine/placement.c, src/engine/placement_cache.c,
+  src/cli/device_setup.c, src/api/api_info.c, tests/test_placement.c, tests/test_api_info.c.
+
 ### 2026-12-24: test_vk_model skips a second part that does not fit the card (wip/w9-tests5, row 1-85)
 
 - What: room_for_part() asks vk_device_free_bytes() for a further part's vk_model_fixed_bytes and

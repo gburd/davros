@@ -142,10 +142,12 @@ static void test_config_reflects_defaults_and_limits(void) {
     PlacementCmp cpu = { PLACEMENT_CPU, PLACEMENT_GPU, 1.25, 0.5, 0.6, 1 }, none = { -1, -1, 0, 0, 0, 0 };
     ctx.auto_choice.cpu = cpu;
     ctx.auto_choice.data = none;
+    ctx.auto_choice.prompt = none;
     char *ja = api_config_json(&ctx);
     TEST_ASSERT(ja && strstr(ja, "\"auto\":{\"choice\":\"cpu\",\"cached\":true,\"reprobe\":false,\"probe_ms\":0,\"rounds\":3,"
                                  "\"margin\":0.1,\"tok_per_s\":{\"gpu\":62,\"cpu\":138,\"data\":120},"
-                                 "\"comparisons\":[{\"mode\":\"cpu\",\"against\":\"gpu\",\"gain\":1.25,"
+                                 "\"comparisons\":[{\"mode\":\"cpu\",\"steps\":\"decode\","
+                                 "\"against\":\"gpu\",\"gain\":1.25,"
                                  "\"spread\":0.5,\"needed\":0.6,\"taken\":true,\"tie\":false}]}"),
                 "placement.auto: the decision, its medians and the comparison made");
     free(ja);

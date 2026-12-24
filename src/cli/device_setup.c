@@ -544,6 +544,44 @@ static int probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
     return failed ? -1 : 0;
 }
 
+/* Data's prompt probe (placement_pick_prompts): one prompt step of one
+ * sequence's `rows` rows at positions 0 .. rows - 1 through part p, the
+ * last row's logits wanted as a served prompt chunk's are: seconds, or 0
+ * when the step failed. The rows write KV in the part's first slot, which
+ * a request overwrites from position 0. A part that pages its KV is
+ * refused (0): data mode's parts keep the fixed table (build_parts). */
+static double probe_prompt_step(const DvBackendOps *ops, DvPart *p, const Config *cfg, int rows) {
+    int tok[64], pos[64], sl[64];
+    unsigned char want[64];
+    if (rows > 64) rows = 64;
+    for (int r = 0; r < rows; r++) {
+        tok[r] = cfg->bos_token_id >= 0 ? cfg->bos_token_id : 1;
+        pos[r] = r;
+        sl[r] = 0;
+        want[r] = r == rows - 1;
+    }
+    if (dv_op_has(ops, kv_blocks) && ops->kv_blocks(p) > 0) return 0;
+    DvStep st = { rows, tok, NULL, pos, sl, want, NULL, NULL, NULL };
+    double t0 = secs_now();
+    int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
+    if (ok && fd >= 0) (void)dv_fence_wait(fd);
+    if (ok) ok = ops->end(p) != NULL;
+    double t = secs_now() - t0;
+    return ok ? t : 0;
+}
+
+/* probe_prompt_step's best of three after a warm-up, in seconds a row (0:
+ * a step failed). */
+static double probe_prompt_rate(const DvBackendOps *ops, DvPart *p, const Config *cfg, int rows) {
+    double best = 0;
+    for (int k = 0; k < 4; k++) {
+        double t = probe_prompt_step(ops, p, cfg, rows);
+        if (t <= 0) return 0;
+        if (k > 0 && (best == 0 || t < best)) best = t;
+    }
+    return best / (rows > 64 ? 64 : rows);
+}
+
 /* Both parts of data mode stepping `rows` rows at the same time, each on a
  * thread of its own, for about 0.5 s: each part's mean step seconds with
  * the other busy, in t_both[0..1]. A GPU that shares the CPU's die (or its
@@ -557,6 +595,7 @@ typedef struct {
     double secs;
     atomic_int *stop;
     xtc_promise_t *done;
+    int prompt;                /* prompt steps (probe_prompt_step), not decode steps */
 } ProbeRun;
 
 /* One device's half, on a blocking-pool thread (ROADMAP 2.8: no threads of
@@ -565,8 +604,10 @@ static int probe_run(void *arg) {
     ProbeRun *r = (ProbeRun *)arg;
     double t0 = secs_now();
     while (!atomic_load(r->stop) && r->steps < 200) {
-        if (probe_step(r->ops, r->p, r->n_slots, r->rows, 1 + r->steps % 4, r->cfg, r->first) <= 0)
-            break;
+        const int pos = 1 + r->steps % 4;
+        double t = r->prompt ? probe_prompt_step(r->ops, r->p, r->cfg, r->rows)
+                             : probe_step(r->ops, r->p, r->n_slots, r->rows, pos, r->cfg, r->first);
+        if (t <= 0) break;
         r->steps++;
         if (secs_now() - t0 > 0.5) atomic_store(r->stop, 1);
     }
@@ -575,15 +616,18 @@ static int probe_run(void *arg) {
     return 0;
 }
 
+/* prompt: probe_prompt_step's steps of `rows` rows of one sequence, not
+ * decode steps (part's first layer must be 0). */
 static void probe_concurrent(const DvBackendOps *const ops[2], DvPart *const part[2],
                              const int n_slots[2], const int first[2], const Config *cfg, int rows,
-                             double t_both[2]) {
+                             int prompt, double t_both[2]) {
     atomic_int stop;
     atomic_init(&stop, 0);
     ProbeRun run[2];
     xtc_future_t *fut[2] = { NULL, NULL };
     for (int p = 0; p < 2; p++) {
-        ProbeRun r = { ops[p], part[p], n_slots[p], rows, 0, first[p], cfg, 0, &stop, NULL };
+        ProbeRun r = { ops[p], part[p], n_slots[p], rows, 0, first[p], cfg, 0, &stop, NULL,
+                       prompt };
         run[p] = r;
         if (xtc_future_create(&run[p].done, &fut[p]) != XTC_OK) fut[p] = NULL;
         if (fut[p] && xtc_blocking_submit(probe_run, &run[p]) != XTC_OK) {
@@ -607,7 +651,7 @@ static void probe_concurrent(const DvBackendOps *const ops[2], DvPart *const par
 static void probe_drag(ApiContext *ctx, const Config *cfg, int rows) {
     double t_both[2] = { 0, 0 };
     const int n_slots[2] = { ctx->parts_slots, ctx->parts_slots }, first[2] = { 1, 1 };
-    probe_concurrent(ctx->part_ops, ctx->parts, n_slots, first, cfg, rows, t_both);
+    probe_concurrent(ctx->part_ops, ctx->parts, n_slots, first, cfg, rows, 0, t_both);
     double sc = t_both[0] > 0 ? t_both[0] / ctx->probe_tn[0] : 1, sg = t_both[1] > 0 ? t_both[1] / ctx->probe_tn[1] : 1;
     ctx->probe_drag[0] = sg < 1 ? 1 : sg;
     ctx->probe_drag[1] = sc < 1 ? 1 : sc;
@@ -681,7 +725,7 @@ static int probe_round(const DvBackendOps *ops, DvPart *gp, int gs, DvPart *cp, 
     const DvBackendOps *po[2] = { cpu, ops };
     DvPart *pa[2] = { cp, gp };
     const int ns[2] = { 1, gs }, first[2] = { 1, 1 };
-    if (rows > 1) probe_concurrent(po, pa, ns, first, cfg, rows, both);
+    if (rows > 1) probe_concurrent(po, pa, ns, first, cfg, rows, 0, both);
     f->gpu = placement_cost_fit(1, g[0], rows, g[1]);
     f->cpu = placement_cost_fit(1, c[0], rows, c[1]);
     f->drag_gpu = both[1] > g[1] ? both[1] / g[1] : 1.0;
@@ -737,6 +781,32 @@ static double probe_budget(void) {
     return v >= 0 && end && *end == '\0' ? v : PLACEMENT_PROBE_BUDGET_S;
 }
 
+/* Data's prompt test for plan_fit (placement_pick_prompts) on the GPU part
+ * gp and the CPU probe part cp: each device's prompt step of `rows` rows
+ * alone (probe_prompt_rate), then both at once, whose steps over the steps
+ * alone are the drags. The decode probe's drags do not carry over: on
+ * wini's Arc 140V, SmolLM2-135M's decode steps slowed 1.0-1.3x beside the
+ * CPU's, and the prompt test with those passed in one of ten starts where
+ * served data never beat the Arc. A drag that was not measured is 1, the
+ * same as no drag, so a failed concurrent run cannot hide a loss: the
+ * rates alone already decide it. Logs the times. */
+static void probe_prompts(const DvBackendOps *ops, DvPart *gp, DvPart *cp, const Config *cfg,
+                          int rows, PlacementChoice *ch) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    PlacementPrompt pr = { probe_prompt_rate(ops, gp, cfg, rows),
+                           probe_prompt_rate(cpu, cp, cfg, rows), 1.0, 1.0 };
+    const DvBackendOps *po[2] = { cpu, ops };
+    DvPart *pa[2] = { cp, gp };
+    const int ns[2] = { 1, 1 }, first[2] = { 1, 1 };
+    double both[2] = { 0, 0 };   /* [0] the CPU's step, [1] the GPU's, both running */
+    if (pr.gpu > 0 && pr.cpu > 0) probe_concurrent(po, pa, ns, first, cfg, rows, 1, both);
+    if (both[1] > 0) pr.drag_gpu = both[1] / (pr.gpu * rows);
+    if (both[0] > 0) pr.drag_cpu = both[0] / (pr.cpu * rows);
+    (void)placement_pick_prompts(ch, &pr, PLACEMENT_DATA_MARGIN);
+    printf("[placement] auto: prompt step of %d rows: GPU %.3f ms a row, CPU %.3f; both at once: "
+           "GPU x%.2f, CPU x%.2f\n", rows, pr.gpu * 1e3, pr.cpu * 1e3, pr.drag_gpu, pr.drag_cpu);
+}
+
 /* plan_fit's measurement: probe rounds with a CPU probe part (the whole
  * model with one slot of 64 positions: review F10, no --parallel slots of
  * KV only to measure), at R rows and at 1, decided by
@@ -753,7 +823,12 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
                      PlacementEntry *e, int *cut) {
     const DvBackendOps *cpu = dv_backend_cpu(), *ops = ctx->part_ops[0];
     char err[256] = "";
-    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows, mc, NULL, DV_ATTN_HEAD, NULL, 0 };
+    /* The part also takes data's prompt probe: pr_rows rows of one sequence
+     * (no more than a step's rows, the context, or the part's 64 positions). */
+    int pr_rows = o->rows < 64 ? o->rows : 64;
+    if (pr_rows > cfg->seq_len) pr_rows = cfg->seq_len;
+    DvPartSpec spec = { 0, cfg->n_layers, 1, 64, rows > pr_rows ? rows : pr_rows, mc, NULL,
+                        DV_ATTN_HEAD, NULL, 0 };
     DvPart *cp = cpu->part_create(cd, cfg, w, &spec, err, sizeof(err));
     PlacementFit f[PLACEMENT_PROBE_MAX];
     double g[PLACEMENT_PROBE_MAX][2], c[PLACEMENT_PROBE_MAX][2];
@@ -785,13 +860,17 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
             break;
         }
     }
+    /* Data on decode steps must also win on prompt rows; probed only when
+     * the decode rounds chose data. */
+    if (!failed) entry_best(e, (const double (*)[2])g, (const double (*)[2])c, f, n);
+    if (!failed && e->choice.pick == PLACEMENT_DATA)
+        probe_prompts(ops, ctx->parts[0], cp, cfg, pr_rows, &e->choice);
     if (cp) cpu->part_free(cp);
     if (failed) {
         fprintf(stderr, "Warning: [placement] auto: could not probe the CPU beside the GPU (%s); the GPU "
                 "alone\n", err[0] ? err : "a probe step failed");
         return -1;
     }
-    entry_best(e, (const double (*)[2])g, (const double (*)[2])c, f, n);
     e->probe_rows = rows;
     return 0;
 }
@@ -900,6 +979,7 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
     printf(" (best of %d rounds)\n", ch->rounds);
     log_cmp("one device", &ch->cpu);
     log_cmp("both devices", &ch->data);
+    log_cmp("both devices on prompt rows", &ch->prompt);
     int cpu_ok = o->gpu_layers == GPU_LAYERS_UNSET;
     printf("[placement] auto: choice: %s%s\n", what[ch->pick], cpu_ok ? "" : " (--gpu-layers given: not the "
            "CPU alone)");
@@ -1056,7 +1136,7 @@ static int probe_split(const PartPlan *pp, const DvBackendOps *cpu, const Config
             const DvBackendOps *po[2] = { cpu, ops };
             DvPart *pa[2] = { cp, gp };
             const int ns[2] = { 1, 1 }, first[2] = { 1, 0 };
-            probe_concurrent(po, pa, ns, first, cfg, sizes[0], both);
+            probe_concurrent(po, pa, ns, first, cfg, sizes[0], 0, both);
         }
         if (i == 1 && gp && cp) probe_chain(ops, gp, cpu, cp, cfg, target, chain);
         if (gp) ops->part_free(gp);

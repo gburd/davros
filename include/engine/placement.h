@@ -141,6 +141,15 @@ typedef struct {
     int data_no_room;   /* the CPU's copy's KV does not fit the host's RAM: never data */
 } PlacementFit;
 
+/* Data's second test (placement_pick_prompts): each device's seconds a
+ * prompt row, one sequence's rows in one step as a prompt chunk runs them
+ * (0: not measured), and how much slower each device's prompt step ran
+ * with the other's beside it (>= 1). */
+typedef struct {
+    double gpu, cpu;
+    double drag_gpu, drag_cpu;
+} PlacementPrompt;
+
 /* PLACEMENT_DATA when both devices serving their own requests at once
  * (each slowed by its drag) beat the faster device alone by more than
  * margin (and slots > 1); else PLACEMENT_CPU when the CPU alone beats the
@@ -166,6 +175,7 @@ typedef struct {
     int    pick;        /* PLACEMENT_GPU, PLACEMENT_CPU or PLACEMENT_DATA */
     PlacementCmp cpu;   /* the CPU alone against the GPU alone (a < 0 when !cpu_ok) */
     PlacementCmp data;  /* data against the better device alone (a < 0 when slots == 1) */
+    PlacementCmp prompt;   /* data against that device on prompt rows (a < 0: not measured) */
     double tps[3];      /* each mode's tokens per second on the best round */
     int    cpu_rows;    /* data: requests on the CPU on the best round */
     int    rounds;      /* rounds the decision used */
@@ -199,6 +209,22 @@ typedef struct {
  * the rule chooses for the unloaded host: on a shared one the CPU serves
  * slower than it was rated. */
 int placement_pick_stable(const PlacementFit *rounds, int n, double margin, PlacementChoice *out);
+
+/* After placement_pick_stable chose data on decode steps: whether data
+ * also beats the device it was compared with (c->data.b) on prompt rows,
+ * by margin + PLACEMENT_NOISE_FLOOR. Data serves each request on one
+ * device, prompt and decode, and the start cannot know the mix of prompt
+ * and output lengths to come, so data must win at both ends: on decode
+ * alone (the stable rule) and on prompts alone (here: the two devices'
+ * prompt rates added, each slowed by its drag, over that device's rate).
+ * Between the ends data's gain can dip a little below both (a model of
+ * random devices passing both at 13% kept 11.9% or more at every mix).
+ * Fills c->prompt (a missing time loses); when data loses it, c->pick
+ * becomes that device. Returns c->pick. On wini's Arc 140V, SmolLM2-135M
+ * Q8_0 read data +36% on decode, while the CPU's prompt rows took 0.69 ms
+ * against the Arc's 0.05: served, data was 32% below the Arc alone at one
+ * request and a tie at 16. */
+int placement_pick_prompts(PlacementChoice *c, const PlacementPrompt *pr, double margin);
 
 /* The noise the stable rule's bar allows for above margin (2026-11-25): on
  * a quiet T4 host data's gain over the GPU for SmolLM2-1.7B Q4_K_M at 16

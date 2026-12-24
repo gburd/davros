@@ -17,8 +17,8 @@
 /* A new version when the rule changes and its constants do not, so a
  * decision taken under the old rule is probed again: 2, the drags pair
  * with a measured step (w5-place review F1); 3, a gain on the bar after
- * the most rounds is a tie. */
-#define PLACEMENT_CACHE_TAG "davros-placement 3"
+ * the most rounds is a tie; 4, data must also win on prompt rows. */
+#define PLACEMENT_CACHE_TAG "davros-placement 4"
 
 /* Appends s and its terminating NUL to buf at *len (cut at cap). */
 static void put_str(char *buf, size_t cap, size_t *len, const char *s) {
@@ -103,10 +103,11 @@ int placement_cache_save(const char *dir, uint64_t key, const PlacementEntry *e)
     if (entry_path(path, sizeof(path), dir, key) != 0) return -1;
     const PlacementChoice *c = &e->choice;
     int w = snprintf(line, sizeof(line),
-                     "%s %016" PRIx64 " %d %d %d %a %a %a" CMP_FMT CMP_FMT " %a %a %a %a %a %a %d\n",
+                     "%s %016" PRIx64 " %d %d %d %a %a %a" CMP_FMT CMP_FMT CMP_FMT
+                     " %a %a %a %a %a %a %d\n",
                      PLACEMENT_CACHE_TAG, key, c->pick, c->cpu_rows, c->rounds, c->tps[0], c->tps[1],
-                     c->tps[2], CMP_OUT(c->cpu), CMP_OUT(c->data), e->t1[0], e->tn[0], e->t1[1], e->tn[1],
-                     e->drag[0], e->drag[1], e->probe_rows);
+                     c->tps[2], CMP_OUT(c->cpu), CMP_OUT(c->data), CMP_OUT(c->prompt), e->t1[0],
+                     e->tn[0], e->t1[1], e->tn[1], e->drag[0], e->drag[1], e->probe_rows);
     if (w < 0 || (size_t)w >= sizeof(line)) return -1;
     return davros_file_replace(path, line, (size_t)w);
 }
@@ -124,7 +125,7 @@ static int entry_ok(const PlacementEntry *x, int slots) {
     const PlacementChoice *c = &x->choice;
     int ok = c->pick >= PLACEMENT_GPU && c->pick <= PLACEMENT_DATA && c->rounds >= 1 && c->rounds <= 64 &&
              c->cpu_rows >= 0 && c->cpu_rows <= slots && x->probe_rows >= 1 && cmp_ok(&c->cpu) &&
-             cmp_ok(&c->data);
+             cmp_ok(&c->data) && cmp_ok(&c->prompt);
     for (int i = 0; i < 3; i++) ok = ok && isfinite(c->tps[i]) && c->tps[i] >= 0;
     for (int i = 0; i < 2; i++)
         ok = ok && x->t1[i] > 0 && isfinite(x->t1[i]) && x->tn[i] > 0 && isfinite(x->tn[i]) &&
@@ -141,17 +142,18 @@ int placement_cache_load(const char *dir, uint64_t key, int slots, PlacementEntr
     PlacementChoice *c = &x.choice;
     char tag[32] = "", ver[8] = "";
     uint64_t k = 0;
-    int n = sscanf(text, "%31s %7s %" SCNx64 " %d %d %d %la %la %la" CMP_SCAN CMP_SCAN
+    int n = sscanf(text, "%31s %7s %" SCNx64 " %d %d %d %la %la %la" CMP_SCAN CMP_SCAN CMP_SCAN
                    " %la %la %la %la %la %la %d",
                    tag, ver, &k, &c->pick, &c->cpu_rows, &c->rounds, &c->tps[0], &c->tps[1], &c->tps[2],
-                   CMP_IN(c->cpu), CMP_IN(c->data), &x.t1[0], &x.tn[0], &x.t1[1], &x.tn[1], &x.drag[0],
-                   &x.drag[1], &x.probe_rows);
+                   CMP_IN(c->cpu), CMP_IN(c->data), CMP_IN(c->prompt), &x.t1[0], &x.tn[0], &x.t1[1],
+                   &x.tn[1], &x.drag[0], &x.drag[1], &x.probe_rows);
     free(text);
     char got[48];
     snprintf(got, sizeof(got), "%s %s", tag, ver);
     /* Another version, another key, a truncated or edited file: a miss, so
      * the caller probes and rewrites it. */
-    if (n != 28 || strcmp(got, PLACEMENT_CACHE_TAG) != 0 || k != key || !entry_ok(&x, slots)) return 0;
+    if (n != 34 || strcmp(got, PLACEMENT_CACHE_TAG) != 0 || k != key || !entry_ok(&x, slots))
+        return 0;
     *e = x;
     return 1;
 }

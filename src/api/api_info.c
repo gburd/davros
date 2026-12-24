@@ -632,13 +632,17 @@ static char *config_json_here(const ApiContext *ctx) {
             jb_key(&jb, mode[m]); jb_num(&jb, c->tps[m]);
         }
         jb_raw(&jb, "},"); jb_key(&jb, "comparisons"); jb_raw(&jb, "[");
-        const PlacementCmp *cmp[2] = { &c->cpu, &c->data };
+        /* The stable rule's two comparisons time decode steps; data's
+         * second test (placement_pick_prompts) prompt rows. */
+        const PlacementCmp *cmp[3] = { &c->cpu, &c->data, &c->prompt };
+        static const char *const steps[3] = { "decode", "decode", "prompt" };
         int first = 1;
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < 3; k++) {
             if (cmp[k]->a < 0) continue;
             if (!first) jb_raw(&jb, ",");
             first = 0;
             jb_raw(&jb, "{"); jb_key(&jb, "mode"); jb_str(&jb, mode[cmp[k]->a]);
+            jb_raw(&jb, ","); jb_key(&jb, "steps"); jb_str(&jb, steps[k]);
             jb_raw(&jb, ","); jb_key(&jb, "against"); jb_str(&jb, mode[cmp[k]->b]);
             jb_raw(&jb, ","); jb_key(&jb, "gain"); jb_num(&jb, cmp[k]->gain);
             jb_raw(&jb, ","); jb_key(&jb, "spread"); jb_num(&jb, cmp[k]->spread);
