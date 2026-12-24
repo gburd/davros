@@ -1627,6 +1627,122 @@ static int q8_dot_projections(const TransformerWeights *w, int n_layers) {
     return 1;
 }
 
+/* Row 5-274: a part with its sliding-window layers' KV in blocks of their own
+ * (cu_model_create_swa) against the one-kind paged part, over the test model with a window
+ * of SW_WIN on every other layer. Two sequences run SW_POS positions each, as prompt chunks
+ * of 16 and 12 rows beside the other's rows (so the chunks start at many offsets from the
+ * window), then one-row steps. The sliding tables follow the host's rule (batch_core's
+ * swa_trim): after a step a sequence gives back its sliding blocks wholly below its next
+ * row + 1 - window - DV_SWA_MARGIN, and a block given back is the next one either sequence
+ * takes. Their entries are then SW_POISON, an id far past the cache, so a kernel that read
+ * one would fault. The logits are bit-identical in every step; the part reports its
+ * blocks and the sliding layers' share of a position, and holds less device memory than
+ * the one-kind part, by the sliding blocks it does not hold. */
+#define SW_WIN 24
+#define SW_POS 224
+#define SW_FULL 256           /* full blocks of either part: more than the run takes */
+#define SW_SLIDE 20           /* sliding blocks: more than two windows and a step need */
+#define SW_POISON (1 << 28)
+static void paged_swa(CuDev *d, LoadedModel *M) {
+    const int V = M->config.vocab_size, win = M->config.swa_window, pat = M->config.swa_pattern;
+    const int L = M->config.n_layers;
+    if (M->moe_config.has_linear_attn || M->moe_config.has_mla) {
+        printf("  (Qwen3.5's and MLA's parts keep one kind of block) sliding blocks skipped\n");
+        return;
+    }
+    M->config.swa_window = SW_WIN;
+    /* Gemma 4's pattern sets each layer's head width and KV heads: it keeps its own. */
+    if (M->moe_config.attn_head_dim_swa <= 0 && M->config.kv_heads_global <= 0)
+        M->config.swa_pattern = 2;
+    const int kb[2] = { SW_FULL, SW_SLIDE };
+    char err[256] = "";
+    CuModel *one = cu_model_create_paged(d, &M->config, &M->weights, &M->moe_config, 0, L, 2,
+                                         SW_POS, 32, SW_FULL, NULL, err, sizeof(err));
+    CuModel *two = one ? cu_model_create_swa(d, &M->config, &M->weights, &M->moe_config, 0, L, 2,
+                                             SW_POS, 32, kb, err, sizeof(err))
+                       : NULL;
+    float *out[2] = { (float *)malloc((size_t)32 * V * sizeof(float)),
+                      (float *)malloc((size_t)32 * V * sizeof(float)) };
+    if (!one || !two || !out[0] || !out[1]) {
+        printf("  (sliding blocks: %s) skipped\n", err);
+    } else {
+        const size_t bpp = cu_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0, L);
+        const size_t bps = cu_model_kv_bytes_per_pos_swa(&M->config, &M->moe_config, 0, L);
+        const size_t extra = cu_model_swa_fixed_bytes(&M->config, &M->moe_config, 0, L, 2,
+                                                      SW_POS, 32);
+        const long long want = (long long)(SW_FULL - SW_SLIDE) * 16 * (long long)bps;
+        const long long drop = (long long)cu_model_device_bytes(one) -
+                               (long long)cu_model_device_bytes(two);
+        TEST_ASSERT(cu_model_kv_blocks_swa(one) == 0 && cu_model_kv_blocks_swa(two) == SW_SLIDE &&
+                        cu_model_kv_blocks(two) == SW_FULL,
+                    "sliding blocks: the part reports both kinds");
+        TEST_ASSERT(bps > 0 && bps < bpp,
+                    "sliding blocks: the sliding layers' share of a position");
+        /* Each buffer rounds to whole granules, which extra counts once more. */
+        printf("  sliding blocks: %lld bytes less held (%lld for the blocks not held, within "
+               "%zu)\n", drop, want, extra);
+        TEST_ASSERT(drop >= want - (long long)extra && drop <= want + (long long)extra,
+                    "sliding blocks: the part holds less by the sliding blocks it does not hold");
+        int full[2][SW_POS / 16], sw[2][SW_POS / 16], fl[SW_SLIDE], nf = 0;
+        int held[2] = { 0, 0 }, lo[2] = { 0, 0 }, at[2] = { 0, 0 };
+        for (int i = SW_SLIDE - 1; i >= 0; i--) fl[nf++] = i;
+        for (int s = 0; s < 2; s++)
+            for (int i = 0; i < SW_POS / 16; i++) full[s][i] = 2 * i + s;
+        int same = 1, ok = 1, steps = 0, given = 0;
+        while (ok && (at[0] < SW_POS || at[1] < SW_POS)) {
+            int tk[32], ps[32], sl[32], n = 0;
+            unsigned char wt[32];
+            const int *tf[32], *ts[32];
+            for (int s = 0; s < 2; s++) {
+                const int k = at[s] >= SW_POS ? 0 : at[s] < 192 ? 16 - 4 * s : 1;
+                for (int j = 0; j < k; j++, n++) {
+                    const int p = at[s] + j;
+                    tk[n] = 100 + (13 * p + 7 * s) % 400; ps[n] = p; sl[n] = s;
+                    wt[n] = (unsigned char)(j == k - 1);
+                    tf[n] = full[s];
+                    ts[n] = sw[s];
+                }
+                /* The sliding blocks of the rows this step writes. */
+                while (k > 0 && held[s] * 16 < at[s] + k && nf > 0) sw[s][held[s]++] = fl[--nf];
+                ok &= held[s] * 16 >= at[s] + k;
+                at[s] += k;
+            }
+            for (int k = 0; k < 2 && ok; k++) {
+                DvStep st = { n, tk, NULL, ps, sl, wt, NULL, NULL, tf, k ? ts : NULL };
+                cu_model_set_tables(k ? two : one, tf);
+                if (k) cu_model_set_tables_swa(two, ts);
+                ok = cu_model_forward(k ? two : one, &st, out[k]) == 0;
+            }
+            int nw = 0;
+            for (int i = 0; i < n; i++) nw += wt[i];
+            if (ok) same &= memcmp(out[0], out[1], (size_t)nw * V * sizeof(float)) == 0;
+            steps++;
+            /* After the step: give back what every coming row's window has left behind. */
+            for (int s = 0; s < 2; s++) {
+                const int keep = (at[s] + 1 - SW_WIN - DV_SWA_MARGIN) / 16;
+                for (; lo[s] < keep && lo[s] < held[s]; lo[s]++, given++) {
+                    fl[nf++] = sw[s][lo[s]];
+                    sw[s][lo[s]] = SW_POISON;
+                }
+            }
+        }
+        printf("  sliding blocks: %d steps, %d sliding blocks given back, %d taken from %d, %s\n",
+               steps, given, held[0] + held[1], SW_SLIDE, same ? "same bits" : "differ");
+        TEST_ASSERT(ok, "sliding blocks: both parts ran every step");
+        TEST_ASSERT(given > 0 && held[0] + held[1] > SW_SLIDE,
+                    "sliding blocks: blocks given back were taken again");
+        TEST_ASSERT(same, "sliding blocks: logits bit-identical to the one-kind part");
+        TEST_ASSERT(cu_model_kv_block_copy(two, 0, 1, 4) != 0,
+                    "sliding blocks: a part with two kinds takes no block copy");
+    }
+    free(out[0]);
+    free(out[1]);
+    cu_model_free(two);
+    cu_model_free(one);
+    M->config.swa_window = win;
+    M->config.swa_pattern = pat;
+}
+
 /* Part 9c (row 5-187): Q4_K and Q6_K projections on 8-bit activations run
  * the integer GEMV through CU_GEMV_MAX_ROWS rows, as Q8_0 does, so the
  * layers without the classifier (part 17's first part; the tests' head is
@@ -3030,7 +3146,7 @@ static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
                                                   : D.config.dim / D.config.n_heads;
     char err[256] = "";
     CuModel *g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 2, 64,
-                                       R, 0, NULL, &D.config, &bw, &D.moe_config, err,
+                                       R, NULL, NULL, &D.config, &bw, &D.moe_config, err,
                                        sizeof(err));
     ok = g != NULL;
     if (!ok) printf("  %s\n", err);
@@ -3157,7 +3273,7 @@ static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         wq0[7] = 0x4789;   /* 70144 in BF16 */
         bw.wq[0] = (tn_i8 *)(void *)wq0;
         g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 1, 64, R,
-                                  0, NULL, &D.config, &bw, &D.moe_config, err, sizeof(err));
+                                  NULL, NULL, &D.config, &bw, &D.moe_config, err, sizeof(err));
         ok = g != NULL;
         TEST_ASSERT(ok && cu_model_bf16_saturated(g) == 1,
                     "a BF16 draft weight past F16's range saturates, counted");
@@ -4670,10 +4786,12 @@ int main(void) {
         int seq24[24];
         for (int i = 0; i < 24; i++) seq24[i] = toks[i % 8];
         row_extras(d, &M, tp, seq24);
-        /* DAVROS_CU_TEST_PART=extras (or dflash): that case alone. */
+        /* DAVROS_CU_TEST_PART=extras (or dflash, or swa): that case alone. */
         const char *only = getenv("DAVROS_CU_TEST_PART");
         if (only && strcmp(only, "dflash") == 0) dflash_draft(d, &M, tp);
-        if (only && (strcmp(only, "extras") == 0 || strcmp(only, "dflash") == 0)) {
+        if (only && strcmp(only, "swa") == 0) paged_swa(d, &M);
+        if (only && (strcmp(only, "extras") == 0 || strcmp(only, "dflash") == 0 ||
+                     strcmp(only, "swa") == 0)) {
             cu_model_free(gm); loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
             TEST_SUMMARY();
         }
@@ -4717,6 +4835,7 @@ int main(void) {
             q8_activations(d, &M, tp, seq);
         if (room_for_copy(gm, "batch invariance")) batch_invariance(d, &M);
         if (room_for_copy(gm, "paged KV")) paged_kv(d, &M);
+        if (room_for_copy(gm, "sliding blocks")) paged_swa(d, &M);
         if (room_for_copy(gm, "integer GEMV invariance")) kq8_invariance(d, &M);
         if (room_for_copy(gm, "mixed steps")) mixed_invariance(d, &M);
         if (room_for_copy(gm, "greedy ids")) greedy_ids(d, &M);

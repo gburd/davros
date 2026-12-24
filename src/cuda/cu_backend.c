@@ -55,9 +55,11 @@ static DvPart *cb_part_create(DvDevice *d, const Config *cfg, const TransformerW
     CbPart *p = (CbPart *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     const DvDraft *dr = spec->draft;
-    /* DvPartSpec.kv_blocks only from a host of DV_ABI_PAGED_KV or later. */
+    /* DvPartSpec.kv_blocks only from a host of DV_ABI_PAGED_KV or later, kv_blocks_swa from
+     * DV_ABI_SWA_BLOCKS. */
     const DvHost *h = cu_host();
-    const int kv_blocks = h && h->abi >= DV_ABI_PAGED_KV ? spec->kv_blocks : 0;
+    const int kv_blocks[2] = { h && h->abi >= DV_ABI_PAGED_KV ? spec->kv_blocks : 0,
+                               h && h->abi >= DV_ABI_SWA_BLOCKS ? spec->kv_blocks_swa : 0 };
     p->m = cu_model_create_draft(dev(d), cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
                                  spec->max_seq, spec->max_rows, kv_blocks, spec->host_ffn,
                                  dr ? dr->cfg : NULL, dr ? dr->w : NULL, dr ? dr->mc : NULL, err,
@@ -145,9 +147,16 @@ static size_t cb_kv_bytes_per_pos(const DvDevice *d, const Config *cfg, const Mo
 static size_t cb_part_fixed_bytes(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
                                   const DvPartSpec *spec) {
     (void)d;
-    return spec ? cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
-                                       spec->max_seq, spec->max_rows, spec->host_ffn)
-                : 0;
+    if (!spec) return 0;
+    const size_t b = cu_model_fixed_bytes(cfg, w, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                                          spec->max_seq, spec->max_rows, spec->host_ffn);
+    /* A part asked for sliding blocks (from a host of DV_ABI_SWA_BLOCKS) holds more. */
+    const DvHost *h = cu_host();
+    if (b == 0 || !h || h->abi < DV_ABI_SWA_BLOCKS || spec->kv_blocks <= 0 ||
+        spec->kv_blocks_swa <= 0)
+        return b;
+    return b + cu_model_swa_fixed_bytes(cfg, spec->mc, spec->l0, spec->l1, spec->n_slots,
+                                        spec->max_seq, spec->max_rows);
 }
 
 static int cb_begin(DvPart *dp, const DvStep *s, int *fence_fd) {
@@ -156,6 +165,7 @@ static int cb_begin(DvPart *dp, const DvStep *s, int *fence_fd) {
     if (cu_model_set_extras(p->m, s->extras, s->n) != 0) return -1;
     const DvHost *h = cu_host();
     cu_model_set_tables(p->m, h && h->abi >= DV_ABI_PAGED_KV ? s->table : NULL);
+    cu_model_set_tables_swa(p->m, h && h->abi >= DV_ABI_SWA_BLOCKS ? s->table_swa : NULL);
     return cu_model_begin(p->m, s, fence_fd);
 }
 
@@ -163,6 +173,17 @@ static int cb_begin(DvPart *dp, const DvStep *s, int *fence_fd) {
 static int cb_kv_blocks(const DvPart *dp) {
     const CbPart *p = part(dp);
     return p->tp ? 0 : cu_model_kv_blocks(p->m);
+}
+
+static int cb_kv_blocks_swa(const DvPart *dp) {
+    const CbPart *p = part(dp);
+    return p->tp ? 0 : cu_model_kv_blocks_swa(p->m);
+}
+
+static size_t cb_kv_bytes_per_pos_swa(const DvDevice *d, const Config *cfg, const MoEConfig *mc,
+                                      int l0, int l1) {
+    (void)d;
+    return cu_model_kv_bytes_per_pos_swa(cfg, mc, l0, l1);
 }
 
 static int cb_kv_block_copy(DvPart *dp, int src, int dst, int n) {
@@ -317,7 +338,8 @@ static const DvBackendOps g_ops = {
     cb_draft_bytes, cb_draft_ctx, cb_draft_block,
     cb_kv_blocks,
     cb_kv_block_copy,
-    NULL, NULL,   /* kv_blocks_swa, kv_bytes_per_pos_swa */
+    cb_kv_blocks_swa,
+    cb_kv_bytes_per_pos_swa,
 };
 
 #if defined(_WIN32)

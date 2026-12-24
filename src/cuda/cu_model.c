@@ -528,6 +528,9 @@ typedef struct {
      * Q and K/V widths, and its KV's first element of a slot's position. Gemma 4's layers
      * differ; every other model's equal CuModel's. */
     int       hd, nk, qd, kvd, kv_ofs;
+    /* Paged with sliding blocks (CuModel.swa): 1 for a sliding-window layer, whose KV is in
+     * kc_swa's blocks at kv_ofs (counted among the part's sliding layers), else 0. */
+    int       kv_kind;
     int       no_wv;                 /* no attn_v: V is K's projection (Gemma 4's global layers) */
     /* A layer that reads an earlier layer's KV (Gemma 4's shared-KV layers, config_kv_source):
      * kv_src the source's index in the part, whose kv_ofs its attention reads; it holds no KV
@@ -655,6 +658,15 @@ struct CuModel {
     int n_kv_blocks, max_blocks, paged;
     int *tbl_d, *tbl_h;
     size_t tbl_ints;
+    /* Paged with sliding blocks (row 5-274, DvPartSpec.kv_blocks_swa): the part's sliding
+     * layers keep their KV in n_kv_blocks_swa blocks of their own (kc_swa, vc_swa, kv_sc_swa;
+     * pos_elems_swa a position's elements), named by the host's sliding tables, which
+     * stage_tables puts tbl_ints ints after the full ones in tbl_h and tbl_d. The full blocks
+     * (kc, vc) then hold the other layers only (pos_elems). */
+    int swa, n_kv_blocks_swa, pos_elems_swa;
+    void *kc_swa, *vc_swa;
+    const int **tbl_rows_swa;          /* [max_rows]: the host's sliding tables, device order */
+    const int *const *step_table_swa;  /* the next begin's (cu_model_set_tables_swa) */
     const int **tbl_rows;           /* [max_rows]: the host's tables in device order */
     const int *const *step_table;   /* the next begin's host tables (cu_model_set_tables) */
     int dim, hidden, nq, nk, hd, kv_dim, qd, vocab;
@@ -672,6 +684,7 @@ struct CuModel {
     void *kc, *vc;            /* the KV cache: F16 elements, or 8-bit codes (kv_q8) */
     int kv_q8;                /* 8-bit KV (cu_kv_q8 at create) */
     CuKvScales kv_sc;         /* kv_q8: the codes' scales */
+    CuKvScales kv_sc_swa;     /* and the sliding blocks' (swa) */
     /* Scratch, [max_rows] rows each. */
     float *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits, *attn_part;
     void *xh;                 /* F16 activations for cuBLAS [max_rows][widest input] */
@@ -1011,10 +1024,13 @@ static int layer_nk(const Config *cfg, const MoEConfig *mc, int l) {
 
 /* Layers [l0, l1)'s widest head and K/V row, a slot position's KV elements over all of them,
  * and a width that is not a multiple of 32 (no 8-bit KV, cu_kv_q8), else the widest. */
-typedef struct { int hd, kvd, q8_hd; size_t pos_elems; } PartShape;
+/* A part's attention shape: the widest head and K/V width (the scratch), the 8-bit KV's
+ * width test (q8_hd), and a position's KV elements over every layer (pos_elems), of which
+ * pos_elems_swa are the sliding-window layers' (the share sliding blocks would hold). */
+typedef struct { int hd, kvd, q8_hd; size_t pos_elems, pos_elems_swa; } PartShape;
 
 static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
-    PartShape s = { 0, 0, 0, 0 };
+    PartShape s = { 0, 0, 0, 0, 0 };
     int odd = 0;
     for (int l = l0; l < l1; l++) {
         /* A Gated DeltaNet layer (Qwen3.5) keeps no KV; nor does a layer that reads an earlier
@@ -1025,7 +1041,9 @@ static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int 
         if (hd > s.hd) s.hd = hd;
         if (kvd > s.kvd) s.kvd = kvd;
         if (hd % 32) odd = hd;
-        if (config_kv_source(cfg, l) == l) s.pos_elems += (size_t)kvd;
+        if (config_kv_source(cfg, l) != l) continue;
+        s.pos_elems += (size_t)kvd;
+        if (config_layer_is_swa(cfg, l)) s.pos_elems_swa += (size_t)kvd;
     }
     s.q8_hd = odd ? odd : s.hd;
     /* cu_attn_mla reads F16 rows only: an MLA part's 8-bit KV request keeps F16 (cu_kv_q8). */
@@ -2255,7 +2273,9 @@ void cu_model_free(CuModel *m) {
     free(m->L);
     free(m->lt);
     void *ps[] = { m->arena, m->kc, m->vc, m->wtmp, m->kv_sc.k, m->kv_sc.v, m->st_dev,
-                   m->qsa_raw, m->qsa_pool, m->tap_d, m->tbl_d };
+                   m->qsa_raw, m->qsa_pool, m->tap_d, m->tbl_d, m->kc_swa, m->vc_swa,
+                   m->kv_sc_swa.k, m->kv_sc_swa.v };
+    free(m->tbl_rows_swa);
     cudaFreeHost(m->tap_h);
     for (size_t j = 0; j < sizeof(ps) / sizeof(*ps); j++) cudaFree(ps[j]);
     for (int b = 0; b < 2; b++) {
@@ -2634,8 +2654,13 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     y->kvd = src_l != l ? 0 : y->nk * y->hd;
     y->kv_src = src_l != l ? src_l - m->l0 : -1;
     y->hid = w->ffn_dim ? w->ffn_dim[l] : m->full_hidden;
-    /* A Gated DeltaNet layer (y->lin) holds no KV: the next layer's starts where its would. */
-    y->kv_ofs = l == m->l0 ? 0 : y[-1].kv_ofs + (y[-1].lin || y[-1].sc ? 0 : y[-1].kvd);
+    /* A Gated DeltaNet or short-conv layer (y->lin, y->sc) holds no KV: the next layer's
+     * starts where its would. With sliding blocks each kind counts its own layers. */
+    y->kv_kind = m->swa && config_layer_is_swa(m->cfg, l);
+    y->kv_ofs = 0;
+    for (int j = 0; j < l - m->l0; j++)
+        if (!m->L[j].lin && !m->L[j].sc && m->L[j].kv_kind == y->kv_kind)
+            y->kv_ofs += m->L[j].kvd;
     y->no_wv = !w->wv[l];
     if (w->g4 && w->g4->out_scale && w->g4->out_scale[l]) y->out_scale = *w->g4->out_scale[l];
     int dim = m->dim, fq = m->tp_n > 1 ? m->full_qd : y->qd, fh = y->hid;
@@ -2730,13 +2755,16 @@ static int alloc_buffers(CuModel *m) {
     size_t R = (size_t)m->max_rows, dim = (size_t)m->dim, kvd = (size_t)m->kv_dim, hid = (size_t)m->hidden;
     size_t qd = (size_t)m->qd;
     size_t kv = (size_t)m->n_kv_blocks * (size_t)m->pos_elems * CU_KV_BS;
-    /* The step's tables: R offsets, and max_blocks entries for each slot a step may hold. */
+    /* The step's tables: R offsets, and max_blocks entries for each slot a step may hold;
+     * with sliding blocks a second such region after the first (tbl_swa). */
     m->tbl_ints = R + (size_t)(m->n_slots < m->max_rows ? m->n_slots : m->max_rows) *
                           (size_t)m->max_blocks;
-    m->tbl_d = (int *)dev_alloc(m, m->tbl_ints * 4);   /* fixed_bytes counts it */
+    const size_t regions = m->swa ? 2 : 1;
+    m->tbl_d = (int *)dev_alloc(m, regions * m->tbl_ints * 4);   /* fixed_bytes counts it */
     m->tbl_rows = (const int **)calloc(R, sizeof(const int *));
-    if (!m->tbl_d || !m->tbl_rows ||
-        cudaMallocHost((void **)&m->tbl_h, m->tbl_ints * 4) != cudaSuccess) {
+    if (m->swa) m->tbl_rows_swa = (const int **)calloc(R, sizeof(const int *));
+    if (!m->tbl_d || !m->tbl_rows || (m->swa && !m->tbl_rows_swa) ||
+        cudaMallocHost((void **)&m->tbl_h, regions * m->tbl_ints * 4) != cudaSuccess) {
         m->tbl_h = NULL;
         return -1;
     }
@@ -2747,6 +2775,17 @@ static int alloc_buffers(CuModel *m) {
         m->kv_sc.k = dev_alloc(m, kv / 32 * 2);
         m->kv_sc.v = dev_alloc(m, kv / 32 * 2);
         if (!m->kv_sc.k || !m->kv_sc.v) return -1;
+    }
+    if (m->swa) {
+        const size_t ks = (size_t)m->n_kv_blocks_swa * (size_t)m->pos_elems_swa * CU_KV_BS;
+        m->kc_swa = dev_alloc(m, ks * (m->kv_q8 ? 1 : 2));
+        m->vc_swa = dev_alloc(m, ks * (m->kv_q8 ? 1 : 2));
+        if (!m->kc_swa || !m->vc_swa) return -1;
+        if (m->kv_q8) {
+            m->kv_sc_swa.k = dev_alloc(m, ks / 32 * 2);
+            m->kv_sc_swa.v = dev_alloc(m, ks / 32 * 2);
+            if (!m->kv_sc_swa.k || !m->kv_sc_swa.v) return -1;
+        }
     }
     /* The rest from the arena, as part_layout counts them. */
     m->x = (float *)dev_take(m, R * dim * 4);
@@ -3015,8 +3054,9 @@ typedef struct { const Config *cfg; const TransformerWeights *w; const MoEConfig
 
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
                              const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                             int max_rows, int kv_blocks, const TpRank *tp, const DvHostFfn *host,
-                             const CuDraftIn *draft, char *err, size_t err_cap);
+                             int max_rows, const int kv_blocks[2], const TpRank *tp,
+                             const DvHostFfn *host, const CuDraftIn *draft, char *err,
+                             size_t err_cap);
 static int draft_attach(CuModel *m, const CuDraftIn *in, char *err, size_t err_cap);
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int n_slots, int max_seq, int max_rows, int rank, int n,
@@ -3091,20 +3131,20 @@ static void rope_setup(CuModel *m, const Config *cfg, const MoEConfig *mc) {
 
 CuModel *cu_model_create(CuDev *d, const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                          int l0, int l1, int n_slots, int max_seq, int max_rows, char *err, size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, 0, NULL, NULL, NULL,
-                        err, err_cap);
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, NULL,
+                        NULL, err, err_cap);
 }
 
 CuModel *cu_model_create_split(CuDev *d, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
                                int max_rows, const DvHostFfn *host, char *err, size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, 0, NULL, host, NULL,
-                        err, err_cap);
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL, NULL, host,
+                        NULL, err, err_cap);
 }
 
 CuModel *cu_model_create_draft(CuDev *d, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                               int max_rows, int kv_blocks, const DvHostFfn *host,
+                               int max_rows, const int kv_blocks[2], const DvHostFfn *host,
                                const Config *dc, const TransformerWeights *dw,
                                const MoEConfig *dmc, char *err, size_t err_cap) {
     const CuDraftIn in = { dc, dw, dmc };
@@ -3116,14 +3156,25 @@ CuModel *cu_model_create_paged(CuDev *d, const Config *cfg, const TransformerWei
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
                                int max_rows, int kv_blocks, const DvHostFfn *host, char *err,
                                size_t err_cap) {
-    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, kv_blocks, NULL, host,
+    const int kb[2] = { kv_blocks, 0 };
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, kb, NULL, host,
                         NULL, err, err_cap);
 }
 
+CuModel *cu_model_create_swa(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                             const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                             int max_rows, const int kv_blocks[2], char *err, size_t err_cap) {
+    return model_create(d, cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, kv_blocks, NULL, NULL,
+                        NULL, err, err_cap);
+}
+
+/* kv_blocks: NULL, the fixed table; else the full blocks and the sliding blocks of a paged
+ * part (DvPartSpec.kv_blocks, kv_blocks_swa). */
 static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeights *w,
                              const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                             int max_rows, int kv_blocks, const TpRank *tp, const DvHostFfn *host,
-                             const CuDraftIn *draft, char *err, size_t err_cap) {
+                             int max_rows, const int kv_blocks[2], const TpRank *tp,
+                             const DvHostFfn *host, const CuDraftIn *draft, char *err,
+                             size_t err_cap) {
     if (!d || !cfg || !w || l0 < 0 || l0 >= l1 || l1 > cfg->n_layers || n_slots < 1 ||
         max_seq < 1 || max_rows < 1 || (host && (!host->layers || !host->run || tp))) {
         if (err && err_cap) snprintf(err, err_cap, "bad part: layers %d-%d", l0, l1 - 1);
@@ -3168,8 +3219,8 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     m->st_ok = stream;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->max_blocks = (max_seq + CU_KV_BS - 1) / CU_KV_BS;
-    m->paged = kv_blocks > 0;
-    m->n_kv_blocks = m->paged ? kv_blocks : n_slots * m->max_blocks;
+    m->paged = kv_blocks && kv_blocks[0] > 0;
+    m->n_kv_blocks = m->paged ? kv_blocks[0] : n_slots * m->max_blocks;
     m->dim = cfg->dim; m->hidden = cfg->hidden_dim; m->nq = cfg->n_heads; m->nk = cfg->n_kv_heads;
     m->hd = head_width(cfg, mc); m->vocab = cfg->vocab_size;
     if (mc && mc->has_mla) {
@@ -3240,6 +3291,15 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         m->kv_q8 = cu_kv_q8(ps.q8_hd);
         for (int l = l0; l < l1; l++)
             m->mixed |= layer_hd(cfg, mc, l) != m->hd || layer_nk(cfg, mc, l) != m->nk;
+        /* Sliding blocks when the host asks for them and the part has both kinds of layer:
+         * the full blocks then hold the other layers' elements only. */
+        m->swa = m->paged && !m->mla && kv_blocks[1] > 0 && ps.pos_elems_swa > 0 &&
+                 ps.pos_elems_swa < ps.pos_elems;
+        if (m->swa) {
+            m->n_kv_blocks_swa = kv_blocks[1];
+            m->pos_elems_swa = (int)ps.pos_elems_swa;
+            m->pos_elems -= m->pos_elems_swa;
+        }
     }
     if (w->dflash) m->kv_q8 = 0;   /* a draft's KV is F16 (draft_kv_bytes_per_pos) */
     m->l0 = l0; m->n_layers = l1 - l0; m->first = l0 == 0;
@@ -3400,6 +3460,13 @@ size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0,
     const size_t copies = mc && mc->has_mla ? 1 : 2;
     return copies * ps.pos_elems * kv_sixteenths(ps.q8_hd) / 16 +
            qsa_bytes_per_pos(mc, qsa_layer_count(mc, l0, l1));
+}
+
+size_t cu_model_kv_bytes_per_pos_swa(const Config *cfg, const MoEConfig *mc, int l0, int l1) {
+    if (!cfg || l0 < 0 || l1 <= l0 || (mc && mc->has_mla)) return 0;
+    const PartShape ps = part_shape(cfg, mc, l0, l1);
+    if (ps.pos_elems_swa == 0 || ps.pos_elems_swa == ps.pos_elems) return 0;
+    return 2 * ps.pos_elems_swa * kv_sixteenths(ps.q8_hd) / 16;
 }
 
 /* A projection's device bytes as upload_weight_tr stores it (0 for a type
@@ -3903,6 +3970,16 @@ static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const 
                           : 0;
     return alloc_cost(arena) + alloc_cost(tmp) + (size_t)kv_allocs * CU_ALLOC_GRAIN + st + qsa +
            tbl + sx;
+}
+
+size_t cu_model_swa_fixed_bytes(const Config *cfg, const MoEConfig *mc, int l0, int l1,
+                                int n_slots, int max_seq, int max_rows) {
+    if (cu_model_kv_bytes_per_pos_swa(cfg, mc, l0, l1) == 0) return 0;
+    const int kv_allocs = cu_kv_q8(part_shape(cfg, mc, l0, l1).q8_hd) ? 4 : 2;
+    const size_t mb = ((size_t)max_seq + CU_KV_BS - 1) / CU_KV_BS;
+    const size_t ints = (size_t)max_rows + (size_t)(n_slots < max_rows ? n_slots : max_rows) * mb;
+    /* alloc_buffers' tbl_d holds both regions in one allocation. */
+    return (size_t)kv_allocs * CU_ALLOC_GRAIN + alloc_cost(2 * ints * 4) - alloc_cost(ints * 4);
 }
 
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -4809,8 +4886,10 @@ static void record_in(CuModel *m, int n) {
     /* The block tables: the row offsets and at most one sequence's entries a row, a size of
      * n alone, so a graph of n rows copies what any step of n rows wrote (stage_tables). */
     const size_t seqs = (size_t)(n < m->n_slots ? n : m->n_slots);
-    if (cudaMemcpyAsync(m->tbl_d, m->tbl_h, ((size_t)m->max_rows + seqs * m->max_blocks) * 4,
-                        cudaMemcpyHostToDevice, s) != cudaSuccess)
+    const size_t tb = ((size_t)m->max_rows + seqs * m->max_blocks) * 4;
+    if (cudaMemcpyAsync(m->tbl_d, m->tbl_h, tb, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+        (m->swa && cudaMemcpyAsync(m->tbl_d + m->tbl_ints, m->tbl_h + m->tbl_ints, tb,
+                                   cudaMemcpyHostToDevice, s) != cudaSuccess))
         m->failed = 1;
     if (m->rows_deferred)
         record_in_pieces(m, n);
@@ -4978,7 +5057,12 @@ static void record_attn(CuModel *m, int l, int n) {
      * reads an earlier layer's KV (kv_src) computes Q alone: its K stays as it is (the rope
      * below rotates it unread) and its attention reads the source's cells. */
     const int hd = y->hd, nk = y->nk, own_kv = y->kv_src < 0;
-    const int kv_ofs = own_kv ? y->kv_ofs : m->L[y->kv_src].kv_ofs;
+    const CuLayer *kl = own_kv ? y : &m->L[y->kv_src];   /* the layer whose KV it reads */
+    const int kv_ofs = kl->kv_ofs;
+    /* Its kind's blocks: the sliding layers' own (CuModel.swa), else the part's. */
+    void *const kc = kl->kv_kind ? m->kc_swa : m->kc, *const vc = kl->kv_kind ? m->vc_swa : m->vc;
+    const int *const tbl = kl->kv_kind ? m->tbl_d + m->tbl_ints : m->tbl_d;
+    const int pe = kl->kv_kind ? m->pos_elems_swa : m->pos_elems;
     float scale = cfg->attn_scale > 0.0f ? cfg->attn_scale : 1.0f / sqrtf((float)hd);
     float eps = cfg->rms_norm_eps;
     const int *pos = (const int *)(m->meta_d + (size_t)R * dim * 4), *slot = pos + R, *idx = slot + R;
@@ -5026,15 +5110,13 @@ static void record_attn(CuModel *m, int l, int n) {
                     own ? &m->rope_swa : &m->rope));
     const CuAttnOpt ao = { config_layer_is_swa(cfg, m->l0 + l) ? cfg->swa_window : 0, y->sinks,
                            cfg->attn_softcap };
-    const CuKvScales *ksc = m->kv_q8 ? &m->kv_sc : NULL;
+    const CuKvScales *ksc = !m->kv_q8 ? NULL : kl->kv_kind ? &m->kv_sc_swa : &m->kv_sc;
     if (own_kv)
-        CHK(cu_kv_store(st, m->k, m->v, m->kc, m->vc, ksc, pos, m->tbl_d, n, nk, hd, m->max_seq,
-                        kv_ofs, m->pos_elems));
-    CHK(cu_attention_rows(st, m->q, m->kc, m->vc, ksc, apos, m->tbl_d, m->att, blocks, m->n_blocks,
-                          m->nq, nk, hd, m->max_seq, kv_ofs, m->pos_elems, scale, &ao));
-    CHK(cu_attention(st, m->q, m->kc, m->vc, ksc, apos, m->tbl_d, m->att, part, m->n_rest, m->nq,
-                     nk, hd, m->max_seq, kv_ofs, m->pos_elems, scale, m->n_split,
-                     m->attn_chunk, rmap, &ao));
+        CHK(cu_kv_store(st, m->k, m->v, kc, vc, ksc, pos, tbl, n, nk, hd, m->max_seq, kv_ofs, pe));
+    CHK(cu_attention_rows(st, m->q, kc, vc, ksc, apos, tbl, m->att, blocks, m->n_blocks, m->nq, nk,
+                          hd, m->max_seq, kv_ofs, pe, scale, &ao));
+    CHK(cu_attention(st, m->q, kc, vc, ksc, apos, tbl, m->att, part, m->n_rest, m->nq, nk, hd,
+                     m->max_seq, kv_ofs, pe, scale, m->n_split, m->attn_chunk, rmap, &ao));
     /* Qwen4's sparse attention: rows past the indexer's budget attend to their
      * picked cells only, over the dense output just written. */
     if (y->qsa) record_qsa(m, y, n, scale);
@@ -6699,11 +6781,14 @@ static cudaGraphExec_t graph_for(CuModel *m, int n, int nw) {
  * offset from r to its entries, then each sequence's entries for blocks 0 .. its last row's
  * pos / CU_KV_BS. A row after one of its sequence's rows shares (and may extend) their
  * entries. table NULL: the fixed table, slot s's block i being s x max_blocks + i. Returns
- * -1 for a position or block id out of range (or more sequences than the tables hold). */
+ * -1 for a position or block id out of range (or more sequences than the tables hold).
+ * swa: the sliding tables, into the region tbl_ints ints on, where an entry below a row's
+ * window less DV_SWA_MARGIN is not read (the host gave it back: -1) and is copied as it is. */
 static int stage_tables(CuModel *m, int n, const int *pos, const int *slot,
-                        const int *const *table) {
-    int *t = m->tbl_h;
+                        const int *const *table, int swa) {
+    int *t = m->tbl_h + (swa ? m->tbl_ints : 0);
     const int R = m->max_rows, cap = (int)m->tbl_ints - R;
+    const int nkb = swa ? m->n_kv_blocks_swa : m->n_kv_blocks;
     int used = 0;
     for (int r = 0; r < n; r++) {
         const int nb = pos[r] / CU_KV_BS + 1;
@@ -6720,9 +6805,11 @@ static int stage_tables(CuModel *m, int n, const int *pos, const int *slot,
             first = R + used;
             used += m->max_blocks;
         }
+        const int lo = swa ? pos[r] + 1 - m->cfg->swa_window - DV_SWA_MARGIN : 0;
+        const int live = lo > 0 ? lo / CU_KV_BS : 0;
         for (int i = i0; i < nb; i++) {
             const int b = table ? table[r][i] : slot[r] * m->max_blocks + i;
-            if (b < 0 || b >= m->n_kv_blocks) return -1;
+            if (i >= live && (b < 0 || b >= nkb)) return -1;
             t[first + i] = b;
         }
         t[r] = first - r;
@@ -6734,7 +6821,13 @@ void cu_model_set_tables(CuModel *m, const int *const *table) {
     if (m) m->step_table = table;
 }
 
+void cu_model_set_tables_swa(CuModel *m, const int *const *table) {
+    if (m) m->step_table_swa = table;
+}
+
 int cu_model_kv_blocks(const CuModel *m) { return m && m->paged ? m->n_kv_blocks : 0; }
+
+int cu_model_kv_blocks_swa(const CuModel *m) { return m && m->swa ? m->n_kv_blocks_swa : 0; }
 
 /* Copies the first n positions of block src's heads [h0, h0 + nh) of width hd, from element
  * ofs of a position (kv_at: a head keeps [CU_KV_BS][hd] in a block, so its first n positions
@@ -6760,7 +6853,7 @@ static int kv_heads_copy(CuModel *m, int src, int dst, int n, size_t ofs, size_t
 }
 
 int cu_model_kv_block_copy(CuModel *m, int src, int dst, int n) {
-    if (!m || !m->paged || m->pending || src < 0 || dst < 0 || src >= m->n_kv_blocks ||
+    if (!m || !m->paged || m->swa || m->pending || src < 0 || dst < 0 || src >= m->n_kv_blocks ||
         dst >= m->n_kv_blocks || src == dst || n < 1 || n > CU_KV_BS)
         return -1;
     if (cudaSetDevice(m->dev->index) != cudaSuccess) return -1;
@@ -7169,11 +7262,13 @@ static int stage_meta(CuModel *m, const DvStep *st) {
     }
     /* The rows' block tables in device order (the host's, by step row). */
     {
-        const int *const *ht = m->step_table;
-        m->step_table = NULL;
-        if (m->paged && !ht) return -1;
+        const int *const *ht = m->step_table, *const *hs = m->step_table_swa;
+        m->step_table = m->step_table_swa = NULL;
+        if ((m->paged && !ht) || (m->swa && !hs)) return -1;
         for (int r = 0; m->paged && r < n; r++) m->tbl_rows[ord[r]] = ht[r];
-        if (stage_tables(m, n, posb, slotb, m->paged ? m->tbl_rows : NULL) != 0) return -1;
+        if (stage_tables(m, n, posb, slotb, m->paged ? m->tbl_rows : NULL, 0) != 0) return -1;
+        for (int r = 0; m->swa && r < n; r++) m->tbl_rows_swa[ord[r]] = hs[r];
+        if (m->swa && stage_tables(m, n, posb, slotb, m->tbl_rows_swa, 1) != 0) return -1;
     }
     plan_attn_rows(m, posb, slotb, m->n_dec, n, idx + R);
     m->run_blocks += (unsigned long long)m->n_blocks;
@@ -7426,7 +7521,7 @@ static int draft_attach(CuModel *m, const CuDraftIn *in, char *err, size_t err_c
     }
     const int rows = draft_rows(dw, m->n_slots, m->max_rows);
     CuModel *g = model_create(m->dev, dc, dw, dmc, 0, dc->n_layers, m->n_slots, m->max_seq, rows,
-                              0, NULL, NULL, NULL, err, err_cap);
+                              NULL, NULL, NULL, NULL, err, err_cap);
     if (!g) return -1;
     /* Every block row takes cu_attention (a run kernel reads its rows causally). */
     g->attn_rows_min = 0;
@@ -7463,7 +7558,7 @@ int cu_model_draft_ctx(CuModel *tg, const int *rows, const int *pos, const int *
     m->failed = 0;
     /* The draft's KV is its slots' fixed table (it pages nothing): the rows' entries for
      * cu_kv_store, which the next block step's tables replace. */
-    if (stage_tables(m, n, pos, slot, NULL) != 0) return -1;
+    if (stage_tables(m, n, pos, slot, NULL, 0) != 0) return -1;
     const size_t seqs = (size_t)(n < m->n_slots ? n : m->n_slots);
     /* The step-order taps of the kept rows (record_taps_out's half of tap_d), through fc and
      * its norm: the context vector, one a row, in x. */
@@ -7751,8 +7846,8 @@ CuTp *cu_tp_create(CuDev *const *d, int n, const Config *cfg, const TransformerW
             cu_tp_free(g);
             return NULL;
         }
-        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, 0, &tr,
-                                  NULL, NULL, err, err_cap);
+        g->rank[r] = model_create(d[r], cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, NULL,
+                                  &tr, NULL, NULL, err, err_cap);
         if (!g->rank[r]) {
             cu_tp_free(g);
             return NULL;

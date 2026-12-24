@@ -103,8 +103,21 @@ CuModel *cu_model_create_paged(CuDev *d, const Config *cfg, const TransformerWei
 /* The block tables the next cu_model_begin reads (DvStep.table: [n] pointers, row r's
  * sequence's block ids), for a paged model; NULL: the fixed table. That begin only. */
 void cu_model_set_tables(CuModel *m, const int *const *table);
+/* cu_model_create_paged with its sliding-window layers' KV in blocks of their own (row
+ * 5-274): kv_blocks[0] blocks for its other layers, kv_blocks[1] for its sliding ones
+ * (DvPartSpec.kv_blocks, kv_blocks_swa), each kind named by its own tables
+ * (cu_model_set_tables, cu_model_set_tables_swa). A part without both kinds of layer, or
+ * kv_blocks[1] 0, keeps one kind (cu_model_kv_blocks_swa 0). */
+CuModel *cu_model_create_swa(CuDev *d, const Config *cfg, const TransformerWeights *w,
+                             const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
+                             int max_rows, const int kv_blocks[2], char *err, size_t err_cap);
+/* The sliding tables the next cu_model_begin reads (DvStep.table_swa), for a model with
+ * sliding blocks; an entry below a row's window less DV_SWA_MARGIN is not read. */
+void cu_model_set_tables_swa(CuModel *m, const int *const *table);
 /* The blocks a paged model holds; 0 for the fixed table. */
 int cu_model_kv_blocks(const CuModel *m);
+/* The sliding blocks it holds; 0 when it keeps one kind. */
+int cu_model_kv_blocks_swa(const CuModel *m);
 /* Copies positions [0, n) of block src into block dst of a paged model (DvBackendOps
  * kv_block_copy), on its stream, ordered before its next step. 0 or -1. */
 int cu_model_kv_block_copy(CuModel *m, int src, int dst, int n);
@@ -155,6 +168,13 @@ void cu_model_memory(const CuModel *m, size_t *weights, size_t *copies, size_t *
 /* KV bytes per position of layers [l0, l1): F16, or 8-bit codes and
  * their scales when cu_kv_q8 says so. */
 size_t cu_model_kv_bytes_per_pos(const Config *cfg, const MoEConfig *mc, int l0, int l1);
+/* The share of it that layers [l0, l1)'s sliding-window layers take when a paged part keeps
+ * them in blocks of their own (cu_model_create_swa); 0 when it would keep one kind. */
+size_t cu_model_kv_bytes_per_pos_swa(const Config *cfg, const MoEConfig *mc, int l0, int l1);
+/* What such a part holds beyond cu_model_fixed_bytes besides its KV: the sliding blocks'
+ * allocations at their granule cost and the second tables region. 0 when it keeps one kind. */
+size_t cu_model_swa_fixed_bytes(const Config *cfg, const MoEConfig *mc, int l0, int l1,
+                                int n_slots, int max_seq, int max_rows);
 /* Whether a part of head width hd keeps its KV in 8 bits: --kv-type i8
  * or i4 (the host's DvHost.kv_type), or DAVROS_CU_KV=q8 (tests; f16
  * forces F16), and hd a multiple of 32. */
@@ -237,7 +257,8 @@ const int *cu_model_end_ids(const CuModel *m);
 int cu_model_set_taps(CuModel *m, const int *tap, int n);
 const float *cu_model_end_taps(const CuModel *m);
 
-/* cu_model_create_paged with a DFlash draft on the part's device (row 3-134; dc NULL:
+/* cu_model_create_swa (kv_blocks NULL: the fixed table) with the MoE split's host FFNs
+ * (cu_model_create_split's host) and a DFlash draft on the part's device (row 3-134; dc NULL:
  * none): its layers, fc and norms beside the model's weights, F16 KV for the part's slots
  * and positions, on the part's stream, made after the part's F16 copies, which leave its
  * bytes free; its block pass ends in the part's head. dc, dw (dflash_bind's: the model's
@@ -246,7 +267,7 @@ const float *cu_model_end_taps(const CuModel *m);
  * made. cu_model_free frees both. */
 CuModel *cu_model_create_draft(CuDev *d, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
-                               int max_rows, int kv_blocks, const DvHostFfn *host,
+                               int max_rows, const int kv_blocks[2], const DvHostFfn *host,
                                const Config *dc, const TransformerWeights *dw,
                                const MoEConfig *dmc, char *err, size_t err_cap);
 /* The device memory cu_model_create_draft's draft takes for a part of n_slots x max_seq and
