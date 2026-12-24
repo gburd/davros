@@ -1348,7 +1348,11 @@ template <int Q>
 static void moe_gemv_kq8_rows(cudaStream_t st, const uint8_t *w, size_t stride, const int8_t *x,
                               float *out, const int *eid, const int *ofs, const int *er, int n,
                               int d, int k, int entries, int rows_all, int gather, int scatter) {
-    /* An expert holds at most the step's rows (each row picks it once). */
+    /* An expert holds at most the step's rows (each row picks it once). An
+     * expert with more than 8 entries runs in blocks of 8 of them: at 9 to
+     * 512 rows the groups of 16 took longer (Qwen3-Coder-30B-A3B's and
+     * Qwen4-35B-A3B's expert shapes, thor RTX PRO 4000: 16 rows 610 against
+     * 507 us a layer, 512 rows 4818 against 4121). */
     const int rows = entries / k;
 #define MKR(R, I)                                                                               \
     moe_gemv_kq8_launch<R, Q>(st, g_kq8_wr[I], w, stride, x, out, eid, ofs, er, n, d, k, entries, \
@@ -1356,8 +1360,7 @@ static void moe_gemv_kq8_rows(cudaStream_t st, const uint8_t *w, size_t stride, 
     if (rows <= 1) MKR(1, 0);
     else if (rows <= 2) MKR(2, 1);
     else if (rows <= 4) MKR(4, 2);
-    else if (rows <= 8) MKR(8, 3);
-    else MKR(16, 4);
+    else MKR(8, 3);
 #undef MKR
 }
 
