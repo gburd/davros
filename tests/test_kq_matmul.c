@@ -257,9 +257,8 @@ static void test_tokens_equal_row_dot(void) {
                 "unsupported type refused");
 }
 
-#if TN_ARCH_RISCV
-/* matmul_kq.c's scalar block sums, restated: the RVV block dots
- * (matmul_rvv.c) must return exactly these integers. */
+/* matmul_kq.c's scalar block sums, restated: the SIMD block sums (and the
+ * RVV block dots, matmul_rvv.c) must return exactly these integers. */
 static int32_t ref_q5k_block(const uint8_t *qh, const uint8_t *qs, const uint8_t *sc,
                              const int8_t *a) {
     int32_t sum = 0;
@@ -271,6 +270,70 @@ static int32_t ref_q5k_block(const uint8_t *qh, const uint8_t *qs, const uint8_t
         }
     return sum;
 }
+
+/* matmul_kq.c's scalar Q5_K row dot: the scales and mins decoded one at a
+ * time, the two block sums, then the float expression block by block. */
+static float ref_q5k_row(const uint8_t *row, const TnQ8KActBlock *acts, int nb) {
+    float dot = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_Q5K_BYTES, *p = blk + 4;
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 4; j++) {
+            sc[j] = p[j] & 63;
+            mn[j] = p[j + 4] & 63;
+            sc[j + 4] = (uint8_t)((p[j + 8] & 0x0F) | ((p[j] >> 6) << 4));
+            mn[j + 4] = (uint8_t)((p[j + 8] >> 4) | ((p[j + 4] >> 6) << 4));
+        }
+        int32_t mins = 0;
+        for (int j = 0; j < 8; j++)
+            mins += mn[j] * ((int32_t)acts[b].bsums[2 * j] + acts[b].bsums[2 * j + 1]);
+        const int32_t idot = ref_q5k_block(blk + 16, blk + 48, sc, acts[b].qs);
+        uint16_t d, dm;
+        memcpy(&d, blk, 2);
+        memcpy(&dm, blk + 2, 2);
+        /* One rounding a step, as matmul_kq.c (built with -ffp-contract=off) takes them:
+         * separate statements, which clang does not fuse into an FMA. */
+        const float sd = tn_f16_to_f32(d) * (float)idot;
+        const float sm = tn_f16_to_f32(dm) * (float)mins;
+        const float blk_dot = acts[b].d * (sd - sm);
+        dot += blk_dot;
+    }
+    return dot;
+}
+
+/* The Q5_K row dot equals the scalar one bit for bit (the same integer
+ * sums, then the same float steps), over random blocks, every scale byte
+ * at its extremes in turn (all 0, all 0xFF) and activations of +-127:
+ * a scale or min taken from the wrong sub-block shows. */
+static void test_q5k_row_dot_bits(void) {
+    unsigned long long r; rng_seed(&r, 5150);
+    enum { NB = 8 };
+    uint8_t *row = (uint8_t *)malloc((size_t)NB * TN_Q5K_BYTES);
+    TnQ8KActBlock *acts = (TnQ8KActBlock *)malloc(NB * sizeof(TnQ8KActBlock));
+    float *x = (float *)malloc((size_t)NB * 256 * sizeof(float));
+    int ok = 1;
+    for (int it = 0; it < 300 && row && acts && x; it++) {
+        const int nb = 1 + it % NB;
+        for (int b = 0; b < nb; b++) {
+            uint8_t *blk = row + (size_t)b * TN_Q5K_BYTES;
+            make_block(GGUF_TYPE_Q5_K, blk, TN_Q5K_BYTES, &r);
+            if (it % 3) memset(blk + 4, it % 3 == 1 ? 0x00 : 0xFF, 12);
+        }
+        for (int i = 0; i < nb * 256; i++)
+            x[i] = it % 4 == 1 ? (i % 3 ? 3.0f : -3.0f) : rng_float(&r) * 4.0f - 2.0f;
+        tn_quantize_q8k(acts, x, nb);
+        const float got = tn_dot_q5k_row_q8k(row, acts, nb);
+        const float want = ref_q5k_row(row, acts, nb);
+        if (memcmp(&got, &want, sizeof got) != 0) {
+            if (ok) printf("    Q5_K row %d (%d blocks): %.9g vs scalar %.9g\n", it, nb, got, want);
+            ok = 0;
+        }
+    }
+    free(row); free(acts); free(x);
+    TEST_ASSERT(ok, "Q5_K row dot == scalar row dot, bit for bit");
+}
+
+#if TN_ARCH_RISCV
 
 static int32_t ref_q2plane_block(const uint8_t *qs, const uint8_t *hm, const int *s,
                                  const int8_t *a) {
@@ -362,6 +425,7 @@ int main(void) {
     RUN_TEST(test_rvv_block_dots);
 #endif
     RUN_TEST(test_row_dots_match_dequant);
+    RUN_TEST(test_q5k_row_dot_bits);
     RUN_TEST(test_iq4xs_row_dot_bits);
     RUN_TEST(test_iq23_simd_equals_scalar);
     RUN_TEST(test_tokens_equal_row_dot);

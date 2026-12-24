@@ -58,7 +58,9 @@ static inline float kq_f16(const uint8_t *p) {
 #endif
 }
 
-/* Q4_K / Q5_K 12-byte scales -> 8 six-bit scales and 8 mins. */
+#if !TN_HAS_AVX2
+/* Q4_K / Q5_K 12-byte scales -> 8 six-bit scales and 8 mins (the AVX2 form
+ * decodes them in vector registers: q5k_block_sums). */
 static void kq_decode_sc12(const uint8_t *sc12, uint8_t *sc, uint8_t *mn) {
     for (int j = 0; j < 4; j++) {
         sc[j] = sc12[j] & 63;
@@ -67,6 +69,7 @@ static void kq_decode_sc12(const uint8_t *sc12, uint8_t *sc, uint8_t *mn) {
         mn[j + 4] = (uint8_t)((sc12[j + 8] >> 4) | ((sc12[j + 4] >> 6) << 4));
     }
 }
+#endif
 
 /* Q3_K 12-byte scales -> 16 signed scales (6-bit value minus 32). */
 static void kq_decode_q3_scales(const uint8_t *p, int8_t *s) {
@@ -101,21 +104,36 @@ static inline int32x4_t kq_dot16(int32x4_t acc, uint8x16_t c, const int8_t *a, i
 }
 #endif
 
-/* sum_j mn[j] * (bsums[2j] + bsums[2j + 1]) for 8 sub-blocks of 32 */
-static inline int32_t kq_min_term8(const uint8_t *mn, const int16_t *bsums) {
-    int32_t m = 0;
-    for (int j = 0; j < 8; j++) m += (int32_t)mn[j] * ((int32_t)bsums[2 * j] + bsums[2 * j + 1]);
-    return m;
-}
-
 /* ── Q5_K ─────────────────────────────────────────────────────────────────── */
 
-/* Exact sum over the block of sc[sub] * q * a. */
-static int32_t q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t *sc,
-                             const int8_t *a) {
 #if TN_HAS_AVX2
+/* A Q5_K block's two exact integer sums: *dot over the block of
+ * sc[sub] * q * a, and *mins = sum_j mn[j] * (bsums[2j] + bsums[2j + 1]).
+ * The scales and mins are unpacked from sc12 in vector registers (ggml's
+ * Q4_K shuffle of the 12 bytes) and both sums share one horizontal add:
+ * a 512-wide expert's down row is only two blocks, so a block's scalar
+ * decode and its own horizontal sum cost as much as its dots. */
+static inline void q5k_block_sums(const uint8_t *blk, const TnQ8KActBlock *act, int32_t *dot,
+                                  int32_t *mins) {
+    uint32_t u[4];
+    memcpy(u, blk + 4, 12);
+    u[3] = ((u[2] >> 4) & 0x0f0f0f0fu) | (((u[1] >> 6) & 0x03030303u) << 4);
+    const uint32_t mn_lo = u[1] & 0x3f3f3f3fu;
+    u[1] = (u[2] & 0x0f0f0f0fu) | (((u[0] >> 6) & 0x03030303u) << 4);
+    u[2] = mn_lo;
+    u[0] &= 0x3f3f3f3fu;
+    /* Scales 0..7 in the low half, mins 0..7 in the high half, 16 bits each. */
+    const __m256i sm = _mm256_cvtepu8_epi16(
+        _mm_set_epi32((int)u[3], (int)u[2], (int)u[1], (int)u[0]));
+    const __m256i bs = _mm256_loadu_si256((const __m256i *)act->bsums);
+    const __m128i pair = _mm_hadd_epi16(_mm256_castsi256_si128(bs),
+                                        _mm256_extracti128_si256(bs, 1));
+    const __m128i pm = _mm_madd_epi16(_mm256_extracti128_si256(sm, 1), pair);
+    const __m128i sc128 = _mm256_castsi256_si128(sm);
+    const __m256i sc = _mm256_set_m128i(sc128, sc128);
     const __m256i m4 = _mm256_set1_epi8(0x0F), b5 = _mm256_set1_epi8(0x10);
-    const __m256i hb = _mm256_loadu_si256((const __m256i *)qh);
+    const __m256i hb = _mm256_loadu_si256((const __m256i *)(blk + 16));
+    const uint8_t *qs = blk + 48;
     __m256i acc = _mm256_setzero_si256();
     for (int g = 0; g < 4; g++) {
         const __m256i q = _mm256_loadu_si256((const __m256i *)(qs + 32 * g));
@@ -124,11 +142,32 @@ static int32_t q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t
         const __m256i h1 = _mm256_and_si256(_mm256_slli_epi16(_mm256_srli_epi16(hb, 2 * g + 1), 4), b5);
         const __m256i lo = _mm256_or_si256(_mm256_and_si256(q, m4), h0);
         const __m256i hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), m4), h1);
-        acc = _mm256_add_epi32(acc, kq_dot32_2sc(lo, a + 64 * g, sc[2 * g], sc[2 * g]));
-        acc = _mm256_add_epi32(acc, kq_dot32_2sc(hi, a + 64 * g + 32, sc[2 * g + 1], sc[2 * g + 1]));
+        /* Sub-blocks 2g's and 2g + 1's scales (16-bit lanes 2g, 2g + 1) in every lane. */
+        const __m256i s0 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16((short)(0x0100 + 0x0404 * g)));
+        const __m256i s1 = _mm256_shuffle_epi8(sc, _mm256_set1_epi16((short)(0x0302 + 0x0404 * g)));
+        const __m256i a0 = _mm256_loadu_si256((const __m256i *)(act->qs + 64 * g));
+        const __m256i a1 = _mm256_loadu_si256((const __m256i *)(act->qs + 64 * g + 32));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(lo, a0), s0));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(hi, a1), s1));
     }
-    return kq_hsum_i32(acc);
-#elif TN_HAS_NEON
+    /* [dot, mins, 0, 0] after two pairwise adds. */
+    const __m128i a4 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    const __m128i h = _mm_hadd_epi32(_mm_hadd_epi32(a4, pm), _mm_setzero_si128());
+    *dot = _mm_cvtsi128_si32(h);
+    *mins = _mm_extract_epi32(h, 1);
+}
+#else
+/* sum_j mn[j] * (bsums[2j] + bsums[2j + 1]) for 8 sub-blocks of 32 */
+static inline int32_t kq_min_term8(const uint8_t *mn, const int16_t *bsums) {
+    int32_t m = 0;
+    for (int j = 0; j < 8; j++) m += (int32_t)mn[j] * ((int32_t)bsums[2 * j] + bsums[2 * j + 1]);
+    return m;
+}
+
+/* Exact sum over the block of sc[sub] * q * a. */
+static int32_t q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t *sc,
+                             const int8_t *a) {
+#if TN_HAS_NEON
     const uint8x16_t m4 = vdupq_n_u8(0x0F), b5 = vdupq_n_u8(0x10);
     int32x4_t acc = vdupq_n_s32(0);
     for (int k = 0; k < 2; k++) {
@@ -158,15 +197,22 @@ static int32_t q5k_block_dot(const uint8_t *qh, const uint8_t *qs, const uint8_t
 #endif
 }
 
+static inline void q5k_block_sums(const uint8_t *blk, const TnQ8KActBlock *act, int32_t *dot,
+                                  int32_t *mins) {
+    uint8_t sc[8], mn[8];
+    kq_decode_sc12(blk + 4, sc, mn);
+    *dot = q5k_block_dot(blk + 16, blk + 48, sc, act->qs);
+    *mins = kq_min_term8(mn, act->bsums);
+}
+#endif
+
 float tn_dot_q5k_row_q8k(const uint8_t *row, const TnQ8KActBlock *acts, int n_blocks) {
     float dot = 0.0f;
     for (int b = 0; b < n_blocks; b++) {
         const uint8_t *blk = row + (size_t)b * TN_Q5K_BYTES;
         const TnQ8KActBlock *act = acts + b;
-        uint8_t sc[8], mn[8];
-        kq_decode_sc12(blk + 4, sc, mn);
-        const int32_t int_dot = q5k_block_dot(blk + 16, blk + 48, sc, act->qs);
-        const int32_t int_min = kq_min_term8(mn, act->bsums);
+        int32_t int_dot, int_min;
+        q5k_block_sums(blk, act, &int_dot, &int_min);
         dot += act->d * (kq_f16(blk) * (float)int_dot - kq_f16(blk + 2) * (float)int_min);
     }
     return dot;

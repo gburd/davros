@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the Q5_K row dot's block sums in vector registers (wip/w9-splitdec, row 5-305)
+
+- What: matmul_kq.c's AVX2 Q5_K row dot (q5k_block_sums) unpacks the 12 scale bytes with ggml's
+  Q4_K shuffle, broadcasts each sub-block's scale by a byte shuffle, takes the min term from the
+  block sums with one madd, and sums the dot and the min term in one horizontal add. The NEON,
+  RVV and scalar forms keep q5k_block_dot and kq_min_term8.
+- Why: in the CUDA MoE split of Qwen3.6-35B-A3B UD-Q4_K_M the CPU runs Q5_K down experts 512 wide
+  (two blocks a row), where the scalar scale decode, the min loop and a horizontal sum a block
+  cost as much as the dots (perf: Q5_K 18.9% of a decode step, Q4_K 27.2% for 1.6x the bytes).
+- Caveats: the same integer sums, so the same bits (test_kq_matmul's test_q5k_row_dot_bits
+  holds the row dot to a scalar restatement bit for bit). A vpdpwssd form was slower.
+- Affected: src/math/matmul_kq.c, tests/test_kq_matmul.c.
+
 ### 2026-12-24: clang-cl builds the bit-exact sources without FMA contraction (wip/w9-splitdec)
 
 - What: CMakeLists.txt gives DAVROS_NO_FMA_CONTRACT_SRCS /clang:-ffp-contract=off under clang-cl
