@@ -654,19 +654,25 @@ fi
 # F6): with 350 MB free the split still fits the UHD 630 (its memory is the
 # host's), TinyMixtral's experts (0.37 GB) do not fit the RAM, and the probe
 # does not run. With --moe-cache-mib the probe does not run either (F8: the
-# cache would put back the GPU expert kernels it times).
+# cache would put back the GPU expert kernels it times). Skipped where no
+# split is made: a discrete GPU's room does not follow the pinned free RAM,
+# so auto keeps the whole model there and there is no split to time.
 for case in "ram:350000000:" "cache:${E2E_MOE_FREE_RAM:-500000000}:--moe-cache-mib 64"; do
     what=${case%%:*} rest=${case#*:}
     # shellcheck disable=SC2086 # the flags split on purpose
     if [ "$KIND" = vulkan ] &&
        DAVROS_TEST_FREE_RAM=${rest%%:*} start_server --device "$DEV" --parallel 1 ${rest#*:}; then
         got=$(ask)
+        pl=$(placement)
         stop_server
         probe=$(grep -c "^\[placement\] auto: the MoE split's one-row decode" "$TMP/server.log")
         ram=$(grep -c "^\[placement\] auto: not every layer's experts on the CPU: " \
             "$TMP/server.log")
         want_ram=0; [ "$what" = ram ] && want_ram=1
-        if [ "$probe" = 0 ] && [ "$ram" = "$want_ram" ] && [[ "$got" == *Paris* ]]; then
+        if [ "${pl%% *}" = 0 ]; then
+            echo "  (no one-row probe ($what) skipped: no MoE split: $(grep -m1 '^\[GPU\]' \
+                "$TMP/server.log" | cut -c7-90))"
+        elif [ "$probe" = 0 ] && [ "$ram" = "$want_ram" ] && [[ "$got" == *Paris* ]]; then
             pass "no one-row probe ($what): $(grep -m1 '^\[GPU\]' "$TMP/server.log" | cut -c7-90)"
         else
             fail "the one-row probe ($what): $probe probe lines, $ram RAM lines, reply $got"
