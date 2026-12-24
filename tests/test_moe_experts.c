@@ -41,6 +41,7 @@
 #include "math/matmul_q4k_x8.h"
 #include "math/matmul_q6k.h"
 #include "math/matmul_q5_0.h"
+#include "math/q8_0_amx.h"
 #include "math/q8_0_act.h"
 #include "transformer/mxfp4_dot.h"
 #include "math/simd_dispatch.h"
@@ -975,20 +976,26 @@ static void make_iq4(uint8_t *w, int rows, int n, size_t bb, int per, unsigned l
  * bit, so a row's result does not depend on the batch (3.18), whichever x8
  * kernel the use count picks (one use: the AVX2 GEMM; 4-15: the AVX-512
  * VNNI unit; 16+: AMX tiles, where the host has them); the rows' outputs
- * match the GGUF-rows experts within the rounding of a different kernel. */
-static void test_x8_experts(void) {
-    if (!tn_q4k_x8_has_simd()) { printf("    (no x8 kernels on this host) skipped\n"); return; }
+ * match the GGUF-rows experts within the rounding of a different kernel.
+ * With q6, expert 0's down matrix is Q6_K GGUF rows (Qwen3-Coder's mix,
+ * row 5-299): every row of 15-, 16-, 17- and 64-row steps equals that row
+ * alone, as expert 0's down dots cross from the multi dot to the AMX tile
+ * unit at 16 uses; the tile unit runs from 16 uses only; and the 64-row
+ * step's down pass runs both tile kernels (the other experts' x8 downs
+ * have 16+ uses there). */
+static void x8_experts_case(int q6) {
     enum { XD = 512, XH = 256, XE = 4, XP = 2, XR = 64 };
-    unsigned long long r; rng_seed(&r, 5255);
+    unsigned long long r; rng_seed(&r, q6 ? 5299 : 5255);
     const int nbd = XD / 256, nbh = XH / 256;
-    const size_t gr = (size_t)nbd * 144, dr = (size_t)nbh * 144;
+    const size_t gr = (size_t)nbd * 144, dr = (size_t)nbh * 144, dr6 = (size_t)nbh * TN_Q6K_BYTES;
     uint8_t *g = (uint8_t *)malloc(gr * XH * XE), *u = (uint8_t *)malloc(gr * XH * XE);
-    uint8_t *dn = (uint8_t *)malloc(dr * XD * XE);
+    uint8_t *dn = (uint8_t *)malloc(dr * XD * XE), *dn6 = (uint8_t *)malloc(dr6 * XD);
     for (int i = 0; i < XH * XE * nbd; i++) {
         fill_q4k(g + (size_t)i * 144, &r);
         fill_q4k(u + (size_t)i * 144, &r);
     }
     for (int i = 0; i < XD * XE * nbh; i++) fill_q4k(dn + (size_t)i * 144, &r);
+    for (int i = 0; i < XD * nbh; i++) fill_q6k(dn6 + (size_t)i * TN_Q6K_BYTES, &r);
     /* The x8 copies, expert after expert, as the loader makes them. */
     const size_t gx = (size_t)(XH / 8) * nbd * sizeof(TnQ4KX8Block);
     const size_t dx = (size_t)(XD / 8) * nbh * sizeof(TnQ4KX8Block);
@@ -1021,8 +1028,12 @@ static void test_x8_experts(void) {
         ex[e] = j;
         ref[e] = k;
     }
+    if (q6) {
+        ex[0].w_down = ref[0].w_down = dn6;
+        ex[0].down_type = ref[0].down_type = GGUF_TYPE_Q6_K;
+    }
     TEST_ASSERT(moe_experts_job_ok(&ex[0], XD), "x8 expert jobs supported");
-    static float x[XR][XD], out[XR][XD], alone[XD], rows[XR][XD];
+    static float x[XR][XD], out[XR][XD], alone[XR][XD], rows[XR][XD];
     int pick[XR][XP];
     float wgt[XR][XP];
     for (int k = 0; k < XR; k++) {
@@ -1032,21 +1043,42 @@ static void test_x8_experts(void) {
         wgt[k][0] = 0.6f; wgt[k][1] = 0.4f;
     }
     ThreadPool *tp = threadpool_create(3);
-    TnMoERows r1 = { alone, &x[0][0], XD, XD, 1, ex, XE, &pick[0][0], &wgt[0][0], XP };
+    int ok = 1;
     memset(alone, 0, sizeof(alone));
-    int ok = moe_experts_forward_rows(&r1, XD, 0, tp) == 0;
-    static const int ns[] = { 2, 8, 64 };
-    for (int c = 0; c < 3; c++) {
+    for (int k = 0; k < (q6 ? XR : 1); k++) {
+        TnMoERows r1 = { alone[k], x[k], XD, XD, 1, ex, XE, pick[k], wgt[k], XP };
+        ok &= moe_experts_forward_rows(&r1, XD, 0, tp) == 0;
+    }
+    static const int ns_x8[] = { 2, 8, 64 }, ns_q6[] = { 15, 16, 17, 64 };
+    const int *ns = q6 ? ns_q6 : ns_x8, n_ns = q6 ? 4 : 3;
+    int tiles_ok = 1;
+    for (int c = 0; c < n_ns; c++) {
         memset(out, 0, sizeof(out));
         TnMoERows rn = { &out[0][0], &x[0][0], XD, XD, ns[c], ex, XE, &pick[0][0], &wgt[0][0],
                          XP };
+        const long long t0 = moe_experts_q6k_tile_passes();
         ok &= moe_experts_forward_rows(&rn, XD, 0, tp) == 0;
-        if (memcmp(out[0], alone, sizeof(alone)) != 0) {
-            printf("    %d rows: row 0 differs from row 0 alone\n", ns[c]);
-            ok = 0;
-        }
+        const int tiled = moe_experts_q6k_tile_passes() > t0;
+        if (q6) tiles_ok &= tiled == (tn_q8_0_amx_ok() && ns[c] >= 16);
+        for (int k = 0; k < (q6 ? ns[c] : 1); k++)
+            if (memcmp(out[k], alone[k], sizeof(alone[k])) != 0) {
+                printf("    %d rows: row %d differs from row %d alone\n", ns[c], k, k);
+                ok = 0;
+                break;
+            }
     }
-    TEST_ASSERT(ok, "x8 experts: a row alone == that row in 2-, 8- and 64-row steps (bits)");
+    if (q6) {
+        TEST_ASSERT(ok, "x8 gate/up, Q6_K down: each row alone == that row in 15-, 16-, 17- and "
+                        "64-row steps (bits)");
+        printf("    Q6_K down tile unit (AMX): %s\n", tn_q8_0_amx_ok() ? "yes" : "no");
+        TEST_ASSERT(tiles_ok, "Q6_K down: the AMX tile unit runs from 16 uses, never below or "
+                              "without AMX");
+        const char *req = getenv("DAVROS_REQUIRE_AMX");
+        TEST_ASSERT(tn_q8_0_amx_ok() || !req || strcmp(req, "1") != 0,
+                    "DAVROS_REQUIRE_AMX=1: the AMX tiles are in use");
+    } else {
+        TEST_ASSERT(ok, "x8 experts: a row alone == that row in 2-, 8- and 64-row steps (bits)");
+    }
     /* The 64 rows on the GGUF rows' kernels: close, not equal. */
     memset(rows, 0, sizeof(rows));
     TnMoERows rk = { &rows[0][0], &x[0][0], XD, XD, XR, ref, XE, &pick[0][0], &wgt[0][0], XP };
@@ -1060,7 +1092,13 @@ static void test_x8_experts(void) {
     printf("    x8 vs GGUF rows: rel L2 %.2e\n", den > 0 ? sqrt(num / den) : -1.0);
     TEST_ASSERT(den > 0 && sqrt(num / den) < 1e-5, "x8 experts == GGUF-rows experts (rel L2 1e-5)");
     threadpool_destroy(tp);
-    free(g); free(u); free(dn); free(g8); free(u8); free(d8);
+    free(g); free(u); free(dn); free(dn6); free(g8); free(u8); free(d8);
+}
+
+static void test_x8_experts(void) {
+    if (!tn_q4k_x8_has_simd()) { printf("    (no x8 kernels on this host) skipped\n"); return; }
+    x8_experts_case(0);
+    x8_experts_case(1);
 }
 
 static void test_kq_experts(void) {

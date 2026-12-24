@@ -15,6 +15,7 @@
 #include "transformer/mxfp4_dot.h"
 #include "math/matmul_q6k.h"
 #include "math/matmul_q4k_x8.h"
+#include "math/q6k_amx.h"
 #include "math/q8_0_amx.h"
 #include "math/q8_0_act.h"
 #include "math/simd_dispatch.h"
@@ -26,6 +27,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -79,16 +81,19 @@ typedef struct {
     const TnQ8_0ActBlock **x0_of;  /* [n_uses] in use_of order: the use's x row as Q8_0, and */
     const TnQ8_0ActBlock **h0_of;  /* its hidden vector (read only for an MXFP4 down) */
     /* Experts in the x8 form (TN_MOE_TYPE_Q4K_X8): every use runs the x8
-     * units (x8_task), never phase 1's or phase 2's row dots. */
+     * units (x8_task), never phase 1's or phase 2's row dots. A Q6_K down
+     * matrix with enough uses on an AMX CPU (q6k_tile_down) joins x8_task's
+     * down pass too, on the Q6_K tile unit. */
     unsigned char *x8u;  /* [n_experts] 1: gate and up are x8 */
-    unsigned char *x8d;  /* [n_experts] 1: down is x8 */
-    int x8d_any;         /* some active expert's down is x8: its dots go through dd */
+    unsigned char *x8d;  /* [n_experts] 1: down runs in x8_task's down pass */
+    int x8d_any;         /* some active expert's down does: its dots go through dd */
     TnQ8KActBlock *xa;   /* [n_uses][dim / 256] each use's x row, in use_of order */
     TnQ8KActBlock *ha;   /* [n_uses][hdim / 256] an x8-down use's hidden vector (use_of) */
     int *ha_at;          /* [n_uses] by use_of place: its block offset in ha */
     int *x8_first;       /* [n_act + 1] x8_task item where act[a]'s units start */
     int x8_pass;         /* x8_task: 0 gate and up, 1 down */
-    int x8_amx;          /* x8_task: some unit of the pass runs AMX tiles (16+ uses) */
+    int x8_amx;          /* x8_task: some x8 unit of the pass runs AMX tiles (16+ uses) */
+    int x8_q6;           /* x8_task: the down pass has a Q6_K tile unit */
     int p1_items;        /* phase1_x8_task: its first p1_items items are phase 1's chunks */
     int p1_rows;         /* phase 1's rows (act_first[n_act]) */
     uint8_t *x8_scratch; /* one tn_q4k_x8_unit_scratch_bytes slice per thread */
@@ -478,7 +483,7 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
     if (r->n_rows == 1 && !m->ext && !m->x8d_any) { phase2_one_row(m, start, end); return; }
     for (int a = 0; m->phase != 2 && a < m->n_act; a++) {
         if (m->gemm[m->act[a]]) continue;   /* its down dots are in dd already */
-        if (m->x8d && m->x8d[m->act[a]]) continue;   /* so are an x8 down's */
+        if (m->x8d && m->x8d[m->act[a]]) continue;   /* so are x8_task's down pass's */
         if (m->ext && m->ext[m->act[a]]) continue;   /* the other side's (ext_y) */
         const TnMoEExpertJob *jb = r->experts + m->act[a];
         const size_t rb = row_bytes(jb->down_type, jb->hdim);
@@ -574,6 +579,44 @@ static int q8_0_f32_rows(const TnMoERows *r, TnMoERows *out) {
 /* Rows an x8 unit covers: tn_q4k_x8_unit's 16, or 8 for a last group. */
 #define MOE_X8_UNIT 16
 
+/* Uses from which a Q6_K down runs on the AMX tile unit: the same bits either side (no 3-29). */
+#define MOE_Q6K_TILE_USES 16
+
+/* 1 when expert jb's down dots, n_uses of them for a model of width dim,
+ * run in x8_task's down pass on the Q6_K tile unit (q6k_down_unit) rather
+ * than phase 2's multi dot. */
+static int q6k_tile_down(const TnMoEExpertJob *jb, int n_uses, int dim) {
+    return jb->down_type == GGUF_TYPE_Q6_K && n_uses >= MOE_Q6K_TILE_USES && dim % 16 == 0 &&
+           tn_q8_0_amx_ok();
+}
+
+static atomic_llong g_q6k_tile_passes;   /* moe_experts_q6k_tile_passes */
+
+long long moe_experts_q6k_tile_passes(void) {
+    return atomic_load_explicit(&g_q6k_tile_passes, memory_order_relaxed);
+}
+
+/* Rows [r0, r0 + 16) of a Q6_K down matrix against all n of the expert's
+ * hidden vectors (ha, nb blocks each) into dd rows (stride dim): whole
+ * groups of 16 uses on the tile unit, the uses past them on the multi dot,
+ * as matmul_q6k_amx_task does. NB: the caller holds the Q6_K tile
+ * configuration (tn_q6k_amx_begin). */
+static void q6k_down_unit(const uint8_t *w, int nb, int r0, const TnQ8KActBlock *ha, int n,
+                          float *dd, size_t dim, void *scratch) {
+    const size_t rb = (size_t)nb * TN_Q6K_BYTES;
+    const int tg = n / 16;
+    tn_q6k_amx_unit(w + (size_t)r0 * rb, rb, nb, ha, tg, dd + r0, dim, scratch);
+    const TnQ8KActBlock *ap[16];
+    float o[16];
+    for (int r = r0; r < r0 + 16; r++)
+        for (int t0 = 16 * tg; t0 < n; t0 += 16) {
+            const int nt = n - t0 < 16 ? n - t0 : 16;
+            for (int t = 0; t < nt; t++) ap[t] = ha + (size_t)(t0 + t) * nb;
+            tn_dot_q6k_row_q8k_multi(w + (size_t)r * rb, ap, nt, nb, o);
+            for (int t = 0; t < nt; t++) dd[(size_t)(t0 + t) * dim + r] = o[t];
+        }
+}
+
 /* The x8 experts' units (x8_first, one item per 16 rows of the expert's
  * gate-and-up or down matrix), their uses' x rows gathered contiguous as
  * Q8K (xa, in use_of order: what a unit reads), the places of their x8-down
@@ -589,14 +632,16 @@ static int x8_plan(MoEPlan *m, int threads) {
     m->x8d = f + ne;
     m->ha_at = (int *)(f + 2 * (size_t)ne + (size_t)(-(intptr_t)(f + 2 * ne) & 3));
     m->x8_first = m->ha_at + m->n_uses;
-    int hb = 0, nbh_max = 0;
+    int hb = 0, nbh_max = 0, q6 = 0;
     for (int e = 0; e < ne; e++) m->x8u[e] = m->x8d[e] = 0;
     for (int a = 0; a < m->n_act; a++) {
         const int e = m->act[a];
         const TnMoEExpertJob *jb = r->experts + e;
+        const int tile6 = q6k_tile_down(jb, m->act_uses[a + 1] - m->act_uses[a], m->dim);
         m->x8u[e] = jb->up_type == TN_MOE_TYPE_Q4K_X8 && !(m->ext && m->ext[e]);
-        m->x8d[e] = jb->down_type == TN_MOE_TYPE_Q4K_X8 && !(m->ext && m->ext[e]);
+        m->x8d[e] = (jb->down_type == TN_MOE_TYPE_Q4K_X8 || tile6) && !(m->ext && m->ext[e]);
         m->x8d_any |= m->x8d[e];
+        q6 |= tile6 && m->x8d[e];
         if (jb->hdim / 256 > nbh_max) nbh_max = jb->hdim / 256;
         for (int i = m->act_uses[a]; i < m->act_uses[a + 1]; i++) {
             m->ha_at[i] = hb;
@@ -608,6 +653,8 @@ static int x8_plan(MoEPlan *m, int threads) {
     m->ha = (TnQ8KActBlock *)tn_thread_buf(&s_ha_buf, ((size_t)hb + 1) * sizeof(TnQ8KActBlock));
     const int nb_max = nbx > nbh_max ? nbx : nbh_max;
     m->x8_scratch_per = tn_q4k_x8_unit_scratch_bytes(nb_max);
+    const size_t q6_per = (tn_q6k_amx_scratch_bytes(nbh_max) + 63) / 64 * 64;
+    if (q6 && q6_per > m->x8_scratch_per) m->x8_scratch_per = q6_per;
     m->x8_scratch = (uint8_t *)tn_thread_buf(&s_x8s_buf, m->x8_scratch_per * (size_t)threads);
     return m->xa && m->ha && m->x8_scratch ? 0 : -1;
 }
@@ -617,14 +664,17 @@ static int x8_plan(MoEPlan *m, int threads) {
 static int x8_units(MoEPlan *m, int pass) {
     int n = 0, most = 0;
     m->x8_first[0] = 0;
+    m->x8_q6 = 0;
     for (int a = 0; a < m->n_act; a++) {
         const int e = m->act[a];
         const TnMoEExpertJob *jb = m->r->experts + e;
         const int on = pass == 0 ? m->x8u[e] : m->x8d[e];
+        const int q6 = on && pass == 1 && jb->down_type == GGUF_TYPE_Q6_K;
         const int rows = pass == 0 ? jb->hdim : m->dim;
         if (on) n += (rows + MOE_X8_UNIT - 1) / MOE_X8_UNIT;
-        if (on && m->act_uses[a + 1] - m->act_uses[a] > most)
+        if (on && !q6 && m->act_uses[a + 1] - m->act_uses[a] > most)
             most = m->act_uses[a + 1] - m->act_uses[a];
+        m->x8_q6 |= q6;
         m->x8_first[a + 1] = n;
     }
     m->x8_pass = pass;
@@ -640,19 +690,33 @@ static int x8_units(MoEPlan *m, int pass) {
  * its down matrix against all of its uses' hidden vectors (pass 1, into
  * dd). The kernel depends only on the use count, and every choice gives
  * the x8 GEMV's bits (tn_q4k_x8_unit), so a use's result is the same alone
- * in a step or beside any others. */
+ * in a step or beside any others. A Q6_K down's unit gives the Q6_K row
+ * dot's bits (q6k_down_unit). The two tile kernels configure the tiles
+ * differently, so a task switches the configuration where the kind of
+ * unit changes. */
 static void x8_task(void *arg, int thread_id, int start, int end) {
     const MoEPlan *m = (const MoEPlan *)arg;
     void *scratch = m->x8_scratch + (size_t)thread_id * m->x8_scratch_per;
-    const int amx = m->x8_amx;
-    if (amx) tn_q8_0_amx_begin();
+    int cfg = 0;   /* tiles configured: 0 none, 1 tn_q8_0_amx_begin, 2 tn_q6k_amx_begin */
     int a = 0;
     for (int it = start; it < end; it++) {
         while (m->x8_first[a + 1] <= it) a++;
         const TnMoEExpertJob *jb = m->r->experts + m->act[a];
         const int i0 = m->act_uses[a], n = m->act_uses[a + 1] - i0;
         const int r0 = (it - m->x8_first[a]) * MOE_X8_UNIT;
-        if (m->x8_pass == 0) {
+        const int q6 = m->x8_pass == 1 && jb->down_type == GGUF_TYPE_Q6_K;
+        const int want = q6 ? 2 : m->x8_amx ? 1 : 0;
+        if (want && want != cfg) {
+            if (cfg == 2) tn_q6k_amx_end();
+            if (cfg == 1) tn_q8_0_amx_end();
+            if (want == 2) tn_q6k_amx_begin();
+            else           tn_q8_0_amx_begin();
+            cfg = want;
+        }
+        if (q6) {
+            q6k_down_unit(jb->w_down, jb->hdim / 256, r0, m->ha + m->ha_at[i0], n,
+                          m->dd + (size_t)i0 * m->dim, (size_t)m->dim, scratch);
+        } else if (m->x8_pass == 0) {
             const int nb = m->dim / 256, nr = jb->hdim - r0 < MOE_X8_UNIT ? 8 : MOE_X8_UNIT;
             const TnQ8KActBlock *xa = m->xa + (size_t)i0 * nb;
             const size_t gb = (size_t)(r0 / 8) * nb;
@@ -670,7 +734,8 @@ static void x8_task(void *arg, int thread_id, int start, int end) {
                            (size_t)m->dim, scratch);
         }
     }
-    if (amx) tn_q8_0_amx_end();
+    if (cfg == 2) tn_q6k_amx_end();
+    if (cfg == 1) tn_q8_0_amx_end();
 }
 
 /* Phase 2 with the x8 experts' down units folded in, for a step whose
@@ -796,7 +861,8 @@ static int plan_build(MoEPlan *m, const TnMoERows *r, int dim, int threads) {
     int any_x8 = 0;
     for (int a = 0; a < m->n_act; a++)
         any_x8 |= r->experts[m->act[a]].up_type == TN_MOE_TYPE_Q4K_X8 ||
-                  r->experts[m->act[a]].down_type == TN_MOE_TYPE_Q4K_X8;
+                  r->experts[m->act[a]].down_type == TN_MOE_TYPE_Q4K_X8 ||
+                  q6k_tile_down(&r->experts[m->act[a]], m->act_uses[a + 1] - m->act_uses[a], dim);
     m->dd = (float *)tn_thread_buf(&s_dd_buf, ((r->n_rows > 1 || m->ext || any_x8) && m->n_uses
                                                ? (size_t)m->n_uses : 1) *
                                               (size_t)dim * sizeof(float));
@@ -991,12 +1057,14 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
         if (tn_imatrix_hook) imatrix_rows(&m);
         rc = gemm_pass(&m, 1, tp);
         units = m.x8u ? x8_units(&m, 1) : 0;
-        if (rc == 0 && units && !ext && !m.x8_amx) {
+        if (rc == 0 && units && !ext && !m.x8_amx && !m.x8_q6) {
             threadpool_dispatch_chunked(tp, phase2_x8_task, &m,
                                         (dim + MOE_X8_UNIT - 1) / MOE_X8_UNIT, 0);
             return 0;
         }
         if (rc == 0 && units) threadpool_dispatch_chunked(tp, x8_task, &m, units, 1);
+        if (rc == 0 && m.x8_q6)
+            atomic_fetch_add_explicit(&g_q6k_tile_passes, 1, memory_order_relaxed);
     }
     if (!ext) {
         if (rc == 0) threadpool_dispatch_chunked(tp, phase2_task, &m, dim, 0);

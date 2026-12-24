@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: Q6_K expert downs on the AMX tile unit (wip/w9-cpumoe4, row 5-299)
+
+- What: moe_experts' x8 down pass (x8_task) also takes a Q6_K down matrix whose expert has
+  MOE_Q6K_TILE_USES (16) or more uses on an AMX CPU (q6k_tile_down): 16-row units over all of the
+  expert's uses on tn_q6k_amx_unit (whole groups of 16 uses on the tiles, the rest on the multi
+  dot; q6k_down_unit), reading the GGUF rows in place, hidden vectors as Q8K in ha, results in
+  dd. x8_task switches between the Q8_0 tile configuration (the x8 units) and the Q6_K one where
+  the kind of unit changes. moe_experts_q6k_tile_passes() counts the calls whose down pass ran it.
+- Why: the Q6_K downs (Qwen3-Coder's Q4_K_M mix: 24 of 48 layers) took 14.6% of a 512-row prompt
+  step on thor on the multi-vector row dot; the tile unit needs no copy, since it decodes a unit's
+  B tiles from the GGUF rows per call.
+- Bits: q6k_amx.h's unit gives tn_dot_q6k_row_q8k's bits (its float step is the row dot's), so
+  the switch at 16 uses changes no bits and is no 3-29 switch: no KL, and no KV rule (no copy).
+- Tests: test_moe_experts' x8_experts_case(1): expert 0's down Q6_K beside x8 experts, every row
+  of 15-, 16-, 17- and 64-row steps equal to the row alone (both tile kernels in the 64-row step),
+  and the tile unit runs exactly from 16 uses on an AMX CPU (counter). Plants: one tile decode's
+  code + 1 fails the rows checks (and test_q6k_matmul), the tile from 17 uses fails the threshold
+  check.
+- Affected: src/transformer/moe_experts.c, include/transformer/moe_experts.h,
+  tests/test_moe_experts.c, CHANGELOG.md.
+
 ### 2026-12-24: parts 7/7b judge a near-tie position on its own (wip/w9-gpuvk5, row 1-86)
 
 - What: kl_8bit_check finds the positions whose f32 CPU reference has its top two logits

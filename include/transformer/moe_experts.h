@@ -91,6 +91,12 @@ typedef struct {
     int n_pick;
 } TnMoERows;
 
+/* The calls of moe_experts_forward_rows (and its variants) since start-up
+ * whose down pass ran some Q6_K down matrix on the AMX tile unit (16 or more
+ * uses of one expert on an AMX CPU; the same bits as the multi-vector row
+ * dot it replaces), for tests to see that the tile unit ran. */
+long long moe_experts_q6k_tile_passes(void);
+
 /* All experts any row picks must satisfy moe_experts_job_ok(). Returns 0,
  * or -1 on bad arguments or allocation failure (out is then unchanged). Any
  * thread may call it: the scratch is per calling thread. */
