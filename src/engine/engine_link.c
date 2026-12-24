@@ -375,6 +375,7 @@ typedef struct EngineLinkState {
     struct SenderCell *senders;
     xtc_pid_t  child;           /* where the child's frames and death come from */
     xtc_pid_t  self_pid;        /* this incarnation (the next drops its names) */
+    int64_t    heard_ns;        /* the current child's last message (silence_due) */
 } EngineLinkState;
 
 static EngineLinkState *link_state(EngineLink *l) {
@@ -1039,6 +1040,7 @@ static void on_child_death(EngineLink *l) {
         publish_snapshot(l, NULL);
     }
     atomic_store(&l->child_up, 0);
+    atomic_store(&l->child_silent, 0);
     atomic_fetch_add(&l->child_deaths, 1);
     /* The model did not load or the device did not open: the server's
      * start fails, as it does in process, instead of retrying. */
@@ -1161,6 +1163,29 @@ static int64_t expire_held(EngineLink *l) {
     return next_d;
 }
 
+/* The silence watch: when the current child, which said hello, is due to
+ * have sent something (its snapshots come at least once a second), or 0
+ * when there is nothing to watch. The link's receive waits until then.
+ * NB: the child's death gives no sign sooner: a process that dumps core
+ * keeps its end of the channel open until the dump is written, so the
+ * channel's end comes with its reaping. */
+static int64_t silence_due(EngineLink *l) {
+    const EngineLinkState *s = l->state;
+    if (!l->silence_ns || !s->hello || !s->child_live || atomic_load(&l->child_silent)) return 0;
+    return s->heard_ns + l->silence_ns;
+}
+
+/* A child past its due time is silent (child_silent, which /ready reads)
+ * until its next message. Checked on every turn of the link's loop, so a
+ * stream of other messages to the link does not hide it. */
+static void silence_check(EngineLink *l) {
+    const int64_t due = silence_due(l);
+    if (!due || xtc_clock_mono() < due) return;
+    atomic_store(&l->child_silent, 1);
+    DLOG_WARN("[engine-link] the engine process sent nothing for {} ms: /ready is 503 until it "
+              "sends again or the next one says hello", (long long)(l->silence_ns / 1000000));
+}
+
 /* The app's drain: no new jobs, held ones refused, the child told. */
 static void begin_shutdown(EngineLink *l) {
     EngineLinkState *s = l->state;
@@ -1216,6 +1241,9 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
     if (xtc_room_decode(msg, sz, &room) == XTC_OK) { on_room(l, room.pid, room.ref); return 0; }
     if (xtc_app_is_shutdown_msg(msg, sz)) { begin_shutdown(l); return 0; }
     if (xtc_pid_eq(info->from, s->child)) {
+        s->heard_ns = xtc_clock_mono();
+        if (atomic_exchange(&l->child_silent, 0))
+            DLOG_INFO("[engine-link] the engine process sends again: /ready follows it");
         RecCtx c = { l, 0, 0, 0 };
         const void *frame = NULL;
         size_t len = 0;
@@ -1318,6 +1346,9 @@ void engine_link_main(void *arg) {
         drain_inboxes(l);
         if (s->shutdown && !s->child_live && !s->jobs) break;
         int64_t d = expire_held(l), timeout = -1;
+        silence_check(l);
+        const int64_t quiet = silence_due(l);
+        if (quiet && (!d || quiet < d)) d = quiet;
         out_flush(s);
         publish(l);
         if (d) timeout = d > xtc_clock_mono() ? d - xtc_clock_mono() : 0;

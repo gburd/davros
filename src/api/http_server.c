@@ -184,6 +184,14 @@
 #define SHUTDOWN_DRAIN_NS    (30LL * 1000 * 1000 * 1000)
 /* A request whose engine went DOWN waits this long for the restarted one. */
 #define ENGINE_RESTART_WAIT_NS (10LL * 1000 * 1000 * 1000)
+/* --isolate-engine: /ready is 503 once the engine process has sent nothing
+ * this long (EngineLink.silence_ns). It sends a snapshot at least once a
+ * second; the longest gap measured on a c7i.4xlarge was 1006 ms, through
+ * run-time loads of SmolLM2-1.7B Q8_0 (26 s, 16-row repack) and a Q4_K MoE
+ * (x8 repack), a load replayed after a crash, 3 MB prompts and four long
+ * prompts at --parallel 4 (loads run on the blocking pool, not the loop
+ * the snapshots come from). Ten times that leaves room for a loaded host. */
+#define ENGINE_SILENCE_NS    (10LL * 1000 * 1000 * 1000)
 #define SHUTDOWN_FORCE_NS    (2LL * 1000 * 1000 * 1000)
 /* The listener's drain of the request procs, then of the ones it had to
  * kill, ends inside xtc_app_shutdown's drain phase, so the listener returns
@@ -958,15 +966,24 @@ static void engines_metrics_set(ApiContext *ctx) {
     }
 }
 
-/* GET /ready — 200 while the engine accepts work; 503 while it restarts or
- * the server drains (P3). /health stays the liveness check. */
-static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
+/* Whether every engine accepts work: not draining, hung or restarting. */
+static int engines_ready(ApiContext *ctx) {
     int up = atomic_load(&ctx->running);
     for (int k = 0; k < engines_n(ctx) && up; k++) {
         EngineShared *sh = engine_at(ctx, k);
         up = !atomic_load(&sh->shutdown) && !atomic_load(&sh->hung) &&
              !xtc_pid_is_none(engine_lookup(sh)) && !atomic_load(&sh->recovering);
     }
+    return up;
+}
+
+/* GET /ready — 200 while the engine accepts work; 503 while it restarts or
+ * the server drains (P3), and under --isolate-engine while the engine
+ * process is silent (it may be dying: its end is seen only once it is
+ * reaped). /health stays the liveness check. */
+static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    int up = engines_ready(ctx) &&
+             !(isolated_parent(ctx) && atomic_load(&ctx->elink.child_silent));
     if (up) {
         send_response_ex(c, 200, "application/json", "{\"status\":\"ready\"}", 0, extra_headers);
         return 200;
@@ -1008,12 +1025,7 @@ static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *
     int max_waiting = slots;
     const char *q = query ? strstr(query, "max_waiting=") : NULL;
     if (q) max_waiting = atoi(q + 12);
-    int ready = atomic_load(&ctx->running);
-    for (int k = 0; k < engines_n(ctx) && ready; k++) {
-        EngineShared *ek = engine_at(ctx, k);
-        ready = !atomic_load(&ek->shutdown) && !atomic_load(&ek->hung) &&
-                !xtc_pid_is_none(engine_lookup(ek)) && !atomic_load(&ek->recovering);
-    }
+    int ready = engines_ready(ctx);
     int full = running >= slots && waiting >= sh->max_waiting * engines_n(ctx);
     const char *status = !ready ? "unavailable" : (waiting > max_waiting || full) ? "busy" : "ok";
     JsonBuf jb;
@@ -5736,6 +5748,10 @@ static void elink_prepare(ApiContext *ctx, xtc_reg_t *reg) {
     }
     l->ops = engine_child_link_ops(ctx);
     l->reg = reg;
+    /* DAVROS_TEST_SILENCE_MS=N: the silence deadline, for tests. */
+    const char *quiet = getenv("DAVROS_TEST_SILENCE_MS");
+    l->silence_ns = quiet && atoi(quiet) > 0 ? (int64_t)atoi(quiet) * 1000000LL
+                                             : ENGINE_SILENCE_NS;
     (void)served_models_link(ctx, l);   /* the --serve-model shells, at their indices */
 }
 

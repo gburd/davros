@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: /ready follows a silent engine process (wip/w9-iso3, row 2-41)
+
+- What: the engine link marks its child silent (EngineLink.child_silent) when the child has
+  said hello and sent nothing for silence_ns, checked on each turn of the link's loop, whose
+  receive now also waits until that deadline; any message from the child clears it, and so
+  does its death. /ready (not /load, not the request paths) is 503 while it is set. The
+  deadline is ENGINE_SILENCE_NS, 10 s; DAVROS_TEST_SILENCE_MS sets it for tests.
+- Why: a crashed engine process that dumps core keeps its end of the channel open until the
+  core is written (an eofprobe on arnold: EOF and reap both at abort+1.274 s with cores,
+  +0.134 s without), so the link's DOWN, the only death signal it has, came 66-126 s after an
+  abort there and /ready said 200 meanwhile (row 2-38). The child sends a snapshot at least
+  once a second; the longest gap measured on a c7i.4xlarge was 1006 ms, through run-time
+  loads of SmolLM2-1.7B Q8_0 (26 s, 16-row repack) and Qwen3-0.9B-A0.6B Q4_K_M (x8), a load
+  replayed after a crash, 300 kB-3 MB prompts and four long prompts at --parallel 4. A
+  death signal before the core write is libxtc report 63.
+- Affected: src/engine/engine_link.c, include/engine/engine_link.h, src/api/http_server.c,
+  tests/e2e_engine_process.sh, docs/design/engine-process.md, docs/WEBUI_GUIDE.md,
+  CHANGELOG.md.
+
 ### 2026-12-24: the engine link answers every call between an engine-process death and its successor's hello (wip/w9-iso3, row 2-40)
 
 - What: link_call() no longer returns NULL on its own while no engine process said hello; it

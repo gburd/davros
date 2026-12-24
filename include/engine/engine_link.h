@@ -224,6 +224,13 @@ typedef struct EngineLink {
      * engine_link_snapshot(). */
     atomic_uint               snap_seq;
     EpSnapshot                snap;
+    /* The longest a child that said hello may send nothing before
+     * child_silent is set (0: never); the server sets it. A child sends a
+     * snapshot at least once a second, so silence means it stopped (a
+     * SIGSTOP, a wedged loop, a core dump being written): /ready reads
+     * child_silent, since the child's end comes only after its reaping. */
+    int64_t                   silence_ns;
+    atomic_int                child_silent;
 } EngineLink;
 
 /* A consistent copy of the link's last snapshot (any thread); 0, or -1 when

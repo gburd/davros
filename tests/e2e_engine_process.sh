@@ -21,6 +21,8 @@
 #     and the next hello;
 #   - an adapter unload asked in that gap is done at once, a load is a
 #     retryable 503 at once, and both load after the hello;
+#   - /ready is 503 while the engine process is silent (SIGSTOP) and 200
+#     again when it sends (SIGCONT);
 #   - a config file's model-side setting is the start-time value in a
 #     restarted engine process, though the file changed on disk meanwhile;
 #   - no secret reaches the engine process's command line or arguments;
@@ -241,6 +243,37 @@ if want ready && [ -n "$SERVER_PID" ]; then
     wait_ready && pass "ready: /ready is 200 again after the next hello" \
         || fail "ready: not 200 again"
     stop_server ready
+fi
+
+# /ready follows a silent engine process (one that stops sending, as one
+# does while the kernel writes its core: its end is seen only once it is
+# reaped): stopped (SIGSTOP), it is 503 within the silence deadline
+# (DAVROS_TEST_SILENCE_MS 2000 here) and a second; continued (SIGCONT), 200
+# again, with no restart. Windows has no SIGSTOP.
+if want silent && [ -n "$WIN" ]; then
+    echo "  (silent: skipped: Windows has no SIGSTOP to stop the engine process with)"
+elif want silent; then
+    start_server DAVROS_TEST_SILENCE_MS=2000 -- || fail "silent: server did not start"
+fi
+if want silent && [ -z "$WIN" ] && [ -n "$SERVER_PID" ]; then
+    kid=$(engine_kid)
+    r0=$(restarts)
+    kill -STOP "$kid"
+    t0=$(date +%s%N) t503=
+    for _ in $(seq 1 80); do
+        [ "$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")" = 503 ] &&
+            { t503=$(( ($(date +%s%N) - t0) / 1000000 )); break; }
+        sleep 0.05
+    done
+    h=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+    kill -CONT "$kid"
+    [ -n "$t503" ] && [ "$t503" -lt 3000 ] && [ "$h" = 200 ] \
+        && pass "silent: a stopped engine process makes /ready 503 in $t503 ms (/health 200)" \
+        || fail "silent: /ready 503 after '${t503:-never}' ms of SIGSTOP (deadline 2000), health $h"
+    wait_ready && [ "$(restarts)" = "$r0" ] \
+        && pass "silent: after SIGCONT /ready is 200 again, with no restart" \
+        || fail "silent: after SIGCONT /ready not 200 (restarts $r0 -> $(restarts))"
+    stop_server silent
 fi
 
 # Adapter calls between an engine process's death and the next one's hello
