@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the MoE executor honors tn_q8_0_f32_activations; test_vk_model keeps Q8_0 experts (wip/w9-tests5, row 1-85)
+
+- What: with the test-only switch tn_q8_0_f32_activations on, forward_rows() in
+  src/transformer/moe_experts.c runs the jobs' Q8_0 matrices as MOE_TYPE_Q8_0_F32 (a copy of
+  the job table): each row dequantized as gguf_dequant makes an F32 copy, then tn_vec_dot with
+  the F32 activations. test_vk_model's cpu_weights() keeps Q8_0 routed experts as the file's
+  instead of making F32 copies of them. K-quant experts (the x8 form among them) keep their 8-bit
+  activations under the switch, as dense K-quant projections do, and their F32 copies stay.
+- Why: the copies of every routed expert took 37.7 GB for GigaChat3.1-10B Q8_0, and every
+  reference token runs every layer, so freeing a layer's copies after its checks could not
+  bound them; a 16 GB host OOM-killed the test. The executor's Q8_0-as-F32 path gives the
+  copies' bits (test_moe_experts part 9), so the reference is the one it was.
+- Affected: src/transformer/moe_experts.c, include/transformer/dense_matmul_dispatch.h,
+  tests/test_moe_experts.c, tests/test_vk_model.c, docs/ai/mistakes.md.
+
 ### 2026-12-24: test_cu_model's 8-bit-KV part leaves room for its tensor-parallel group (wip/w9-tests5, row 1-89)
 
 - What: kv8() makes its 8-bit-KV part without F16 copies (DAVROS_CU_F16_COPIES_MB=0 around

@@ -2375,6 +2375,11 @@
   kernel). After: 1.9e-3 (RTX, cooperative-matrix f16 inputs) and 3.9e-5 (Iris Xe).
 - Prevention: a switch that changes a kernel's numerics is checked at every dispatch of that
   kernel (grep the weight type), not only the one the first test used.
+- 2026-12-24 (row 1-85): the MoE executor is a third site. `forward_rows()` in
+  `src/transformer/moe_experts.c` reads the switch once a call and, when it is on, runs Q8_0
+  experts as `MOE_TYPE_Q8_0_F32` (F32 activations, an F32 copy's bits; `q8_0_f32_rows()`).
+  Before it, `test_vk_model` held F32 copies of every routed expert to get F32 activations, which
+  for GigaChat3.1-10B Q8_0 took 37.7 GB.
 
 ### 2026-11-15 — `--prm` with `--remote-layers` sent the judge's passes to the worker
 - `dist_plan_active()` is process-wide, and `transformer_forward()` ships every remote range

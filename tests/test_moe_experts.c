@@ -26,6 +26,8 @@
  *     rounding, and the imatrix hook sees each (row, expert) use once per
  *     matrix with that use's input (x for gate and up, the hidden vector
  *     for down).
+ *  9. Q8_0 experts under tn_q8_0_f32_activations (tests only) have the bits
+ *     of F32 copies of their weights, one row or several.
  *  4. Router weighting options (MoEConfig gating / norm / scale): default =
  *     raw softmax probabilities (DeepSeek-V2-Lite), norm sums the selected
  *     weights to 1 (Qwen3-MoE), scale multiplies, sigmoid gating selects on
@@ -1252,6 +1254,67 @@ static void test_float_experts(void) {
     free(wf); free(wd); free(raw);
 }
 
+/* Q8_0 experts under tn_q8_0_f32_activations (row 1-85): the executor runs
+ * them on the F32 activations with the bits of F32 copies of the same
+ * weights (gguf_dequant), at one row and at rows enough that an expert
+ * gets the uses that would make it a Q8_0 GEMM; with the switch off it
+ * still rounds them to 8 bits (the outputs differ). */
+static void test_q8_0_f32_experts(void) {
+    enum { QD = 256, QH = 64, QE = 3, QR = 6, QP = 2 };
+    unsigned long long r; rng_seed(&r, 8585);
+    const size_t ne = (size_t)QD * QH, nb = ne / 32;
+    uint8_t *q = (uint8_t *)malloc(nb * 34 * 3 * QE);
+    float *f = (float *)malloc(sizeof(float) * ne * 3 * QE);
+    for (size_t i = 0; i < nb * 3 * QE; i++) fill_legacy(q + i * 34, GGUF_TYPE_Q8_0, &r);
+    TEST_ASSERT(gguf_dequant(f, q, GGUF_TYPE_Q8_0, ne * 3 * QE) == 0, "the F32 copies");
+    TnMoEExpertJob jq[QE], jf[QE];
+    for (int e = 0; e < QE; e++) {
+        const size_t g = (size_t)e * 3, u = g + 1, d = g + 2;
+        TnMoEExpertJob a = { q + g * nb * 34, q + u * nb * 34, q + d * nb * 34, GGUF_TYPE_Q8_0,
+                             GGUF_TYPE_Q8_0, GGUF_TYPE_Q8_0, QH, 1.0f, NULL, NULL, NULL };
+        TnMoEExpertJob b = { (const uint8_t *)(f + g * ne), (const uint8_t *)(f + u * ne),
+                             (const uint8_t *)(f + d * ne), GGUF_TYPE_F32, GGUF_TYPE_F32,
+                             GGUF_TYPE_F32, QH, 1.0f, NULL, NULL, NULL };
+        jq[e] = a;
+        jf[e] = b;
+    }
+    static float x[QR][QD], oq[QR][QD], of[QR][QD], o8[QR][QD];
+    int pick[QR][QP];
+    float wgt[QR][QP];
+    for (int k = 0; k < QR; k++) {
+        for (int i = 0; i < QD; i++) x[k][i] = rng_float(&r) * 2.0f - 1.0f;
+        pick[k][0] = 0;   /* expert 0 in every row: QR uses, a GEMM with 8-bit activations */
+        pick[k][1] = 1 + k % 2;
+        wgt[k][0] = 0.6f;
+        wgt[k][1] = 0.4f;
+    }
+    ThreadPool *tp = threadpool_create(3);
+    for (int n = 1; n <= QR; n += QR - 1) {
+        TnMoERows rq = { &oq[0][0], &x[0][0], QD, QD, n, jq, QE, &pick[0][0], &wgt[0][0], QP };
+        TnMoERows rf = rq, r8 = rq;
+        rf.out = &of[0][0];
+        rf.experts = jf;
+        r8.out = &o8[0][0];
+        memset(oq, 0, sizeof(oq));
+        memset(of, 0, sizeof(of));
+        memset(o8, 0, sizeof(o8));
+        tn_q8_0_f32_activations = 1;
+        int ok = moe_experts_forward_rows(&rq, QD, 0, tp) == 0 &&
+                 moe_experts_forward_rows(&rf, QD, 0, tp) == 0;
+        tn_q8_0_f32_activations = 0;
+        ok = ok && moe_experts_forward_rows(&r8, QD, 0, tp) == 0;
+        const int same = ok && memcmp(oq, of, (size_t)n * QD * sizeof(float)) == 0;
+        const int moved = ok && memcmp(oq, o8, (size_t)n * QD * sizeof(float)) != 0;
+        printf("  Q8_0 experts, %d row%s, F32 activations: %s the F32 copies' bits; 8-bit "
+               "activations %s\n", n, n > 1 ? "s" : "", same ? "have" : "DO NOT have",
+               moved ? "differ" : "are the same");
+        TEST_ASSERT(same, "tn_q8_0_f32_activations: Q8_0 experts have F32 copies' bits");
+        TEST_ASSERT(moved, "without tn_q8_0_f32_activations Q8_0 experts round to 8 bits");
+    }
+    threadpool_destroy(tp);
+    free(q); free(f);
+}
+
 int main(void) {
     tn_simd_init();
     printf("=== MoE fused experts / Q8_0-activation kernels ===\n");
@@ -1267,5 +1330,6 @@ int main(void) {
     RUN_TEST(test_x8_experts);
     RUN_TEST(test_kq_experts);
     RUN_TEST(test_float_experts);
+    RUN_TEST(test_q8_0_f32_experts);
     TEST_SUMMARY();
 }

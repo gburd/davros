@@ -111,6 +111,16 @@ static int is_float(int type) {
     return type == GGUF_TYPE_F32 || type == GGUF_TYPE_F16 || type == GGUF_TYPE_BF16;
 }
 
+/* A Q8_0 expert under tn_q8_0_f32_activations (tests only): forward_rows
+ * gives its jobs this type, which never leaves this file, and its rows are
+ * dequantized and dotted against the F32 activations as an F32 expert's
+ * are (q8_0_f32_rowdot), so the result has an F32 copy's bits without the
+ * copy. */
+#define MOE_TYPE_Q8_0_F32 1002
+
+/* Types whose dots read the F32 activations themselves. */
+static int takes_f32(int type) { return is_float(type) || type == MOE_TYPE_Q8_0_F32; }
+
 static size_t row_bytes(int type, int n_inner) {
     switch (type) {
     case GGUF_TYPE_F32: return (size_t)n_inner * 4;
@@ -136,6 +146,7 @@ static size_t row_bytes(int type, int n_inner) {
     case GGUF_TYPE_Q5_0: return (size_t)(n_inner / 32) * 22;
     case GGUF_TYPE_Q5_1: return (size_t)(n_inner / 32) * 24;
     case GGUF_TYPE_Q8_0: return (size_t)(n_inner / 32) * 34;
+    case MOE_TYPE_Q8_0_F32: return (size_t)(n_inner / 32) * 34;
     case GGUF_TYPE_MXFP4: return (size_t)(n_inner / 32) * TN_MXFP4_BYTES;
     default:             return 0;
     }
@@ -143,7 +154,7 @@ static size_t row_bytes(int type, int n_inner) {
 
 /* bytes of activation blocks needed to quantize an n-vector for `type` */
 static size_t act_bytes(int type, int n) {
-    if (is_float(type)) return (size_t)n * sizeof(float);
+    if (takes_f32(type)) return (size_t)n * sizeof(float);
     if (type == TN_MOE_TYPE_Q4K_X8) return (size_t)(n / 256) * sizeof(TnQ8KActBlock);
     return is_kquant(type) ? (size_t)(n / 256) * sizeof(TnQ8KActBlock)
                            : (size_t)(n / 32)  * sizeof(TnQ8_0ActBlock);
@@ -180,6 +191,17 @@ static float half_rowdot(int type, const uint8_t *row, const float *x, int n) {
     return sum;
 }
 
+static TN_THREAD_LOCAL TnThreadBuf s_q8f_buf;   /* q8_0_f32_rowdot's dequantized row */
+
+/* A MOE_TYPE_Q8_0_F32 row against F32 activations: the whole row
+ * dequantized as gguf_dequant makes an F32 copy, then that copy's
+ * tn_vec_dot. Slow, and only tests reach it. */
+static float q8_0_f32_rowdot(const uint8_t *row, const float *x, int n) {
+    float *buf = (float *)tn_thread_buf(&s_q8f_buf, (size_t)n * sizeof(float));
+    if (!buf || gguf_dequant(buf, row, GGUF_TYPE_Q8_0, (size_t)n) != 0) return NAN;
+    return tn_vec_dot(buf, x, n);
+}
+
 static inline float rowdot(int type, const uint8_t *row, const void *acts,
                            int n_inner, int vq4, int vq8) {
     switch (type) {
@@ -211,6 +233,7 @@ static inline float rowdot(int type, const uint8_t *row, const void *acts,
     case GGUF_TYPE_Q5_0: return tn_dot_q5_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q5_1: return tn_dot_q5_1_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     case GGUF_TYPE_Q8_0: return tn_dot_q8_0_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
+    case MOE_TYPE_Q8_0_F32: return q8_0_f32_rowdot(row, (const float *)acts, n_inner);
     case GGUF_TYPE_MXFP4:
         return tn_dot_mxfp4_q8_0(row, (const TnQ8_0ActBlock *)acts, n_inner / 32, vq8);
     default:             return 0.0f;   /* unreachable: filtered by job_ok */
@@ -252,7 +275,7 @@ static inline void kq_multidot(int type, const uint8_t *row, const TnQ8KActBlock
 /* Row `row` of x, quantized for a weight of `type` (as it is for a float
  * weight). */
 static inline const void *x_acts_for(const MoEPlan *m, int type, int row) {
-    if (is_float(type)) return m->r->x + (size_t)row * m->r->x_stride;
+    if (takes_f32(type)) return m->r->x + (size_t)row * m->r->x_stride;
     return is_kquant(type) ? (const void *)(m->xk + (size_t)row * (size_t)(m->dim / 256))
                            : (const void *)(m->x0 + (size_t)row * (size_t)(m->dim / 32));
 }
@@ -411,7 +434,7 @@ static void act_task(void *arg, int thread_id, int start, int end) {
             tn_quantize_q8k(m->ha + m->ha_at[m->use_pos[us]], h, jb->hdim / 256);
             continue;
         }
-        if (is_float(jb->down_type))
+        if (takes_f32(jb->down_type))
             memcpy(dst, h, (size_t)jb->hdim * sizeof(float));
         else if (is_kquant(jb->down_type))
             tn_quantize_q8k((TnQ8KActBlock *)dst, h, jb->hdim / 256);
@@ -517,6 +540,35 @@ static void phase2_task(void *arg, int thread_id, int start, int end) {
 static int expert_gemm_ok(const TnMoEExpertJob *jb, int n_uses) {
     return n_uses >= MOE_GEMM_MIN_USES && jb->w_gate && jb->gate_type == GGUF_TYPE_Q8_0 &&
            jb->up_type == GGUF_TYPE_Q8_0 && jb->down_type == GGUF_TYPE_Q8_0;
+}
+
+static TN_THREAD_LOCAL TnThreadBuf s_q8f_jobs;   /* q8_0_f32_rows' copy of the jobs */
+
+/* *out: r with every Q8_0 gate, up and down matrix of its jobs as
+ * MOE_TYPE_Q8_0_F32 (a copy of the job table; r's stays as it was), for
+ * tn_q8_0_f32_activations. The switch covers Q8_0 alone, here as in the
+ * dense kernels: K-quant experts, the x8 form among them
+ * (TN_MOE_TYPE_Q4K_X8, a Q4_K repack), keep their Q8K activations, as a
+ * dense Q4_K projection does, and a reference that needs F32 ones holds
+ * F32 copies of them (test_vk_model's cpu_weights). Q8_0 experts have no
+ * repacked form: the 16-row one (WEIGHT_TYPE_Q8_0_R16) is the dense
+ * projections', which parallel_matmul_q8_0_r16_f32 runs under the switch.
+ * An external side's experts are K-quants (ext_launch) and get Q8K rows
+ * whatever the switch says. -1 only when the copy cannot be made. */
+static int q8_0_f32_rows(const TnMoERows *r, TnMoERows *out) {
+    TnMoEExpertJob *jobs = (TnMoEExpertJob *)tn_thread_buf(
+        &s_q8f_jobs, (size_t)r->n_experts * sizeof(TnMoEExpertJob));
+    if (!jobs) return -1;
+    for (int e = 0; e < r->n_experts; e++) {
+        TnMoEExpertJob j = r->experts[e];
+        if (j.gate_type == GGUF_TYPE_Q8_0) j.gate_type = MOE_TYPE_Q8_0_F32;
+        if (j.up_type == GGUF_TYPE_Q8_0) j.up_type = MOE_TYPE_Q8_0_F32;
+        if (j.down_type == GGUF_TYPE_Q8_0) j.down_type = MOE_TYPE_Q8_0_F32;
+        jobs[e] = j;
+    }
+    *out = *r;
+    out->experts = jobs;
+    return 0;
 }
 
 /* Rows an x8 unit covers: tn_q4k_x8_unit's 16, or 8 for a last group. */
@@ -870,6 +922,13 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
         r->n_pick <= 0 || r->n_experts <= 0 || dim <= 0)
         return -1;
     if (ext && (!ext->ext_of || !ext->launch || !ext->wait || dim % 256)) return -1;
+    /* tn_q8_0_f32_activations (tests only) reaches here too: one read a call, then the
+     * same rows with the Q8_0 matrices as MOE_TYPE_Q8_0_F32 (q8_0_f32_rows). */
+    TnMoERows rf;
+    if (tn_q8_0_f32_activations) {
+        if (q8_0_f32_rows(r, &rf) != 0) return -1;
+        r = &rf;
+    }
     MoEPlan m;
     memset(&m, 0, sizeof(m));
     m.r = r;
@@ -887,8 +946,8 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
         const TnMoEExpertJob *jb = r->experts + m.act[a];
         need_k |= ((jb->w_gate && is_kquant(jb->gate_type)) || is_kquant(jb->up_type) ||
                    jb->up_type == TN_MOE_TYPE_Q4K_X8);
-        need_0 |= ((jb->w_gate && !is_kquant(jb->gate_type) && !is_float(jb->gate_type)) ||
-                   (!is_kquant(jb->up_type) && !is_float(jb->up_type)));
+        need_0 |= ((jb->w_gate && !is_kquant(jb->gate_type) && !takes_f32(jb->gate_type)) ||
+                   (!is_kquant(jb->up_type) && !takes_f32(jb->up_type)));
     }
     for (int k = 0; k < r->n_rows; k++) {
         const float *x = r->x + (size_t)k * r->x_stride;

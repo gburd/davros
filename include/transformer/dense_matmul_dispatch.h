@@ -37,7 +37,10 @@
  * instead of the 8-bit-activation integer dots, on the single-row path and
  * (row by row) on the batched one, so a reference without activation
  * rounding can be compared bit-close with the GPU (tests/test_vk_model.c,
- * tests/test_backend_split.c). Defined in parallel_matmul.c. */
+ * tests/test_backend_split.c). The MoE executor honors it too: Q8_0 experts
+ * then dot F32 activations with the bits of F32 copies of their weights
+ * (moe_experts.c's q8_0_f32_rows); K-quant experts keep their 8-bit ones,
+ * as dense K-quant projections do. Defined in parallel_matmul.c. */
 extern int tn_q8_0_f32_activations;
 
 /* GGUF type of a projection parallel_matmul_kq_tokens() runs (matmul_kq.h: Q5_K, Q3_K, Q2_K,

@@ -383,12 +383,20 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
     tn_i8 ***fs[7] = { &R.wq, &R.wk, &R.wv, &R.wo, &R.w1, &R.w2, &R.w3 };
     int **ts[7] = { &R.wq_type, &R.wk_type, &R.wv_type, &R.wo_type, &R.w1_type, &R.w2_type, &R.w3_type };
     if (moe) {
-        /* Routed experts: every expert dequantized to F32, so the CPU's
-         * expert path takes F32 weights (moe_ffn.c's sequential path). */
+        /* Routed experts: dequantized to F32, so the CPU's expert path takes F32 activations
+         * as the GPU's moe_mm does. Q8_0 experts stay as they are: under
+         * tn_q8_0_f32_activations the executor dequantizes and dots them as F32 copies, with
+         * the copies' bits (moe_experts.c's q8_0_f32_rows), and the copies of all of them
+         * would not fit (GigaChat3.1-10B Q8_0: 37.7 GB on a 16 GB host). */
         int ne = mc->num_experts, eh = mc->expert_hidden_dim;
         tn_i8 ****es[3] = { &R.moe_w1, &R.moe_w3, &R.moe_w2 };
         int **et[2] = { &R.expert_w13_quant_per_layer, &R.expert_w2_quant_per_layer };
         int *src_t[2] = { w->expert_w13_quant_per_layer, w->expert_w2_quant_per_layer };
+        for (int i = 0; i < 2; i++) {
+            *et[i] = (int *)calloc((size_t)L, sizeof(int));   /* GGUF_TYPE_F32 == 0 */
+            for (int l = 0; l < L; l++)
+                if (src_t[i][l] == GGUF_TYPE_Q8_0) (*et[i])[l] = GGUF_TYPE_Q8_0;
+        }
         for (int i = 0; i < 3; i++) {
             tn_i8 ***src = *es[i];
             *es[i] = (tn_i8 ***)calloc((size_t)L, sizeof(tn_i8 **));
@@ -399,14 +407,13 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
                 int t = src_t[i == 2][l];
                 size_t e = (size_t)dim * eh;
                 for (int x = 0; x < ne; x++) {
+                    if (t == GGUF_TYPE_Q8_0) continue;   /* cpu_weights_free: NULL, the file's */
                     float *f = (float *)malloc(e * sizeof(float));
                     gguf_dequant(f, src[l][x], t, e);
                     (*es[i])[l][x] = (tn_i8 *)f;
                 }
+                if (t == GGUF_TYPE_Q8_0) memcpy((*es[i])[l], src[l], (size_t)ne * sizeof(tn_i8 *));
             }
-        }
-        for (int i = 0; i < 2; i++) {
-            *et[i] = (int *)calloc((size_t)L, sizeof(int));   /* GGUF_TYPE_F32 == 0 */
         }
         R.expert_w13_quant_type = R.expert_w2_quant_type = GGUF_TYPE_F32;
     }
@@ -519,9 +526,14 @@ static void cpu_weights_free(LoadedModel *M) {
         const MoEConfig *mc = &M->moe_config;
         if (mc->is_moe) {
             tn_i8 ***es[3] = { R.moe_w1, R.moe_w3, R.moe_w2 };
+            const int *et[3] = { R.expert_w13_quant_per_layer, R.expert_w13_quant_per_layer,
+                                 R.expert_w2_quant_per_layer };
             for (int i = 0; i < 3; i++) {
                 for (int l = 0; l < M->config.n_layers; l++) {
-                    for (int x = 0; es[i][l] && x < mc->num_experts; x++) free(es[i][l][x]);
+                    /* A Q8_0 layer's entries are the file's (cpu_weights kept them). */
+                    for (int x = 0; es[i][l] && et[i][l] != GGUF_TYPE_Q8_0 &&
+                                    x < mc->num_experts; x++)
+                        free(es[i][l][x]);
                     free(es[i][l]);
                 }
                 free(es[i]);
