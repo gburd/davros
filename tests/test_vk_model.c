@@ -175,6 +175,38 @@ static double rel_l2(const float *a, const float *b, int n) {
     return sqrt(num / (den > 0 ? den : 1));
 }
 
+/* Sections skipped by room_for_part, which the summary counts apart from the passes. */
+static int g_room_skips;
+
+/* Whether the device has room for another part of the whole model beside the ones the
+ * test holds (n_slots x max_seq, max_rows a step, the KV at its default kind), as
+ * test_cu_model's room_for_copy asks: free device-local memory (vk_device_free_bytes)
+ * at least the part's vk_model_fixed_bytes and KV. A device without VK_EXT_memory_budget
+ * reports 0 free and is taken to have room, as before. DAVROS_VK_TEST_NO_ROOM=1 says there
+ * is none (the skip's own check). Prints the skip with what does not fit. */
+static int room_for_part(VkCtx *vk, LoadedModel *M, int n_slots, int max_seq, int max_rows,
+                         const char *what) {
+    const Config *c = &M->config;
+    const size_t kv = vk_model_kv_bytes_per_pos(c, &M->moe_config, 0, c->n_layers, VK_KV_DEFAULT);
+    const size_t need = vk_model_fixed_bytes(vk, c, &M->weights, &M->moe_config, 0, c->n_layers,
+                                             n_slots, max_seq, max_rows, VK_ATTN_HEAD, NULL, 0) +
+                        kv * (size_t)n_slots * (size_t)max_seq;
+    const size_t fr = vk_device_free_bytes(vk);
+    const char *no = getenv("DAVROS_VK_TEST_NO_ROOM");
+    if (!(no && *no == '1') && (fr == 0 || fr >= need)) return 1;
+    printf("  (%.2f GB free on the device, another part takes %.2f GB) %s skipped (room)\n",
+           (double)fr / 1e9, (double)need / 1e9, what);
+    g_room_skips++;
+    return 0;
+}
+
+/* TEST_SUMMARY, after a line with the sections room_for_part skipped, if any. */
+#define VK_SUMMARY() do { \
+    if (g_room_skips > 0) \
+        printf("\n=== %d passed, %d skipped (room) ===", tn_tests_passed, g_room_skips); \
+    TEST_SUMMARY(); \
+} while (0)
+
 /* The CPU's reference weights (2026-11-19). For F32, F16 and Q8_0 models,
  * the model's own (the CPU runs Q8_0 on F32 activations here, as the GPU
  * does). The CPU's K-quant kernels round activations to 8 bits (Q8_K), which
@@ -3264,11 +3296,15 @@ static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) 
          * mixed step. As part 10: the mix against slot 1's steps run alone at the bound, and
          * a recurrent model against the CPU at a fixed 5e-2. */
         float *solo = (float *)malloc((size_t)V * sizeof(float));
-        setenv("DAVROS_VK_ROWS_SPLIT", "64,64", 1);
-        VkModel *h = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 1200, 2 * C,
-                                     err, sizeof(err));
-        unsetenv("DAVROS_VK_ROWS_SPLIT");
-        int okh = solo && h;
+        VkModel *h = NULL;
+        const int room = room_for_part(vk, M, 2, 1200, 2 * C, "the long block alone");
+        if (room) {
+            setenv("DAVROS_VK_ROWS_SPLIT", "64,64", 1);
+            h = vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 2, 1200, 2 * C, err,
+                                sizeof(err));
+            unsetenv("DAVROS_VK_ROWS_SPLIT");
+        }
+        int okh = room && solo && h;
         /* The same chunks as slot 1's above: up to LONG - C, then the last C. */
         for (int p0 = 0, k = 0; okh && p0 < LONG; p0 += k) {
             k = p0 < LONG - C && LONG - C - p0 < C ? LONG - C - p0 : C;
@@ -3278,13 +3314,14 @@ static void part6c_long_beside_split(VkCtx *vk, LoadedModel *M, ThreadPool *tp) 
             okh = vk_model_forward(h, tk, ps, sl, wt, k, solo) == 0;
         }
         vk_model_free(h);
-        TEST_ASSERT(okh, "gpu steps (the long block alone)");
+        if (room) TEST_ASSERT(okh, "gpu steps (the long block alone)");
         const double es = okh ? rel_l2(gl, solo, V) : 1.0;
         const double bc = moe_is_recurrent(&M->moe_config) && vk_has_coopmat(vk) ? 5e-2 : bound;
         printf("  a block of %d positions beside a split one of %d: relative L2 %.2e vs the "
                "block alone, %.2e vs the CPU (bound %.0e)\n", LONG, SHORT, es, e, bc);
-        TEST_ASSERT(es < bound && argmax(gl, V) == argmax(solo, V),
-                    "a long block beside a split one matches the block run alone");
+        if (room)
+            TEST_ASSERT(es < bound && argmax(gl, V) == argmax(solo, V),
+                        "a long block beside a split one matches the block run alone");
         TEST_ASSERT(e < bc && argmax(gl, V) == argmax(cl, V),
                     "a long block beside a split one matches the CPU");
         free(solo);
@@ -3831,7 +3868,8 @@ int main(void) {
          * a broken cooperative-matrix path cannot loosen that bound past the cap. */
         double kl_cm = -1;
         const int q8w = has_8bit_weights(&M);
-        if (ref && vk_has_coopmat(vk)) {
+        if (ref && vk_has_coopmat(vk) &&
+            room_for_part(vk, &M, 1, max_seq, 32, "the f16 cooperative-matrix prompt step")) {
             VkModel *gc = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32,
                                           err, sizeof(err));
             float *all = (float *)malloc((size_t)24 * V * sizeof(float));
@@ -3863,6 +3901,7 @@ int main(void) {
         for (int cm = 0; g8 && ref && run7 && !only_cm && cm < 1 + vk_has_coopmat_s8(vk8); cm++) {
             /* cm: the same on matmul_q8_cm, int8 cooperative matrices (2026-11-30). */
             const char *kern = cm ? "matmul_q8_cm" : "matmul_q8";
+            if (!room_for_part(vk8, &M, 1, max_seq, 32, kern)) continue;
             setenv("DAVROS_VK_Q8MM", cm ? "cm" : "1", 1);
             setenv("DAVROS_VK_MV_Q8_ROWS", "8", 1);
             VkModel *gq = vk_model_create(vk8, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32,
@@ -3945,13 +3984,16 @@ int main(void) {
         setenv("DAVROS_VK_IDOT", "0", 1);   /* as vk (part 7 turned it on) */
         VkCtx *vw = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
         unsetenv("DAVROS_VK_FENCE_WAITER");
-        VkModel *gw = vw ? vk_model_create(vw, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err)) : NULL;
-        VkModel *gs = vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 1, max_seq, 32, err, sizeof(err));
         /* Two more copies of the model: a big one may not fit beside part 1's. */
+        const int room = vw && room_for_part(vw, &M, 2, max_seq, 32, "the host fence wait");
+        VkModel *gw = room ? vk_model_create(vw, &M.config, &M.weights, &M.moe_config, 1, max_seq,
+                                             32, err, sizeof(err)) : NULL;
+        VkModel *gs = room ? vk_model_create(vk, &M.config, &M.weights, &M.moe_config, 1, max_seq,
+                                             32, err, sizeof(err)) : NULL;
         int run = gw && gs;
         TEST_ASSERT(vw && vk_has_wait_offload(vw) && !vk_has_fence_fd(vw),
                     "a context whose fence waits go to the host");
-        if (vw && !run) printf("  (%s) host fence wait skipped\n", err);
+        if (room && !run) printf("  (%s) host fence wait skipped\n", err);
         float *a = (float *)malloc((size_t)V * sizeof(float)), *b = (float *)malloc((size_t)V * sizeof(float));
         DvBackendOps ops;
         memset(&ops, 0, sizeof(ops));
@@ -4060,6 +4102,6 @@ int main(void) {
     loaded_model_free(&M);
     threadpool_destroy(tp);
     vk_close(vk);
-    TEST_SUMMARY();
+    VK_SUMMARY();
 #endif
 }

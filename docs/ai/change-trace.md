@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: test_vk_model skips a second part that does not fit the card (wip/w9-tests5, row 1-85)
+
+- What: room_for_part() asks vk_device_free_bytes() for a further part's vk_model_fixed_bytes and
+  KV before part 5c's lone long block, the f16 cooperative-matrix prompt step, part 7b's
+  matmul_q8 and matmul_q8_cm parts and part 11's fence-wait pair; without room the section prints
+  "skipped (room)" and the summary counts it ("N passed, K skipped (room)").
+  DAVROS_VK_TEST_NO_ROOM=1 says there is none.
+- Why: with GigaChat3.1-10B Q8_0 (an 11.66 GB part) on a 23 GB A10G those sections made a second
+  part beside the first, failed the upload ("out of device memory uploading the experts") and
+  counted five failures that say nothing about the kernels. A device without
+  VK_EXT_memory_budget reports 0 free and runs them as before.
+- Affected: tests/test_vk_model.c.
+
 ### 2026-12-24: the MoE executor honors tn_q8_0_f32_activations; test_vk_model keeps Q8_0 experts (wip/w9-tests5, row 1-85)
 
 - What: with the test-only switch tn_q8_0_f32_activations on, forward_rows() in
