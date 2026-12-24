@@ -46,6 +46,7 @@ typedef struct {
     int                ctx_given;       /* --ctx-size was given: a part may not cut it */
     int                slots_given;     /* --parallel was given */
     int                kv_disk;         /* --kv-disk-dir: disk checkpoints (parts keep slots) */
+    int                sliding_kv;      /* --sliding-kv capacity (1); 0: reuse (device_swa_plan) */
 } DeviceSetupOptions;
 
 /* The most devices of one --device list (ROADMAP 5.6). */
@@ -139,6 +140,30 @@ size_t device_part_room(const DvBackendOps *ops, DvDevice *d, size_t room);
 int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
                     const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
                     size_t room, int slots, int paged);
+
+/* Row 5-274: the context per request a whole-GPU paged part of ps's layers serves in room
+ * when it keeps its sliding-window layers' KV in blocks of their own (the module answers
+ * kv_bytes_per_pos_swa): ps->max_seq when its floor fits (one context and 256 positions a
+ * request of its other layers; of its sliding layers, a sequence's batch_core_swa_keep and
+ * one more block, as many for the others up to 256 positions, and a step's rows), else the
+ * largest multiple of 256 that does; 0 when none does or ctx_given and ps->max_seq does
+ * not. *full and *swa get each kind's blocks: what room buys beyond the part's other bytes,
+ * every request's whole context at most, in the ratio every request's whole context has. */
+int device_swa_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                   const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                   size_t room, int slots, int ctx_given, int *full, int *swa);
+
+/* Whether a whole-GPU paged part takes two kinds of block, against the one-kind plan (ctx_one
+ * positions a request, `least` positions reserved): the context to serve with *full and *swa
+ * set (device_swa_ctx's), or 0 for one kind. A core with two kinds keeps no prompt prefix
+ * cache (batch_core.c job_cache), so one kind stays wherever it starts the context two kinds
+ * would: two kinds are taken only for a longer context, or with --sliding-kv capacity
+ * (o->sliding_kv) at the same context when their blocks hold more requests' whole contexts
+ * than one kind's blocks. */
+int device_swa_plan(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                    const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                    size_t room, const DeviceSetupOptions *o, int ctx_one, long long least,
+                    int *full, int *swa);
 
 /* A part's context per request (ctx_len) below the one the host allocated
  * (max_seq), after the caller printed the part's line: with --ctx-size

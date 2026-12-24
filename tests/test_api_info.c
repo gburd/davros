@@ -244,6 +244,12 @@ static void fake_kernels(const DvPart *p, char *buf, size_t cap) {
     snprintf(buf, cap, "coopmat=off:DAVROS_VK_NO_COOPMAT prompt_q8_0=q8_cm+q8mm");
 }
 
+/* A part that keeps sliding-window layers in blocks of their own (row 5-274). */
+static int fake_blocks_swa(const DvPart *p) {
+    (void)p;
+    return 228;
+}
+
 static unsigned fake_extras(const DvPart *p, const char *why[2]) {
     (void)p;
     (void)why;
@@ -307,7 +313,21 @@ static void test_config_part_kernels(void) {
     TEST_ASSERT(unk && strstr(unk, "\"lora\":false,\"steering\":false") != NULL &&
                     strstr(unk, "\"lora\":true,\"steering\":true") != NULL,
                 "parts[i].lora and steering: what each part applies");
+    TEST_ASSERT(j && strstr(j, "\"sliding_kv\":null") != NULL,
+                "parallel.sliding_kv: null for a model without sliding-window layers");
     free(j);
+    /* --sliding-kv as it is in force: reuse with one kind of block, capacity with two. */
+    cfg.swa_window = 1024;
+    j = api_config_json(&ctx);
+    TEST_ASSERT(j && strstr(j, "\"sliding_kv\":\"reuse\"") != NULL,
+                "parallel.sliding_kv: reuse for a part with one kind of block");
+    free(j);
+    gpu.kv_blocks_swa = fake_blocks_swa;
+    j = api_config_json(&ctx);
+    TEST_ASSERT(j && strstr(j, "\"sliding_kv\":\"capacity\"") != NULL,
+                "parallel.sliding_kv: capacity for a part with sliding blocks");
+    free(j);
+    gpu.kv_blocks_swa = NULL;
     server_config_free(&ctx.server_config);
 }
 

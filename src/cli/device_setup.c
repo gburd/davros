@@ -9,6 +9,7 @@
 #include "backend/cpu_backend.h"
 #include "distributed/dist_plan.h"
 #include "cli/tensor_override.h"
+#include "engine/batch_core.h"
 #include "engine/host_ffn.h"
 #include "engine/prefill_dev.h"
 #include "kv_cache/kv_quant_ops.h"
@@ -454,11 +455,15 @@ static double probe_step(const DvBackendOps *ops, DvPart *p, int n_slots, int ro
     const int paged = dv_op_has(ops, kv_blocks) && ops->kv_blocks(p) > sl[rows - 1];
     if (dv_op_has(ops, kv_blocks) && ops->kv_blocks(p) > 0 && (!paged || pos >= DV_KV_BLOCK))
         return 0;
+    /* Sliding blocks (row 5-274): the same one-entry tables, when the part has as many. */
+    const int swa = dv_op_has(ops, kv_blocks_swa) ? ops->kv_blocks_swa(p) : 0;
+    if (swa > 0 && swa <= sl[rows - 1]) return 0;
     if (!first) {   /* a later part: zero hidden states (the time does not depend on them) */
         x = (float *)calloc((size_t)rows * (size_t)cfg->dim, sizeof(float));
         if (!x) return 0;
     }
-    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL, paged ? tb : NULL, NULL };
+    DvStep st = { rows, first ? tok : NULL, x, ps, sl, NULL, NULL, NULL, paged ? tb : NULL,
+                  swa > 0 ? tb : NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
     if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -1055,20 +1060,22 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
 }
 
 /* The GPU's part, the only part and made from gs, with ctx_len positions a request and
- * `blocks` KV blocks (0: the fixed table): made again unless it is so already. Auto's part
+ * `blocks` KV blocks (0: the fixed table), swa of them for its sliding-window layers (row
+ * 5-274; 0: one kind): made again unless it is so already. Auto's part
  * pages its KV where the GPU alone serves and keeps the fixed table for data, whose routes
  * hold each slot's whole context (device_paged). The caller sets the context per request.
  * Returns 0, or -1 with the device closed and the reason printed. */
 static int gpu_part_as(ApiContext *ctx, const Config *cfg, const TransformerWeights *w,
-                       DvPartSpec *gs, int ctx_len, int blocks, const char *device) {
+                       DvPartSpec *gs, int ctx_len, int blocks, int swa, const char *device) {
     const DvBackendOps *ops = ctx->part_ops[0];
     DvDevice *gd = ctx->part_dev[0];
-    if (gs->max_seq == ctx_len && gs->kv_blocks == blocks) return 0;
+    if (gs->max_seq == ctx_len && gs->kv_blocks == blocks && gs->kv_blocks_swa == swa) return 0;
     ops->part_free(ctx->parts[0]);
     ctx->n_parts = 0;
     ctx->draft_part = 0;
     gs->max_seq = ctx_len;
     gs->kv_blocks = blocks;
+    gs->kv_blocks_swa = swa;
     return add_draft_part(ctx, ops, gd, cfg, w, gs, device);
 }
 
@@ -1084,7 +1091,7 @@ static int serve_data(ApiContext *ctx, DvDevice *cd, Config *cfg, const Transfor
     if (fixed > 0) {
         printf("[GPU] data: the fixed table, %d positions a request%s\n", fixed,
                gs->kv_blocks > 0 ? " (the part is made again: the probe ran on its blocks)" : "");
-        if (gpu_part_as(ctx, cfg, w, gs, fixed, 0, o->device) != 0) {
+        if (gpu_part_as(ctx, cfg, w, gs, fixed, 0, 0, o->device) != 0) {
             dv_backend_cpu()->close(cd);
             return -1;
         }
@@ -1427,6 +1434,100 @@ static int gpu_kv_plan(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
     return ctx;
 }
 
+/* Row 5-274, device_swa_ctx's test at c positions a request: whether ps's part and its two
+ * kinds' floor fit room, and then each kind's blocks. A request of c positions holds c
+ * positions of the part's other layers, and of its sliding layers at most
+ * batch_core_swa_keep blocks after a step and one more during it, beside a step's rows for
+ * the prompt chunk in flight. */
+static int swa_fits(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                    const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                    size_t room, int slots, int c, int *full, int *swa) {
+    const size_t per_pos = ops->kv_bytes_per_pos(gd, cfg, mc, ps->l0, ps->l1);
+    const size_t per_swa = ops->kv_bytes_per_pos_swa(gd, cfg, mc, ps->l0, ps->l1);
+    const double bf = (double)(per_pos - per_swa) * DV_KV_BLOCK;
+    const double bs = (double)per_swa * DV_KV_BLOCK;
+    const long long s = slots > 0 ? slots : 1, cb = (c + DV_KV_BLOCK - 1) / DV_KV_BLOCK;
+    const long long chunk = (ps->rows + DV_KV_BLOCK - 1) / DV_KV_BLOCK;
+    const long long keep = batch_core_swa_keep(cfg->swa_window, c);
+    const long long one = keep < cb ? keep + 1 : cb;   /* batch_core's pool_swa_create's least */
+    const long long step = (DEVICE_CTX_STEP + DV_KV_BLOCK - 1) / DV_KV_BLOCK;
+    const long long all_f = s * cb, all_s = s * one + chunk;
+    const long long lf = cb + (s - 1) * (step < cb ? step : cb);
+    const long long ls = one + (s - 1) * (step < one ? step : one) + chunk;
+    /* The part at c positions with sliding blocks (its count of the second kind's pieces). */
+    GpuPartSize at = *ps;
+    at.max_seq = c;
+    double fixed = (double)device_part_bytes(ops, gd, cfg, w, mc, &at);
+    if (dv_op_has(ops, part_fixed_bytes)) {
+        DvPartSpec one_kind = { at.l0, at.l1, (int)s, c, at.rows, mc, NULL,
+                                dv_spec_attention(ops, at.attention), at.draft, 1, 0 };
+        DvPartSpec two_kinds = one_kind;
+        two_kinds.kv_blocks_swa = 1;
+        fixed += (double)ops->part_fixed_bytes(gd, cfg, w, &two_kinds) -
+                 (double)ops->part_fixed_bytes(gd, cfg, w, &one_kind);
+    }
+    if (fixed + (double)lf * bf + (double)ls * bs > (double)room) return 0;
+    const double t = ((double)room - fixed) / ((double)all_f * bf + (double)all_s * bs);
+    long long f = t >= 1.0 ? all_f : (long long)((double)all_f * t);
+    long long g = t >= 1.0 ? all_s : (long long)((double)all_s * t);
+    if (f < lf) f = lf;
+    if (g < ls) g = ls;
+    *full = f > INT_MAX ? INT_MAX : (int)f;
+    *swa = g > INT_MAX ? INT_MAX : (int)g;
+    return 1;
+}
+
+int device_swa_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                   const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                   size_t room, int slots, int ctx_given, int *full, int *swa) {
+    const int want = ps->max_seq;
+    if (swa_fits(ops, gd, cfg, w, mc, ps, room, slots, want, full, swa)) return want;
+    if (ctx_given || want <= DEVICE_CTX_STEP ||
+        !swa_fits(ops, gd, cfg, w, mc, ps, room, slots, DEVICE_CTX_STEP, full, swa))
+        return 0;
+    /* device_part_ctx's bisection over the multiples of DEVICE_CTX_STEP below want. */
+    int lo = 1, hi = (want - 1) / DEVICE_CTX_STEP;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (swa_fits(ops, gd, cfg, w, mc, ps, room, slots, mid * DEVICE_CTX_STEP, full, swa))
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    (void)swa_fits(ops, gd, cfg, w, mc, ps, room, slots, lo * DEVICE_CTX_STEP, full, swa);
+    return lo * DEVICE_CTX_STEP;
+}
+
+int device_swa_plan(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
+                    const TransformerWeights *w, const MoEConfig *mc, const GpuPartSize *ps,
+                    size_t room, const DeviceSetupOptions *o, int ctx_one, long long least,
+                    int *full, int *swa) {
+    int f = 0, g = 0;
+    const int c = device_swa_ctx(ops, gd, cfg, w, mc, ps, room, o->slots, o->ctx_given, &f, &g);
+    if (c <= 0 || c < ctx_one) return 0;
+    /* One kind starts this context too: it keeps the prefix cache, so it stays unless the
+     * operator asked for capacity and two kinds hold more requests' whole contexts. A whole
+     * context is cb full blocks and, of the sliding kind, what swa_fits counts a request
+     * (the prompt chunk's reserve aside); compared in blocks x blocks, without dividing. */
+    if (c == ctx_one) {
+        GpuPartSize at = *ps;
+        at.max_seq = ctx_one;
+        const long long one = kv_blocks_for(
+            room, device_part_bytes(ops, gd, cfg, w, mc, &at),
+            ops->kv_bytes_per_pos(gd, cfg, mc, ps->l0, ps->l1), o->slots, ctx_one, least);
+        const long long cb = (c + DV_KV_BLOCK - 1) / DV_KV_BLOCK;
+        const long long keep = batch_core_swa_keep(cfg->swa_window, c);
+        const long long each = keep < cb ? keep + 1 : cb;
+        const long long by_full = f * each;
+        const long long by_swa = (g - (ps->rows + DV_KV_BLOCK - 1) / DV_KV_BLOCK) * cb;
+        const long long two = by_full < by_swa ? by_full : by_swa;
+        if (!o->sliding_kv || two <= one * each) return 0;
+    }
+    *full = f;
+    *swa = g;
+    return c;
+}
+
 /* Sizes the context and creates the parts for the chosen placement: the
  * CPU part first (data: the whole model; a split: layers [0, n - gl)),
  * then the GPU's (data or single: the whole model; a split: the last gl
@@ -1485,6 +1586,13 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     int ctx_len = max_seq;
     int ctx_fixed = 0;        /* the context the fixed table gives a request (0: none fits) */
     long long kv_least = 0;   /* paged: the positions the GPU part reserves at least */
+    /* A whole-GPU paged part whose module keeps sliding-window layers apart (row 5-274):
+     * the blocks of each kind when device_swa_plan takes two, then swa_two, their context,
+     * and swa_one, the context one kind would have served. */
+    int swa_full = 0, swa_blocks = 0, swa_one = 0, swa_two = 0;
+    const int swa_ok = pp.paged && gl == n_layers && !data && (!cd || pp.auto_fit) &&
+                       cfg->swa_window > 0 && dv_op_has(ops, kv_bytes_per_pos_swa) &&
+                       ops->kv_bytes_per_pos_swa(gd, cfg, mc, 0, n_layers) > 0;
     {
         size_t dev = device_room(ops, gd), room = device_part_room(ops, gd, dev);
         GpuPartSize ps = { n_layers - gl, n_layers, max_seq, o->rows,
@@ -1492,6 +1600,12 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         draft_room(ctx, ops, gd, cfg, w, mc, o, &ps, room, gl == n_layers && !data);
         ctx_len = ctx_fixed = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots, 0);
         if (pp.paged) ctx_len = gpu_kv_plan(ops, gd, cfg, w, mc, &ps, room, o, ctx_len, &kv_least);
+        if (swa_ok && !ps.draft) {
+            swa_one = ctx_len;
+            swa_two = device_swa_plan(ops, gd, cfg, w, mc, &ps, room, o, ctx_len, kv_least,
+                                      &swa_full, &swa_blocks);
+            if (swa_two > 0) ctx_len = swa_two;
+        }
         if (ps.draft) {
             const DvPartSpec ds = { ps.l0, ps.l1, o->slots, ctx_len, o->rows, mc, NULL,
                                     dv_spec_attention(ops, ps.attention), ps.draft, 0, 0 };
@@ -1564,8 +1678,8 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
 
     /* Step 2: the parts, in layer order. Paged, the GPU part takes the blocks its room
      * leaves and the CPU part as many (the server's pool has the fewest any part holds). */
-    int blocks = 0;
-    if (pp.paged) {
+    int blocks = swa_full;
+    if (pp.paged && !swa_blocks) {
         const GpuPartSize ps = { n_layers - gl, n_layers, ctx_len, o->rows,
                                  file_bytes(o->model_path), device_attention(o), o->slots,
                                  ctx->draft_room > 0 ? &ctx->draft_dev : NULL };
@@ -1595,7 +1709,7 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
                             fit_cached_pick(ops, gd, o) == PLACEMENT_DATA;
     DvPartSpec gs = { n_layers - gl, n_layers, o->slots, fixed_first ? ctx_fixed : ctx_len, o->rows,
                       mc, NULL, pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL,
-                      fixed_first ? 0 : blocks, 0 };
+                      fixed_first ? 0 : blocks, fixed_first ? 0 : swa_blocks };
     if (add_draft_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
         device_teardown(ctx);
         return -1;
@@ -1618,7 +1732,8 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
         else served = serve_data(ctx, cd, cfg, w, mc, max_seq, o, &gs, blocks > 0 ? ctx_fixed : 0);
         if (served < 0) return -1;
         /* The GPU alone serves on its blocks, whichever form the part was made in. */
-        if (!served && gpu_part_as(ctx, cfg, w, &gs, ctx_len, blocks, o->device) != 0) return -1;
+        if (!served && gpu_part_as(ctx, cfg, w, &gs, ctx_len, blocks, swa_blocks, o->device) != 0)
+            return -1;
     } else if (data && probe_parts(ctx, cfg, probe_rows) != 0) {
         /* --placement data: admission needs both devices' step times. */
         fprintf(stderr, "Warning: [placement] data: without the probe's numbers, the GPU alone "
@@ -1643,7 +1758,22 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     ctx->gpu_dev = gd;
     ctx->gpu_part = ctx->parts[g];
     /* Said of the part that serves, by its own count: auto's data has the fixed table. */
-    if (blocks > 0 && ops->kv_blocks(ctx->gpu_part) > 0)
+    const int swa_took = dv_op_has(ops, kv_blocks_swa) ? ops->kv_blocks_swa(ctx->gpu_part) : 0;
+    if (blocks > 0 && ops->kv_blocks(ctx->gpu_part) > 0 && swa_took > 0) {
+        printf("[GPU] KV in blocks: %d blocks of %d positions (%lld positions for %d request%s "
+               "of up to %d), sliding layers %d blocks (window %d)\n", blocks, DV_KV_BLOCK,
+               (long long)blocks * DV_KV_BLOCK, o->slots, o->slots == 1 ? "" : "s", ctx_len,
+               swa_took, cfg->swa_window);
+        /* What two kinds cost, said at every start that takes them. */
+        if (swa_one == swa_two)
+            printf("[GPU] --sliding-kv capacity: more positions fit by keeping sliding-window "
+                   "layers to their window; prompts are not reused from the prefix cache at "
+                   "this size\n");
+        else
+            printf("[GPU] This size holds %d positions a request by keeping sliding-window "
+                   "layers to their window (%d with every layer at the context); prompts are "
+                   "not reused from the prefix cache at this size\n", swa_two, swa_one);
+    } else if (blocks > 0 && ops->kv_blocks(ctx->gpu_part) > 0)
         printf("[GPU] KV in blocks: %d blocks of %d positions (%lld positions for %d request%s "
                "of up to %d)\n", blocks, DV_KV_BLOCK, (long long)blocks * DV_KV_BLOCK, o->slots,
                o->slots == 1 ? "" : "s", ctx_len);

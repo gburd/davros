@@ -4,6 +4,7 @@
  */
 #include "test_harness.h"
 #include "cli/device_setup.h"
+#include "engine/batch_core.h"
 #include "engine/placement.h"
 #include "engine/placement_cache.h"
 #include "backend/backend.h"
@@ -1276,6 +1277,93 @@ static void test_part_ctx(void) {
                    "a context under 256 is its own floor");
 }
 
+/* Row 5-274: Gemma 4 31B's KV on thor's card, by device_swa_ctx. Its 60 layers keep 901120
+ * bytes of F16 KV a position, 819200 of them in the 50 sliding layers (window 1024). With
+ * 18.3 GB of weights and buffers and 23.5 GB of room, 4 x 2048 does not fit as one kind
+ * (every request's whole context: 7.4 GB; device_part_ctx cuts it to 1280, as master does),
+ * and fits with sliding blocks: 4 x 2048 of the other layers and 4 x 70 sliding blocks
+ * (64 kept after a step and one more during it) and a 512-row chunk's 32, all of which the
+ * room buys. A room too small for even the floor gives 0. */
+static size_t stub_fixed_g31(const DvDevice *d, const Config *cfg, const TransformerWeights *w,
+                             const DvPartSpec *spec) {
+    (void)d; (void)cfg; (void)w;
+    return (size_t)18300000000ULL + (spec->kv_blocks_swa > 0 ? (size_t)8 << 20 : 0);
+}
+
+static size_t stub_kv_g31(const DvDevice *d, const Config *cfg, const MoEConfig *mc, int l0,
+                          int l1) {
+    (void)d; (void)cfg; (void)mc; (void)l0; (void)l1;
+    return 901120;
+}
+
+static size_t stub_kv_g31_swa(const DvDevice *d, const Config *cfg, const MoEConfig *mc, int l0,
+                              int l1) {
+    (void)d; (void)cfg; (void)mc; (void)l0; (void)l1;
+    return 819200;
+}
+
+static void test_swa_ctx(void) {
+    Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_layers = 60;
+    cfg.swa_window = 1024;
+    TransformerWeights w;
+    memset(&w, 0, sizeof(w));
+    DvBackendOps g;
+    memset(&g, 0, sizeof(g));
+    g.size = sizeof(g);
+    g.name = "counted";
+    g.part_fixed_bytes = stub_fixed_g31;
+    g.kv_bytes_per_pos = stub_kv_g31;
+    g.kv_bytes_per_pos_swa = stub_kv_g31_swa;
+    GpuPartSize ps = { 0, 60, 2048, 512, 0, DV_ATTN_HEAD, 4, NULL };
+    const size_t room = 23500000000ULL;
+    TEST_ASSERT_EQ(device_part_ctx(&g, NULL, &cfg, &w, NULL, &ps, room, 4, 0), 1280,
+                   "one kind: 4 requests of 2048 do not fit, 1280 do");
+    int full = 0, swa = 0;
+    TEST_ASSERT_EQ(device_swa_ctx(&g, NULL, &cfg, &w, NULL, &ps, room, 4, 1, &full, &swa), 2048,
+                   "sliding blocks: 4 requests of 2048 fit");
+    TEST_ASSERT_EQ(batch_core_swa_keep(1024, 2048), 69, "a sequence keeps 69 sliding blocks");
+    TEST_ASSERT(full == 4 * 128 && swa == 4 * 70 + 32,
+                "sliding blocks: every request's whole context of each kind fits");
+    TEST_ASSERT_EQ(device_swa_ctx(&g, NULL, &cfg, &w, NULL, &ps, 18400000000ULL, 4, 1, &full,
+                                  &swa), 0, "sliding blocks: a room short of the floor: 0");
+    /* A core with two kinds keeps no prefix cache, so one kind stays wherever it starts the
+     * asked context: paged, one kind starts 4 x 2048 here (360 of the 512 blocks), and only
+     * --sliding-kv capacity takes two kinds there (all 512 full blocks). */
+    DeviceSetupOptions o;
+    memset(&o, 0, sizeof(o));
+    o.slots = 4;
+    o.rows = 512;
+    o.ctx_given = 1;
+    TEST_ASSERT_EQ(device_part_ctx(&g, NULL, &cfg, &w, NULL, &ps, room, 4, 1), 2048,
+                   "one kind, paged: 4 requests of 2048 start");
+    const long long least = 2048;   /* gpu_kv_plan's floor with --ctx-size given */
+    full = swa = 0;
+    TEST_ASSERT(device_swa_plan(&g, NULL, &cfg, &w, NULL, &ps, room, &o, 2048, least, &full,
+                                &swa) == 0 && full == 0 && swa == 0,
+                "sliding blocks: one kind where one kind starts the asked context");
+    o.sliding_kv = 1;
+    TEST_ASSERT(device_swa_plan(&g, NULL, &cfg, &w, NULL, &ps, room, &o, 2048, least, &full,
+                                &swa) == 2048 && full == 4 * 128 && swa == 4 * 70 + 32,
+                "sliding blocks: --sliding-kv capacity takes two kinds there");
+    /* A10G's counts at 4 x 1024 (2026-12-26): one kind's 242 blocks hold 3.8 whole contexts,
+     * two kinds' 217 + 244 hold 3.3: no gain, one kind. With room for every request's whole
+     * context in one kind, two kinds hold no more either. */
+    full = swa = 0;
+    TEST_ASSERT(device_swa_plan(&g, NULL, &cfg, &w, NULL, &ps, 40000000000ULL, &o, 2048, least,
+                                &full, &swa) == 0 && full == 0,
+                "sliding blocks: capacity keeps one kind where two hold no more");
+    /* Past what one kind starts (4 x 8192: one kind stops at 5632), two kinds by default. */
+    o.sliding_kv = 0;
+    ps.max_seq = 8192;
+    const int one8k = device_part_ctx(&g, NULL, &cfg, &w, NULL, &ps, room, 4, 1);
+    TEST_ASSERT_EQ(one8k, 5632, "one kind, paged: 4 requests of 8192 are cut to 5632");
+    TEST_ASSERT(device_swa_plan(&g, NULL, &cfg, &w, NULL, &ps, room, &o, one8k, one8k, &full,
+                                &swa) == 8192 && full > 0 && swa > 0,
+                "sliding blocks: two kinds where one kind cannot start the asked context");
+}
+
 static void test_pick_pipeline_n(void) {
     /* k = 2 agrees with placement_pick_pipeline. */
     const double h2[2] = { 0.020, 0.018 }, f2[2] = { 0.022, 0.020 };
@@ -1298,6 +1386,7 @@ static void test_pick_pipeline_n(void) {
 int main(void) {
     RUN_TEST(test_part_bytes);
     RUN_TEST(test_part_ctx);
+    RUN_TEST(test_swa_ctx);
     RUN_TEST(test_split_n);
     RUN_TEST(test_context_72b);
     RUN_TEST(test_pick_pipeline_n);

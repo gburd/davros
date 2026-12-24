@@ -166,6 +166,7 @@ typedef struct {
     int              prefill_budget;  /* --prefill-budget: rows of a decode pass (0 = none) */
     int              admission;       /* --admission: BATCH_CORE_ADMIT_*, -1 unset (estimate where
                                        * the KV is paged, reserve where it is contiguous) */
+    int              sliding_kv;      /* --sliding-kv capacity (1); 0: reuse */
     int              spec_ngram;      /* --spec: 1 ngram, 0 off, -1 auto (ngram on device parts); requests
                                          draft by prompt lookup unless they say not to */
     int              spec_tokens;     /* --spec-tokens: draft tokens per step, for any request that drafts */

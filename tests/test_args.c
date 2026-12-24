@@ -107,6 +107,15 @@ static void test_max_batched_tokens_and_max_seqs(void) {
                 "--admission reserve");
     TEST_ASSERT_EQ(parse_args(&args, 5, a8), TN_ERR_INVALID_CONFIG,
                    "--admission evict is rejected");
+    /* --sliding-kv: reuse (0) by default; capacity; anything else is refused. */
+    char *a14[] = {"prog", "--model", "m.gguf", "--sliding-kv", "capacity"};
+    char *a15[] = {"prog", "--model", "m.gguf", "--sliding-kv", "window"};
+    TEST_ASSERT(parse_args(&args, 3, a0) == TN_OK && args.sliding_kv == 0,
+                "--sliding-kv reuse by default");
+    TEST_ASSERT(parse_args(&args, 5, a14) == TN_OK && args.sliding_kv == 1,
+                "--sliding-kv capacity");
+    TEST_ASSERT_EQ(parse_args(&args, 5, a15), TN_ERR_INVALID_CONFIG,
+                   "--sliding-kv window is rejected");
     /* --max-queued-tokens: 0 (off) by default, a count, not negative or text. */
     char *a9[] = {"prog", "--model", "m.gguf", "--max-queued-tokens", "4096"};
     char *a10[] = {"prog", "--model", "m.gguf", "--max-queued-tokens", "-1"};

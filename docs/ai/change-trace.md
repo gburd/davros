@@ -4,6 +4,41 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: sliding-window layers' GPU KV held to the window (wip/w9-swaring2, row 5-274)
+
+- What: DV_ABI_SWA_BLOCKS (DvPartSpec.kv_blocks_swa, DvStep.table_swa, the kv_blocks_swa and
+  kv_bytes_per_pos_swa ops, DV_SWA_MARGIN 64). A paged Vulkan or CUDA part asked for sliding
+  blocks keeps its sliding-window layers' KV in an array of their own (kc_swa, vc_swa and the
+  8-bit scales; pos_elems_swa a position), each layer's kv_ofs counted within its kind
+  (kv_kind), and the step's sliding tables in a second region beside the first (CUDA tbl_h /
+  tbl_d tbl_ints ints on; Vulkan meta tbl_swa bytes after tbl_off). record_attn hands a
+  sliding layer its kind's array, tables and pos_elems; no kernel or shader changed.
+  stage_tables leaves a sliding entry below pos + 1 - window - DV_SWA_MARGIN unchecked (the
+  host gave it back: -1). The batch core, when every part answers kv_blocks_swa
+  (batch_core_swa), hands out the sliding ids from a second storage-free pool, a slot taking
+  both kinds together (slot_take_block), and after each completed step swa_trim gives back
+  the sliding blocks wholly below kv_pos + 1 - window - DV_SWA_MARGIN (the prompt kernels'
+  first tile loads up to 64 positions below a row's window: CUDA attn_rows AR_T 64, Vulkan
+  TK 32). Such a core serves no block cache hits (job_cache 0, cow 0). The planner
+  (device_swa_ctx) sizes a whole-GPU paged part by its two kinds: a request holds its context
+  of the other layers and batch_core_swa_keep + 1 sliding blocks, plus a step's rows.
+  device_swa_plan takes two kinds only for a context one kind does not start, or with
+  --sliding-kv capacity (ServerConfig.sliding_kv, DeviceSetupOptions.sliding_kv) wherever
+  their full blocks hold more positions; else one kind, with the cache, as before. The start
+  line names the trade; /v1/config has features.parallel.sliding_kv.
+- Why: Gemma 4 31B (50 of 60 layers sliding, 91% of its KV) on thor's 24 GB card started at 4 x
+  1280 at most; llama.cpp serves 4 x 2048 there. With sliding blocks the 4 x 2048 KV is about
+  4.7 GB where every layer at the context took 7.4 GB.
+- Affected: include/backend/backend.h, src/engine/batch_core.c, src/cuda/cu_model.c and
+  cu_backend.c, src/gpu/vk_model.c and vk_backend.c, src/cli/device_setup.c; tests test_engine
+  (swa_blocks_test), test_cu_model (paged_swa), test_vk_model (part23c_paged_swa),
+  test_placement (test_swa_ctx), test_args, test_api_info; src/cli/args.c,
+  src/config/davros_config.c, src/api/api_info.c.
+- Not done: the prefix cache past the window (row 5-331: resuming a cached prefix whose trailing
+  window's sliding blocks are still held; it is what would let two kinds be the default), the layer split and the MoE split with sliding blocks (with
+  the CPU KvPool in two kinds, row 5-284), sliding blocks with --kv-disk-dir (row 5-285), a
+  kernel-side load guard so the 64-position margin can go (row 5-286).
+
 ### 2026-12-26: MXFP4 block-exact units on AVX-512 VNNI and AVX2 (wip/w9-cpumoe6, row 5-320)
 
 - What: math/mxfp4_amx: tn_mxfp4_be_ok() returns the form the units take on this CPU
@@ -967,7 +1002,6 @@
   fails with those three errors; the fixed one links. clang 23 on illumos and clang 19 on
   FreeBSD compile both.
 - Affected: Makefile (CMakeLists.txt has no such rule).
-
 ### 2026-12-22: the GPU part's KV in blocks (wip/w9-gpupaged, row 3-13)
 
 - What: DV_ABI_PAGED_KV (DvPartSpec.kv_blocks, DvStep.table, the kv_blocks op). Every Vulkan and

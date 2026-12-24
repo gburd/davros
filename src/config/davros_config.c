@@ -176,6 +176,10 @@ static const DavrosCfgKey g_schema[] = {
     { "admission",       DAVROS_CFG_STRING, "server",
       "When a --parallel request starts: once its prompt fits (estimate) or once its "
       "max_tokens fit too (reserve)", "estimate|reserve", 0, 0, 0 },
+    { "sliding-kv",      DAVROS_CFG_STRING, "server",
+      "A sliding-window model whole on one GPU: keep the prompt prefix cache (reuse) or hold "
+      "more KV positions by keeping sliding layers to their window (capacity)",
+      "reuse|capacity", 0, 0, 0 },
     { "spec",            DAVROS_CFG_STRING, "server", "Speculative decoding by prompt lookup for every request (--parallel; auto: with a GPU)", "auto|ngram|off", 0, 0, 0 },
     { "spec-tokens",     DAVROS_CFG_INT,    "server", "Draft tokens per step (same as spec-length; the server uses at most 8)", NULL, 1, SPEC_TOKENS_MAX, 0 },
     { "engines",         DAVROS_CFG_INT,    "server",

@@ -501,6 +501,12 @@ static char *config_json_here(const ApiContext *ctx) {
     jb_str(&jb, !ctx || !ctx->engine.core ? NULL
                 : batch_core_admission(ctx->engine.core) == BATCH_CORE_ADMIT_RESERVE ? "reserve"
                 : "estimate");
+    /* What --sliding-kv gave a sliding-window model's GPU part: "capacity" when it keeps two
+     * kinds of block (no prompt is reused), "reuse" with one; null without such a part. */
+    jb_raw(&jb, ","); jb_key(&jb, "sliding_kv");
+    jb_str(&jb, !ctx || !ctx->cfg || ctx->cfg->swa_window <= 0 || !ctx->gpu_part ? NULL
+                : dv_op_has(ctx->gpu_ops, kv_blocks_swa) &&
+                  ctx->gpu_ops->kv_blocks_swa(ctx->gpu_part) > 0 ? "capacity" : "reuse");
     jb_raw(&jb, ","); jb_key(&jb, "kv_block_admit");
     jb_str(&jb, ctx && ctx->server_config.prompt_cache_admit_second ? "second" : "first");
     jb_raw(&jb, ","); jb_key(&jb, "max"); jb_int(&jb, DAVROS_PARALLEL_MAX);

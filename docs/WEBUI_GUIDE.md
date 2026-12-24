@@ -511,6 +511,12 @@ request than the host's context, the server starts with the shorter context and 
 no cached blocks (its recurrent state cannot be rewound), and a preempted Qwen3.5 request is
 recomputed from its first token. `/v1/config` reports the mode under
 `features.parallel.admission`.
+A model with sliding-window layers (Gemma, GPT-OSS) whole on one GPU can keep those layers' KV
+for each request's window only, which holds more positions; requests then reuse no cached
+blocks. `--sliding-kv reuse` (the default) does that only for a context that does not start
+with every layer at the context, `--sliding-kv capacity` wherever it holds more positions;
+the start line says when it is in force, and `features.parallel.sliding_kv` is `capacity`
+then, `reuse` otherwise (null for other models and for the CPU).
 Blocks no request holds stay cached up to `--prompt-cache-mb`, and the least recently used go
 first; with `--prompt-cache-admit second` a block no second request has read yet goes before any
 that one has, so a system prompt many requests share outlasts a stream of one-off prompts.

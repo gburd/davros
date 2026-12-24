@@ -385,6 +385,12 @@ void print_usage(const char *prog_name) {
     printf("                      a pass of prompts only still takes --max-batched-tokens\n");
     printf("                      (default %d on the CPU, 0 = none with --device <gpu>)\n",
            DAVROS_PREFILL_BUDGET_CPU_DEFAULT);
+    printf("  --sliding-kv <m>    A model with sliding-window layers (Gemma, GPT-OSS) whole\n");
+    printf("                      on one GPU: reuse (the default) keeps every layer's KV at\n");
+    printf("                      the context, so a returning prompt is read from the prefix\n");
+    printf("                      cache, unless the asked context only starts otherwise.\n");
+    printf("                      capacity: sliding layers keep each request's window only\n");
+    printf("                      wherever that holds more positions; no prompt is reused.\n");
     printf("  --max-seqs <N>      Requests that get tokens in one batched pass, at most;\n");
     printf("                      oldest first, the others wait (default: 0 = all of --parallel)\n");
     printf("  --admission <mode>  When a --parallel request starts: estimate (the default)\n");
@@ -1288,6 +1294,14 @@ TernaryError parse_args(CliArgs *args, int argc, char **argv) {
             else if (strcmp(mode, "reserve") == 0) args->admission = BATCH_CORE_ADMIT_RESERVE;
             else {
                 fprintf(stderr, "Error: --admission must be one of: estimate, reserve\n");
+                return TN_ERR_INVALID_CONFIG;
+            }
+        } else if (strcmp(argv[i], "--sliding-kv") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "reuse") == 0) args->sliding_kv = 0;
+            else if (strcmp(mode, "capacity") == 0) args->sliding_kv = 1;
+            else {
+                fprintf(stderr, "Error: --sliding-kv must be one of: reuse, capacity\n");
                 return TN_ERR_INVALID_CONFIG;
             }
         } else if (strcmp(argv[i], "--max-seqs") == 0 && i + 1 < argc) {

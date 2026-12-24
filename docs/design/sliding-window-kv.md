@@ -135,8 +135,12 @@ Paged with parts, every one of which answers `kv_blocks_swa` non-zero (`bc->swa`
 
 Two commits (lead, 2026-12-22).  The first serves no block hits on a server with sliding
 blocks: `job_cache` answers 0 for every job there, so nothing is registered, matched, kept as
-a tail or copied on write (`bc->cow` 0), and a request reads its whole prompt, as llama.cpp's
-SWA cache does.  The block cache's other users go with it: `cached_prefix`, the disk fetch
+a tail or copied on write (`bc->cow` 0), and a request reads its whole prompt.  (llama.cpp
+v1.1.1 does reuse on such models: server-slot-sched.cpp's get_reuse takes a cached state
+whose first position is below `pos_eval - n_swa + 2`, and the server keeps context
+checkpoints.)  Since master serves these models' returning prompts from the cache, the planner
+takes two kinds only where one kind cannot start the asked context, or under `--sliding-kv
+capacity` (section 7).  The block cache's other users go with it: `cached_prefix`, the disk fetch
 (`--kv-disk-dir` never pages with parts anyway) and the demote ahead.  The second commit adds
 the resume-past-the-window reuse below, with its own test and a repeated-prefix run against
 the first.
@@ -240,6 +244,13 @@ not change (the region's size depends on the row count only).  `head_base` (kv_i
 used with the fixed table, where there is one kind (section 8).
 
 ## 7. The planner (device_setup.c) and the [GPU] start line
+
+The rule (`device_swa_plan`): two kinds of block cost the prompt prefix cache, so one kind
+stays wherever it starts the context two kinds would.  Two kinds are taken for a longer
+context than one kind starts (one kind is refused there with `--ctx-size` given, or cut
+without), and at the same context only with `--sliding-kv capacity` and only when their full
+blocks hold more positions than one kind's blocks.  The start line says which case it is and
+that prompts are not reused at this size; `/v1/config` has `features.parallel.sliding_kv`.
 
 - `per_pos` splits: `per_full = kv_bytes_per_pos - kv_bytes_per_pos_swa`,
   `per_swa = kv_bytes_per_pos_swa`.  A request of ctx positions holds `ctx x per_full +

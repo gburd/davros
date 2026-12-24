@@ -390,6 +390,7 @@ static int served_place(ServedModel *m, const char *path, const ModelLoadSpec *s
     o.model_id = m->lm.src ? src_model_id(m->lm.src) : 0;
     o.threads = m->tp->num_threads;
     o.tp = 1; o.cpu_moe = CPU_MOE_UNSET;
+    o.sliding_kv = ctx->server_config.sliding_kv;
     o.gguf_hdr = m->lm.src_kind == SRC_KIND_GGUF ? &m->lm.gguf_hdr : NULL;
     if (device_setup(d, &m->lm.config, &m->lm.weights, &m->lm.moe_config, m->tp,
                      m->lm.state->max_seq_len, &o) != 0) {

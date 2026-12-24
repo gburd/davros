@@ -189,6 +189,10 @@ template; davros replaces it at load with the model card's.
   `tool_choice` `auto` too, from its marker on), and
   `response_format` `json_schema` (output constrained by a grammar built from the schema);
   `--grammar-memory-mb` bounds the memory all requests' grammars use
+- `--sliding-kv capacity` for Gemma and GPT-OSS models whole on one GPU: their sliding-window
+  layers keep each request's window, not its context, so the card holds more positions; such
+  a server reuses no prompt from the prefix cache, so the default (`reuse`) does this only
+  for a context that would not start otherwise
 - Disk KV checkpoints (`--kv-disk-dir`, `--kv-disk-mb`) that survive restarts, so a long
   conversation's next turn skips its prefill; the REPL keeps the conversation, with `/clear`,
   `/save NAME` and `/load NAME`, and `/agent --save NAME` / `--resume NAME` keep and continue an

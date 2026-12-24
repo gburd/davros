@@ -605,6 +605,7 @@ static void engine_config(ApiContext *c, CliArgs *a, uint64_t kv_weights_id, int
     sc->max_seqs = a->max_seqs;
     sc->prefill_budget = args_prefill_budget(a);
     sc->admission = a->admission;
+    sc->sliding_kv = a->sliding_kv;
     sc->spec_ngram = a->spec_ngram;
     sc->spec_tokens = a->spec_length;
     sc->draft_threads = a->draft_threads;
@@ -643,7 +644,7 @@ static int place_devices(ApiContext *c, const CliArgs *a, const MainModel *mm, i
                                a->override_tensor, a->n_override_tensor,
                                mm->src_kind == SRC_KIND_GGUF ? mm->gguf_hdr : NULL,
                                a->moe_cache_mib, a->ctx_size > 0, a->parallel_given,
-                               a->kv_disk_dir && *a->kv_disk_dir };
+                               a->kv_disk_dir && *a->kv_disk_dir, a->sliding_kv };
     if (device_setup(c, mm->p, mm->w, mm->mc, mm->tp, mm->s->max_seq_len, &dso) != 0) return 1;
     /* The CLI's --lora and --control-vector, which the device's parts must
      * apply as the CPU would (a server's adapters device_setup checked). */
