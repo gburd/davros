@@ -1,9 +1,19 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-23. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: F32 Gated DeltaNet alpha and beta on CUDA (row 5-300)
+
+- What: q35_unsupported takes F32 ssm_alpha and ssm_beta; upload_linear stores them as they are
+  (upload_tail_w), part_layout counts them so (tail_bytes), record_linear runs them on the F32
+  GEMV (tail_mm), and layer_ws leaves them out of the projection kernels' lists (no F16 copy, no
+  cuBLAS plan). mm_reads_xh and mm_f32_rows treat an F32 weight as a GEMV of every row, so
+  norm_rows writes the F32 rows those two read.
+- Why: llama.cpp's llama-quantize keeps those two tensors in F32 (unsloth's Qwen3.6-35B-A3B
+  UD-Q4_K_M, the owner's daily model, and bartowski's Qwen3.5 quants), so CUDA refused them.
+- Affected: src/cuda/cu_model.c, tests/test_cu_model.c.
 ### 2026-12-23: e2e_models reads the spec counters once they hold still (wip/w9-small6, row 1-88)
 
 - What: tests/e2e_models.sh's settled() reads a counter until two reads 0.5 s apart agree (at

@@ -4148,6 +4148,20 @@ static void supported_refusals(void) {
         snprintf(msg, sizeof(msg), "cu_model_supported takes Qwen3.5's Gated DeltaNet (%s)",
                  why ? why : "taken");
         TEST_ASSERT(why == NULL, msg);
+        /* llama.cpp's quantize keeps alpha and beta in F32 (Qwen3.6-35B-A3B UD, bartowski's
+         * Qwen3.5): they run on the F32 GEMV; an F32 qkv does not. */
+        static int f32_t[SR_L] = { WEIGHT_TYPE_F32, WEIGHT_TYPE_F32 };
+        static int *q35_ab[5] = { sr_types, sr_types, f32_t, f32_t, sr_types };
+        memcpy(w.q35_ssm_type, q35_ab, sizeof(q35_ab));
+        why = cu_model_supported(&c0, &w, &q);
+        snprintf(msg, sizeof(msg),
+                 "cu_model_supported takes F32 Gated DeltaNet alpha and beta (%s)",
+                 why ? why : "taken");
+        TEST_ASSERT(why == NULL, msg);
+        w.q35_ssm_type[0] = f32_t;
+        TEST_ASSERT(cu_model_supported(&c0, &w, &q) != NULL,
+                    "cu_model_supported refuses an F32 Gated DeltaNet qkv");
+        memcpy(w.q35_ssm_type, q35_t, sizeof(q35_t));
         TEST_ASSERT(cu_tp_supported(&c0, &w, &q, 2) != NULL,
                     "cu_tp_supported refuses to split a Gated DeltaNet model");
         MoEConfig q2 = q;

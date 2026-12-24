@@ -593,15 +593,16 @@ static void rb_bytes(size_t b[4], int n_slots, int cap, int n_lin, int nv, int s
  * weights: q and tr NULL). */
 #define CU_LAYER_WS 19
 static void layer_ws(CuLayer *y, CuW **ws) {
-    /* Gemma 4's F32 tail weights and an F32 shared expert run on the F32 GEMV alone (tail_mm),
-     * no projection kernel: an empty entry. */
+    /* Gemma 4's F32 tail weights, an F32 shared expert and Qwen3.5's F32 alpha and beta run on
+     * the F32 GEMV alone (tail_mm), no projection kernel: an empty entry. */
     static CuW none;
     CuW *sh[3] = { &y->ex.sh1, &y->ex.sh3, &y->ex.sh2 };
     for (int i = 0; i < 3; i++)   /* DeepSeek2's F32 shared expert: tail_mm too */
         if (sh[i]->wt == CU_WT_F32) sh[i] = &none;
     CuW *t[CU_LAYER_WS] = { &y->wq, &y->wk, &y->wv, &y->wo, &y->w1, &y->w2, &y->w3,
-                            sh[0], sh[1], sh[2], &y->lqkv, &y->lz, &y->la,
-                            &y->lb, &y->lout, &y->xk, &y->xq,
+                            sh[0], sh[1], sh[2], &y->lqkv, &y->lz,
+                            y->la.wt == CU_WT_F32 ? &none : &y->la,
+                            y->lb.wt == CU_WT_F32 ? &none : &y->lb, &y->lout, &y->xk, &y->xq,
                             y->pg.wt == CU_WT_F32 ? &none : &y->pg,
                             y->pp.wt == CU_WT_F32 ? &none : &y->pp };
     memcpy(ws, t, sizeof(t));
@@ -1340,10 +1341,14 @@ static const char *q35_unsupported(const Config *cfg, const TransformerWeights *
     if (mc->attn_rope_dim % 2) return "an odd partial-rotary width";
     for (int l = 0; l < cfg->n_layers; l++) {
         if (q35_layer_is_full_attn(mc, l)) continue;
-        for (int k = 0; k < 5; k++)
-            if (map_type(w->q35_ssm_type[k][l]) < 0 || map_type(w->q35_ssm_type[k][l]) == CU_WT_TR)
+        for (int k = 0; k < 5; k++) {
+            const int t = w->q35_ssm_type[k][l];
+            /* llama.cpp's quantize keeps alpha and beta in F32: the F32 GEMV runs them. */
+            if (t == WEIGHT_TYPE_F32 && (k == 2 || k == 3)) continue;
+            if (map_type(t) < 0 || map_type(t) == CU_WT_TR)
                 return "only F16, BF16, Q8_0, Q4_0/1, Q5_0/1 and Q2_K-Q6_K Gated DeltaNet "
-                       "weights run on " CU_API " so far";
+                       "weights (and F32 alpha and beta) run on " CU_API " so far";
+        }
     }
     return NULL;
 }
@@ -2431,8 +2436,8 @@ static int upload_linear(CuModel *m, CuLayer *y, int l) {
                             w->q35_ssm_beta[l], w->q35_ssm_out[l] };
     const int n[5] = { m->dim, m->dim, m->dim, m->dim, m->vd };
     const int d[5] = { m->conv, m->vd, m->nv, m->nv, m->dim };
-    for (int k = 0; k < 5; k++)
-        if (upload_weight(m, ws[k], src[k], w->q35_ssm_type[k][l], n[k], d[k]) != 0) return -1;
+    for (int k = 0; k < 5; k++)   /* F32 alpha and beta as they are (record_linear) */
+        if (upload_tail_w(m, ws[k], src[k], w->q35_ssm_type[k][l], n[k], d[k]) != 0) return -1;
     y->lconv = (float *)dev_upload(m, w->q35_ssm_conv1d[l], (size_t)m->conv * (size_t)m->ck * 4);
     y->lssm_a = (float *)dev_upload(m, w->q35_ssm_a[l], (size_t)m->nv * 4);
     y->ldtb = (float *)dev_upload(m, w->q35_ssm_dt_bias[l], (size_t)m->nv * 4);
@@ -3342,7 +3347,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             const void *ls[5] = { w->q35_ssm_qkv[l], w->q35_ssm_gate[l], w->q35_ssm_alpha[l],
                                   w->q35_ssm_beta[l], w->q35_ssm_out[l] };
             for (int k = 0; k < 5; k++) {
-                const size_t b = weight_bytes(ls[k], w->q35_ssm_type[k][l], ln[k], ld[k]);
+                const size_t b = tail_bytes(ls[k], w->q35_ssm_type[k][l], ln[k], ld[k]);
                 if (b == 0) return 0;
                 PIECE(b);
                 const size_t h = (size_t)ln[k] * (size_t)ld[k] * 2;
@@ -4080,7 +4085,7 @@ static void mm(CuModel *m, const CuW *wt, const float *x, float *out, int rows, 
  * not x. */
 static int mm_reads_xh(const CuModel *m, const CuW *wt, int rows) {
     const int nd = m->n_gr < rows ? m->n_gr : rows, g = gemm_from(m, wt);
-    if (wt->wt == CU_WT_TR) return 0;
+    if (wt->wt == CU_WT_TR || wt->wt == CU_WT_F32) return 0;
     return nd == rows || g > m->max_rows ? rows >= g : 1;
 }
 
@@ -4089,7 +4094,7 @@ static int mm_reads_xh(const CuModel *m, const CuW *wt, int rows) {
  * run a GEMV, all of them for a trellis weight (its rotation). */
 static int mm_f32_rows(const CuModel *m, const CuW *wt, int rows) {
     const int nd = m->n_gr < rows ? m->n_gr : rows, g = gemm_from(m, wt);
-    if (wt->wt == CU_WT_TR) return rows;
+    if (wt->wt == CU_WT_TR || wt->wt == CU_WT_F32) return rows;
     if (nd == rows || g > m->max_rows) return rows >= g ? 0 : rows;
     return nd >= g ? 0 : nd;
 }
@@ -4605,8 +4610,8 @@ static void record_linear(CuModel *m, int l, int n) {
     if (!m->q4) norm_rows(m, y->rms_att, in, 4, n);
     mm(m, &y->lqkv, m->xb, m->sqkv, n, 0);
     mm(m, &y->lz, m->xb, m->sz, n, 0);
-    mm(m, &y->lb, m->xb, m->sbeta, n, 0);
-    mm(m, &y->la, m->xb, m->salpha, n, 0);
+    tail_mm(m, &y->lb, m->xb, m->sbeta, n);
+    tail_mm(m, &y->la, m->xb, m->salpha, n);
     if (m->rb_on) record_rb_rows(m, y->li);
     /* Step 2: the causal conv + SiLU, then the recurrence and gated norm. */
     CHK(cu_q35_conv(st, m->sqkv, m->sconv, m->cs, y->lconv, pos, slot, ord, n, m->conv, m->ck,
