@@ -34,6 +34,7 @@ typedef struct {
     size_t    src_bytes; /* bytes of the model's files */
     GGUFHeader gguf_hdr;
     GGUFWeightStore *gguf_store; /* NULL if weights_from_gguf() didn't need one */
+    int       lite;      /* a lite load (model_load_set_lite): no weights, a bare state */
 } LoadedModel;
 
 /**
@@ -101,5 +102,14 @@ TernaryError load_gguf_model_ctx(LoadedModel *out, const char *model_path, LoadC
  * itself NULL/zero-safe.
  */
 void loaded_model_free(LoadedModel *m);
+
+/* With on 1, every later load in this process is lite (LoadedModel.lite),
+ * except an encoder's or a reranker's: it opens the file and reads the
+ * header, the Config, the MoEConfig and the context the KV sizer (or the
+ * caller's LoadCtxFn) gives, and no weights: weights stays zeroed,
+ * gguf_store NULL and state a RunState with only max_seq_len and kv_type
+ * set. For --isolate-engine's server, whose engine process loads the
+ * models whole. */
+void model_load_set_lite(int on);
 
 #endif /* TN_CLI_MODEL_LOAD_H */

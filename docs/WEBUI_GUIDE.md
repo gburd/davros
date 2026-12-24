@@ -715,8 +715,8 @@ minute or more, the server cannot yet see that it ended). Every placement runs u
 in the one engine process: an engine's own fault restarts that engine, and a crash of the process
 restarts all of them together, within the one restart budget. On a floki RTX 3070 Ti it serves at
 the in-process server's tokens a second (within 1-3% at 1, 4 and 16 requests, the MoE split
-included); the server keeps its own copy of the primary model's weights mapped (for its tokenizer
-and template), about 400 MB of RAM more for SmolLM2-1.7B Q8_0.
+included). The server itself reads only each model's header (its tokenizer, template and
+settings), not its weights, except for encoders and rerankers, which it loads whole.
 `GET /v1/config` is the engine process's, with `isolate_engine`: `on`, `restarts` (engine
 processes restarted since start) and `device_down`; `/metrics` adds the engine process's
 families.

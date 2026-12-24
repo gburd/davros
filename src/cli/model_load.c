@@ -11,6 +11,7 @@
 #include "core/moe_weights.h"
 #include "cli/progress.h"
 #include "kv_cache/kv_strategy.h"
+#include "transformer/encoder.h"
 
 /* Phase 18 (speculative decoding) Stage 3: this file is the GGUF half of
  * main()'s original inline model-load block (roughly its old lines
@@ -18,6 +19,53 @@
  * can reuse it. main()'s native raw-ternary `.bin` branch is NOT handled
  * here — draft models are GGUF-only (see include/cli/model_load.h) — and
  * stays fully inline in main() as its own separate path. */
+
+static int g_lite;
+
+void model_load_set_lite(int on) { g_lite = on ? 1 : 0; }
+
+/* Whether this load is a lite one: header, Config and MoEConfig, no weights.
+ * Encoders and rerankers stay whole, since the server's request paths read
+ * their heads (rerank.c, systemone.c, embeddings.c). */
+static int lite_load(const Config *cfg) {
+    return g_lite && !cfg->is_encoder && cfg->pooling != ENC_POOL_RANK;
+}
+
+/* The rest of a lite load: the context, sized as a whole load sizes it
+ * (the KV sizer, or ctx_fn), and a RunState that holds only the sizes
+ * (max_seq_len and kv_type, which the server reports) and allocates
+ * nothing. The weights stay unread in the file's mapping: no tensor is
+ * looked at, repacked or converted, and the struct holds no pointer. */
+static TernaryError lite_finish(LoadedModel *out, bool is_primary, int max_seq_len_hint,
+                                LoadCtxFn ctx_fn, void *ctx_ud) {
+    if (is_primary) {
+        KVStrategyResult kv_res = select_kv_strategy(&out->config, tn_get_free_ram(),
+                                                     &out->moe_config);
+        out->config.seq_len = kv_res.max_seq_len;
+        kv_strategy_print(&kv_res, out->config.seq_len);
+    } else {
+        if (ctx_fn) max_seq_len_hint = ctx_fn(out, ctx_ud);
+        if (ctx_fn && max_seq_len_hint <= 0) {
+            gguf_header_free(&out->gguf_hdr);
+            src_model_close(out->src);
+            out->src = NULL;
+            return TN_ERR_OOM;
+        }
+        out->config.seq_len = max_seq_len_hint > 0 ? max_seq_len_hint : 1;
+    }
+    out->state = (RunState *)calloc(1, sizeof(RunState));
+    if (!out->state) {
+        gguf_header_free(&out->gguf_hdr);
+        src_model_close(out->src);
+        out->src = NULL;
+        return TN_ERR_OOM;
+    }
+    out->state->max_seq_len = out->config.seq_len;
+    out->state->kv_type = kv_strategy_kv_type();
+    out->lite = 1;
+    if (is_primary) printf("[model] the header only: the engine process loads the weights\n");
+    return TN_OK;
+}
 
 /* load_gguf_model() and load_gguf_model_ctx() in one: ctx_fn (non-primary
  * only, may be NULL) replaces max_seq_len_hint. */
@@ -91,6 +139,8 @@ static TernaryError load_model(LoadedModel *out, const char *model_path, bool is
             moe_config_print(&out->moe_config);
     }
 
+    if (lite_load(&out->config)) return lite_finish(out, is_primary, max_seq_len_hint, ctx_fn,
+                                                    ctx_ud);
     if (weights_alloc_pointers(&out->weights, &out->config) != TN_OK) {
         fprintf(stderr, "Failed to allocate weight pointers.\n");
         gguf_header_free(&out->gguf_hdr);
@@ -379,6 +429,14 @@ void loaded_model_free(LoadedModel *m) {
      * before run_state_free() (they free k_rope_cache and the q35_/qwen3moe_
      * pointer arrays that run_state_free() doesn't know about) -- mirrors
      * main()'s own end-of-program cleanup sequence. */
+    if (m->lite) {
+        free(m->state);
+        m->state = NULL;
+        gguf_header_free(&m->gguf_hdr);
+        src_model_close(m->src);
+        m->src = NULL;
+        return;
+    }
     if (m->moe_config.has_mla) mla_run_state_free(m->state, m->config.n_layers);
     if (m->moe_config.has_linear_attn) q35_run_state_free(m->state, &m->config, &m->moe_config);
     if (m->moe_config.has_qk_norm) qwen3moe_run_state_free(m->state, &m->config);

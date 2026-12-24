@@ -468,6 +468,27 @@ if want bigframe && [ -n "$SERVER_PID" ]; then
     stop_server bigframe
 fi
 
+# The server reads the model's header only: no weight is read, repacked or
+# copied there, so its anonymous memory is a small share of the engine
+# process's, which holds the model (each a model's worth on master).
+want lite && { start_server -- || fail "lite: server did not start"; }
+if want lite && [ -n "$SERVER_PID" ]; then
+    kid=$(engine_kid)
+    anon() { awk '/^RssAnon/{print $2}' "/proc/$1/status" 2>/dev/null; }
+    if [ -n "$WIN" ]; then
+        echo "  (lite: skipped: no /proc on Windows to split anonymous from file memory)"
+    else
+        sa=$(anon "$SERVER_PID") ka=$(anon "$kid")
+        [ -n "$sa" ] && [ -n "$ka" ] && [ $((sa * 4)) -lt "$ka" ] &&
+            grep -q 'the header only: the engine process loads the weights' "$TMP/server.log" &&
+            ! grep -q '^Loading model weights\|Q8_0: [0-9]* projections repacked' <(
+                sed -n '1,/engine process started/p' "$TMP/server.log") \
+            && pass "lite: the server holds $sa kB of anonymous memory, the engine process $ka kB" \
+            || fail "lite: server anonymous ${sa:-?} kB, engine process ${ka:-?} kB"
+    fi
+    stop_server lite
+fi
+
 # The engine process frees each request it served: 300 chat requests with
 # 60 kB prompts (18 MB of request data in all) grow its RSS by well under
 # 4 MB after the first ten.

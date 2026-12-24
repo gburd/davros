@@ -850,7 +850,16 @@ Where the implementation departs from the sections above:
   up); the engine process loads the model whole and runs its engine at that index. The engine
   process keys a run-time load by name and index, so a swap's old model stays loaded there until
   the server's registry frees its shell and sends the unload.
-- **The parent's weights.** The server maps the primary's weights as it does in process, for
-  its tokenizer, template and `Config`; its anonymous memory (the repacked rows) is a second
-  copy of the engine process's (about 400 MB for SmolLM2-1.7B Q8_0). A server that keeps only
-  the header and tokenizer is left for later.
+- **The parent's weights.** The server loads its models lite (`model_load_set_lite()`): it
+  maps each file without reading it in, and keeps the header, `Config`, `MoEConfig`,
+  tokenizer, template and the context the KV sizer gives; no tensor is read, repacked or
+  converted, and its `TransformerWeights` hold no pointer. The parts of the startup that read
+  weights are the engine process's alone: the draft model and the `--prm` judge are not
+  loaded in the server (it names them), `--expert-stream`'s cache is not attached, and
+  `--remote-layers` workers are connected by the engine process only (a worker serves one
+  coordinator). Encoders and rerankers still load whole in the server, because its request
+  paths read their heads (the rerank template and the batched rerank's last GEMV, the System
+  One decision head), as do native ternary `.bin` models. On a c7i.4xlarge the server of
+  SmolLM2-1.7B Q8_0 holds 15 MB of anonymous memory instead of 2.08 GB and is ready to start
+  the engine process 62 ms after its start instead of 13 s; a run-time load of it takes 12.2 s
+  instead of 25.7 s.

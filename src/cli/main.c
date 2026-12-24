@@ -1057,6 +1057,14 @@ static int davros_main(int argc, char **argv) {
     SrcKind src_kind = SRC_KIND_GGUF;
     RunState *s = NULL;
 
+    /* --isolate-engine's server keeps the models' headers, tokenizers and
+     * contexts only; its engine process loads them whole (lite_parent:
+     * the steps below that read weights are the engine process's). */
+    const int lite_parent = args.isolate_engine && !engine_child_is();
+    if (lite_parent) {
+        model_load_set_lite(1);
+        mapped_file_set_populate(0);   /* nothing here reads a tensor */
+    }
     if (is_gguf) {
         LoadedModel lm;
         /* --expert-stream: this model maps lazily (its routed experts are
@@ -1071,7 +1079,7 @@ static int davros_main(int argc, char **argv) {
         TernaryError lerr = load_gguf_model(&lm, args.model_path, /*is_primary=*/true,
                                              0, tp, stdout_is_tty);
         weights_gguf_set_r16_defer(0);
-        mapped_file_set_populate(1);
+        if (!lite_parent) mapped_file_set_populate(1);
         if (lerr != TN_OK) {
             fprintf(stderr, "Failed to load model: %s\n", tn_error_str(lerr));
             threadpool_destroy(tp);
@@ -1101,7 +1109,7 @@ static int davros_main(int argc, char **argv) {
             threadpool_destroy(tp);
             return 1;
         }
-        if (args.expert_stream) {
+        if (args.expert_stream && !lm.lite) {
             const MoeStreamOpts so = { (size_t)args.expert_cache_mb << 20, 1,
                                        args.expert_prefetch ? 1 : 0,
                                        args.server_mode ? args.engines : 1,
@@ -1431,7 +1439,10 @@ static int davros_main(int argc, char **argv) {
      * REPL) can share it. */
     DraftModel draft_model;
     bool draft_active = false;
-    if (args.draft_model_path) {
+    if (args.draft_model_path && lite_parent) {
+        /* The engine process loads and runs the draft; /v1/config names it. */
+        memset(&draft_model, 0, sizeof(draft_model));
+    } else if (args.draft_model_path) {
         /* The server's slots draft whole requests: the model's context. */
         int draft_ctx = args.server_mode ? s->max_seq_len : args.max_tokens + args.spec_length + 64;
         if (draft_model_load(&draft_model, args.draft_model_path, p.vocab_size, draft_ctx, tp) != TN_OK) {
@@ -1458,7 +1469,7 @@ static int davros_main(int argc, char **argv) {
     mcts_options_defaults(&args.mcts);
     PrmModel prm;
     memset(&prm, 0, sizeof(prm));
-    if (args.prm_path &&
+    if (args.prm_path && !lite_parent &&
         prm_load(&prm, args.prm_path, args.prm_format, args.prm_good, args.prm_bad,
                  s->max_seq_len, tp) != TN_OK) {
         fprintf(stderr, "[prm] continuing without a PRM: steps are scored by the model itself\n");
@@ -1674,14 +1685,18 @@ static int davros_main(int argc, char **argv) {
         dist_plan.startup_s = args.remote_retry_set || args.remote_retry_s >= startup_floor_s
                                   ? args.remote_retry_s : startup_floor_s;
         dist_plan.step_timeout_s = args.client_timeout_s;
-        if (!parsed || dist_plan_connect(&dist_plan, &p, &w, &mc, tp) != TN_OK) {
+        /* --isolate-engine: the engine process connects (a worker serves
+         * one coordinator); the server checks the plan only. */
+        if (!parsed || (!lite_parent && dist_plan_connect(&dist_plan, &p, &w, &mc, tp) != TN_OK)) {
             fprintf(stderr, "Error: could not set up --remote-layers\n");
             dist_plan_close(&dist_plan);
             exit_code = 1;
             goto cleanup_after_run;
         }
-        dist_plan_set_active(&dist_plan);
-        dist_active = 1;
+        if (!lite_parent) {
+            dist_plan_set_active(&dist_plan);
+            dist_active = 1;
+        }
     }
 
     /* Phase 38: background update check for --prompt and the REPL, only
@@ -1834,6 +1849,9 @@ static int davros_main(int argc, char **argv) {
             api_ctx.draft_cfg = &draft_model.config;
             api_ctx.draft_w = &draft_model.weights;
             api_ctx.draft_mc = &draft_model.moe_config;
+            api_ctx.draft_name = args.draft_model_path;
+        } else if (lite_parent) {
+            /* /v1/config names it; the engine process drafts with it. */
             api_ctx.draft_name = args.draft_model_path;
         }
         api_ctx.server_config.client_timeout_s = args.client_timeout_s;

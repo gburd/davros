@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the --isolate-engine server reads its models' headers, not their weights (wip/w9-iso3, rows 2-20, 2-39)
+
+- What: model_load_set_lite() makes every later load_gguf_model*() of the process lite:
+  src_model_open (the mapping, not read in: mapped_file_set_populate(0)), the header, Config,
+  MoEConfig, the context as the KV sizer (or a served model's LoadCtxFn) gives it, and a bare
+  RunState (max_seq_len, kv_type); no weights_from_gguf, so no tensor is read, repacked (Q8_0
+  16-row, Q4_K x8) or converted. main() sets it for the isolated server before the primary's
+  load, which covers its served-model shells (served_shell_load) too. The server also skips
+  what only the engine process uses: the draft model (it keeps the name), the --prm judge,
+  --expert-stream's cache, and the --remote-layers workers' connection. Encoders and
+  rerankers stay whole (rerank.c, systemone.c and embeddings.c read their heads in the
+  server), as does a native ternary .bin model.
+- Why: the server held a second copy of every model it served: 2.08 GB of anonymous memory
+  for SmolLM2-1.7B Q8_0 on a c7i.4xlarge (VNNI 16-row repack), 878 MB for Qwen3-0.9B-A0.6B
+  Q4_K_M, and spent 13 s on it before it started the engine process; a run-time load ran the
+  load twice in series (25.7 s). After: 15 MB and 27 MB, the engine process started 62 ms and
+  120 ms after the server, /health at 12.0 s instead of 25.6 s (1.2 s instead of 2.9 s), and a
+  run-time load of the 1.7B in 12.2 s (MoE 1.3 s instead of 2.9 s). Row 2-39 (the shell's
+  repack) is the same change for served models. Every server path that reads weights was
+  found first (notes: the census) and is the engine process's or reads an encoder's or
+  reranker's head, which stays loaded.
+- Affected: src/cli/model_load.c, include/cli/model_load.h, src/cli/main.c,
+  docs/design/engine-process.md, docs/WEBUI_GUIDE.md, CHANGELOG.md.
+
 ### 2026-12-24: /ready follows a silent engine process (wip/w9-iso3, row 2-41)
 
 - What: the engine link marks its child silent (EngineLink.child_silent) when the child has
