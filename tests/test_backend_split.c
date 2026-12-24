@@ -97,7 +97,6 @@
 enum { SEQ = 128, ROWS = 16, DECODE = 32 };
 
 static LoadedModel M;
-static const char *M_PATH;   /* the model file (--expert-stream attaches to it) */
 static ThreadPool *TP;
 static int V;
 
@@ -1248,7 +1247,6 @@ int main(void) {
     weights_gguf_set_r16_defer(1);
     TEST_ASSERT(load_gguf_model(&M, path, true, 0, TP, false) == TN_OK, "load model");
     weights_gguf_set_r16_defer(0);
-    M_PATH = path;
     V = M.config.vocab_size;
     cpu_backend_set_pool(TP);
     int k = getenv("DAVROS_SPLIT_K") ? atoi(getenv("DAVROS_SPLIT_K")) : M.config.n_layers / 2;
