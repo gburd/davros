@@ -104,7 +104,7 @@ Tested end to end:
 | Mamba-2, Granite-4.0-H, Falcon-H1, Jamba Reasoning 3B | GGUF; CPU, one request at a time |
 | LFM2 | GGUF; CPU |
 | RWKV-6, RWKV-7 (RWKV's own tokenizer) | GGUF; CPU, one request at a time |
-| Qwen3.5-MoE (Qwen3.5-35B-A3B), Qwen3-Next (80B-A3B) | Q2_K GGUF; CPU; Qwen3.5-MoE also CUDA and Vulkan (whole on one GPU or as the MoE split) |
+| Qwen3.5-MoE (Qwen3.5-35B-A3B), Qwen3.6-35B-A3B, Qwen3-Next (80B-A3B) | Q2_K, Q4_K_M (unsloth UD) GGUF; CPU; Qwen3.5/3.6-MoE also CUDA and Vulkan (whole on one GPU or as the MoE split) |
 | Qwen4-35B-A3B (Qwen3.8-Flash-Next: same arch, not run) | Q4_K_M GGUF; CPU; CUDA and Vulkan, whole on one GPU or as the MoE split (`--cpu-moe`, `--n-cpu-moe N`: 5.3 GB of an 8 GB card at a 4096-token context); context set by `--ctx-size` and the memory sizer |
 | Phi-3.5-mini, Phi-4-mini | Q4_K_M GGUF (pass `--ctx-size 4096` or less for LongRoPE's short factors) |
 | GPT-OSS 20B | MXFP4 GGUF |
