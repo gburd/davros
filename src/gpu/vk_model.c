@@ -861,6 +861,7 @@ static int expert_type(int gguf) {
     case GGUF_TYPE_Q8_0: return 2;
     case GGUF_TYPE_Q4_K: return 3;
     case GGUF_TYPE_Q6_K: return 4;
+    case GGUF_TYPE_Q5_K: return WT_Q5K;
     case GGUF_TYPE_MXFP4: return WT_MXFP4;
     case GGUF_TYPE_Q5_0: return WT_Q5_0;
     case GGUF_TYPE_Q5_1: return WT_Q5_1;
@@ -869,7 +870,7 @@ static int expert_type(int gguf) {
 }
 
 /* Whether expert type t (expert_type) is a 256-element K-quant block. */
-static int expert_kq(int t) { return t == WT_Q4K || t == WT_Q6K; }
+static int expert_kq(int t) { return t == WT_Q4K || t == WT_Q5K || t == WT_Q6K; }
 
 /* Bytes of one row of n weights of an MLA stack type mla_stack_type takes, as the loader's
  * tn_dense_row_bytes steps through the stack (mla_head_stack); 0 for any other type. */
@@ -1012,8 +1013,8 @@ static const char *moe_supported(const Config *cfg, const TransformerWeights *w,
         if (host_layer(host, l)) continue;
         int a = w->expert_w13_quant_per_layer[l], b = w->expert_w2_quant_per_layer[l];
         if (expert_type(a) < 0 || expert_type(b) < 0)
-            return "only F32, F16, Q8_0, Q5_0, Q5_1, Q4_K, Q6_K and MXFP4 expert weights run on "
-                   "the GPU so far";
+            return "only F32, F16, Q8_0, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K and MXFP4 expert weights "
+                   "run on the GPU so far";
         if ((expert_kq(expert_type(a)) && cfg->dim % 256) ||
             (expert_kq(expert_type(b)) && mc->expert_hidden_dim % 256))
             return "K-quant experts need widths that are multiples of 256";

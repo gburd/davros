@@ -424,10 +424,11 @@ static void test_moe_mv(VkCtx *vk) {
     VkPipe *pmm = vk_pipe_new(vk, VKS_MOE_MM, VKS_MOE_MM_LEN, sizeof(PMoeMm), NULL, 0);
     VkPipe *pmv = vk_pipe_new(vk, VKS_MOE_MV, VKS_MOE_MV_LEN, sizeof(PMoeMm), NULL, 0);
     TEST_ASSERT(pmm && pmv, "moe_mm and moe_mv pipelines");
-    static const int wts[8] = { 0, 1, 2, WT_Q4K, WT_Q6K, WT_MXFP4, WT_Q5_0, WT_Q5_1 };
-    static const char *wn[8] = { "f32", "f16", "q8_0", "q4_k", "q6_k", "mxfp4", "q5_0", "q5_1" };
+    static const int wts[9] = { 0, 1, 2, WT_Q4K, WT_Q6K, WT_MXFP4, WT_Q5_0, WT_Q5_1, WT_Q5K };
+    static const char *wn[9] = { "f32", "f16", "q8_0", "q4_k", "q6_k", "mxfp4", "q5_0", "q5_1",
+                                 "q5_k" };
     enum { NE = 6, XROWS = 4, ME = 80 };
-    for (int ti = 0; pmm && pmv && ti < 8; ti++)
+    for (int ti = 0; pmm && pmv && ti < 9; ti++)
         for (int ei = 0; ei < 3; ei++) {
             const int wt = wts[ti], q5 = wt == WT_Q5_0 || wt == WT_Q5_1;
             int n = wt == WT_Q6K ? 512 : q5 ? 224 : 256, d = 200, E = ei == 2 ? ME : ei ? 16 : 8;

@@ -292,7 +292,7 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         kq |= a == GGUF_TYPE_Q4_K || a == GGUF_TYPE_Q6_K || b == GGUF_TYPE_Q4_K ||
               b == GGUF_TYPE_Q6_K || a == GGUF_TYPE_Q5_0 || a == GGUF_TYPE_Q5_1 ||
               b == GGUF_TYPE_Q5_0 || b == GGUF_TYPE_Q5_1 || a == GGUF_TYPE_Q8_0 ||
-              b == GGUF_TYPE_Q8_0;
+              b == GGUF_TYPE_Q8_0 || a == GGUF_TYPE_Q5_K || b == GGUF_TYPE_Q5_K;
     }
     /* A shared expert (Qwen2-MoE) in any type but F32: the CPU's fused executor rounds
      * its activations to 8 bits, the GPU's f32 kernels do not. */
@@ -1798,6 +1798,15 @@ static void supported_refusals(void) {
         w5.expert_w2_quant_per_layer = q5_0;
         TEST_ASSERT(vk_model_supported(&c0, &w5, &moe) == NULL,
                     "vk_model_supported takes Q5_1 gate/up and Q5_0 down experts");
+        /* Q5_K (Qwen3.6-35B-A3B UD's down projections, row 5-300) at 256 wide. */
+        static int q5k[SR_L] = { GGUF_TYPE_Q5_K, GGUF_TYPE_Q5_K };
+        m5.expert_hidden_dim = 256;
+        w5.expert_w13_quant_per_layer = w5.expert_w2_quant_per_layer = q5k;
+        why = vk_model_supported(&c5, &w5, &m5);
+        char mk[200];
+        snprintf(mk, sizeof(mk), "vk_model_supported takes Q5_K experts 256 wide (%s)",
+                 why ? why : "taken");
+        TEST_ASSERT(why == NULL, mk);
     }
     /* Gemma 4 31B (row 5-221): a final soft-cap, the V norm, the sliding layers' own head
      * width and the global layers' own KV head count, V from K (no attn_v) and

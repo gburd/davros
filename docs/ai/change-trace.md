@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: Q5_K routed experts on Vulkan (row 5-300)
+
+- What: expert_type maps GGUF Q5_K to WT_Q5K (GGUF blocks unchanged, as the dense Q5_K native form
+  stores them) and expert_kq counts it; kquant.glsl's kq_load16, which moe_mm and moe_mv read
+  every K-quant expert through, reads Q5_K as Q4_K with the fifth bits on top.
+- Why: the same Qwen3.6-35B-A3B UD-Q4_K_M down experts; vk_model_supported refused them.
+- Affected: src/gpu/shaders/kquant.glsl, src/gpu/vk_model.c, tests/test_vk_ops.c,
+  tests/test_vk_model.c.
+
 ### 2026-12-24: Q5_K routed experts on CUDA (row 5-300)
 
 - What: CU_WT_Q5K (10), the GGUF Q5_K blocks unchanged on the device. load16 reads its fifth bits
