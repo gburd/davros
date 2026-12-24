@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: e2e_prompt_cache_device skips a server with no layer on the device (wip/w9-tests5, row 1-94)
+
+- What: tests/e2e_prompt_cache_device.sh reads /v1/config's features.device once the server is
+  ready and skips (exit 0, "placement left no layer on <device>") unless its kind is E2E_DEVICE's
+  and gpu_layers is above 0.
+- Why: at the default --placement auto on arnold's llvmpipe, the probe picks the CPU alone
+  (165 vs 5 tok/s), so the script measured a CPU server: 5 checks failed on master 478ef40f1
+  ("reused 39 of 40 tokens", the CPU keeps one prompt row; the two-row rule is the device's).
+  --placement single still runs every check (10/0).
+- Affected: tests/e2e_prompt_cache_device.sh.
+
 ### 2026-12-24: the MoE split's shared experts on the GPU with the host's bits (wip/w9-splitdec, row 5-305)
 
 - What: DV_ABI_SHARED_EXPERT_ROWS (33): DvHostRoute.x0/x0_row (the rows' Q8_0 activations) and

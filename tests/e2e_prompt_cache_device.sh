@@ -24,7 +24,8 @@
 #     3-29 ruling: a GPU is invariant within one kernel choice), so a hit
 #     that leaves a shorter step may move bits; the text is reported, not
 #     required.
-# Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
+# Skips (exit 0) when ./davros has no module or device for E2E_DEVICE, or
+# when the server's placement left no layer on that device.
 # Usage: tests/e2e_prompt_cache_device.sh <model.gguf> [server flags ...]
 #   E2E_DEVICE=vulkan (default), vulkan:N, cuda; the flags go to the server
 #   (e.g. --cpu-moe for the MoE split, --placement single for the whole model).
@@ -67,6 +68,21 @@ for _ in $(seq 1 600); do
 done
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "  [FAIL] the server did not start: $(tail -2 "$TMP/server.log")"
+    echo "=== e2e_prompt_cache_device: 0 passed, 1 failed ==="
+    exit 1
+fi
+# --placement auto may leave the whole model on the CPU (llvmpipe: the CPU
+# alone is 30x faster), and a CPU server's hits say nothing about a device
+# part: skip with that reason.
+ondev=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)["features"]["device"]
+print(1 if d["kind"] == sys.argv[1] and d["gpu_layers"] > 0 else 0)' "$KIND")
+if [ "$ondev" = 0 ]; then
+    echo "  (skipped: placement left no layer on $DEV)"
+    exit 0
+elif [ "$ondev" != 1 ]; then
+    echo "  [FAIL] /v1/config has no features.device"
     echo "=== e2e_prompt_cache_device: 0 passed, 1 failed ==="
     exit 1
 fi
