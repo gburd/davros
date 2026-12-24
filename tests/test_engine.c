@@ -1403,7 +1403,8 @@ static void cow_prefix_test(PrefixCache *pc) {
         DvPartSpec spec = { i == 0 ? 0 : k, i == 0 ? k : n, 3, 256, 64, NULL, NULL,
                             DV_ATTN_HEAD, NULL, blocks };
         dev[i] = cpu->open(0, err, sizeof(err));
-        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err))
+                         : NULL;
     }
     prefix_cache_init(pc, M.state->max_seq_len);
     BatchCoreOptions o;
@@ -1835,7 +1836,8 @@ static void paged_pipeline_test(ThreadPool *tp1, PrefixCache *pc, int blocks, co
                             DV_ATTN_HEAD, NULL, blocks };
         cpu_backend_set_pool(i == 0 ? TP : tp1);
         dev[i] = cpu->open(0, err, sizeof(err));
-        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err)) : NULL;
+        part[i] = dev[i] ? cpu->part_create(dev[i], &M.config, &M.weights, &spec, err, sizeof(err))
+                         : NULL;
     }
     TEST_ASSERT(part[0] && part[1] && cpu->kv_blocks(part[0]) == blocks &&
                 cpu->kv_blocks(part[1]) == blocks, "paged pipeline: two paged CPU parts");
@@ -1861,12 +1863,14 @@ static void paged_pipeline_test(ThreadPool *tp1, PrefixCache *pc, int blocks, co
     SH.device[1] = device_worker_start("gpu0");
     TEST_ASSERT(SH.core != NULL, "paged pipeline: batch core");
     if (SH.core) {
-        TEST_ASSERT(batch_core_kv_block(SH.core) == DV_KV_BLOCK, "paged pipeline: 16-position blocks");
+        TEST_ASSERT(batch_core_kv_block(SH.core) == DV_KV_BLOCK,
+                    "paged pipeline: 16-position blocks");
         g_pipe_run = 2;
         g_phase_rc = 2;
         run_app();
         int same_text = 1;
-        for (int i = 0; i < N_PIPE; i++) same_text &= strcmp(g_pipe_text[0][i], g_pipe_text[2][i]) == 0;
+        for (int i = 0; i < N_PIPE; i++)
+            same_text &= strcmp(g_pipe_text[0][i], g_pipe_text[2][i]) == 0;
         const long long pre = batch_core_preemptions(SH.core);
         printf("  paged pipeline, %s: %s, %lld preempted\n", what,
                same_text ? "same text" : "text differs", pre);

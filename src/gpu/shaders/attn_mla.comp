@@ -5,9 +5,10 @@
 // The cache keeps one row of W = lora + rope elements a position ([c | k_pe], kv_store.comp's K
 // layout [W / 4][KV_BS][4] in each block, one KV head): c serves as both the key's first lora
 // elements and the value. q [rows x nq*W] holds each head's [q_abs | q_pe]; out [rows x
-// nq*lora] each head's latent sum, which v_b projects afterwards. Online softmax over tiles of TILE positions, as
-// attn.comp: the score loop takes one position per thread (vec4 loads of the row); the value
-// loop gives each thread one vec4 of the lora output dims and walks the tile's positions. F32 or
+// nq*lora] each head's latent sum, which v_b projects afterwards. Online softmax over tiles of TILE
+// positions, as attn.comp: the score loop takes one position per thread (vec4 loads of the
+// row); the value loop gives each thread one vec4 of the lora output dims and walks the tile's
+// positions. F32 or
 // F16 elements (KVT); W % 4 == 0, lora % 4 == 0, lora / 4 <= LOCAL.
 #include "common.glsl"
 layout(local_size_x_id = 0) in;

@@ -302,9 +302,12 @@ stop_server
 # Paging never costs the fixed table's context per request (gpu_kv_plan).
 if [ "$paged_line" = 1 ] && [ "$fixed_line" = 0 ] && [ "$fixed" = "$serial" ] &&
    [ "${paged_ctx:-0}" -ge "${fixed_ctx:-1}" ] && ! grep -q '<no reply>' <<< "$serial"; then
-    pass "paged KV: the split pages, its context $paged_ctx >= the fixed table's $fixed_ctx, and its 8 replies equal the fixed table's"
+    msg="paged KV: the split pages, its context $paged_ctx >= the fixed table's $fixed_ctx,"
+    pass "$msg and its 8 replies equal the fixed table's"
 else
-    fail "paged KV: blocks lines $paged_line/$fixed_line, context $paged_ctx/$fixed_ctx, replies $([ "$fixed" = "$serial" ] && echo same || echo differ)"
+    same=differ; [ "$fixed" = "$serial" ] && same=same
+    msg="paged KV: blocks lines $paged_line/$fixed_line, context $paged_ctx/$fixed_ctx"
+    fail "$msg, replies $same"
 fi
 # --placement layers: auto runs the pipeline only from the request count
 # its startup probe gives (up to 8 on floki's RTX), so these 8 short

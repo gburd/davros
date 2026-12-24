@@ -224,7 +224,8 @@ int device_part_ctx(const DvBackendOps *ops, DvDevice *gd, const Config *cfg,
     int lo = 1, hi = (want - 1) / DEVICE_CTX_STEP;
     while (lo < hi) {
         const int mid = lo + (hi - lo + 1) / 2;
-        if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, paged, per_pos, mid * DEVICE_CTX_STEP))
+        if (part_fits_at(ops, gd, cfg, w, mc, ps, room, slots, paged, per_pos,
+                         mid * DEVICE_CTX_STEP))
             lo = mid;
         else
             hi = mid - 1;

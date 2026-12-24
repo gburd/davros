@@ -183,7 +183,8 @@ static void cpu_part_free(DvPart *p) {
  * absolute index, as the batch core's pool). Only F32 and the --kv-type
  * the generic cache would use. */
 static TernaryError cpu_pool_create(DvPart *p, const DvPartSpec *spec) {
-    KvPoolSpec ps = { 0, spec->kv_blocks, DV_KV_BLOCK, p->wide ? KV_TYPE_F32 : kv_strategy_kv_type(),
+    KvPoolSpec ps = { 0, spec->kv_blocks, DV_KV_BLOCK,
+                      p->wide ? KV_TYPE_F32 : kv_strategy_kv_type(),
                       NULL, 0 };
     KvPoolShape shape = { 0, 0, 0, 0 };
     if (p->wide) kv_pool_shape_for(&p->cfg, &p->mc, &ps, &shape);

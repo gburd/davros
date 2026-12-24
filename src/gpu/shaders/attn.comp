@@ -62,7 +62,8 @@ void main() {
         uint nt = min(TILE, n_ctx - t0);
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;
-            uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems, p.kv_ofs, kvh, HD);
+            uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems,
+                                         p.kv_ofs, kvh, HD);
             uint64_t kb = p.kc + base * esz, ksb = p.kcs + base / 16u;
             [[unroll]] for (uint d = 0; d < h4; d++)
                 s += dot(qv[d], kv_k4(kb, ksb, d, (t0 + t) % KV_BS, KV_BS, KVT));
@@ -84,8 +85,10 @@ void main() {
         m = mn;
         if (team < nteam)
             for (uint t = team; t < nt; t += nteam) {
-                uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems, p.kv_ofs, kvh, HD);
-                acc += sc[t] * kv_v4(p.vc + base * esz, p.vcs + base / 16u, dl, (t0 + t) % KV_BS, h4, KVT);
+                uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems,
+                                             p.kv_ofs, kvh, HD);
+                acc += sc[t] * kv_v4(p.vc + base * esz, p.vcs + base / 16u, dl,
+                                     (t0 + t) % KV_BS, h4, KVT);
             }
         barrier();
     }

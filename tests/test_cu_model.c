@@ -1448,7 +1448,8 @@ static void paged_kv(CuDev *d, const LoadedModel *M) {
         DvStep a = { 1, &tk, NULL, &ps, &s0, &w1, NULL, NULL, NULL };
         DvStep b = { 1, &tk, NULL, &ps, &s1, &w1, NULL, NULL, NULL };
         cu_model_set_tables(g[1], tb0);
-        ok = ok && cu_model_forward(g[0], &a, out[0]) == 0 && cu_model_forward(g[1], &b, out[1]) == 0;
+        ok = ok && cu_model_forward(g[0], &a, out[0]) == 0 &&
+             cu_model_forward(g[1], &b, out[1]) == 0;
         TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
                     "paged KV: a row reads its table's blocks, whatever its slot");
         /* Copy-on-write (cu_model_kv_block_copy): positions 32-35 of slot 0's block T0[2]
@@ -1466,7 +1467,8 @@ static void paged_kv(CuDev *d, const LoadedModel *M) {
                     "paged KV: a copy onto itself, of a block's worth plus one, or unpaged fails");
         ok = ok && cu_model_kv_block_copy(g[1], T0[2], T1[1], 4) == 0;
         cu_model_set_tables(g[1], tbc);
-        ok = ok && cu_model_forward(g[0], &c0, out[0]) == 0 && cu_model_forward(g[1], &c1, out[1]) == 0;
+        ok = ok && cu_model_forward(g[0], &c0, out[0]) == 0 &&
+             cu_model_forward(g[1], &c1, out[1]) == 0;
         TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
                     "paged KV: a block's first rows copied, a row after them reads the copy");
     }

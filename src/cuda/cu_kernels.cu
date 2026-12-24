@@ -2176,8 +2176,8 @@ extern "C" int cu_kv_store(void *st, const float *k, const float *v, void *kc, v
             max_seq, kv_ofs, pos_elems);
         return LAUNCHED();
     }
-    kv_store_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(k, v, (__half *)kc, (__half *)vc, pos, tbl, nk, hd,
-                                                        max_seq, kv_ofs, pos_elems);
+    kv_store_kernel<<<(unsigned)rows, 256, 0, ST(st)>>>(k, v, (__half *)kc, (__half *)vc, pos, tbl,
+                                                        nk, hd, max_seq, kv_ofs, pos_elems);
     return LAUNCHED();
 }
 

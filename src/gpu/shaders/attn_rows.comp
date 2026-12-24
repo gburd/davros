@@ -88,12 +88,14 @@ void main() {
             // past the tile reads the tile's first instead (its table entry is valid).
             uint tk = t < nt ? t0 + t : t0;
             uint64_t kbase = kv_head_base(kv_block(p.tbl, r0, tk), p.pos_elems, p.kv_ofs, kvh, HD);
-            Ks[e] = t < nt ? kv_k4(p.kc + kbase * esz, p.kcs + kbase / 16u, d, tk % KV_BS, KV_BS, KVT)
+            Ks[e] = t < nt ? kv_k4(p.kc + kbase * esz, p.kcs + kbase / 16u, d,
+                                   tk % KV_BS, KV_BS, KVT)
                            : vec4(0.0);
             uint t2 = e / H4, d2 = e % H4;
             uint tv = t2 < nt ? t0 + t2 : t0;
             uint64_t vbase = kv_head_base(kv_block(p.tbl, r0, tv), p.pos_elems, p.kv_ofs, kvh, HD);
-            Vs[e] = t2 < nt ? kv_v4(p.vc + vbase * esz, p.vcs + vbase / 16u, d2, tv % KV_BS, H4, KVT)
+            Vs[e] = t2 < nt ? kv_v4(p.vc + vbase * esz, p.vcs + vbase / 16u, d2,
+                                    tv % KV_BS, H4, KVT)
                             : vec4(0.0);
         }
         barrier();

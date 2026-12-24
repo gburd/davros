@@ -3383,8 +3383,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     const size_t tbl_seqs = (size_t)(n_slots < max_rows ? n_slots : max_rows);
     m->meta = vk_buf_new(vk, m->tbl_off + (R + tbl_seqs * (size_t)m->max_blocks) * 4,
                          VK_BUF_UPLOAD);
-    if (!m->freq || !m->kc || (!m->vc && !m->mla) || !m->x || !m->xb || !m->q || !m->k || !m->v || !m->att ||
-        !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
+    if (!m->freq || !m->kc || (!m->vc && !m->mla) || !m->x || !m->xb || !m->q || !m->k || !m->v ||
+        !m->att || !m->hb || !m->hb2 || (m->last && (!m->logits || !m->logits_host)) ||
         ((!m->last || m->host) && !m->hidden_host) || !m->meta)
         FAIL("out of device memory (KV cache or scratch)");
     if (m->attn_kind == VK_ATTN_GQA && vk_model_set_attention(m, VK_ATTN_GQA) != 0)

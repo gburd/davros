@@ -688,7 +688,8 @@ static void paged_matches_contiguous(int kv_type) {
     TransformerWeights w;
     build_dense_ternary_model(&cfg, &w);
     KvPool pool;
-    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ 0, 8, 4, kv_type, NULL, 0 }) == TN_OK, "pool of 8 blocks of 4");
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ 0, 8, 4, kv_type, NULL, 0 }) == TN_OK,
+                "pool of 8 blocks of 4");
     static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
     RunState ref[2], pg[2];
     for (int i = 0; i < 2; i++) {
@@ -1353,7 +1354,8 @@ static void test_qwen3moe_paged_matches_contiguous(void) {
     MoEConfig mc;
     build_qwen3moe_ternary_model(&cfg, &w, &mc);
     KvPool pool;
-    TEST_ASSERT(kv_pool_create(&pool, &cfg, &(KvPoolSpec){ Q3_HEAD_DIM, 8, 4, KV_TYPE_F32, NULL, 0 }) == TN_OK,
+    const KvPoolSpec wide = { Q3_HEAD_DIM, 8, 4, KV_TYPE_F32, NULL, 0 };
+    TEST_ASSERT(kv_pool_create(&pool, &cfg, &wide) == TN_OK,
                 "pool of 8 blocks of 4, wide rows");
     static const int tab[2][4] = { { 6, 1, 3, 0 }, { 2, 7, 5, 4 } };
     RunState ref[2], pg[2];

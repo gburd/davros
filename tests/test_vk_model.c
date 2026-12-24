@@ -2487,7 +2487,8 @@ static void part23_paged(VkCtx *vk, LoadedModel *M) {
             if (ok) same &= memcmp(out[0], out[1], (size_t)2 * V * sizeof(float)) == 0;
         }
         TEST_ASSERT(ok, "paged KV: both models ran");
-        printf("  paged KV, attention %s: %s\n", kind ? "gqa" : "head", same ? "same bits" : "differ");
+        printf("  paged KV, attention %s: %s\n", kind ? "gqa" : "head",
+               same ? "same bits" : "differ");
         TEST_ASSERT(same, "paged KV: logits bit-identical to the fixed table");
         /* The blocks are the table's, not the slot's: slot 1's row with slot 0's table (a
          * shared prefix) gives slot 0's next logits. */

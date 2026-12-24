@@ -95,7 +95,8 @@ void main() {
         for (uint i = lid; i < nt * G; i += LOCAL) {
             uint t = i / G, g = i % G;
             float s = 0.0;
-            uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems, p.kv_ofs, kvh, HD);
+            uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems,
+                                         p.kv_ofs, kvh, HD);
             uint64_t kb = p.kc + base * esz, ksb = p.kcs + base / 16u;
             [[unroll]] for (uint d = 0; d < h4; d++)
                 s += dot(qv[g][d], kv_k4(kb, ksb, d, (t0 + t) % KV_BS, KV_BS, KVT));
@@ -118,8 +119,10 @@ void main() {
         barrier();
         if (team < nteam)
             for (uint t = team; t < nt; t += nteam) {
-                uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems, p.kv_ofs, kvh, HD);
-                vec4 vv = kv_v4(p.vc + base * esz, p.vcs + base / 16u, dl, (t0 + t) % KV_BS, h4, KVT);
+                uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems,
+                                             p.kv_ofs, kvh, HD);
+                vec4 vv = kv_v4(p.vc + base * esz, p.vcs + base / 16u, dl,
+                                (t0 + t) % KV_BS, h4, KVT);
                 [[unroll]] for (uint g = 0; g < G; g++) acc[g] += sc[g][t] * vv;
             }
         barrier();
