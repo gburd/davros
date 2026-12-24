@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: matmul_cm clamps its activations as vec4 (wip/w9-gpuvk5, master test failure)
+
+- What: matmul_cm.comp's As loads clamp each vec4 of activations to +-65504 once, then convert
+  its elements to f16, instead of clamping each element inside the conversion.
+- Why: since c22fdd357 (the clamp), test_vk_ops dies with SIGSEGV on NVIDIA A10Gs with driver
+  620.70.10: 20 of 20 runs on one g5.xlarge, 4 of 17 and later 8 of 8 on another. The crashing
+  thread is the driver's own background compile (started by libnvidia-eglcore; in
+  libnvidia-gpucomp under libnvidia-glvkspirv `_nv002nvvm`), after vkCreateComputePipelines
+  has returned and while the test goes on with other work. davros creates every pipeline from
+  one thread, so a lock around pipeline creation would not help. The parent of c22fdd357 ran 6
+  of 6 there, c22fdd357 and every later Vulkan commit crashed 6 of 6.
+- Trigger, on master's tree, 8 runs each: master crashed 8; without the shader's clamp 0 (the
+  two planted 1e5 checks fail, as they should); without the test's planted 1e5 block 8;
+  DAVROS_VK_IDOT=0 (no matvec_q8, no matmul_kq_cm) 8; DAVROS_VK_NO_COOPMAT=1 (no matmul_cm) 0.
+  So it is the shader text, not the test's values.
+- Forms (8 runs each, then 20 on each of two instances for the clean ones, master in the same
+  rounds crashing 4 of 4 on each): float16_t(clamp(x[e])) per element (master) 8 of 8;
+  float16_t(min(max(x[e]))) 7 of 8; f16vec4(clamp(vec4)) 8 of 8; clamp(vec4) then
+  float16_t(x[e]) 0 of 8, 0 of 20, 0 of 20 (this change); float16_t(x[e]) with an infinite
+  result set to +-65504 0 of 8, 0 of 20, 0 of 20 (more instructions, not taken).
+- Bits: matmul_cm's outputs equal master's byte for byte on the A10G (both tiles, F32 and F16
+  weights, inputs at and past 65504). llvmpipe and the UHD 630 have no cooperative matrices and
+  build no matmul_cm, so nothing changes there.
+- Affected: src/gpu/shaders/matmul_cm.comp only.
+
 ### 2026-12-24: test_ov_graph's module link builds on illumos (wip/w9-plat9, row 4-48)
 
 - What: the Makefile rule for build/ov/ov_graph_defs.so (the OpenVINO graph builder linked as

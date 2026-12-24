@@ -50,10 +50,14 @@ void main() {
             }
             // Saturated, as the CUDA module's half_sat: an activation past f16's range (a
             // residual that a model's own outlier channels or a planted sink drive past 65504)
-            // would become inf and the tile's output NaN.
+            // would become inf and the tile's output NaN. Clamped as vec4: NVIDIA's 620.70
+            // compiler crashes in a background thread after building this shader with a
+            // scalar clamp (or min/max) per element ahead of each conversion.
+            x0 = clamp(x0, vec4(-65504.0), vec4(65504.0));
+            x1 = clamp(x1, vec4(-65504.0), vec4(65504.0));
             [[unroll]] for (uint e = 0; e < 4; e++) {
-                As[xr * SK + xk + e] = float16_t(clamp(x0[e], -65504.0, 65504.0));
-                As[xr * SK + xk + 4 + e] = float16_t(clamp(x1[e], -65504.0, 65504.0));
+                As[xr * SK + xk + e] = float16_t(x0[e]);
+                As[xr * SK + xk + 4 + e] = float16_t(x1[e]);
             }
         }
         for (uint i = lid; i < BN * (BK / 16u); i += LOCAL) {         // W: 16 elements per item
