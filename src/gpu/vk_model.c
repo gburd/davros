@@ -12,6 +12,7 @@
 #include "transformer/gemma4.h"
 #include "transformer/qwen4.h"
 #include "transformer/qwen4_qsa.h"
+#include "transformer/nemotron_h.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -225,7 +226,7 @@ typedef struct { uint64_t x, xq; uint32_t n, rows; } PQuant;
 typedef struct { uint64_t x, w, out, xq; uint32_t n, rows; float eps; } PRmsQ8;
 typedef struct {
     uint64_t x, out, hist, kern, pos, slot;
-    uint32_t rows, C, K, li, nlin;
+    uint32_t rows, C, K, li, nlin, gated;
 } PQ35Conv;
 typedef struct {
     uint64_t xc, z, beta, alpha, st, out, a, dtb, nw, pos, slot;
@@ -479,6 +480,12 @@ typedef struct {
     int    lin, li;
     VkBuf *lqkv, *lz, *la, *lb, *lout, *lconv, *lssm_a, *ldtb, *lnorm;
     int    tqkv, tz, ta, tb, tout;
+    /* An LFM2 short-conv layer (sc; si its index among the part's, for scs): in_proj [3 dim]
+     * x [dim], out_proj [dim] x [dim] in their shader types and the taps [dim][K]. It holds
+     * no KV (kvd 0). */
+    int    sc, si;
+    VkBuf *sc_in, *sc_out, *sc_conv;
+    int    tsin, tsout;
     /* Qwen4's indexer on a full layer (qsa; qi its index among the part's indexers, for
      * qsa_raw and qsa_pool): its key and query projections and their norms [qsa_d]. */
     int    qsa, qi;
@@ -677,6 +684,12 @@ struct VkModel {
     int q35, n_lin, nkh, nv, ss, ck, conv, vd;
     VkBuf *rs, *cs, *sqkv, *sconv, *sz, *sbeta, *salpha, *score, *qg;
     VkPipe *p_q35_conv, *p_q35_delta, *p_q35_gate;
+    /* LFM2's short convolutions (record_sconv; MoEConfig.sconv_layers): the part's n_sc conv
+     * layers of sc_k taps, each slot's history scs [slot][n_sc][sc_k - 1][dim] (b * x, as
+     * NemotronHState.sconv), and the step's in_proj rows sbcx [rows][3 dim] and conv output
+     * sco [rows][dim]. q35_conv.comp runs the conv in its gated mode. */
+    int n_sc, sc_k;
+    VkBuf *scs, *sbcx, *sco;
     /* Draft rows' undo (vk_model_seq_arm, vk_model_seq_settle). rb_n[s] > 0: slot s's rows
      * at positions [rb_p0[s], rb_p0[s] + rb_n[s]) in the next step are drafts; that step
      * copies the slot's rs and cs into rb_snap ([slot][rs | cs], q35_state_bytes a slot)
@@ -785,10 +798,16 @@ static int q35_lin(const MoEConfig *mc, int l) {
     return mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l);
 }
 
+/* Whether layer l keeps no attention KV for its mixer's sake: a Gated DeltaNet layer or an
+ * LFM2 short convolution (both keep a per-slot state instead). */
+static int no_kv_mixer(const MoEConfig *mc, int l) {
+    return q35_lin(mc, l) || moe_layer_is_sconv(mc, l);
+}
+
 /* Layer l's KV elements per position: its heads x width (none for a Gated
  * DeltaNet layer or a layer that reads an earlier layer's KV). */
 static size_t layer_kv_elems(const Config *cfg, const MoEConfig *mc, int l) {
-    if (q35_lin(mc, l) || config_kv_source(cfg, l) != l) return 0;
+    if (no_kv_mixer(mc, l) || config_kv_source(cfg, l) != l) return 0;
     return (size_t)layer_nk(cfg, mc, l) * (size_t)layer_hd(cfg, mc, l);
 }
 
@@ -1109,6 +1128,38 @@ const char *vk_model_supported(const Config *cfg, const TransformerWeights *w, c
     return vk_model_supported_split(cfg, w, mc, NULL);
 }
 
+/* Whether a weight type runs as a dense projection on the GPU (upload_w's forms). */
+static int proj_type_ok(int t) {
+    return t == WEIGHT_TYPE_F32 || t == WEIGHT_TYPE_F16 || t == WEIGHT_TYPE_BF16 ||
+           t == WEIGHT_TYPE_Q8_0 || t == WEIGHT_TYPE_Q8_0_R16 || t == WEIGHT_TYPE_Q4K ||
+           t == WEIGHT_TYPE_Q4K_X8 || t == WEIGHT_TYPE_Q6K || vk_q8_0_source_type(t) >= 0;
+}
+
+/* Dense LFM2's short-conv layers as record_sconv takes them, or why not: the hybrid stack's
+ * layers in the loader's standard views (lfm2_layer_views), every layer marked a short
+ * conv in sconv_layers one, taps q35_conv.comp holds in registers (2 to 8). */
+static const char *sconv_supported(const Config *cfg, const TransformerWeights *w,
+                                   const MoEConfig *mc) {
+    const NemotronHWeights *nw = w->nemo;
+    if (!nw || nw->ink || nw->n_layers != cfg->n_layers || cfg->n_layers > 64)
+        return "an LFM2 model without its layer views is not one the GPU path knows";
+    if (nw->conv_len < 2 || nw->conv_len > 8)
+        return "an LFM2 short convolution of other than 2 to 8 taps is not on the GPU path";
+    if (nw->head_dim != cfg->dim / cfg->n_heads || nw->n_kv_heads != cfg->n_kv_heads)
+        return "an LFM2 attention shape the GPU path does not know";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const NemoLayer *L = &nw->layers[l];
+        if ((L->kind == NEMO_SHORTCONV) != moe_layer_is_sconv(mc, l) ||
+            (L->kind != NEMO_SHORTCONV && L->kind != NEMO_ATTN) || !L->ffn.gate ||
+            L->ffn.router)
+            return "an LFM2 layer the GPU path does not know";
+        if (L->kind == NEMO_SHORTCONV &&
+            (!proj_type_ok(L->conv.in_type) || !proj_type_ok(L->conv.out_type)))
+            return "an LFM2 short-conv projection type the GPU does not read";
+    }
+    return NULL;
+}
+
 /* MLA's attention scale, mla_attention.c's mla_kq_scale (llama.cpp deepseek2.cpp's kq_scale):
  * mscale^2 / sqrt(nope + rope), with mscale = 1 + rope_yarn_log_mul ln(1 / freq_scale) under
  * YaRN, else 1. This must stay identical to the CPU's. */
@@ -1156,9 +1207,14 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
                                      const MoEConfig *mc, const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host) return "the Vulkan module was not given the host's helpers";
-    if (w->q35_is_q2_0_model || (mc && (mc->is_ssm || mc->is_nemotron_h || mc->is_rwkv7)))
-        return "only attention models with dense or routed-expert FFNs, and Qwen3.5/3.6's "
-               "Gated DeltaNet, run on the GPU";
+    if (w->q35_is_q2_0_model ||
+        (mc && (mc->is_ssm || (mc->is_nemotron_h && !mc->sconv_layers) || mc->is_rwkv7)))
+        return "only attention models with dense or routed-expert FFNs, Qwen3.5/3.6's "
+               "Gated DeltaNet and LFM2's short convolutions run on the GPU";
+    if (mc && mc->sconv_layers) {
+        const char *why = sconv_supported(cfg, w, mc);
+        if (why) return why;
+    }
     if (mc && mc->has_mla) {
         const char *why = mla_supported(cfg, w, mc);
         if (why) return why;
@@ -1265,7 +1321,7 @@ const char *vk_model_supported_split(const Config *cfg, const TransformerWeights
         /* V from K's projection (Gemma 4's global layers: record_step copies K into V) is
          * the wide-head attention's, qwen3moe_attention.c's. A Gated DeltaNet layer has
          * no attention projections. */
-        if (!w->wv[l] && !(mc && (mc->has_qk_norm || mc->has_mla)) && !q35_lin(mc, l))
+        if (!w->wv[l] && !(mc && (mc->has_qk_norm || mc->has_mla)) && !no_kv_mixer(mc, l))
             return "a layer without attn_v outside the wide-head attention";
         if (w->ffn_norm_b && w->ffn_norm_b[l])
             return "FFN-norm biases (StarCoder2) are not on the GPU path yet";
@@ -1967,6 +2023,19 @@ static int upload_linear(VkModel *m, Layer *y, int l, int q5) {
     return y->lconv && y->lssm_a && y->ldtb && y->lnorm ? 0 : -1;
 }
 
+/* LFM2's short-conv layer l into y (y->sc set): in_proj and out_proj in their shader types
+ * and the F32 taps. 0, or -1 when an upload failed. */
+static int upload_sconv(VkModel *m, Layer *y, int l, int q5) {
+    const NemoShortConv *C = &m->w->nemo->layers[l].conv;
+    const int dim = m->dim;
+    y->tsin = map_type(C->in_type, q5);
+    y->tsout = map_type(C->out_type, q5);
+    y->sc_in = upload_w(m, C->in_proj, C->in_type, y->tsin, dim, 3 * dim);
+    y->sc_out = upload_w(m, C->out_proj, C->out_type, y->tsout, dim, dim);
+    y->sc_conv = upload(m, C->conv, (size_t)dim * (size_t)m->sc_k * 4);
+    return y->sc_in && y->sc_out && y->sc_conv ? 0 : -1;
+}
+
 /* Qwen4's mixers (each layer's attention and FFN mixer, then the head's: norm [hc * dim],
  * down [hc * dim -> lr + hc, the head's lr], up [lr -> hc * dim]) and the n-gram
  * embedding's key and value projections, norms and conv taps, in their shader types (the
@@ -2082,7 +2151,7 @@ void vk_model_free(VkModel *m) {
                         y->lqkv, y->lz, y->la, y->lb, y->lout, y->lconv, y->lssm_a, y->ldtb,
                         y->lnorm, y->xk, y->xq, y->xkn, y->xqn, y->pg, y->pp, y->ppn, y->psb,
                         y->mqn, y->mqp, y->mqa, y->mqa_n, y->mla_l, y->mla_p, y->mla_n, y->mkb,
-                        y->mvb };
+                        y->mvb, y->sc_in, y->sc_out, y->sc_conv };
         for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
         free(y->slot_of);
         free(y->ex_of);
@@ -2102,6 +2171,7 @@ void vk_model_free(VkModel *m) {
                     m->st_host[1], m->st_dev[0], m->st_dev[1], m->c_pick, m->c_wgt, m->xa,
                     m->c_stage, m->shy, m->shl, m->g4a, m->g4b, m->rs, m->cs, m->sqkv, m->sconv,
                     m->sz, m->sbeta, m->salpha, m->score, m->qg, m->rb_snap, m->rb_rec, m->rb_ple,
+                    m->scs, m->sbcx, m->sco,
                     m->res, m->xn, m->lo, m->lrb, m->gate, m->inj, m->ple_key, m->ple_val,
                     m->ple_nk, m->ple_nq, m->ple_nc, m->ple_conv, m->ple_hist, m->pemb, m->pkey,
                     m->pval, m->pgv, m->pcn, m->qsa_raw, m->qsa_pool, m->qsa_kr, m->qsa_q,
@@ -2452,7 +2522,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     }
     /* A caller that lost the MoEConfig (a DvPartSpec built without .mc)
      * would size Qwen3's heads as dim/n_heads and skip the experts. */
-    if (!mc && (w->moe_gate_w || (w->qwen3moe_attn_q_norm && w->qwen3moe_attn_q_norm[l0]))) {
+    if (!mc && (w->moe_gate_w || w->nemo ||
+                (w->qwen3moe_attn_q_norm && w->qwen3moe_attn_q_norm[l0]))) {
         if (err && err_cap) snprintf(err, err_cap, "this model needs its MoEConfig (DvPartSpec.mc)");
         return NULL;
     }
@@ -2493,6 +2564,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->vd = mc->ssm_inner_size; m->conv = 2 * m->nkh * m->ss + m->vd;
         for (int l = l0; l < l1; l++) m->n_lin += q35_lin(mc, l);
     }
+    for (int l = l0; mc && mc->sconv_layers && l < l1; l++) m->n_sc += moe_layer_is_sconv(mc, l);
+    if (m->n_sc > 0) m->sc_k = w->nemo->conv_len;
     if (mc && mc->has_mla) {
         m->mla = 1;
         m->mla_lora = mc->kv_lora_rank; m->mla_rope = mc->qk_rope_head_dim;
@@ -2777,6 +2850,12 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                               1);
     m->p_qk_norm = vk_pipe_new(vk, VKS_QK_NORM, VKS_QK_NORM_LEN, (uint32_t)sizeof(PQkNorm), local, 1);
     vk_pipe_set_name(m->p_qk_norm, "qk_norm");
+    if (m->n_sc > 0 && !m->q35) {
+        m->p_q35_conv = vk_pipe_new(vk, VKS_Q35_CONV, VKS_Q35_CONV_LEN, (uint32_t)sizeof(PQ35Conv),
+                                    local, 1);
+        if (!m->p_q35_conv) FAIL("could not create the compute pipelines");
+        vk_pipe_set_name(m->p_q35_conv, "q35_conv");
+    }
     if (m->q35) {
         const uint32_t ss_spec[2] = { (uint32_t)m->ss, (uint32_t)m->ss };
         m->p_q35_conv = vk_pipe_new(vk, VKS_Q35_CONV, VKS_Q35_CONV_LEN, (uint32_t)sizeof(PQ35Conv),
@@ -2924,15 +3003,18 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         !m->p_scale || !m->p_lora_a || !m->p_lora_b || !m->p_steer)
         FAIL("could not create the compute pipelines");
     int dim = m->dim, hid = m->hidden, kvd = m->kv_dim, qd = m->qd;
-    for (int i = 0, nl = 0, nx = 0; i < m->n_layers; i++) {
+    for (int i = 0, nl = 0, nx = 0, ns = 0; i < m->n_layers; i++) {
         Layer *y = &m->L[i];
         int l = l0 + i;   /* the model's layer */
         const int q5 = vk_q5k_native(m->vk);
         y->lin = q35_lin(mc, l);
         if (y->lin) y->li = nl++;
+        y->sc = moe_layer_is_sconv(mc, l);
+        if (y->sc) y->si = ns++;
         y->qsa = m->qsa_layers > 0 && !y->lin;
         if (y->qsa) y->qi = nx++;
-        if (y->lin && upload_linear(m, y, l, q5) != 0)
+        if ((y->lin && upload_linear(m, y, l, q5) != 0) ||
+            (y->sc && upload_sconv(m, y, l, q5) != 0))
             FAIL("out of device memory uploading the weights");
         y->tq = map_type(w->wq_type[l], q5); y->tk = map_type(w->wk_type[l], q5);
         y->tv = map_type(w->wv_type[l], q5); y->to = map_type(w->wo_type[l], q5);
@@ -2944,7 +3026,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         if (q5 && (!m->p_matvec_kq5[0] || !m->p_matmul_kq_cm[3]) &&
             (y->tq == WT_Q5K || y->tk == WT_Q5K || y->tv == WT_Q5K || y->to == WT_Q5K ||
              y->t1 == WT_Q5K || y->t2 == WT_Q5K || y->t3 == WT_Q5K || y->tqkv == WT_Q5K ||
-             y->tz == WT_Q5K || y->ta == WT_Q5K || y->tb == WT_Q5K || y->tout == WT_Q5K))
+             y->tz == WT_Q5K || y->ta == WT_Q5K || y->tb == WT_Q5K || y->tout == WT_Q5K ||
+             (y->sc && (y->tsin == WT_Q5K || y->tsout == WT_Q5K))))
             FAIL("Q5_K kept native needs matvec_kq5 and matmul_kq_cm_q5k, which this part "
                  "did not build");
         /* The layer's own attention shape (Gemma 4: per-layer widths and KV heads); kind 1
@@ -2953,7 +3036,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         y->hd = layer_hd(cfg, mc, l);
         y->nk = layer_nk(cfg, mc, l);
         y->qd = m->nq * y->hd;
-        y->kvd = y->lin || config_kv_source(cfg, l) != l ? 0 : y->nk * y->hd;
+        y->kvd = y->lin || y->sc || config_kv_source(cfg, l) != l ? 0 : y->nk * y->hd;
         y->kv_src = config_kv_source(cfg, l) != l ? config_kv_source(cfg, l) - l0 : -1;
         y->kind = m->p_attn_s && y->hd == hd1 && y->nk == nk1;
         if (!y->kind && (y->hd != hd0 || y->nk != nk0))
@@ -2964,7 +3047,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         const int wqd = m->q35 ? 2 * y->qd : y->qd;
         if (m->mla) {
             if (upload_mla(m, y, l, q5) != 0) FAIL("out of device memory uploading MLA's weights");
-        } else if (!y->lin) {
+        } else if (!y->lin && !y->sc) {
             y->wq = upload_proj(m, y, 0, w->wq[l], w->wq_type[l], y->tq, dim, wqd,
                                 tscale(w->sq, l));
             if (y->kvd > 0)
@@ -3073,6 +3156,8 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         }
         if (y->lin)
             m->wt_mask |= 1u << y->tqkv | 1u << y->tz | 1u << y->ta | 1u << y->tb | 1u << y->tout;
+        else if (y->sc)
+            m->wt_mask |= 1u << y->tsin | 1u << y->tsout;
         else if (!m->mla)   /* MLA's types: upload_mla */
             m->wt_mask |= 1u << y->tq | (y->wk ? 1u << y->tk : 0u) | (y->wv ? 1u << y->tv : 0u) |
                           1u << y->to;
@@ -3082,8 +3167,12 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         const int lt[7] = { w->wq_type[l], w->wk_type[l], w->wv_type[l], w->wo_type[l],
                             w->w1_type[l], w->w2_type[l], w->w3_type[l] };
         for (int k = 0; k < (dense ? 7 : 4); k++) m->q5k_n += lt[k] == WEIGHT_TYPE_Q5K;
+        if (y->sc) {
+            const NemoShortConv *C = &w->nemo->layers[l].conv;
+            m->q5k_n += (C->in_type == WEIGHT_TYPE_Q5K) + (C->out_type == WEIGHT_TYPE_Q5K);
+        }
         m->q5k_own = q5;
-        if ((!y->lin && !m->mla &&
+        if ((!y->lin && !y->sc && !m->mla &&
              (!y->wq || (y->kvd > 0 && !y->wk) || (y->kvd > 0 && w->wv[l] && !y->wv) ||
               !y->wo)) ||
             (!y->moe && (!y->w1 || !y->w2 || !y->w3)) ||
@@ -3216,6 +3305,14 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
             (m->mla_ql > 0 && !m->mqr) ||
             !m->mpick)
             FAIL("out of device memory (MLA scratch)");
+    }
+    if (m->n_sc > 0) {
+        /* sconv_state_bytes per slot: scs. */
+        m->scs = scratch(m, (size_t)n_slots * (size_t)m->n_sc * (size_t)(m->sc_k - 1) *
+                                (size_t)dim * 4);
+        m->sbcx = scratch(m, R * 3 * (size_t)dim * 4);
+        m->sco = scratch(m, R * (size_t)dim * 4);
+        if (!m->scs || !m->sbcx || !m->sco) FAIL("out of device memory (short-conv state)");
     }
     if (m->q35) {
         /* q35_state_bytes per slot: these two. */
@@ -3517,6 +3614,12 @@ static size_t layer_dev_bytes(const Config *cfg, const TransformerWeights *w, co
     /* Step 1: the projections, as upload_proj stores them (a Gated
      * DeltaNet layer's: upload_linear's). */
     if (lin) b += q35_linear_dev_bytes(w, mc, l, dim, q5k);
+    if (moe_layer_is_sconv(mc, l)) {   /* upload_sconv's */
+        const NemoShortConv *C = &w->nemo->layers[l].conv;
+        b += device_weight_bytes(map_type(C->in_type, q5k), dim, 3 * dim);
+        b += device_weight_bytes(map_type(C->out_type, q5k), dim, dim);
+        b += (size_t)dim * (size_t)w->nemo->conv_len * 4;
+    }
     const int mla = mc && mc->has_mla;
     if (mla) b += mla_dev_bytes(w, mc, l, dim, cfg->n_heads, q5k);
     for (int i = 0; i < 7; i++) {
@@ -3722,6 +3825,13 @@ size_t vk_model_fixed_bytes(const VkCtx *vk, const Config *cfg, const Transforme
         total += (size_t)n_slots * lin * VK_Q35_RB_ROWS *
                  (conv + 2 * (size_t)mc->ssm_time_step_rank) * 4;
         total += R * (2 * conv + 2 * q35vd + 2 * (size_t)mc->ssm_time_step_rank + 2 * qd) * 4;
+    }
+    /* LFM2: each slot's short-conv history and the conv layers' rows (sbcx, sco). */
+    if (mc && mc->sconv_layers) {
+        size_t sc = 0;
+        for (int l = l0; l < l1; l++) sc += (size_t)moe_layer_is_sconv(mc, l);
+        total += (size_t)n_slots * sc * (size_t)(w->nemo->conv_len - 1) * dim * 4;
+        total += R * 4 * dim * 4;
     }
     if (!vk || vk_has_idot(vk)) {
         size_t wide = hid > dim ? hid : dim;
@@ -4517,7 +4627,7 @@ static void record_linear(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     /* Step 2: the causal conv1d + SiLU, a thread per channel. */
     PQ35Conv pc = { vk_buf_addr(m->sqkv), vk_buf_addr(m->sconv), vk_buf_addr(m->cs),
                     vk_buf_addr(y->lconv), pos_addr, slot_addr, (uint32_t)n,
-                    (uint32_t)m->conv, (uint32_t)m->ck, (uint32_t)y->li, (uint32_t)m->n_lin };
+                    (uint32_t)m->conv, (uint32_t)m->ck, (uint32_t)y->li, (uint32_t)m->n_lin, 0 };
     vk_dispatch(m->vk, m->p_q35_conv, &pc, (uint32_t)(m->conv + LOCAL - 1) / LOCAL, 1, 1);
     vk_barrier(m->vk);
     /* Step 3: the recurrence and the gated norm, a workgroup per v-head. */
@@ -4532,6 +4642,26 @@ static void record_linear(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     /* Step 4: x += out . core. */
     quant_x(m, m->score, m->vd, n, reads_xq(m, y->tout, n));
     mm(m, y->lout, y->tout, m->score, m->x, m->vd, dim, n, n, 1);
+    vk_barrier(m->vk);
+}
+
+/* An LFM2 short-conv layer for n rows (nemotron_h.c's shortconv_rows): [b | c | x] =
+ * in_proj(rmsnorm(x)), then x += out_proj(c * conv(b * x)). q35_conv.comp's gated mode runs
+ * the conv a thread a channel and carries each slot's history in scs; a row at position 0
+ * starts from zeros, so no host op resets a slot. */
+static void record_sconv(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
+                         uint64_t slot_addr) {
+    const int dim = m->dim;
+    block_in(m, y->rms_att, n, reads_xq(m, y->tsin, n));
+    mm(m, y->sc_in, y->tsin, m->xb, m->sbcx, dim, 3 * dim, n, n, 0);
+    vk_barrier(m->vk);
+    PQ35Conv pc = { vk_buf_addr(m->sbcx), vk_buf_addr(m->sco), vk_buf_addr(m->scs),
+                    vk_buf_addr(y->sc_conv), pos_addr, slot_addr, (uint32_t)n, (uint32_t)dim,
+                    (uint32_t)m->sc_k, (uint32_t)y->si, (uint32_t)m->n_sc, 1 };
+    vk_dispatch(m->vk, m->p_q35_conv, &pc, (uint32_t)(dim + LOCAL - 1) / LOCAL, 1, 1);
+    vk_barrier(m->vk);
+    quant_x(m, m->sco, dim, n, reads_xq(m, y->tsout, n));
+    mm(m, y->sc_out, y->tsout, m->sco, m->x, dim, dim, n, n, 1);
     vk_barrier(m->vk);
 }
 
@@ -4903,6 +5033,7 @@ unsigned vk_model_extras(const VkModel *m, const char *why[2]) {
                                "part (host FFN) yet"
                    : m->q4 || m->q35 ? "LoRA adapters and steering do not run on Qwen3.5 or "
                                        "Qwen4 (nor on the CPU)"
+                   : m->n_sc ? "LoRA adapters and steering do not run on LFM2 (nor on the CPU)"
                    : m->g4_pw > 0 || m->w->g4 ? "LoRA adapters and steering do not run on a "
                                                 "Vulkan Gemma 4 part yet"
                    : m->mla ? "LoRA adapters and steering do not run on a Vulkan MLA "
@@ -5000,8 +5131,9 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
     /* Gemma 3's sliding layers: their own base over the whole head, no scaling
      * (qwen3moe_attention.c's q3_rope_rotate). */
     const int own = swa && m->freq_swa;
-    /* Qwen3.5 rotates its partial width in NEOX pairs, unscaled (rope_apply_neox_partial). */
-    const int plain = own || m->q35;
+    /* Qwen3.5 rotates its partial width in NEOX pairs, unscaled (rope_apply_neox_partial);
+     * LFM2 its whole head, unscaled (nemotron_h.c's attn_rows). */
+    const int plain = own || m->q35 || m->n_sc;
     PRope ro = { vk_buf_addr(m->q), vk_buf_addr(m->k), pos_addr,
                  vk_buf_addr(own ? m->freq_swa : m->freq), (uint32_t)n,
                  (uint32_t)m->nq, (uint32_t)nk, (uint32_t)hd,
@@ -5315,6 +5447,7 @@ static int record_step(VkModel *m, int n, const unsigned char *want, int split, 
         if (m->n_tap) record_tap(m, l, n);
         if (m->q4) record_q4_pre(m, y, l, n, split, chunk, pos_addr, slot_addr);
         else if (y->lin) record_linear(m, y, n, pos_addr, slot_addr);
+        else if (y->sc) record_sconv(m, y, n, pos_addr, slot_addr);
         else if (m->mla) record_mla(m, y, n, pos_addr, slot_addr);
         else record_attn(m, y, l, n, split, chunk, pos_addr, slot_addr);
         if (host_layer(m->host ? m->host->layers : NULL, m->l0 + l)) {
@@ -6674,7 +6807,8 @@ static int q35_rb_replay(VkModel *m, int slot, int rows) {
         vk_barrier(m->vk);
         PQ35Conv pc = { vk_buf_addr(m->sqkv), vk_buf_addr(m->sconv), vk_buf_addr(m->cs),
                         vk_buf_addr(y->lconv), pos_addr, slot_addr, (uint32_t)rows,
-                        (uint32_t)m->conv, (uint32_t)m->ck, (uint32_t)y->li, (uint32_t)m->n_lin };
+                        (uint32_t)m->conv, (uint32_t)m->ck, (uint32_t)y->li, (uint32_t)m->n_lin,
+                        0 };
         vk_dispatch(m->vk, m->p_q35_conv, &pc, (uint32_t)(m->conv + LOCAL - 1) / LOCAL, 1, 1);
         vk_barrier(m->vk);
         PQ35Delta pd = { vk_buf_addr(m->sconv), vk_buf_addr(m->sz), vk_buf_addr(m->sbeta),
@@ -6831,9 +6965,9 @@ static size_t kv_row_bytes(const VkModel *m, size_t n) {
 }
 
 int vk_model_kv_info(const VkModel *m, int *type, size_t *bytes_per_pos) {
-    /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. MLA's one row
+    /* Qwen3.5's and LFM2's state is not a per-position quantity: no checkpoint of it. MLA's one row
      * (K = V) has no export form yet. A paged model's slots name no KV. */
-    if (!m || m->q35 || m->mla || m->paged) return -1;
+    if (!m || m->q35 || m->n_sc || m->mla || m->paged) return -1;
     *type = m->kvt;
     *bytes_per_pos = 2u * kv_row_bytes(m, (size_t)m->pos_elems);
     return 0;
@@ -7005,11 +7139,11 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
 }
 
 int vk_model_kv_read(VkModel *m, int slot, int p0, int p1, void *dst) {
-    if (!m || m->q35 || m->mla) return -1;
+    if (!m || m->q35 || m->n_sc || m->mla) return -1;
     return kv_io(m, slot, p0, p1, (unsigned char *)dst, NULL);
 }
 
 int vk_model_kv_write(VkModel *m, int slot, int p0, int p1, const void *src) {
-    if (!m || m->q35 || m->mla) return -1;
+    if (!m || m->q35 || m->n_sc || m->mla) return -1;
     return kv_io(m, slot, p0, p1, NULL, (const unsigned char *)src);
 }

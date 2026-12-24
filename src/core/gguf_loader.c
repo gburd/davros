@@ -2530,6 +2530,10 @@ TernaryError moe_config_from_gguf(MoEConfig *mc, const GGUFHeader *hdr) {
         const int nl = (int)gguf_meta_u32(hdr, MK2("block_count"), 0);
         for (int l = 0; l < nl; l++)
             mc->n_attn_layers += meta_array_at(hdr, MK2("attention.head_count_kv"), l) > 0;
+        if (strcmp(hdr->arch, "lfm2") == 0 && nl <= 64)
+            for (int l = 0; l < nl; l++)
+                if (meta_array_at(hdr, MK2("attention.head_count_kv"), l) == 0)
+                    mc->sconv_layers |= (uint64_t)1 << l;
         /* LFM2-MoE's routed layers (weights_from_gguf_nemotron_h); the
          * stack runs them itself (is_moe stays 0). */
         if (strcmp(hdr->arch, "lfm2moe") == 0) {
@@ -5117,6 +5121,32 @@ static TernaryError weights_from_gguf_inkling2(TransformerWeights *w, const Conf
     return load_bf16_embedding_and_output(w, cfg, hdr, store, 1);
 }
 
+/*
+ * Dense LFM2's layers in the standard per-layer arrays as well: each
+ * attention layer's projections and per-head Q/K norms (q35_attn_*_norm),
+ * every layer's norms and FFN, pointing at the hybrid stack's own tensors.
+ * The CPU runs LFM2 through w->nemo alone; the GPU modules read these, and
+ * a short-conv layer's mixer from w->nemo (wq .. wo stay NULL there).
+ */
+static void lfm2_layer_views(TransformerWeights *w, const NemotronHWeights *nw) {
+    for (int l = 0; l < nw->n_layers; l++) {
+        const NemoLayer *L = &nw->layers[l];
+        w->rms_att_weight[l] = (float *)L->norm;
+        w->rms_ffn_weight[l] = (float *)L->ffn.norm;
+        w->w1[l] = (tn_i8 *)L->ffn.gate, w->w1_type[l] = L->ffn.gate_type;
+        w->w3[l] = (tn_i8 *)L->ffn.up, w->w3_type[l] = L->ffn.up_type;
+        w->w2[l] = (tn_i8 *)L->ffn.down, w->w2_type[l] = L->ffn.down_type;
+        if (L->kind != NEMO_ATTN) continue;
+        const NemoAttnLayer *A = &L->attn;
+        w->wq[l] = (tn_i8 *)A->wq, w->wq_type[l] = A->wq_type;
+        w->wk[l] = (tn_i8 *)A->wk, w->wk_type[l] = A->wk_type;
+        w->wv[l] = (tn_i8 *)A->wv, w->wv_type[l] = A->wv_type;
+        w->wo[l] = (tn_i8 *)A->wo, w->wo_type[l] = A->wo_type;
+        w->q35_attn_q_norm[l] = (float *)A->q_norm;
+        w->q35_attn_k_norm[l] = (float *)A->k_norm;
+    }
+}
+
 static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Config *cfg,
                                                  const GGUFHeader *hdr, const MoEConfig *mc,
                                                  GGUFWeightStore *store) {
@@ -5296,6 +5326,7 @@ static TernaryError weights_from_gguf_nemotron_h(TransformerWeights *w, const Co
     const char *fn = arch_is_lfm2(hdr->arch) ? "token_embd_norm.weight" : "output_norm.weight";
     w->rms_final_weight = norm_to_f32(hdr, fn, (size_t)cfg->dim, store);
     if (!w->rms_final_weight) return TN_ERR_INVALID_WEIGHTS;
+    if (mc->sconv_layers) lfm2_layer_views(w, nw);
     return TN_OK;
 }
 

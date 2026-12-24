@@ -111,6 +111,11 @@ static const char *cpu_supported(const DvDevice *d, const Config *cfg,
         return "a Qwen3.5/3.6 (Gated DeltaNet) model does not run on the CPU's parts yet, so it "
                "does not split between the CPU and a GPU: it runs on a GPU only when the whole "
                "model fits there, else on the CPU (--device cpu)";
+    /* So with LFM2's short convolutions (their state per sequence). */
+    if (mc && mc->sconv_layers)
+        return "an LFM2 model (short convolutions) does not run on the CPU's parts yet, so it "
+               "does not split between the CPU and a GPU: it runs on a GPU only when the whole "
+               "model fits there, else on the CPU (--device cpu)";
     /* A part's slots hold KV for its own layers only: the generic cache and
      * the wide-head one (cpu_part_create) are indexed so; MLA's latent
      * cache and recurrent state are not yet, and shared experts are not

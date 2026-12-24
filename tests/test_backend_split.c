@@ -260,8 +260,9 @@ static void test_cpu_refusals(void) {
     MoEConfig moe = mc;
     moe.is_moe = true;
     TEST_ASSERT(cpu->supported(NULL, &c, &w, &moe) == NULL, "CPU part: routed experts run");
-    static const struct { int shared, mla, lin; const char *what; } bad[] = {
-        { 1, 0, 0, "shared experts" }, { 0, 1, 0, "MLA" }, { 0, 0, 1, "linear attention" },
+    static const struct { int shared, mla, lin, sconv; const char *what; } bad[] = {
+        { 1, 0, 0, 0, "shared experts" }, { 0, 1, 0, 0, "MLA" },
+        { 0, 0, 1, 0, "linear attention" }, { 0, 0, 0, 1, "LFM2's short convolutions" },
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         MoEConfig m = mc;
@@ -269,9 +270,15 @@ static void test_cpu_refusals(void) {
         m.n_shared_experts = bad[i].shared;
         m.has_mla = bad[i].mla;
         m.has_linear_attn = bad[i].lin;
+        m.sconv_layers = bad[i].sconv ? 0x5u : 0u;
         char what[96];
         snprintf(what, sizeof(what), "CPU part: %s refused", bad[i].what);
-        TEST_ASSERT(cpu->supported(NULL, &c, &w, &m) != NULL, what);
+        const char *why = cpu->supported(NULL, &c, &w, &m);
+        TEST_ASSERT(why != NULL, what);
+        /* LFM2's reason names the model and where it runs instead (Qwen3.5's form). */
+        if (bad[i].sconv)
+            TEST_ASSERT(why && strstr(why, "LFM2") && strstr(why, "whole model fits"),
+                        "CPU part: LFM2's refusal says it runs whole on the GPU or on the CPU");
     }
     char err[256] = "";
     DvDevice *d = cpu->open(0, err, sizeof(err));

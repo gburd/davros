@@ -442,7 +442,9 @@ const char *batch_core_spec_refusal(const MoEConfig *mc, const BatchCoreOptions 
     int tap[DFLASH_MAX_TAPS], n;
     const char *tw = part_taps(opt, tap, &n);
     if (tw) return tw;
-    if (!moe_is_recurrent(mc)) return NULL;
+    /* A state the CPU cannot step back either (LFM2's short convolutions) drafts nothing
+     * anywhere: spec_ok says so, with no device reason. */
+    if (!moe_is_recurrent(mc) || !transformer_spec_rollback(mc)) return NULL;
     if (opt->n_parts > 1 || opt->routes > 1)
         return "speculative decoding is off: a recurrent model (Qwen3.5/3.6, Qwen4) drafts on a "
                "GPU only when one part holds every layer (row 5-266)";

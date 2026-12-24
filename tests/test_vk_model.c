@@ -63,6 +63,7 @@
 #include "transformer/gemma4.h"
 #include "transformer/gemma3n.h"
 #include "transformer/moe_router.h"
+#include "transformer/nemotron_h.h"
 #include "transformer/qwen4.h"
 
 #include <math.h>
@@ -185,6 +186,7 @@ static double rel_l2(const float *a, const float *b, int n) {
  * comparison measures the projections; test_vk_ops checks the K-quant
  * kernels themselves, the head's included. */
 static TransformerWeights R;
+static NemotronHWeights R_nemo;   /* LFM2: R's copy of the hybrid stack (lfm2_ref) */
 static int built;
 static tn_u16 *bf_head;   /* the K-quant head as BF16, shared with M's weights */
 static int ref_q5k;       /* the device keeps Q5_K (vk_q5k_native): dequantize, not Q8_0 */
@@ -270,6 +272,56 @@ static void ref_matrices(tn_i8 ***fs, int **ts, int L, const int *n, const int *
     }
 }
 
+/* LFM2 (row 5-271): the CPU runs the hybrid stack (w->nemo), not R's per-layer arrays, so
+ * R gets its own copy of the stack (R_nemo) reading R's reference forms: R's arrays (the
+ * loader's views, lfm2_layer_views) for attention and the FFNs, and for the short
+ * convolutions' in_proj and out_proj, which have no view, reference forms of their own. */
+static void lfm2_ref(const TransformerWeights *w, int dim) {
+    const NemotronHWeights *nw = w->nemo;
+    const int L = nw->n_layers;
+    R_nemo = *nw;
+    R_nemo.layers = (NemoLayer *)malloc((size_t)L * sizeof(NemoLayer));
+    tn_i8 **mat[2] = { (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *)),
+                       (tn_i8 **)calloc((size_t)L, sizeof(tn_i8 *)) };
+    int *ty[2] = { (int *)calloc((size_t)L, sizeof(int)), (int *)calloc((size_t)L, sizeof(int)) };
+    int *ns = (int *)calloc((size_t)L, sizeof(int)), *ds = (int *)calloc((size_t)L, sizeof(int));
+    TEST_ASSERT(R_nemo.layers && mat[0] && mat[1] && ty[0] && ty[1] && ns && ds,
+                "the LFM2 reference stack");
+    if (!R_nemo.layers || !mat[0] || !mat[1] || !ty[0] || !ty[1] || !ns || !ds) return;
+    memcpy(R_nemo.layers, nw->layers, (size_t)L * sizeof(NemoLayer));
+    for (int l = 0; l < L; l++) {
+        const NemoShortConv *C = &nw->layers[l].conv;
+        if (nw->layers[l].kind != NEMO_SHORTCONV) continue;
+        mat[0][l] = (tn_i8 *)C->in_proj; ty[0][l] = C->in_type;
+        mat[1][l] = (tn_i8 *)C->out_proj; ty[1][l] = C->out_type;
+    }
+    for (int k = 0; k < 2; k++) {
+        tn_i8 **m0 = mat[k];
+        int *t0 = ty[k];
+        for (int l = 0; l < L; l++) { ns[l] = dim; ds[l] = k ? dim : 3 * dim; }
+        ref_matrices(&mat[k], &ty[k], L, ns, ds);   /* new arrays out, the old ones ours */
+        free(m0);
+        free(t0);
+    }
+    for (int l = 0; l < L; l++) {
+        NemoLayer *Y = &R_nemo.layers[l];
+        if (Y->kind == NEMO_SHORTCONV) {
+            Y->conv.in_proj = (const uint8_t *)mat[0][l], Y->conv.in_type = ty[0][l];
+            Y->conv.out_proj = (const uint8_t *)mat[1][l], Y->conv.out_type = ty[1][l];
+        } else {
+            Y->attn.wq = (const uint8_t *)R.wq[l], Y->attn.wq_type = R.wq_type[l];
+            Y->attn.wk = (const uint8_t *)R.wk[l], Y->attn.wk_type = R.wk_type[l];
+            Y->attn.wv = (const uint8_t *)R.wv[l], Y->attn.wv_type = R.wv_type[l];
+            Y->attn.wo = (const uint8_t *)R.wo[l], Y->attn.wo_type = R.wo_type[l];
+        }
+        Y->ffn.gate = (const uint8_t *)R.w1[l], Y->ffn.gate_type = R.w1_type[l];
+        Y->ffn.up = (const uint8_t *)R.w3[l], Y->ffn.up_type = R.w3_type[l];
+        Y->ffn.down = (const uint8_t *)R.w2[l], Y->ffn.down_type = R.w2_type[l];
+    }
+    free(mat[0]); free(mat[1]); free(ty[0]); free(ty[1]); free(ns); free(ds);
+    R.nemo = &R_nemo;
+}
+
 static const TransformerWeights *cpu_weights(LoadedModel *M) {
     TransformerWeights *w = &M->weights;
     if (built) return built > 0 ? &R : w;
@@ -318,6 +370,12 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
             const int tk = k ? w->g4->proj_type[l] : w->g4->gate_type[l];
             kq |= tk == WEIGHT_TYPE_Q4K || tk == WEIGHT_TYPE_Q4K_X8 || tk == WEIGHT_TYPE_Q5K ||
                   tk == WEIGHT_TYPE_Q6K || vk_q8_0_source_type(tk) >= 0;
+        }
+        for (int k = 0; mc->sconv_layers && moe_layer_is_sconv(mc, l) && k < 2; k++) {
+            const NemoShortConv *C = &w->nemo->layers[l].conv;
+            const int tk = k ? C->out_type : C->in_type;
+            kq |= tk == WEIGHT_TYPE_Q4K || tk == WEIGHT_TYPE_Q5K || tk == WEIGHT_TYPE_Q6K ||
+                  vk_q8_0_source_type(tk) >= 0;
         }
     }
     if (!kq) return w;
@@ -431,10 +489,23 @@ static const TransformerWeights *cpu_weights(LoadedModel *M) {
         R.wcls_raw = NULL;
         R.wcls = bf;
     }
+    if (mc->sconv_layers) lfm2_ref(w, dim);
     built = 1;
     printf("  (K-quant projections: the CPU reference runs them dequantized to F32, and the\n"
            "   types the upload converts to Q8_0 as that Q8_0)\n");
     return &R;
+}
+
+/* Frees lfm2_ref's copies: the short convolutions' reference forms (R's arrays, which
+ * the rest of R_nemo reads, cpu_weights_free frees). */
+static void lfm2_ref_free(const TransformerWeights *w) {
+    for (int l = 0; R_nemo.layers && l < R_nemo.n_layers; l++) {
+        const NemoShortConv *C = &R_nemo.layers[l].conv, *O = &w->nemo->layers[l].conv;
+        if (C->in_proj != O->in_proj) free((void *)C->in_proj);
+        if (C->out_proj != O->out_proj) free((void *)C->out_proj);
+    }
+    free(R_nemo.layers);
+    memset(&R_nemo, 0, sizeof(R_nemo));
 }
 
 /* Frees cpu_weights' copies (before loaded_model_free; M's wcls goes back
@@ -494,6 +565,7 @@ static void cpu_weights_free(LoadedModel *M) {
         }
         if (bf_head && w->wcls == bf_head) w->wcls = NULL;
         free(bf_head);
+        if (R.nemo == &R_nemo) lfm2_ref_free(w);
     }
     built = 0;
 }
@@ -651,9 +723,9 @@ static void part17_window_sinks(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const
     TransformerWeights *ws[2] = { &M->weights, built > 0 ? &R : NULL };
     const int L = M->config.n_layers, dim = M->config.dim, nh = M->config.n_heads;
     const int sinks = M->moe_config.has_qk_norm;
-    if (M->moe_config.has_linear_attn || M->moe_config.has_mla) {
-        printf("  (Qwen3.5's and MLA's attention take no output bias, sinks or window on the CPU) "
-               "sliding window, sinks and output bias skipped\n");
+    if (M->moe_config.has_linear_attn || M->moe_config.has_mla || M->moe_config.sconv_layers) {
+        printf("  (Qwen3.5's, MLA's and LFM2's attention take no output bias, sinks or window on "
+               "the CPU) sliding window, sinks and output bias skipped\n");
         return;
     }
     float *bias = (float *)malloc((size_t)dim * sizeof(float));
@@ -837,10 +909,11 @@ static void part19_kv_io(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *t
     const Config *c = &M->config;
     const MoEConfig *mc = &M->moe_config;
     char err[256] = "";
-    if (mc->has_linear_attn || mc->has_mla) {
+    if (mc->has_linear_attn || mc->has_mla || mc->sconv_layers) {
         /* Qwen3.5 (row 5-215): a slot is its full layers' KV and its recurrent state and
-         * conv history; a per-position export would hand a caller half of it, so the part
-         * refuses kv_info, kv_read and kv_write (the host then keeps no checkpoint). MLA's
+         * conv history (LFM2: its short convolutions' history); a per-position export would
+         * hand a caller half of it, so the part refuses kv_info, kv_read and kv_write (the
+         * host then keeps no checkpoint). MLA's
          * one latent row a position (K = V) has no export form yet either. */
         VkModel *g = vk_model_create(vk, c, &M->weights, mc, 2, 64, P, err, sizeof(err));
         int type = -1;
@@ -1019,7 +1092,7 @@ static void part13_kv8(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const int *tok
     /* The wide-head (QK-norm) attention keeps the CPU's cache in F32
      * whatever --kv-type says (kv_strategy.c): there is no CPU 8-bit cache
      * to hold the GPU's to. */
-    if (mc->has_qk_norm || mc->has_linear_attn) {
+    if (mc->has_qk_norm || mc->has_linear_attn || mc->sconv_layers) {
         printf("  (the CPU keeps this model's KV in F32: no 8-bit reference) "
                "8-bit KV comparison skipped\n");
         return;
@@ -1395,7 +1468,7 @@ static void part15_moe_boundary(LoadedModel *M) {
 static void part12_drafts(LoadedModel *M) {
     enum { S = 3, P = 300, R = 32 };   /* P: three 128-position chunks, where the old GQA split followed n */
     char err[256] = "";
-    if (M->moe_config.has_linear_attn) {
+    if (moe_is_recurrent(&M->moe_config)) {
         printf("  (a recurrent state advances at each step: a decode row does not run twice at "
                "one position without a rollback) drafts skipped\n");
         return;
@@ -1932,7 +2005,8 @@ static void supported_refusals(void) {
         "per-layer embeddings without their table", "-",
         "-",   /* per-layer FFN widths (Gemma 4 E2B): taken above */
         "-",
-        "an RWKV-6/RWKV-7 recurrent state", "LFM2's short convolutions (the Nemotron-H stack)",
+        "an RWKV-6/RWKV-7 recurrent state",
+        "Nemotron-H's Mamba-2 and latent MoE (the hybrid stack without LFM2's layers)",
         "-",
         "a layer without attn_v outside the wide-head attention",
         "AltUp streams (Gemma 3n)", "AltUp and LAuReL weights (Gemma 3n)",
@@ -1998,6 +2072,16 @@ static void supported_refusals(void) {
         snprintf(msg, sizeof(msg), "vk_model_supported refuses %s (%s)", what[i],
                  why ? why : "accepted");
         TEST_ASSERT(why != NULL, msg);
+    }
+    /* LFM2 (row 5-271): the short convolutions run, but only from the hybrid stack's layers
+     * (an LFM2 MoEConfig without them, or with a layer the mask and the stack disagree on,
+     * is refused). */
+    {
+        MoEConfig ml = mc;
+        ml.is_nemotron_h = 1;
+        ml.sconv_layers = 1;
+        TEST_ASSERT(vk_model_supported(&c0, &w0, &ml) != NULL,
+                    "vk_model_supported refuses LFM2's mask without the hybrid stack's layers");
     }
     /* Qwen3.5's Gated DeltaNet (row 5-215): a 128-wide state runs, other state widths do
      * not; routed experts beside it (Qwen3.5-MoE, row 5-231) take moe_supported's checks. */
@@ -2490,6 +2574,16 @@ static void part23_paged(VkCtx *vk, LoadedModel *M) {
         printf("  paged KV, attention %s: %s\n", kind ? "gqa" : "head",
                same ? "same bits" : "differ");
         TEST_ASSERT(same, "paged KV: logits bit-identical to the fixed table");
+        /* A recurrent model's row also reads its slot's own state, so another slot's row
+         * on the same table is not the same row there: the two checks below need a model
+         * whose state is its KV. */
+        if (moe_is_recurrent(&M->moe_config)) {
+            printf("  (a recurrent state is the slot's, not the table's) shared-table checks "
+                   "skipped\n");
+            vk_model_free(g[0]);
+            vk_model_free(g[1]);
+            continue;
+        }
         /* The blocks are the table's, not the slot's: slot 1's row with slot 0's table (a
          * shared prefix) gives slot 0's next logits. */
         int tk1 = 999, ps1 = 48, s0 = 0, s1 = 1;
@@ -2539,7 +2633,7 @@ static void part23_paged(VkCtx *vk, LoadedModel *M) {
  * shared across slots fails one of them. */
 static void part20_recurrent_slots(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
     enum { S = 4, P = 23, C = 5 };
-    if (!M->moe_config.has_linear_attn) return;
+    if (!M->moe_config.has_linear_attn && !M->moe_config.sconv_layers) return;
     char err[256] = "";
     const int V = M->config.vocab_size;
     /* Every step holds up to 8 rows. With cooperative matrices past 4 rows they would run on
@@ -2754,6 +2848,11 @@ static void part23_taps(VkCtx *vk, LoadedModel *M, ThreadPool *tp) {
     const int q4 = M->weights.q4 != NULL, nl = c->n_layers, dim = c->dim;
     if (nl < 3) return;
     const int wide = q4 ? M->weights.q4->hc * dim : dim;
+    /* The CPU runs the hybrid stack (LFM2) as one unit, with no taps to compare. */
+    if (M->weights.nemo) {
+        printf("  (the CPU's hybrid stack has no taps) taps skipped\n");
+        return;
+    }
     char err[256] = "";
     VkModel *g = vk_model_create(vk, c, &M->weights, &M->moe_config, 1, 64, R, err, sizeof(err));
     TEST_ASSERT(g != NULL, "upload the model (taps)");
@@ -3229,35 +3328,40 @@ static int ref299_match(Ref299 *r, const float *g, double bound) {
     return e < bound && argmax(g, V) == argmax(r->cs, V);
 }
 
-/* Runs the model checks on DAVROS_TEST_MLA_MODEL too (a DeepSeek-V3-layout GGUF, such as
- * tools/mktiny_mla.py writes), in a child process: the CPU reference weights (cpu_weights)
+/* Runs the model checks on the model the variable env names too (DAVROS_TEST_MLA_MODEL: a
+ * DeepSeek-V3-layout GGUF such as tools/mktiny_mla.py writes; DAVROS_TEST_LFM2_MODEL: an LFM2
+ * one from tools/mktiny_lfm2.py), in a child process: the CPU reference weights (cpu_weights)
  * are built once a process, for one model. Returns 1 in the child, which carries on with
- * DAVROS_TEST_MODEL set to the MLA model; 0 in the parent once the child has exited, whose
- * status is one check. Call it before the device is opened. */
-static int g_mla_child;
-static int mla_model_fork(void) {
-    const char *mla = getenv("DAVROS_TEST_MLA_MODEL");
-    if (!mla || !*mla) {
-        printf("  skipped: no MLA model (tools/mktiny_mla.py)\n");
+ * DAVROS_TEST_MODEL set to that model and neither variable set; 0 in the parent once the
+ * child has exited, whose status is one check. what names the family in the messages. Call
+ * it before the device is opened. */
+static int g_mla_child, g_lfm2_child;
+static int model_fork(const char *env, const char *what, const char *tool, int *child) {
+    const char *path = getenv(env);
+    if (!path || !*path) {
+        printf("  skipped: no %s model (%s)\n", what, tool);
         return 0;
     }
 #if defined(_WIN32)
-    printf("  (no fork on Windows) MLA model skipped: run with DAVROS_TEST_MODEL=%s\n", mla);
+    printf("  (no fork on Windows) %s model skipped: run with DAVROS_TEST_MODEL=%s\n", what, path);
+    (void)child;
     return 0;
 #else
-    printf("  MLA model %s, in a child process:\n", mla);
+    printf("  %s model %s, in a child process:\n", what, path);
     const pid_t pid = fork();
     if (pid == 0) {
-        setenv("DAVROS_TEST_MODEL", mla, 1);
+        setenv("DAVROS_TEST_MODEL", path, 1);
         unsetenv("DAVROS_TEST_MLA_MODEL");
-        g_mla_child = 1;
+        unsetenv("DAVROS_TEST_LFM2_MODEL");
+        *child = 1;
         return 1;
     }
     int st = 0;
     const int waited = pid > 0 && waitpid(pid, &st, 0) == pid;
-    TEST_ASSERT(waited && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-                "the MLA model's run (DAVROS_TEST_MLA_MODEL) passes");
-    printf("  MLA model's run ended (wait status %d)\n", st);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "the %s model's run (%s) passes", what, env);
+    TEST_ASSERT(waited && WIFEXITED(st) && WEXITSTATUS(st) == 0, msg);
+    printf("  %s model's run ended (wait status %d)\n", what, st);
     return 0;
 #endif
 }
@@ -3287,7 +3391,8 @@ int main(void) {
     supported_refusals();
     dev_tune_table();
     q8_0_conversion();
-    (void)mla_model_fork();
+    if (!model_fork("DAVROS_TEST_MLA_MODEL", "MLA", "tools/mktiny_mla.py", &g_mla_child))
+        (void)model_fork("DAVROS_TEST_LFM2_MODEL", "LFM2", "tools/mktiny_lfm2.py", &g_lfm2_child);
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";
     FILE *f = fopen(path, "rb");
@@ -3316,9 +3421,11 @@ int main(void) {
     weights_gguf_set_r16_defer(0);
     TEST_ASSERT(loaded, "load model");
     if (!loaded) { threadpool_destroy(tp); vk_close(vk); TEST_SUMMARY(); }
-    if (g_mla_child) {
+    if (g_mla_child || g_lfm2_child) {
         const char *mw = vk_model_supported(&M.config, &M.weights, &M.moe_config);
-        TEST_ASSERT(M.moe_config.has_mla && !mw, "the MLA model runs on the GPU");
+        TEST_ASSERT(g_mla_child ? M.moe_config.has_mla && !mw : M.moe_config.sconv_layers && !mw,
+                    g_mla_child ? "the MLA model runs on the GPU"
+                                : "the LFM2 model runs on the GPU");
         if (mw) printf("  %s\n", mw);
     }
     const char *why = vk_model_supported(&M.config, &M.weights, &M.moe_config);
@@ -3426,7 +3533,7 @@ int main(void) {
         /* A recurrent model (Qwen3.5) advances its state at every step of a
          * position, so the step it repeats is slot 1's first: a position-0
          * row starts from a zero state each time. */
-        const int recur = M.moe_config.has_linear_attn;
+        const int recur = moe_is_recurrent(&M.moe_config);
         int p = recur ? 0 : 23, slot = recur ? 1 : 0, tk = seq[p];
         unsigned char want = 1;
         float *a = (float *)malloc((size_t)V * sizeof(float)), *b = (float *)malloc((size_t)V * sizeof(float));

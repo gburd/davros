@@ -40,7 +40,11 @@
 #   - with DAVROS_GPU_SPLIT_QKNORM_MODEL (Qwen3-0.6B, whose QK-norm the CPU's
 #     parts run since row 5-233), auto on llvmpipe with 1.0 GB free weighs
 #     the layer splits against the CPU alone, and --gpu-layers 14 splits it
-#     and serves with both parts busy.
+#     and serves with both parts busy;
+#   - with DAVROS_GPU_SPLIT_LFM2_MODEL (tools/mktiny_lfm2.py's tiny, row
+#     5-271), --gpu-layers 3 is refused with the CPU parts' reason, and auto
+#     serves on the GPU alone when the model fits it whole and on the CPU
+#     alone when it does not.
 # Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
 # E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so,
 # E2E_DEVICE=hip on davros-hip.so (the same sources); the llvmpipe checks
@@ -631,6 +635,55 @@ sys.exit(0 if len(v) == 2 and min(v) > 0 else 1)' $busy 2>/dev/null; then
         fi
     else
         echo "  (DAVROS_GPU_SPLIT_QKNORM_MODEL not set: the QK-norm split checks skipped)"
+    fi
+    # An LFM2 model (row 5-271: its short convolutions' state runs on a GPU part, not in the
+    # CPU's parts), e.g. tools/mktiny_lfm2.py's: --gpu-layers N below all is refused with the
+    # reason; auto with the model held whole serves on the GPU alone, and auto with too little
+    # room for it whole serves on the CPU alone (neither tries a split).
+    LF=${DAVROS_GPU_SPLIT_LFM2_MODEL:-}
+    lf_devices() {   # -> /v1/config's placement devices
+        curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" |
+            python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["placement"]["devices"])'
+    }
+    if [ -n "$LF" ] && [ -f "$LF" ]; then
+        # start_server would count the refusal as a server that never came up: run it alone.
+        timeout 300 $BIN --model "$LF" --port "$PORT" --server --web-ui off --no-update-check \
+            --device "vulkan:$LVP" --gpu-layers 3 > "$TMP/lfsplit.log" 2>&1
+        rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] &&
+           grep -q "an LFM2 model (short convolutions) does not run on the CPU's parts" \
+                "$TMP/lfsplit.log"; then
+            pass "LFM2 --gpu-layers 3: the split is refused with its reason (exit $rc)"
+        else
+            fail "LFM2 --gpu-layers 3: exit $rc, $(grep -m1 -i 'error' "$TMP/lfsplit.log")"
+        fi
+        mkdir -p "$TMP/lfcache"
+        DAVROS_CACHE_DIR="$TMP/lfcache" MODEL="$LF" start_server --device "vulkan:$LVP" \
+            --parallel 2 || exit 1
+        lf=$(lf_devices)
+        lf_ans=$(ask)
+        stop_server
+        if [ "$lf" = "['gpu0']" ] && [ -n "$lf_ans" ] &&
+           grep -q "^\[placement\] auto: the GPU alone (the CPU's parts cannot run this model" \
+                "$TMP/server.log"; then
+            pass "auto, an LFM2 model that fits: the GPU alone serves it ($lf)"
+        else
+            fail "auto, LFM2 that fits: devices '$lf', reply '${lf_ans:0:40}'"
+        fi
+        DAVROS_CACHE_DIR="$TMP/lfcache" DAVROS_TEST_FREE_RAM=20000000 MODEL="$LF" \
+            start_server --device "vulkan:$LVP" --parallel 2 || exit 1
+        lf=$(lf_devices)
+        lf_ans=$(ask)
+        stop_server
+        if [ "$lf" = "['cpu0']" ] && [ -n "$lf_ans" ] &&
+           grep -q "the CPU's parts cannot run a split (an LFM2 model" "$TMP/server.log"; then
+            pass "auto, an LFM2 model that does not fit: the CPU alone serves it, no split"
+        else
+            fail "auto, LFM2 in 20 MB: devices '$lf', reply '${lf_ans:0:40}'"
+        fi
+    else
+        echo "  (DAVROS_GPU_SPLIT_LFM2_MODEL not set: the LFM2 placement checks skipped)"
     fi
 else
     echo "  (llvmpipe not listed: the slow-GPU checks skipped)"

@@ -98,6 +98,11 @@ typedef struct {
      * state (transformer/rwkv7.h); no KV cache. 0 for every other model. */
     int  is_rwkv7;
     int  n_attn_layers;          /* Nemotron-H: layers with a KV cache (the rest have none) */
+    /* Dense LFM2 (arch lfm2) of at most 64 layers: bit l set when layer l is
+     * a short convolution (NEMO_SHORTCONV), clear for an attention layer;
+     * 0 for every other model. The GPU modules run LFM2 by it, and size a
+     * part's KV before they see the weights. */
+    uint64_t sconv_layers;
 
     /* Router weighting (2026-10-21), GGUF keys "<arch>.expert_weights_scale",
      * "<arch>.expert_weights_norm", "<arch>.expert_gating_func" — same
@@ -195,6 +200,11 @@ static inline bool moe_layer_is_moe(const MoEConfig *mc, int layer) {
     if (!mc || !mc->is_moe) return false;
     if (mc->moe_layer_step > 1) return (layer + 1) % mc->moe_layer_step == 0;
     return layer >= mc->first_k_dense_replace;
+}
+
+/* True for an LFM2 short-convolution layer (MoEConfig.sconv_layers). */
+static inline int moe_layer_is_sconv(const MoEConfig *mc, int layer) {
+    return mc && layer >= 0 && layer < 64 && ((mc->sconv_layers >> layer) & 1u);
 }
 
 /**

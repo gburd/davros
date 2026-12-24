@@ -1095,13 +1095,15 @@ static int davros_main(int argc, char **argv) {
         gguf_hdr = lm.gguf_hdr;
         gguf_store = lm.gguf_store;
         /* The Nemotron-H stack runs as one unit on the CPU (no per-layer
-         * entry point, no device module for Mamba-2 or the latent MoE). */
+         * entry point, no device module for Mamba-2 or the latent MoE);
+         * dense LFM2 runs whole on a GPU too (sconv_layers). */
         const char *nemo_no = !mc.is_nemotron_h ? NULL
                             : args.remote_layers ? "--remote-layers"
                             : args.rpc_worker_port > 0 ? "--rpc-worker"
                             : args.draft_model_path ? "--draft-model"
                             : args.lora_path || args.num_loras ? "--lora"
-                            : (args.device && strcmp(args.device, "cpu") != 0) ? "--device" : NULL;
+                            : (args.device && strcmp(args.device, "cpu") != 0 &&
+                               !mc.sconv_layers) ? "--device" : NULL;
         if (nemo_no) {
             fprintf(stderr, "Error: %s is not supported for nemotron_h_moe models yet; they run "
                             "on the CPU\n", nemo_no);
