@@ -91,7 +91,7 @@ and the ds4 report §3–§5. For davros, a cell holds the plan item that closes
 
 | Feature | vLLM | SGLang | TRT-LLM | llama.cpp | ds4 | davros | Plan |
 |---|---|---|---|---|---|---|---|
-| Paged KV shared across requests | Y | Y | Y | P | N | Y (CPU: dense/GQA, QK-norm, MLA, Qwen3.5; not device parts) | 3.3a |
+| Paged KV shared across requests | Y | Y | Y | P | N | Y (CPU: dense/GQA, QK-norm, MLA, Qwen3.5; Vulkan and CUDA parts) | 3.3a |
 | Block prefix cache, preemption | Y | Y | Y | P | N | Y (same scope as paged KV) | 3.3b, 3.3c |
 | Disk KV checkpoints that survive restarts | P (connectors) | Y (HiCache) | P | P (`--slot-save-path`) | Y | Y (`--kv-disk-dir`; CPU KV only) | 3.15 |
 | Continuous batching, chunked prefill | Y | Y | Y | Y | P (fixed slots) | Y (dense, Qwen3, Mixtral, Qwen3-MoE) | 3.1 for the rest |
@@ -657,6 +657,16 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    meminfo.)
    Report: [docs/reports/serve-paged-2026-11-17.md](reports/serve-paged-2026-11-17.md). Open:
    the remaining paths on the pool.)
+   (**2026-12-24**, row 3-13: Vulkan and CUDA parts keep their KV in the same 16-position blocks
+   (`DV_ABI_PAGED_KV`), and the planner sizes a device part by blocks, so a whole-GPU server
+   starts with contexts it refused before (thor, Qwen3-30B-A3B Q4_K_M: `--parallel 16
+   --ctx-size 16384` against a 3328 cap). Cached prefix blocks are shared with device parts; a
+   hit that ends inside a block reads a copy of it. Same output bits as before. Decode on thor at
+   a fixed schedule: 1.002x master at 1 request, 0.994x at 4 (the paged attention kernels; row
+   5-309), 1.104x at 16 with first token 2.48 to 1.78 s
+   ([report](reports/gpu-paged-kv-2026-12-22.md)). Open: paged KV with `--kv-disk-dir`, in data
+   mode, through `--isolate-engine`'s proxy, for tensor-parallel parts and for Qwen4's indexer
+   keys; the device draft's KV in blocks (3-141).)
 4. API: (**done 2026-11-16**: `logprobs`/`top_logprobs`, `n` > 1 with `--max-n`, `logit_bias`,
    `min_tokens`, `stop_token_ids`, `echo` and token-id prompts on `/v1/completions`; responses
    checked against the openai client's models, `tests/e2e_sampling_api.sh`). (**2026-11-17**:
