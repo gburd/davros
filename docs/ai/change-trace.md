@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: test_ov_graph's module link builds on illumos (wip/w9-plat9, row 4-48)
+
+- What: the Makefile rule for build/ov/ov_graph_defs.so (the OpenVINO graph builder linked as
+  the module links it, for test_ov_graph) passes $(OS_DEFS) like every other compile.
+- Why: src/ov/ov_cache.c calls utimensat() with AT_FDCWD and reads st_mtim.tv_nsec, which
+  illumos's headers show only with __EXTENSIONS__ once _POSIX_C_SOURCE is set, so `gmake test`
+  stopped there on illumos since row 5-50. The plant (master's command line on lixi, gcc 15.3)
+  fails with those three errors; the fixed one links. clang 23 on illumos and clang 19 on
+  FreeBSD compile both.
+- Affected: Makefile (CMakeLists.txt has no such rule).
+
 ### 2026-12-22: the GPU part's KV in blocks (wip/w9-gpupaged, row 3-13)
 
 - What: DV_ABI_PAGED_KV (DvPartSpec.kv_blocks, DvStep.table, the kv_blocks op). Every Vulkan and
