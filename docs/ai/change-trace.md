@@ -210,6 +210,33 @@
   src/backend/cpu_backend.c, src/gpu/ (vk_model.c, vk_backend.c, shaders), src/cuda/,
   src/cli/device_setup.c, src/api/http_server.c, docs/design/gpu-paged-kv.md, tests.
 
+### 2026-12-24: CUDA decode steps keep MoE experts on the 8-bit GEMV by entries per expert (wip/w9-cudaq4, rows 5-302, 3-139)
+
+- What: record_moe_experts, cu_model_same_kernel_rows and the part's kernel list switch a decode
+  step's routed experts from cu_moe_gemv_kq8 to cu_moe_gemm at moe_gemm_from()'s rows:
+  cu_moe_gemm_from(ne, top_k, kq8), 4 x ne / top_k + 1 for K-quant experts on 8-bit activations
+  (CU_MOE_KQ8_ENTRIES 4: an expert's entries on average), else CU_MOE_GEMM_ROWS (8) as before.
+  cu_moe_gemv_kq8 groups an expert's entries at most 8 at a time (no groups of 16). The test
+  hook cu_model_set_q8_activations drops the part's graphs on a change. df_process queues no
+  DFlash context rows for a session whose request has spec_tokens 0.
+- Why: at 16 rows of Qwen3-Coder-30B-A3B an expert gets about one entry and cu_moe_gemm's
+  32-entry tiles ran nearly empty (18.6 of a 28.6 ms step under nsys on thor's RTX PRO 4000;
+  llama.cpp 10.1). Per layer (sh/ffnbench.cu, random picks): 16 rows 0.51 ms on the GEMV against
+  1.08, 64 rows 0.87 against 1.60, 128 rows 1.43 against 1.70; with skewed picks the GEMM wins
+  from about 4 entries an expert. Groups of 16 lost to groups of 8 at every row count tried.
+  The graph hook: test_cu_model part 18's 8-bit pass replayed its F32 pass's graphs, so the 8-bit
+  expert GEMV's batch invariance was never checked there. The context rows: a request that does
+  not draft never asks for a block, so its context was never read.
+- Bits: a bit-changing kernel switch under 3-29 keyed by (device, weight type, rows, role): rows
+  x top_k / experts is a function of the rows for a given model. Decode steps of 8 to 64
+  (Coder) or 128 (Qwen4) rows leave the F16 GEMM for the GEMV, whose entries have a 1-row
+  step's bits. KL (40 x 512 chat-wrapped, llama.cpp v1.1.1 CPU no-repack bases, kl_divergence
+  --device cuda --rows 16): Coder 0.007784 -> 0.006360 (paired -1.4e-3 [-4.8e-3, +4.5e-4]),
+  Qwen4 0.053100 -> 0.054957 (+1.9e-3 [-1.1e-3, +4.7e-3]); no difference resolved.
+- Affected: include/cuda/cu_kernels.h, include/cuda/cu_model.h, src/cuda/cu_kernels.cu,
+  src/cuda/cu_model.c, src/engine/batch_core.c, tests/test_cu_ops.c, tests/test_cu_model.c,
+  tests/test_gguf_loader_checks.c.
+
 ### 2026-12-24: an isolated server gives an evicted model's repacked rows back (wip/w9-iso2, row 1-90)
 
 - What: served_model_unload()'s --isolate-engine branch calls malloc_trim(0) after it frees the
