@@ -42,6 +42,8 @@
 #include "math/matmul_q6k.h"
 #include "math/matmul_q5_0.h"
 #include "math/q8_0_amx.h"
+#include "math/mxfp4_amx.h"
+#include "math/matmul_nvfp4.h"
 #include "math/q8_0_act.h"
 #include "transformer/mxfp4_dot.h"
 #include "math/simd_dispatch.h"
@@ -861,6 +863,110 @@ static void test_gpt_oss_experts(void) {
     free(g); free(u); free(dn); free(bg); free(bu); free(bd); free(wg); free(wu); free(wd);
 }
 
+/* The block-exact reference of one MXFP4 row and Q8_0 vector: each block's
+ * exact int32 sum, then fmaf((float)sum, e8m0(e) * d, acc) in block order. */
+static float mxfp4_be_ref(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
+    float acc = 0.0f;
+    for (int b = 0; b < nb; b++) {
+        const uint8_t *blk = row + (size_t)b * TN_MXFP4_BYTES;
+        int32_t s = 0;
+        for (int j = 0; j < 16; j++)
+            s += tn_kvalues_fp4[blk[1 + j] & 15] * a[b].qs[j] +
+                 tn_kvalues_fp4[blk[1 + j] >> 4] * a[b].qs[j + 16];
+        acc = fmaf((float)s, tn_e8m0_half_to_f32(blk[0]) * a[b].d, acc);
+    }
+    return acc;
+}
+
+/* MXFP4 experts on the block-exact units (math/mxfp4_amx.h, row 5-298),
+ * where tn_mxfp4_be_ok(): the unit equals the block-exact reference for 1,
+ * 15, 16 and 17 vectors (the VNNI form alone, the tile unit and its VNNI
+ * tail), and through the executor every row of 15-, 16-, 17- and 64-row
+ * steps equals that row alone, with and without a pool, as expert 0's uses
+ * cross from the VNNI form to the tiles at 16. Elsewhere the executor's
+ * rows hold to the same check on today's row dots. */
+static void test_mxfp4_be_experts(void) {
+    enum { MD = 512, MH = 256, ME = 4, MP = 2, MR = 64 };
+    unsigned long long r; rng_seed(&r, 5298);
+    const int nbd = MD / 32, nbh = MH / 32;
+    const size_t gr = (size_t)nbd * TN_MXFP4_BYTES, dr = (size_t)nbh * TN_MXFP4_BYTES;
+    uint8_t *g = (uint8_t *)malloc(gr * MH * ME), *u = (uint8_t *)malloc(gr * MH * ME);
+    uint8_t *dn = (uint8_t *)malloc(dr * MD * ME);
+    for (size_t i = 0; i < gr * MH * ME; i++) {
+        const int e = i % TN_MXFP4_BYTES == 0;   /* an exponent byte: 2^-5 .. 2^-2 */
+        g[i] = (uint8_t)(e ? 123 + (unsigned)(rng_float(&r) * 4.0f) : rng_float(&r) * 256.0f);
+        u[i] = (uint8_t)(e ? 123 + (unsigned)(rng_float(&r) * 4.0f) : rng_float(&r) * 256.0f);
+    }
+    for (size_t i = 0; i < dr * MD * ME; i++)
+        dn[i] = i % TN_MXFP4_BYTES == 0 ? (uint8_t)(122 + (unsigned)(rng_float(&r) * 4.0f))
+                                        : (uint8_t)(rng_float(&r) * 256.0f);
+    static float x[MR][MD], out[MR][MD], alone[MR][MD];
+    for (int k = 0; k < MR; k++)
+        for (int i = 0; i < MD; i++) x[k][i] = rng_float(&r) * 2.0f - 1.0f;
+    const int be = tn_mxfp4_be_ok();
+    printf("    MXFP4 block-exact units (AMX): %s\n", be ? "yes" : "no");
+    const char *req = getenv("DAVROS_REQUIRE_AMX");
+    TEST_ASSERT(be || !req || strcmp(req, "1") != 0, "DAVROS_REQUIRE_AMX=1: the MXFP4 units run");
+    if (be) {
+        TnQ8_0ActBlock *a = (TnQ8_0ActBlock *)malloc(sizeof(TnQ8_0ActBlock) * 17 * nbd);
+        for (int t = 0; t < 17; t++) tn_quantize_q8_0_act(a + (size_t)t * nbd, x[t], nbd);
+        void *scratch = NULL;
+        int ok = posix_memalign(&scratch, 64, tn_mxfp4_be_scratch_bytes(nbd)) == 0;
+        static const int ns[] = { 1, 15, 16, 17 };
+        for (int c = 0; ok && c < 4; c++) {
+            float o[17][16];
+            if (ns[c] >= 16) tn_q8_0_amx_begin();
+            tn_mxfp4_be_unit(g, gr, nbd, a, (size_t)nbd * sizeof(TnQ8_0ActBlock), ns[c],
+                             &o[0][0], 16, g + 16 * gr, scratch);
+            if (ns[c] >= 16) tn_q8_0_amx_end();
+            for (int t = 0; t < ns[c]; t++)
+                for (int k = 0; k < 16; k++)
+                    ok &= o[t][k] == mxfp4_be_ref(g + (size_t)k * gr, a + (size_t)t * nbd, nbd);
+        }
+        TEST_ASSERT(ok, "MXFP4 unit == the block-exact reference at 1, 15, 16 and 17 vectors");
+        free(scratch);
+        free(a);
+    }
+    TnMoEExpertJob ex[ME];
+    for (int e = 0; e < ME; e++) {
+        const TnMoEExpertJob j = { g + (size_t)e * gr * MH, u + (size_t)e * gr * MH,
+                                   dn + (size_t)e * dr * MD, GGUF_TYPE_MXFP4, GGUF_TYPE_MXFP4,
+                                   GGUF_TYPE_MXFP4, MH, 1.0f, NULL, NULL, NULL };
+        ex[e] = j;
+    }
+    int pick[MR][MP];
+    float wgt[MR][MP];
+    for (int k = 0; k < MR; k++) {
+        pick[k][0] = 0; pick[k][1] = 1 + k % (ME - 1);   /* expert 0: the step's row count */
+        wgt[k][0] = 0.6f; wgt[k][1] = 0.4f;
+    }
+    ThreadPool *tp = threadpool_create(3);
+    int ok = 1;
+    for (int k = 0; k < MR; k++) {
+        memset(alone[k], 0, sizeof(alone[k]));
+        TnMoERows r1 = { alone[k], x[k], MD, MD, 1, ex, ME, pick[k], wgt[k], MP };
+        ok &= moe_experts_forward_rows(&r1, MD, 3, NULL) == 0;
+    }
+    static const int rs[] = { 15, 16, 17, 64 };
+    for (int c = 0; c < 5; c++) {
+        const int n = c < 4 ? rs[c] : MR;
+        memset(out, 0, sizeof(out));
+        TnMoERows rn = { &out[0][0], &x[0][0], MD, MD, n, ex, ME, &pick[0][0], &wgt[0][0], MP };
+        ok &= moe_experts_forward_rows(&rn, MD, 3, c < 4 ? tp : NULL) == 0;
+        for (int k = 0; k < n; k++)
+            if (memcmp(out[k], alone[k], sizeof(out[k])) != 0) {
+                printf("    %d rows%s: row %d differs from row %d alone\n", n,
+                       c < 4 ? "" : " (no pool)", k, k);
+                ok = 0;
+                break;
+            }
+    }
+    TEST_ASSERT(ok, "MXFP4 experts: each row alone == that row in 15-, 16-, 17- and 64-row steps, "
+                    "with and without a pool (bits)");
+    threadpool_destroy(tp);
+    free(g); free(u); free(dn);
+}
+
 static void test_ffn_rows_match_single(void) {
     unsigned long long r; rng_seed(&r, 316);
     ThreadPool *tp = threadpool_create(3);
@@ -1365,6 +1471,7 @@ int main(void) {
     RUN_TEST(test_rows_external);
     RUN_TEST(test_rows_partial);
     RUN_TEST(test_gpt_oss_experts);
+    RUN_TEST(test_mxfp4_be_experts);
     RUN_TEST(test_x8_experts);
     RUN_TEST(test_kq_experts);
     RUN_TEST(test_float_experts);

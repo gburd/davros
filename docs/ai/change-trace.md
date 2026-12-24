@@ -4,6 +4,41 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: MXFP4 experts on block-exact AMX units (wip/w9-cpumoe4, row 5-298)
+
+- What: math/mxfp4_amx (new): tn_mxfp4_be_unit runs 16 MXFP4 rows (GGUF layout, in place)
+  against n Q8_0 vectors with each block's int32 sum exact and one fma a block in block order;
+  groups of 16 vectors on TDPBSSD tiles (the rows' codes decoded once a unit into the B tile),
+  the rest on AVX-512 VNNI with the same sums and steps, so a result has the same bits at any
+  vector count. Below 16 vectors a unit prefetches each of its rows 6 blocks ahead, and, when
+  the pool has fewer than 32 threads (MOE_BE_NEXT_THREADS), the next unit's 16 rows linearly
+  (the caller names them; with more threads the next unit is mostly another thread's and that
+  prefetch cost 11% of decode at 48 threads). moe_experts: where
+  tn_mxfp4_be_ok() (AMX + AVX-512 VNNI), an expert whose gate, up and down are all MXFP4 runs in
+  x8_task's passes on these units at every use count (mxfp4_be, mxfp4_unit), x rows as Q8_0 in
+  x0g, the hidden vectors read in place.
+- Why: GPT-OSS-20B's prompt step spent 85-87% in the MXFP4 multi-use row dot (thor 48t, c7i
+  16t); parity with llama.cpp's CPU needed a 1.11x kernel, the unit measured 5.1-5.3x at 16 uses
+  and 7.6-9.6x at 64.
+- Bits: not the row dot's (it keeps eight float lanes a row). The choice is the CPU's ISA tier,
+  never a step's, so batch invariance holds; this is a 3-29 tier difference like the GPUs'.
+  DAVROS_AMX=0 (or a CPU without AMX) gives master's bits. KL vs llama.cpp v1.1.1 CPU (-dev none),
+  c7i, 40x512 chat-wrapped, paired bootstrap: no-repack base 0.03837 -> 0.03732 (-0.00104
+  [-0.0078, +0.0052]), repack base 0.03806 -> 0.03520 (-0.00286 [-0.0088, +0.0027]): no
+  difference resolved, the point estimate lower on both. Against a GPU base (davros CUDA on
+  an RTX PRO 6000 Blackwell, GPT-OSS whole on the card; g7e.2xlarge, same tokens): 0.04562 ->
+  0.04653 (+0.00091 [-0.0042, +0.0060]): no move toward or away from the GPU resolved.
+  test_cu_model's parts 14/18 cannot show it (part 14's reference runs the same CPU experts,
+  part 18's dequantizes them to F32).
+- Speed: c7i.24xlarge, 48 cores, GPT-OSS tg128 c1 1.355x at 1 thread down to 1.005x at 48
+  (each 6/6 outside A/A), pp512 at 48 threads 3.28x; c7i.4xlarge 16 threads pp512 4.38x.
+- Tests: test_moe_experts' test_mxfp4_be_experts: the unit equals a scalar block-exact reference
+  at 1, 15, 16 and 17 vectors; each row alone equals that row in 15-, 16-, 17- and 64-row steps;
+  DAVROS_REQUIRE_AMX=1 requires the units. Plants: one block's int sum off by one fails the
+  reference and rows checks; units only from 16 rows fails the rows check.
+- Affected: src/math/mxfp4_amx.c, include/math/mxfp4_amx.h, src/transformer/moe_experts.c,
+  tests/test_moe_experts.c, CMakeLists.txt, CHANGELOG.md.
+
 ### 2026-12-24: Q6_K expert downs on the AMX tile unit (wip/w9-cpumoe4, row 5-299)
 
 - What: moe_experts' x8 down pass (x8_task) also takes a Q6_K down matrix whose expert has
