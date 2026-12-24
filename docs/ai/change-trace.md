@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: rmsnorm.comp and rms_q8.comp products are precise (wip/w9-npu5, row 5-201)
+
+- What: the normed value x * sc * w is `precise` in rmsnorm.comp, rms_q8.comp and mla_row.comp.
+- Why: on Intel's Arc 140V (driver 32.0.101.8991) test_vk_ops test_rms_q8 failed 6 checks: a
+  third of rms_q8's normed values differed from rmsnorm's in the last bit (worst 1.4e-7
+  relative), and 47-158 of the 8-bit codes with them. A probe with both pipelines at each
+  required subgroup size (8/16/32) showed the same difference at equal sizes, so the reduction
+  order was not the cause; `precise` on the sum of squares or on sc alone changed nothing, and
+  `precise` on the products alone removed every difference (ev: w9-npu5/ev/p201b-arc-lines.txt).
+  The driver contracted the scalar and the vec4 product differently. On arnold's UHD 630 and
+  llvmpipe the shaders already agreed; they still do.
+- Affected: src/gpu/shaders/{rmsnorm,rms_q8,mla_row}.comp. No host code.
+
 ### 2026-12-24: LFM2 dense on Vulkan and CUDA (wip/w9-lfm2gpu, row 5-271)
 
 - What: the loader fills the standard per-layer arrays (wq .. wo, w1 .. w3, the norms,

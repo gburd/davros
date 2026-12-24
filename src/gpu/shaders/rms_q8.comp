@@ -36,7 +36,8 @@ void main() {
         V4Buf XV = V4Buf(p.x + (uint64_t(r) * p.n + b * 32u) * 4u);
         V4Buf WV = V4Buf(p.w + uint64_t(b) * 128u);
         V4Buf OV = V4Buf(p.out_ + (uint64_t(r) * p.n + b * 32u) * 4u);
-        vec4 v[8];
+        // precise, as in rmsnorm.comp: the products then have its bits on every driver.
+        precise vec4 v[8];
         float amax = 0.0;
         [[unroll]] for (uint i = 0; i < 8; i++) {
             v[i] = XV.v[i] * sc * WV.v[i];

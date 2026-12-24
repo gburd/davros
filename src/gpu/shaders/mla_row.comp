@@ -32,6 +32,8 @@ void main() {
     }
     ss = wg_sum(ss);
     float sc = 1.0 / sqrt(ss / float(p.n) + p.eps);
-    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL)
-        X.v[r * p.xs + i] = X.v[r * p.xs + i] * sc * W.v[i];
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) {
+        precise float o = X.v[r * p.xs + i] * sc * W.v[i];   // precise as rmsnorm.comp's
+        X.v[r * p.xs + i] = o;
+    }
 }

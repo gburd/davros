@@ -11,5 +11,11 @@ void main() {
     for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) { float v = X.v[r * p.n + i]; ss += v * v; }
     ss = wg_sum(ss);
     float sc = 1.0 / sqrt(ss / float(p.n) + p.eps);
-    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) O.v[r * p.n + i] = X.v[r * p.n + i] * sc * W.v[i];
+    // precise: rms_q8.comp computes each value as this line does and must get its bits; without
+    // it a driver may contract the two products differently in the two shaders (the Arc 140V's
+    // did, a last-bit difference in about a third of the values).
+    for (uint i = gl_LocalInvocationID.x; i < p.n; i += LOCAL) {
+        precise float o = X.v[r * p.n + i] * sc * W.v[i];
+        O.v[r * p.n + i] = o;
+    }
 }
