@@ -851,8 +851,12 @@ static void part23_granite_nope_softcap(VkCtx *vk, LoadedModel *M, ThreadPool *t
     M->config.logit_scale = 0.25f;
     if (wide) {
         /* A Granite file keeps its own residual scale: 0.5 planted over Granite 3.3's 0.22 left
-         * its residual off range (relative L2 9e-3 alone; A10G, 2026-12-22). */
-        if (saved.residual_scale <= 0.0f) M->config.residual_scale = 0.5f;
+         * its residual off range (relative L2 9e-3 alone; A10G, 2026-12-22). A MoE model gets
+         * none: the GPU leaves routed experts unscaled, so vk_model_supported refuses
+         * Granite-MoE's (planted on Qwen3-0.9B-A0.6B, relative L2 2.75 on llvmpipe and the UHD
+         * 630 alike). */
+        if (saved.residual_scale <= 0.0f && !M->moe_config.is_moe)
+            M->config.residual_scale = 0.5f;
         M->config.nope_step = 4;
         /* Small enough to bend this model's scores, large enough that the four planted pieces
          * together stay inside the f16 prompt GEMMs' rounding: at 2, beside a residual scale of
@@ -863,6 +867,9 @@ static void part23_granite_nope_softcap(VkCtx *vk, LoadedModel *M, ThreadPool *t
     }
     float *gl = (float *)malloc((size_t)P * V * sizeof(float));
     char err[256] = "";
+    const char *refused = vk_model_supported(&M->config, &M->weights, &M->moe_config);
+    TEST_ASSERT(!refused, "the GPU takes the planted Granite scales, NoPE layers and soft-cap");
+    if (refused) printf("  %s\n", refused);
     VkModel *g = gl ? vk_model_create(vk, &M->config, &M->weights, &M->moe_config, 1, 64, PR,
                                       err, sizeof(err)) : NULL;
     TEST_ASSERT(g != NULL, "upload the model with Granite's scales, NoPE layers and the soft-cap");

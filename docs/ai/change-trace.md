@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: test_vk_model's part 23 plants no residual scale on a MoE model (wip/w9-tests5, row 1-93)
+
+- What: part23_granite_nope_softcap() plants Granite's residual scale (0.5) only on a dense
+  model, and first checks that vk_model_supported() takes the planted config.
+- Why: on Qwen3-0.9B-A0.6B the part failed on llvmpipe (worst relative L2 2.75, master too),
+  and identically on the UHD 630, so not an llvmpipe bug: the planted config is Granite-MoE's,
+  which vk_model_supported() refuses (the GPU leaves routed experts unscaled, moe_ffn.c scales
+  them), but the part called vk_model_create() without asking. Without the planted scale the
+  same part sits at 1.70e-5 (llvmpipe) and 1.72e-5 (UHD); NoPE and the soft-cap alone do not
+  change the failure. Dense Qwen3-0.6B passes with every piece (2.96e-6).
+- Affected: tests/test_vk_model.c.
+
 ### 2026-12-24: e2e_prompt_cache_device skips a server with no layer on the device (wip/w9-tests5, row 1-94)
 
 - What: tests/e2e_prompt_cache_device.sh reads /v1/config's features.device once the server is
