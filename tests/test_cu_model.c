@@ -122,7 +122,10 @@
  *  25. a draft's hidden rows (cu_model_set_taps, end_taps; rows 3-113,
  *      5-265): a step's taps are the CPU forward's of the same rows (a MoE
  *      model's median row, as part 18), graphs on and off; none set, none
- *      kept.
+ *      kept;
+ *  26. with a MoE model the host runs whose shared experts are Q8_0 (row
+ *      5-305): those shared experts on the GPU with the host's bits
+ *      (DvHostFfn.shared_used), logits equal to the host-only split's.
  * Parts 1-6 run F32 activations (cu_model_set_q8_activations(0)), so they
  * compare kernels at the CPU reference's precision.
  */
@@ -2788,6 +2791,7 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
 }
 
 static void moe_hot_cache(CuDev *d, LoadedModel *M, ThreadPool *tp);
+static void moe_shared_exact(CuDev *d, LoadedModel *M, ThreadPool *tp);
 
 /* Part 21 (row 5-231's CUDA commit): a recurrent model's per-slot state,
  * test_vk_model's part 19 on this module. A state not reset at position 0,
@@ -3499,6 +3503,84 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     else
         moe_streamed(d, M, tp);
     moe_hot_cache(d, M, tp);
+    moe_shared_exact(d, M, tp);
+}
+
+/* Part 26 (row 5-305): the host layers' shared experts on the GPU with the
+ * host's bits. A split part with every MoE layer on the host whose shared
+ * experts are Q8_0 (Qwen3.5/3.6-MoE, the Q8_0 q2mtiny) runs them on the
+ * device (DvHostFfn.shared_used); a 24-row prompt step and 6 one-row steps
+ * give the logits of the part that runs them on the host (a host FFN that
+ * offers none), bit for bit, and the device ran shared picks. A model
+ * without such a shared expert is skipped. */
+static void moe_shared_exact(CuDev *d, LoadedModel *M, ThreadPool *tp) {
+    enum { PR = 24, ND = 6 };
+    const Config *c = &M->config;
+    const MoEConfig *mc = &M->moe_config;
+    const int L = c->n_layers, V = c->vocab_size;
+    HostFfn h, h0;
+    if (host_ffn_init(&h, c, &M->weights, mc, tp, 32, L) != 0 ||
+        host_ffn_init(&h0, c, &M->weights, mc, tp, 32, L) != 0) {
+        printf("  (the host cannot run this model's experts) part 26 skipped\n");
+        return;
+    }
+    h0.ffn.shared_used = NULL;   /* the host-only reference: no shared expert offered */
+    h.stream_rows = h0.stream_rows = 0;
+    char err[256] = "";
+    CuModel *s = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 32, &h.ffn, err,
+                                       sizeof(err));
+    CuModel *s0 = cu_model_create_split(d, c, &M->weights, mc, 0, L, 2, 64, 32, &h0.ffn, err,
+                                        sizeof(err));
+    /* Whether some layer's shared expert is Q8_0 throughout: then the part must take it. */
+    int q8sh = 0;
+    for (int l = 0; mc->n_shared_experts > 0 && M->weights.moe_shared_w1 &&
+                    M->weights.shared_w1_type_per_layer && l < L; l++)
+        q8sh |= M->weights.moe_shared_w1[l] &&
+                M->weights.shared_w1_type_per_layer[l] == GGUF_TYPE_Q8_0 &&
+                M->weights.shared_w3_type_per_layer[l] == GGUF_TYPE_Q8_0 &&
+                M->weights.shared_w2_type_per_layer[l] == GGUF_TYPE_Q8_0;
+    if (s && s0 && h.shared_used == 0) {
+        TEST_ASSERT(!q8sh, "a host layer's Q8_0 shared expert runs on the GPU (the check at "
+                    "create passed)");
+        printf("  (no host layer's shared expert is Q8_0) part 26 skipped\n");
+    } else if (s && s0) {
+        float *la = (float *)malloc((size_t)PR * V * sizeof(float));
+        float *lb = (float *)malloc((size_t)PR * V * sizeof(float));
+        int pt[PR], pp[PR], psl[PR], first = la && lb ? -1 : -3;
+        unsigned char pw[PR];
+        for (int i = 0; i < PR; i++) {
+            pt[i] = 1 + (37 * i) % 900; pp[i] = i; psl[i] = 0; pw[i] = 1;
+        }
+        if (first == -1 &&
+            (fwd(s, pt, pp, psl, pw, PR, la) != 0 || fwd(s0, pt, pp, psl, pw, PR, lb) != 0))
+            first = -4;
+        else if (first == -1 && memcmp(la, lb, (size_t)PR * V * sizeof(float)) != 0)
+            first = 0;
+        for (int k = 0; first == -1 && k < ND; k++) {
+            int t = argmax(lb, V), pos = PR + k, sl = 0;
+            unsigned char w1 = 1;
+            if (fwd(s, &t, &pos, &sl, &w1, 1, la) != 0 || fwd(s0, &t, &pos, &sl, &w1, 1, lb) != 0)
+                first = -4;
+            else if (memcmp(la, lb, (size_t)V * sizeof(float)) != 0)
+                first = k + 1;
+        }
+        const unsigned long long picks = cu_model_sx_picks(s);
+        printf("  shared experts of %d layers on the GPU: %llu shared picks there; first differing "
+               "step %d (-1: none)\n", h.shared_used, picks, first);
+        TEST_ASSERT(first == -1,
+                    "the shared experts on the GPU give the host's logits, bit for bit");
+        TEST_ASSERT(picks == (unsigned long long)h.shared_used * (PR + ND),
+                    "every host layer's shared picks ran on the GPU, one a row");
+        free(la);
+        free(lb);
+    } else {
+        TEST_ASSERT(0, "the split parts for part 26 are made");
+        printf("  %s\n", err);
+    }
+    cu_model_free(s);
+    cu_model_free(s0);
+    host_ffn_free(&h);
+    host_ffn_free(&h0);
 }
 
 /* Part 21 (row 5-245): the MoE split's GPU expert cache with the host's

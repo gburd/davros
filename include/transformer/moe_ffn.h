@@ -63,8 +63,10 @@ int moe_ffn_forward_rows_ext(SpecBatchScratch *sb, int n_rows, const Transformer
                              const TnMoEExternal *ext, int *picks, float *weights);
 
 /* Expert `expert` of layer for n normed rows x: moe_expert_reference on the
- * layer's own expert table (its down bias left out). 0, or -1 when the
- * layer runs no batched experts or the expert's types read no Q8_K. */
+ * layer's own expert table (its down bias left out); expert num_experts is
+ * the layer's shared expert. 0, or -1 when the layer runs no batched
+ * experts, has no such expert, or the expert's types read no Q8_K (and are
+ * not all Q8_0). */
 int moe_ffn_expert_reference(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
                              int layer, int expert, const float *x, int n, void *xq, float *y);
 

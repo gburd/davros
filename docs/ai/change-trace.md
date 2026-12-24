@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the MoE split's shared experts on the GPU with the host's bits (wip/w9-splitdec, row 5-305)
+
+- What: DV_ABI_SHARED_EXPERT_ROWS (33): DvHostRoute.x0/x0_row (the rows' Q8_0 activations) and
+  DvHostFfn.shared_used. A CUDA split part keeps each host layer's Q8_0 shared expert on the
+  device (sx_wanted: a host of this ABI, partial_ok, Q8_0 gate/up/down, width <= 4096) and runs it
+  through run_cached as the executor's last job (expert n_experts, on_dev's extra entry):
+  moe_experts_forward_rows_ext hands its picks out after the cached ones, with the Q8_0 rows
+  (TnMoEExtActs), and cu_hx_shared reproduces tn_dot_q8_0_q8_0 (exact int32 block dots, the fma
+  chain over blocks in order), the host's SiLU form and tn_quantize_q8_0_act. sx_check compares
+  three rows against expert_ref(ne) at create (moe_ffn_expert_reference now takes the shared
+  job); on any difference the shared experts stay on the host. A layer without cache slots goes
+  through run_cached for its shared expert alone; sx_ev marks such launches.
+- Why: the split's CPU read the router, the shared expert and the routed experts each decode
+  step (Qwen3.6-35B-A3B: 20.3 MB a layer against llama.cpp's 14.9); dropping the shared expert
+  from the CPU (timing only) took thor's c1 TPOT 22.2 -> 19.6 ms. The device is idle while the
+  host runs the layer, so its kernels overlap the routed experts.
+- Caveats: Q8_0 shared experts only (other types stay on the host). Tensor-parallel parts and
+  hosts or modules of an older ABI run them on the host. The router stays on the host (its F32
+  logits on the device would change routing on near ties).
+- Affected: include/backend/backend.h, include/transformer/moe_experts.h, moe_ffn.h,
+  src/transformer/moe_experts.c, moe_ffn.c, src/engine/host_ffn.c, src/cli/device_setup.c,
+  src/cuda/cu_model.c, cu_hotexp.cu, include/cuda/, tests (test_moe_experts kind 3,
+  test_cu_model part 26).
+
 ### 2026-12-24: the Q5_K row dot's block sums in vector registers (wip/w9-splitdec, row 5-305)
 
 - What: matmul_kq.c's AVX2 Q5_K row dot (q5k_block_sums) unpacks the 12 scale bytes with ggml's

@@ -122,7 +122,13 @@
  * DV_KV_BLOCK positions, named by the host's block tables. A module reads
  * the two fields only from a host of this ABI or later (DvHost.abi). */
 #define DV_ABI_PAGED_KV 31
-#define DV_BACKEND_ABI DV_ABI_PAGED_KV
+/* The ABI that added DvHostRoute.x0 and x0_row and DvHostFfn.shared_used
+ * (row 5-305: the MoE split's shared expert on the device with the host's
+ * bits): a module of an older ABI never writes shared_used, so the host
+ * runs every shared expert itself. The lead renumbers ABIs in merge order:
+ * code names this constant only. */
+#define DV_ABI_SHARED_EXPERT_ROWS 33
+#define DV_BACKEND_ABI DV_ABI_SHARED_EXPERT_ROWS
 /* The oldest ops table this host still loads. From it on an ABI only
  * appends ops to DvBackendOps and fields to DvHost, so a module built for
  * an older one in that range loads, and an op past its table's size is
@@ -241,7 +247,13 @@ typedef struct {
  *       TnQ8KActBlock, 292 bytes: f32 scale, 256 int8 codes, 16 int16
  *       block sums).
  *   expert, row: [n_dev] the device's picks, grouped by expert in
- *       ascending order, rows ascending within an expert.
+ *       ascending order, rows ascending within an expert. Expert n_experts
+ *       is the layer's shared expert (ABI 33, DvHostFfn.shared_used), so
+ *       its picks come last.
+ *   x0: with shared picks, the same rows as Q8_0 (dim / 32 blocks of
+ *       TnQ8_0ActBlock, 40 bytes: f32 scale, f32 scale x sum, 32 int8
+ *       codes), x0_row bytes each, which the shared expert reads; else
+ *       NULL (ABI 33).
  * The device writes pick i's down-projection output, before the routing
  * weight (and before GPT-OSS's down bias), to y + i * dim. */
 typedef struct DvHostRoute {
@@ -250,6 +262,8 @@ typedef struct DvHostRoute {
     int         n_dev;
     const int  *expert, *row;
     const int  *pick;   /* [n_rows][top_k] every row's picks, for the device's hit counts */
+    const void *x0;
+    size_t      x0_row;
 } DvHostRoute;
 
 /* The device's half of DvHostFfn.run_cached (ABI 26): launch starts the
@@ -361,6 +375,17 @@ typedef struct {
      * whose results depend on which experts were cached) never writes it.
      * The host labels the cache from this, not from the module's ABI. */
     int *cache_exact;
+    /* The shared expert on the device with the host's bits (ABI 33, row
+     * 5-305): where part_create writes how many host layers' shared experts
+     * it runs (0: none; the host sets 0 first). Once it wrote more than 0,
+     * every on_dev run_cached gets has one entry past the routed experts,
+     * the shared expert's; when that entry is set, the host hands the
+     * layer's shared picks out as expert n_experts with the rows' Q8_0
+     * activations (DvHostRoute.x0). The module reads this field only from
+     * a host of this ABI (DvHost.abi) and checks its kernels against
+     * expert_ref(ud, l, n_experts, ...) first, which gives the shared
+     * expert's output (xq then gets the rows' Q8_0 activations). */
+    int *shared_used;
 } DvHostFfn;
 
 /* The layer range a DvPart holds and the batch shape it serves. */

@@ -560,10 +560,10 @@ static int forward_rows_impl(SpecBatchScratch *sb, int n_rows, const Transformer
                         pick, wgt, n_pick };
         if (ext) {
             /* The executor's table has the shared expert after the routed
-             * ones: it always runs here. */
+             * ones: it runs here unless the caller hands it out too. */
             unsigned char ext_of[MOE_MAX_EXPERTS + 1];
             memcpy(ext_of, ext->ext_of, (size_t)ne);
-            ext_of[ne] = 0;
+            ext_of[ne] = shared && ext->shared ? ext->ext_of[ne] : 0;
             TnMoEExternal e2 = *ext;
             e2.ext_of = ext_of;
             frc = moe_experts_forward_rows_ext(&r, dim, cfg->act_type, tp, &e2);
@@ -608,11 +608,12 @@ int moe_ffn_forward_rows_ext(SpecBatchScratch *sb, int n_rows, const Transformer
 
 int moe_ffn_expert_reference(const TransformerWeights *w, const Config *cfg, const MoEConfig *mc,
                              int layer, int expert, const float *x, int n, void *xq, float *y) {
-    if (expert < 0 || expert >= mc->num_experts || mc->weight_before_ffn) return -1;
+    if (expert < 0 || expert > mc->num_experts || mc->weight_before_ffn) return -1;
     TnMoEExpertJob *experts = (TnMoEExpertJob *)malloc((size_t)(mc->num_experts + 1) *
                                                        sizeof(TnMoEExpertJob));
     int rc = -1;
-    if (experts && rows_expert_table(experts, w, cfg, mc, layer) > 0) {
+    /* expert num_experts is the shared expert, the table's last job when the layer has one. */
+    if (experts && rows_expert_table(experts, w, cfg, mc, layer) > expert) {
         TnMoEExpertJob job = experts[expert];
         job.b_down = NULL;   /* the output before the down bias, as the device gives it */
         rc = moe_expert_reference(&job, x, n, cfg->dim, cfg->act_type, xq, y);

@@ -401,18 +401,34 @@ static void rows_model_build(RowsModel *m, int with_shared, int kind, unsigned l
     if (!with_shared) return;
     m->mc.n_shared_experts = 1;
     m->mc.shared_expert_hidden_dim = SH;
-    m->sg = (uint8_t *)malloc(q4row * SH);
-    m->su = (uint8_t *)malloc(q4row * SH);
-    m->sd = (uint8_t *)malloc((size_t)(SH / 256) * 144 * DIM);
-    for (int i = 0; i < SH * nb_dim; i++) { fill_q4k(m->sg + (size_t)i * 144, r); fill_q4k(m->su + (size_t)i * 144, r); }
-    for (int i = 0; i < DIM * (SH / 256); i++) fill_q4k(m->sd + (size_t)i * 144, r);
+    if (with_shared == 2) {   /* Q8_0 throughout (Qwen3.5/3.6-MoE's shared expert) */
+        const size_t gr = (size_t)(DIM / 32) * 34, dr = (size_t)(SH / 32) * 34;
+        m->sg = (uint8_t *)malloc(gr * SH);
+        m->su = (uint8_t *)malloc(gr * SH);
+        m->sd = (uint8_t *)malloc(dr * DIM);
+        for (int i = 0; i < SH * (DIM / 32); i++) {
+            fill_legacy(m->sg + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
+            fill_legacy(m->su + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
+        }
+        for (int i = 0; i < DIM * (SH / 32); i++)
+            fill_legacy(m->sd + (size_t)i * 34, GGUF_TYPE_Q8_0, r);
+    } else {
+        m->sg = (uint8_t *)malloc(q4row * SH);
+        m->su = (uint8_t *)malloc(q4row * SH);
+        m->sd = (uint8_t *)malloc((size_t)(SH / 256) * 144 * DIM);
+        for (int i = 0; i < SH * nb_dim; i++) {
+            fill_q4k(m->sg + (size_t)i * 144, r);
+            fill_q4k(m->su + (size_t)i * 144, r);
+        }
+        for (int i = 0; i < DIM * (SH / 256); i++) fill_q4k(m->sd + (size_t)i * 144, r);
+    }
     w->moe_shared_w1 = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
     w->moe_shared_w2 = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
     w->moe_shared_w3 = (tn_i8 **)calloc(1, sizeof(tn_i8 *));
     w->moe_shared_w1[0] = (tn_i8 *)m->sg;
     w->moe_shared_w3[0] = (tn_i8 *)m->su;
     w->moe_shared_w2[0] = (tn_i8 *)m->sd;
-    for (int i = 0; i < 3; i++) m->sh_type[i] = GGUF_TYPE_Q4_K;
+    for (int i = 0; i < 3; i++) m->sh_type[i] = with_shared == 2 ? GGUF_TYPE_Q8_0 : GGUF_TYPE_Q4_K;
     m->sh_gate = (float *)malloc(sizeof(float) * DIM);
     for (int i = 0; i < DIM; i++) m->sh_gate[i] = rng_float(r) - 0.5f;
     m->sh_gate_layers[0] = m->sh_gate;
@@ -538,28 +554,39 @@ static void test_rows_partial(void) {
  * output changes exactly the row of that pick. The references are made
  * before the calls: launch and wait must not run the executor. */
 typedef struct {
-    const float *ref;      /* [N][NEXP][DIM] each row's output of each expert */
+    const float *ref;      /* [N][NEXP + 1][DIM] each row's output of each expert, shared last */
     const unsigned char *xq_ref;   /* [N] rows of the reference's Q8_K activations */
-    float *y;              /* [N * TOPK][DIM] what wait returns */
-    int n_launch, n_wait, n_ext, bad, flip;
+    const unsigned char *x0_ref;   /* [N] rows of its Q8_0 activations (the shared expert's) */
+    float *y;              /* [N * (TOPK + 1)][DIM] what wait returns */
+    int n_launch, n_wait, n_ext, bad, flip, n_shared;
 } ExtRun;
 
-static int ext_test_launch(void *arg, const void *xq, size_t xq_row, int n_ext, const int *expert,
+static int ext_test_launch(void *arg, const TnMoEExtActs *acts, int n_ext, const int *expert,
                            const int *row) {
     ExtRun *x = (ExtRun *)arg;
+    const size_t xq_row = acts->xq_row, x0_row = acts->x0_row;
     x->n_launch++;
     x->n_ext = n_ext;
     x->bad |= xq_row != sizeof(TnQ8KActBlock) * (DIM / 256);
+    x->bad |= x0_row != sizeof(TnQ8_0ActBlock) * (DIM / 32);
     for (int i = 0; i < n_ext; i++) {
         if (i > 0 && (expert[i] < expert[i - 1] ||
                       (expert[i] == expert[i - 1] && row[i] <= row[i - 1])))
             x->bad |= 2;
-        if (memcmp((const char *)xq + (size_t)row[i] * xq_row, x->xq_ref + (size_t)row[i] * xq_row,
-                   xq_row) != 0)
+        if (expert[i] == NEXP) {   /* the shared expert reads the Q8_0 rows */
+            x->n_shared++;
+            if (!acts->x0 || memcmp((const char *)acts->x0 + (size_t)row[i] * x0_row,
+                                    x->x0_ref + (size_t)row[i] * x0_row, x0_row) != 0)
+                x->bad |= 8;
+        } else if (memcmp((const char *)acts->xq + (size_t)row[i] * xq_row,
+                          x->xq_ref + (size_t)row[i] * xq_row, xq_row) != 0) {
             x->bad |= 4;
-        memcpy(x->y + (size_t)i * DIM, x->ref + ((size_t)row[i] * NEXP + (size_t)expert[i]) * DIM,
+        }
+        memcpy(x->y + (size_t)i * DIM,
+               x->ref + ((size_t)row[i] * (NEXP + 1) + (size_t)expert[i]) * DIM,
                sizeof(float) * DIM);
     }
+    if (!x->n_shared && acts->x0) x->bad |= 16;   /* Q8_0 rows only for a shared pick */
     if (x->flip && n_ext > 0) x->y[0] += 1.0f;
     return 0;
 }
@@ -572,9 +599,9 @@ static const float *ext_test_wait(void *arg) {
 
 /* A launch that records nothing and a wait of zeros: one call of it leaves
  * the normed rows in the scratch's xb, which the references are made from. */
-static int ext_nop_launch(void *arg, const void *xq, size_t xq_row, int n_ext, const int *expert,
+static int ext_nop_launch(void *arg, const TnMoEExtActs *acts, int n_ext, const int *expert,
                           const int *row) {
-    (void)arg; (void)xq; (void)xq_row; (void)n_ext; (void)expert; (void)row;
+    (void)arg; (void)acts; (void)n_ext; (void)expert; (void)row;
     return 0;
 }
 
@@ -585,27 +612,34 @@ static void test_rows_external(void) {
     ThreadPool *tp = threadpool_create(3);
     enum { N = 40 };
     const size_t xq_row = sizeof(TnQ8KActBlock) * (DIM / 256);
-    for (int kind = 0; kind < 3; kind++) {
-        /* kind 0: Q4_K/Q5_0 with a shared expert; 1: the same without; 2: Q6_K down. */
+    const size_t x0_row = sizeof(TnQ8_0ActBlock) * (DIM / 32);
+    for (int kind = 0; kind < 4; kind++) {
+        /* kind 0: Q4_K/Q5_0 with a shared expert; 1: the same without; 2: Q6_K down;
+         * 3: kind 0 with a Q8_0 shared expert, which runs elsewhere too (row 5-305). */
         RowsModel m;
-        rows_model_build(&m, kind == 0, kind == 2 ? 2 : 0, &r);
+        rows_model_build(&m, kind == 0 ? 1 : kind == 3 ? 2 : 0, kind == 2 ? 2 : 0, &r);
+        const int shx = kind == 3;
         SpecBatchScratch a, b;
         float *x0 = (float *)malloc(sizeof(float) * N * DIM);
-        float *y = (float *)calloc((size_t)N * TOPK * DIM, sizeof(float));
-        float *ref = (float *)malloc(sizeof(float) * N * NEXP * DIM);
+        float *y = (float *)calloc((size_t)N * (TOPK + 1) * DIM, sizeof(float));
+        float *ref = (float *)malloc(sizeof(float) * N * (NEXP + 1) * DIM);
         unsigned char *xq_ref = (unsigned char *)malloc(xq_row * N);
+        unsigned char *x0_ref = (unsigned char *)malloc(x0_row * N);
         int ok = spec_batch_scratch_alloc(&a, &m.cfg, N) == TN_OK &&
-                 spec_batch_scratch_alloc(&b, &m.cfg, N) == TN_OK && x0 && y && ref && xq_ref;
+                 spec_batch_scratch_alloc(&b, &m.cfg, N) == TN_OK && x0 && y && ref && xq_ref &&
+                 x0_ref;
         for (int i = 0; ok && i < N * DIM; i++) x0[i] = rng_float(&r) * 2.0f - 1.0f;
-        unsigned char ext_of[NEXP];
+        unsigned char ext_of[NEXP + 1];
         for (int e = 0; e < NEXP; e++) ext_of[e] = (unsigned char)(e % 3 == 1);
+        ext_of[NEXP] = (unsigned char)shx;
         for (int n = 1; ok && n <= N; n = n == 1 ? 6 : n == 6 ? N : N + 1) {
             int pick[N * TOPK];
             float wgt[N * TOPK];
             /* The normed rows (b.xb after a call), then every row's output
-             * of every expert on the reference's kernels. */
+             * of every expert on the reference's kernels (the shared one's
+             * through moe_ffn_expert_reference, its Q8_0 rows with it). */
             memcpy(b.x, x0, sizeof(float) * (size_t)n * DIM);
-            const TnMoEExternal nop = { ext_of, ext_nop_launch, ext_zero_wait, y };
+            const TnMoEExternal nop = { ext_of, ext_nop_launch, ext_zero_wait, y, 0 };
             ok = moe_ffn_forward_rows_ext(&b, n, &m.w, &m.cfg, &m.mc, 0, tp, &nop, pick, wgt) == 0;
             for (int e = 0; ok && e < NEXP; e++) {
                 TnMoEExpertJob job = { (const uint8_t *)m.w.moe_w1[0][e],
@@ -616,20 +650,26 @@ static void test_rows_external(void) {
                 for (int k = 0; ok && k < n; k++)
                     ok = moe_expert_reference(&job, b.xb + (size_t)k * DIM, 1, DIM, 0,
                                               xq_ref + (size_t)k * xq_row,
-                                              ref + ((size_t)k * NEXP + (size_t)e) * DIM) == 0;
+                                              ref + ((size_t)k * (NEXP + 1) + (size_t)e) * DIM) ==
+                         0;
             }
+            for (int k = 0; ok && shx && k < n; k++)
+                ok = moe_ffn_expert_reference(&m.w, &m.cfg, &m.mc, 0, NEXP, b.xb + (size_t)k * DIM,
+                                              1, x0_ref + (size_t)k * x0_row,
+                                              ref + ((size_t)k * (NEXP + 1) + NEXP) * DIM) == 0;
             memcpy(a.x, x0, sizeof(float) * (size_t)n * DIM);
             memcpy(b.x, x0, sizeof(float) * (size_t)n * DIM);
-            ExtRun xr = { ref, xq_ref, y, 0, 0, 0, 0, 0 };
-            const TnMoEExternal ext = { ext_of, ext_test_launch, ext_test_wait, &xr };
+            ExtRun xr = { ref, xq_ref, x0_ref, y, 0, 0, 0, 0, 0, 0 };
+            const TnMoEExternal ext = { ext_of, ext_test_launch, ext_test_wait, &xr, shx };
             ok = ok && moe_ffn_forward_rows(&a, n, &m.w, &m.cfg, &m.mc, 0, tp) == 0 &&
                  moe_ffn_forward_rows_ext(&b, n, &m.w, &m.cfg, &m.mc, 0, tp, &ext, pick, wgt) == 0;
-            int want = 0;
+            int want = shx ? n : 0;
             for (int i = 0; ok && i < n * TOPK; i++) want += ext_of[pick[i]];
-            printf("  kind %d, %d rows: %d of %d picks external\n", kind, n, xr.n_ext, n * TOPK);
+            printf("  kind %d, %d rows: %d of %d picks external (%d shared)\n", kind, n, xr.n_ext,
+                   n * TOPK + (shx ? n : 0), xr.n_shared);
             TEST_ASSERT(ok && xr.n_launch == 1 && xr.n_wait == 1 && xr.n_ext == want && want > 0 &&
-                        xr.bad == 0, "one launch and one wait, the external picks in order, the "
-                        "host's activations");
+                        xr.n_shared == (shx ? n : 0) && xr.bad == 0, "one launch and one wait, "
+                        "the external picks in order, the host's activations");
             TEST_ASSERT(ok && memcmp(a.x, b.x, sizeof(float) * (size_t)n * DIM) == 0,
                         "external picks summed by the host: the bits of moe_ffn_forward_rows");
             /* A wrong external output (the planted mismatch) moves exactly
@@ -650,6 +690,7 @@ static void test_rows_external(void) {
         free(y);
         free(ref);
         free(xq_ref);
+        free(x0_ref);
         rows_model_free(&m);
     }
     threadpool_destroy(tp);

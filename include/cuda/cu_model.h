@@ -124,6 +124,9 @@ unsigned long long cu_model_st_copied(const CuModel *m);
 /* Tests: the MoE split's segments whose end the device thread's poll saw,
  * rather than its sleep on the event, since create. */
 unsigned long long cu_model_seg_polled(const CuModel *m);
+/* Tests: the host layers' shared-expert picks the part ran with the host's
+ * bits (row 5-305) since create. */
+unsigned long long cu_model_sx_picks(const CuModel *m);
 /* The MoE split's fixed stream row count for a model of ne experts, top_k
  * a row (mxfp4: MXFP4 experts), on a device whose memory is the host's
  * (integrated) or not: dv_stream_rows_fixed, at most 256 (a streamed step

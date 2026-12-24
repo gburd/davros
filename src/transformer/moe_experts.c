@@ -822,11 +822,19 @@ static void imatrix_rows(const MoEPlan *m) {
     }
 }
 
+/* Whether job jb reads Q8_0 activations in all three matrices (the MoE
+ * split's shared expert on the device, row 5-305). */
+static int ext_q8_0_job(const TnMoEExpertJob *jb) {
+    return jb->w_gate && jb->gate_type == GGUF_TYPE_Q8_0 && jb->up_type == GGUF_TYPE_Q8_0 &&
+           jb->down_type == GGUF_TYPE_Q8_0;
+}
+
 /* moe_experts_forward_rows_ext's hand-off: the external experts' uses in
  * use_of order (expert ascending, then row) as the lists launch gets, and
  * each one's row of the outputs (ext_at, by use_of place). The rows' Q8_K
- * activations are in m->xk. 0, or -1 (launch not called) for an external
- * expert this side cannot hand off: gate/up not on Q8_K activations. */
+ * activations are in m->xk, their Q8_0 ones in m->x0. 0, or -1 (launch not
+ * called) for an external expert this side cannot hand off: gate/up not on
+ * Q8_K activations, unless all three matrices are Q8_0. */
 static TN_THREAD_LOCAL TnThreadBuf s_ext_buf;   /* ext_at, then the two lists */
 
 static int ext_launch(MoEPlan *m, const TnMoEExternal *ext) {
@@ -834,18 +842,23 @@ static int ext_launch(MoEPlan *m, const TnMoEExternal *ext) {
     int *ib = (int *)tn_thread_buf(&s_ext_buf, 3 * nu * sizeof(int));
     if (!ib) return -1;
     m->ext_at = ib;
-    int *expert = ib + nu, *row = ib + 2 * nu, n_ext = 0;
+    int *expert = ib + nu, *row = ib + 2 * nu, n_ext = 0, any_q8_0 = 0;
     for (int i = 0; i < m->n_uses; i++) {
         const int us = m->use_of[i], e = m->use_exp[us];
         if (!m->ext[e]) continue;
         const TnMoEExpertJob *jb = m->r->experts + e;
-        if ((jb->w_gate && !is_kquant(jb->gate_type)) || !is_kquant(jb->up_type)) return -1;
+        const int q80 = ext_q8_0_job(jb);
+        if (!q80 && ((jb->w_gate && !is_kquant(jb->gate_type)) || !is_kquant(jb->up_type)))
+            return -1;
+        any_q8_0 |= q80;
         m->ext_at[i] = n_ext;
         expert[n_ext] = e;
         row[n_ext++] = m->use_row[us];
     }
-    const size_t xq_row = (size_t)(m->dim / 256) * sizeof(TnQ8KActBlock);
-    return ext->launch(ext->arg, m->xk, xq_row, n_ext, expert, row);
+    const TnMoEExtActs acts = { m->xk, (size_t)(m->dim / 256) * sizeof(TnQ8KActBlock),
+                                any_q8_0 ? m->x0 : NULL,
+                                (size_t)(m->dim / 32) * sizeof(TnQ8_0ActBlock) };
+    return ext->launch(ext->arg, &acts, n_ext, expert, row);
 }
 
 /* moe_experts_forward_rows, with ext (NULL: none) naming the experts
@@ -962,16 +975,23 @@ int moe_experts_forward_rows_ext(const TnMoERows *r, int dim, int act_type, Thre
 int moe_expert_reference(const TnMoEExpertJob *job, const float *x, int n, int dim, int act_type,
                          void *xq, float *y) {
     if (!job || !x || n <= 0 || dim <= 0 || dim % 256 || !xq || !y) return -1;
-    if ((job->w_gate && !is_kquant(job->gate_type)) || !is_kquant(job->up_type)) return -1;
+    const int q80 = ext_q8_0_job(job);
+    if (!q80 && ((job->w_gate && !is_kquant(job->gate_type)) || !is_kquant(job->up_type)))
+        return -1;
     /* Each row alone as a one-pick row of weight 1: 0 + 1 * d is d, the
      * expert's own output, and its activations are the ones forward_rows
-     * hands an external side (m->xk, tn_quantize_q8k per row). */
+     * hands an external side (m->xk, tn_quantize_q8k per row; m->x0,
+     * tn_quantize_q8_0_act, for an all-Q8_0 job). */
     const int p0 = 0;
     const float w1 = 1.0f;
     for (int k = 0; k < n; k++) {
         const float *xk = x + (size_t)k * (size_t)dim;
         float *yk = y + (size_t)k * (size_t)dim;
-        tn_quantize_q8k((TnQ8KActBlock *)xq + (size_t)k * (size_t)(dim / 256), xk, dim / 256);
+        if (q80)
+            tn_quantize_q8_0_act((TnQ8_0ActBlock *)xq + (size_t)k * (size_t)(dim / 32), xk,
+                                 dim / 32);
+        else
+            tn_quantize_q8k((TnQ8KActBlock *)xq + (size_t)k * (size_t)(dim / 256), xk, dim / 256);
         memset(yk, 0, (size_t)dim * sizeof(float));
         TnMoERows r1 = { yk, xk, (size_t)dim, (size_t)dim, 1, job, 1, &p0, &w1, 1 };
         if (forward_rows(&r1, dim, act_type, 0.0f, 0.0f, NULL, NULL) != 0) return -1;

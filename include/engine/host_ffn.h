@@ -61,6 +61,10 @@ typedef struct {
     unsigned long long        calls;
     atomic_llong              busy_ns;
     atomic_llong              stream_gets;   /* experts the device read through ffn.expert_get */
+    /* ffn.shared_used points here: the host layers whose shared expert the
+     * device part runs (row 5-305); run_cached reads on_dev's shared entry
+     * only when it is above 0. */
+    int                       shared_used;
 } HostFfn;
 
 /* Sets up h to run the FFN of the routed-expert layers among the model's

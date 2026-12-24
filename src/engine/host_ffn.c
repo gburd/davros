@@ -71,10 +71,11 @@ typedef struct {
     const int       *pick;   /* the rows' picks (h->pick), for DvHostRoute.pick */
 } CachedRun;
 
-static int cached_launch(void *arg, const void *xq, size_t xq_row, int n_ext, const int *expert,
+static int cached_launch(void *arg, const TnMoEExtActs *acts, int n_ext, const int *expert,
                          const int *row) {
     const CachedRun *c = (const CachedRun *)arg;
-    DvHostRoute dv = { xq, xq_row, n_ext, expert, row, c->pick };
+    DvHostRoute dv = { acts->xq, acts->xq_row, n_ext,      expert,
+                       row,      c->pick,      acts->x0,   acts->x0_row };
     return c->dev->launch(c->dev->arg, &dv);
 }
 
@@ -95,7 +96,7 @@ static int host_ffn_run_cached(void *ud, int layer, float *x, int n, const unsig
     /* The picks go to the device with the rows (its hit counts): written
      * by the routing, before the launch. */
     CachedRun c = { dev, h->pick };
-    const TnMoEExternal ext = { on_dev, cached_launch, cached_wait, &c };
+    const TnMoEExternal ext = { on_dev, cached_launch, cached_wait, &c, h->shared_used > 0 };
     if (moe_ffn_forward_rows_ext(&h->sb, n, h->w, h->cfg, h->mc, layer, h->tp, &ext, h->pick,
                                  h->wgt) != 0) {
         DLOG_ERROR("[moe-split] the host's part of layer {}'s FFN with the device's experts "
@@ -231,6 +232,7 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     h->ffn.partial_ok = h->partial_ok;
     h->ffn.run_cached = host_ffn_run_cached;
     h->ffn.expert_ref = host_ffn_expert_ref;
+    h->ffn.shared_used = &h->shared_used;
     if (moe_stream_cache(w)) {
         h->ffn.expert_get = host_ffn_expert_get;
         h->ffn.expert_put = host_ffn_expert_put;

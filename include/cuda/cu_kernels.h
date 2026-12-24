@@ -554,6 +554,18 @@ int cu_hx_experts(void *st, const void *w1, const void *w3, size_t s13, const vo
                   int q6, const void *xq, const int *slot, const int *row, int entries, int dim,
                   int eh, float *g, float *u, void *hq, float *y, int poly);
 size_t cu_hx_q8k_bytes(void);
+/* cuda/cu_hotexp.cu (row 5-305): a host layer's shared expert with the
+ * host's arithmetic, its gate, up (w1, w3: sh rows of dim) and down (w2:
+ * dim rows of sh) Q8_0 in the GEMV's device layout, on rows Q8_0
+ * activation rows x0 (cu_hx_q80_bytes() a block, dim / 32 blocks a row):
+ * each row's down output into y [rows][dim]. g, u [rows][sh] are scratch;
+ * poly as cu_hx_experts.
+ * Each output has the bits of transformer/moe_experts.c's single pick of
+ * an all-Q8_0 job on an x86-64 host. -1: dim or sh not a multiple of 32,
+ * sh above 4096, or a failed launch. */
+int cu_hx_shared(void *st, const void *w1, const void *w3, const void *w2, const void *x0,
+                 int rows, int dim, int sh, float *g, float *u, float *y, int poly);
+size_t cu_hx_q80_bytes(void);
 /* Row 5-257: nb Q6_K blocks of a matrix (GGUF's 210-byte blocks, as the
  * MoE split's expert cache holds them) into the layout cu_model.c's
  * plain_host gives a streamed set (the 192 bytes of every block, then each

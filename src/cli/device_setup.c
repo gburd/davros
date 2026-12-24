@@ -2246,6 +2246,9 @@ static void moe_split_log(const ApiContext *ctx, const Config *cfg, const Transf
            ctx->moe_split_n, n,
            moe_stream_cache(w) ? "the expert cache (--expert-stream)" : "the mapped file",
            host / 1e9);
+    if (ctx->moe_split.shared_used > 0)
+        printf("[moe-split] the shared experts of %d of those layers run on the GPU, with the "
+               "CPU's arithmetic (results are the CPU's)\n", ctx->moe_split.shared_used);
 }
 
 /* The MoE split (ROADMAP 5.4, docs/design/moe-split.md): one GPU part

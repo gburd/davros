@@ -875,6 +875,22 @@ struct CuModel {
     void *hc_hq;
     const char *hc_why;       /* why the part made no cache though asked */
     int hc_rows;              /* the rows of the layer run_cached is running */
+    int hc_entries, hc_rows_sh;   /* its launch's cached and shared picks (hc_wait) */
+    /* The host layers' shared experts with the host's bits (row 5-305,
+     * DvHostFfn.shared_used): part layer i's runs here when sx_on[i] (its
+     * Q8_0 matrices in L[i].ex.sh1..sh2), through run_cached with
+     * sx_dev[i]'s entry ne set; sx_dev[i] is hc[i].on_dev when the layer
+     * has cache slots, else its own [ne + 1]. sx_in (device) holds a step's
+     * Q8_0 rows (sx_x0), then g and u; sx_y is the pinned output. NULL:
+     * no layer's runs here. */
+    unsigned char *sx_on;
+    unsigned char **sx_dev;
+    void *sx_in;
+    unsigned char *sx_x0h;    /* pinned: a step's Q8_0 rows in */
+    float *sx_y;              /* pinned: [max_rows][dim] the shared outputs out */
+    size_t sx_x0;             /* byte offset of g in sx_in (the rows come first) */
+    unsigned long long sx_picks;   /* shared picks run here since create */
+    cudaEvent_t sx_ev;        /* the device's picks of a run_cached launch are back */
     int failed;               /* a launch failed while queueing the step */
     /* Device memory the part holds: each allocation (the arena, kc, vc,
      * wtmp, each F16 copy) at its cost in whole granules (alloc_cost). */
@@ -2169,6 +2185,11 @@ static void make_f16_copies(CuModel *m, size_t keep) {
             CuW *o = ws[j];
             /* A copy already, or not on the device (the MoE split's host FFN). */
             if (o->h || (!o->q && !o->tr)) continue;
+            /* A host layer's shared expert that only cu_hx_shared reads (no streamed
+             * prompt step runs it on the GEMM): no copy. */
+            if (i < m->n_layers && !m->st_ok && m->host && m->host->layers[m->l0 + i] &&
+                (o == &m->L[i].ex.sh1 || o == &m->L[i].ex.sh3 || o == &m->L[i].ex.sh2))
+                continue;
             size_t bytes = (size_t)o->n * (size_t)o->d * 2;
             m->copies_want += alloc_cost(bytes);   /* as copies_bytes, so have <= want */
             void *p = NULL;
@@ -2201,6 +2222,7 @@ static void free_w(CuW *o) {
 }
 
 static void hc_free(CuModel *m);
+static void sx_free(CuModel *m);
 
 void cu_model_free(CuModel *m) {
     if (!m) return;
@@ -2239,6 +2261,7 @@ void cu_model_free(CuModel *m) {
     if (m->st_pev) cudaEventDestroy(m->st_pev);
     free(m->st_used);
     free(m->st_lay);
+    sx_free(m);
     hc_free(m);
     free(m->q4_mix_down);
     free(m->q4_mix_up);
@@ -2404,6 +2427,26 @@ static CuStLay st_layout(const Config *cfg, const TransformerWeights *w, const M
 #undef ST_PIECE
     y.bytes = off;
     return y;
+}
+
+/* Whether host layer l's shared expert runs on the device with the host's
+ * bits (row 5-305, sx_setup checks it at create): a host of
+ * DV_ABI_SHARED_EXPERT_ROWS with run_cached and expert_ref, a layer the
+ * host runs in part (partial_ok), and a shared expert that is Q8_0 in all
+ * three matrices, of a width the kernels take (cu_hx_shared). The upload
+ * and part_layout's count both ask this. */
+static int sx_wanted(const TransformerWeights *w, const MoEConfig *mc, int l,
+                     const DvHostFfn *host) {
+    if (!host || !g_host || g_host->abi < DV_ABI_SHARED_EXPERT_ROWS || !host->shared_used ||
+        !host->run_cached || !host->expert_ref || !host->partial_ok || !host->layers[l] ||
+        !host->partial_ok[l] || !mc || !has_shared(w, mc, l) || !w->moe_shared_w2[l] ||
+        !w->moe_shared_w3[l] || !w->shared_w1_type_per_layer || !w->shared_w2_type_per_layer ||
+        !w->shared_w3_type_per_layer || mc->shared_expert_hidden_dim % 32 ||
+        mc->shared_expert_hidden_dim > 4096)
+        return 0;
+    return w->shared_w1_type_per_layer[l] == GGUF_TYPE_Q8_0 &&
+           w->shared_w3_type_per_layer[l] == GGUF_TYPE_Q8_0 &&
+           w->shared_w2_type_per_layer[l] == GGUF_TYPE_Q8_0;
 }
 
 /* Whether a part with the MoE split's host FFN streams its prompt steps:
@@ -2615,8 +2658,11 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     }
     if (!host_l && device_moe(mc, NULL, l) && upload_moe(m, &y->ex, mc, l) != 0) return -1;
     /* A streamed host layer's shared expert stays on the device: its set
-     * holds only the routed experts (st_layout). */
-    if (host_l && m->st_ok && has_shared(w, mc, l) && upload_shared(m, &y->ex, mc, l) != 0)
+     * holds only the routed experts (st_layout). So does one whose shared
+     * expert runs here with the host's bits (sx_wanted; Q8_0, which
+     * upload_tail_w keeps in the GEMV's layout, the one cu_hx_shared reads). */
+    if (host_l && (m->st_ok || sx_wanted(w, mc, l, m->host)) && has_shared(w, mc, l) &&
+        upload_shared(m, &y->ex, mc, l) != 0)
         return -1;
     /* Qwen4: the hyper-connection mixers are the norms (upload_q4). */
     if (!m->q4) {
@@ -2969,9 +3015,13 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
 static int draft_attach(CuModel *m, const CuDraftIn *in, char *err, size_t err_cap);
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int n_slots, int max_seq, int max_rows, int rank, int n,
-                          const unsigned char *host, int stream, size_t *tmp);
+                          const DvHostFfn *hf, int stream, size_t *tmp);
 static int st_setup(CuModel *m, const MoEConfig *mc);
 static void hc_setup(CuModel *m, const MoEConfig *mc);
+static void sx_setup(CuModel *m, const MoEConfig *mc);
+static size_t sx_bytes(int max_rows, int dim, int sh);
+static int sx_any(const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                  const DvHostFfn *host);
 static int qsa_layer_count(const MoEConfig *mc, int l0, int l1);
 
 /* The dims of a head RoPE rotates: Phi-3's rope_dim or Qwen3.5's attn_rope_dim, else the
@@ -3208,7 +3258,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
     if (!m->L) FAIL("out of memory");
     size_t tmp_max = 0;   /* wtmp: make_f16_copies sizes it from the copies it made */
     m->arena_cap = part_layout(cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, m->tp_rank, m->tp_n,
-                               host ? host->layers : NULL, stream, &tmp_max);
+                               host, stream, &tmp_max);
     if (m->arena_cap == 0) FAIL("a projection weight this module cannot size");
     if (cudaMalloc((void **)&m->arena, m->arena_cap) != cudaSuccess) {
         m->arena = NULL;
@@ -3270,6 +3320,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
      * buffer is counted in the part's fixed bytes (part_layout). */
     if (stream) *host->stream_rows = st_setup(m, mc);
     hc_setup(m, mc);
+    sx_setup(m, mc);
     m->bf16_sat = s_bf16_sat;   /* the draft's model_create counts its own */
     /* A draft after the copies, which leave its bytes free: so the model gets the copies it
      * gets without one (the draft's bytes are in the room the host fitted the context to). */
@@ -3308,6 +3359,7 @@ unsigned long long cu_model_hc_device_picks(const CuModel *m) { return m ? m->hc
 unsigned long long cu_model_st_gathered(const CuModel *m) { return m ? m->st_gathered : 0; }
 unsigned long long cu_model_st_copied(const CuModel *m) { return m ? m->st_copied : 0; }
 unsigned long long cu_model_seg_polled(const CuModel *m) { return m ? m->seg_polled : 0; }
+unsigned long long cu_model_sx_picks(const CuModel *m) { return m ? m->sx_picks : 0; }
 size_t cu_model_arena_unused(const CuModel *m) { return m ? m->arena_cap - m->arena_used : 0; }
 int cu_model_small_allocs(const CuModel *m) { return m ? m->small_allocs : 0; }
 
@@ -3420,12 +3472,14 @@ static int shared_pieces(const TransformerWeights *w, const MoEConfig *mc, int l
  * part): every piece model_create takes from it, each rounded as
  * dev_take rounds it, in upload_layer's, the head's and alloc_buffers'
  * order; *tmp the dequant scratch (wtmp) at its largest, an allocation of
- * its own. host (NULL: none) marks the layers whose FFN the host runs (the
- * MoE split), which upload only their attention projections. 0 for a bad
- * range or a weight it cannot size. */
+ * its own. hf (NULL: none) is the MoE split's host FFN: its layers are the
+ * ones whose FFN the host runs, which upload only their attention
+ * projections (and the shared expert, when streamed or sx_wanted). 0 for a
+ * bad range or a weight it cannot size. */
 static size_t part_layout(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                           int l0, int l1, int n_slots, int max_seq, int max_rows, int rank, int n,
-                          const unsigned char *host, int stream, size_t *tmp) {
+                          const DvHostFfn *hf, int stream, size_t *tmp) {
+    const unsigned char *host = hf ? hf->layers : NULL;
     *tmp = 0;
     if (!cfg || !w || l0 < 0 || l1 <= l0 || l1 > cfg->n_layers || max_seq < 1 || max_rows < 1 ||
         n < 1 || rank < 0 || rank >= n)
@@ -3558,8 +3612,9 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
                 for (int k = 0; k < 3; k++) PIECE(dim * 4);
             }
         }
-        /* upload_layer's resident shared expert of a streamed host layer. */
-        if (host && host[l] && stream && has_shared(w, mc, l) &&
+        /* upload_layer's resident shared expert of a streamed host layer, or of
+         * one whose shared expert runs here with the host's bits. */
+        if (host && host[l] && (stream || sx_wanted(w, mc, l, hf)) && has_shared(w, mc, l) &&
             !shared_pieces(w, mc, l, dim, tmp, &total))
             return 0;
         if (!w->q4) {
@@ -3815,7 +3870,7 @@ static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const 
     size_t tmp = 0;
     const int stream = st_wanted(cfg, w, mc, l0, l1, host, n);
     const unsigned char *hl = host ? host->layers : NULL;
-    const size_t arena = part_layout(cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, rank, n, hl,
+    const size_t arena = part_layout(cfg, w, mc, l0, l1, n_slots, max_seq, max_rows, rank, n, host,
                                      stream, &tmp);
     if (arena == 0) return 0;
     const int kv_allocs = (cu_kv_q8(part_shape(cfg, mc, l0, l1).q8_hd) ? 4 : 2) /
@@ -3837,8 +3892,12 @@ static size_t fixed_bytes(const Config *cfg, const TransformerWeights *w, const 
     const size_t mb = ((size_t)max_seq + CU_KV_BS - 1) / CU_KV_BS;
     const size_t tbl = alloc_cost(((size_t)max_rows +
                                    (size_t)(n_slots < max_rows ? n_slots : max_rows) * mb) * 4);
+    /* sx_setup's buffer (its pinned host buffers are not device memory). */
+    const size_t sx = n == 1 && sx_any(w, mc, l0, l1, host)
+                          ? alloc_cost(sx_bytes(max_rows, cfg->dim, mc->shared_expert_hidden_dim))
+                          : 0;
     return alloc_cost(arena) + alloc_cost(tmp) + (size_t)kv_allocs * CU_ALLOC_GRAIN + st + qsa +
-           tbl;
+           tbl + sx;
 }
 
 size_t cu_tp_fixed_bytes(const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
@@ -5459,7 +5518,7 @@ typedef struct CuHotLayer {
     unsigned char *w1, *w3, *w2;   /* device: [n] slots each */
     int *slot_of;             /* [ne] expert -> slot, -1 */
     int *ex_of;               /* [n] slot -> expert, -1: empty */
-    unsigned char *on_dev;    /* [ne] slot_of >= 0 (DvHostFfn.run_cached's) */
+    unsigned char *on_dev;    /* [ne + 1] slot_of >= 0, then sx_on (DvHostFfn.run_cached's) */
     float *hits;              /* [ne] decayed pick counts */
 } CuHotLayer;
 
@@ -5534,15 +5593,16 @@ static int hc_put(CuModel *m, int i, int k, int e) {
 
 /* The device's run of `entries` picks of part layer i (slots and rows in
  * hc_host's lists, the Q8_K rows at hc_host + hc_xq), outputs to hc_host +
- * hc_y, queued on the stream; hc_ev marks them back. 0 or -1. */
-static int hc_run(CuModel *m, int i, int n_rows, int entries) {
+ * hc_y, queued on the stream; hc_run then records hc_ev, which marks them
+ * back. 0 or -1. */
+static int hc_run_noev(CuModel *m, int i, int n_rows, int entries) {
     const CuHotLayer *y = &m->hc[i];
     cudaStream_t s = m->dev->stream;
     const size_t xq_bytes = (size_t)n_rows * (size_t)(m->dim / 256) * cu_hx_q8k_bytes();
     const size_t lists = 2 * (size_t)m->max_rows * (size_t)m->top_k * sizeof(int);
     const int *slot = (const int *)((char *)m->hc_in + m->hc_lists);
     const int *row = slot + (size_t)m->max_rows * (size_t)m->top_k;
-    if (entries == 0) return cudaEventRecord(m->hc_ev, s) == cudaSuccess ? 0 : -1;
+    if (entries == 0) return 0;
     if (cudaMemcpyAsync((char *)m->hc_in + m->hc_xq, m->hc_host + m->hc_xq, xq_bytes,
                         cudaMemcpyHostToDevice, s) != cudaSuccess ||
         cudaMemcpyAsync((char *)m->hc_in + m->hc_lists, m->hc_host + m->hc_lists, lists,
@@ -5555,7 +5615,12 @@ static int hc_run(CuModel *m, int i, int n_rows, int entries) {
     if (cudaMemcpyAsync(m->hc_host + m->hc_y, m->hc_yd, (size_t)entries * (size_t)m->dim * 4,
                         cudaMemcpyDeviceToHost, s) != cudaSuccess)
         return -1;
-    return cudaEventRecord(m->hc_ev, s) == cudaSuccess ? 0 : -1;
+    return 0;
+}
+
+static int hc_run(CuModel *m, int i, int n_rows, int entries) {
+    if (hc_run_noev(m, i, n_rows, entries) != 0) return -1;
+    return cudaEventRecord(m->hc_ev, m->dev->stream) == cudaSuccess ? 0 : -1;
 }
 
 /* The bits check for part layer i, whose slot 0 holds an expert: the
@@ -5656,7 +5721,8 @@ static void hc_setup(CuModel *m, const MoEConfig *mc) {
     m->hc_xq = 0;
     m->hc_lists = (R * (dim / 256) * q8k + 255) & ~(size_t)255;
     m->hc_y = m->hc_lists + ((2 * E * sizeof(int) + 255) & ~(size_t)255);
-    const size_t in_bytes = m->hc_y + E * dim * 4;
+    /* The outputs: the cached picks', then room for a shared pick a row (hc_wait). */
+    const size_t in_bytes = m->hc_y + (E + R) * dim * 4;
     const size_t scratch = 2 * E * eh * 4 + E * (eh / 256) * q8k + E * dim * 4 + 1024;
     m->hc = (CuHotLayer *)calloc((size_t)m->n_layers, sizeof(CuHotLayer));
     int ok = m->hc && cudaMallocHost((void **)&m->hc_host, in_bytes) == cudaSuccess &&
@@ -5690,7 +5756,7 @@ static void hc_setup(CuModel *m, const MoEConfig *mc) {
         y->w2 = (unsigned char *)dev_alloc(m, (size_t)n * y->s2);
         y->slot_of = (int *)malloc((size_t)m->ne * sizeof(int));
         y->ex_of = (int *)malloc((size_t)n * sizeof(int));
-        y->on_dev = (unsigned char *)calloc((size_t)m->ne, 1);
+        y->on_dev = (unsigned char *)calloc((size_t)m->ne + 1, 1);   /* + the shared expert's */
         y->hits = (float *)calloc((size_t)m->ne, sizeof(float));
         ok = y->w1 && y->w3 && y->w2 && y->slot_of && y->ex_of && y->on_dev && y->hits;
         for (int e = 0; ok && e < m->ne; e++) y->slot_of[e] = -1;
@@ -5765,37 +5831,247 @@ static void hc_refill(CuModel *m) {
     }
 }
 
+/* ── The host layers' shared experts with the host's bits (row 5-305) ──────
+ *
+ * A host layer whose shared expert is Q8_0 throughout (sx_wanted) keeps it
+ * on the device, and run_cached hands its picks out (on_dev's entry ne): the
+ * host routes, quantizes the rows (Q8_K for any cached experts, Q8_0 for the
+ * shared expert) and launches the device's picks before it runs its own;
+ * cu_hx_shared runs the shared expert on those Q8_0 rows with the host's
+ * arithmetic, and the host sums every pick. So the result is the host-only
+ * split's, bit for bit, as sx_check holds at create, and the CPU no longer
+ * reads the shared expert's weights each step (3.3 MB a layer for
+ * Qwen3.6-35B-A3B). */
+
+
+static void sx_free(CuModel *m) {
+    for (int i = 0; m->sx_dev && i < m->n_layers; i++)
+        if (!m->hc || m->sx_dev[i] != m->hc[i].on_dev) free(m->sx_dev[i]);
+    free(m->sx_dev);
+    free(m->sx_on);
+    cudaFree(m->sx_in);
+    cudaFreeHost(m->sx_x0h);
+    cudaFreeHost(m->sx_y);
+    if (m->sx_ev) cudaEventDestroy(m->sx_ev);
+    m->sx_ev = NULL;
+    m->sx_dev = NULL;
+    m->sx_on = NULL;
+    m->sx_in = NULL;
+    m->sx_x0h = NULL;
+    m->sx_y = NULL;
+}
+
+/* The device bytes sx_setup takes for a part of max_rows rows whose host
+ * layers' shared experts are sh wide (cu_hx_shared's rows in, then g and
+ * u, then the outputs), in one allocation; fixed_bytes counts it. */
+static size_t sx_bytes(int max_rows, int dim, int sh) {
+    const size_t R = (size_t)max_rows;
+    const size_t rows = (R * (size_t)(dim / 32) * cu_hx_q80_bytes() + 255) & ~(size_t)255;
+    return rows + 2 * R * (size_t)sh * 4 + R * (size_t)dim * 4;
+}
+
+/* Whether some host layer of [l0, l1) runs its shared expert here. */
+static int sx_any(const TransformerWeights *w, const MoEConfig *mc, int l0, int l1,
+                  const DvHostFfn *host) {
+    for (int l = l0; l < l1; l++)
+        if (sx_wanted(w, mc, l, host)) return 1;
+    return 0;
+}
+
+static int sx_check(CuModel *m, int i, char *why, size_t why_cap);
+
+/* The shared experts' step buffers and bits check, after hc_setup (whose
+ * SiLU form, when it made a cache, the check takes first). On a failure
+ * the part runs every shared expert on the host, as a module of an older
+ * ABI does; the reason goes to stderr. */
+static void sx_setup(CuModel *m, const MoEConfig *mc) {
+    const DvHostFfn *h = m->host;
+    /* A part made again for the same host (moe_cache_part) says again. */
+    if (h && g_host && g_host->abi >= DV_ABI_SHARED_EXPERT_ROWS && h->shared_used)
+        *h->shared_used = 0;
+    if (!h || !sx_any(m->w, mc, m->l0, m->l0 + m->n_layers, h) || m->tp_n > 1) return;
+    const size_t R = (size_t)m->max_rows, x0b = R * (size_t)(m->dim / 32) * cu_hx_q80_bytes();
+    m->ne = mc->num_experts;
+    m->top_k = mc->num_experts_per_tok;
+    m->sx_x0 = (x0b + 255) & ~(size_t)255;
+    m->sx_on = (unsigned char *)calloc((size_t)m->n_layers, 1);
+    m->sx_dev = (unsigned char **)calloc((size_t)m->n_layers, sizeof(unsigned char *));
+    int ok = m->sx_on && m->sx_dev &&
+             (m->sx_in = dev_alloc(m, sx_bytes(m->max_rows, m->dim, m->shid))) != NULL &&
+             cudaMallocHost((void **)&m->sx_x0h, x0b) == cudaSuccess &&
+             cudaMallocHost((void **)&m->sx_y, R * (size_t)m->dim * 4) == cudaSuccess;
+    ok = ok && cudaEventCreateWithFlags(&m->sx_ev, cudaEventDisableTiming) == cudaSuccess;
+    int n = 0, first = -1;
+    for (int i = 0; ok && i < m->n_layers; i++) {
+        if (!sx_wanted(m->w, mc, m->l0 + i, h) || !m->L[i].ex.sh1.q) continue;
+        m->sx_dev[i] = m->hc && m->hc[i].n ? m->hc[i].on_dev
+                                           : (unsigned char *)calloc((size_t)m->ne + 1, 1);
+        ok = m->sx_dev[i] != NULL;
+        if (first < 0) first = i;
+        n++;
+    }
+    char why[320] = "out of memory for the shared experts' buffers";
+    if (ok && n > 0 && sx_check(m, first, why, sizeof(why)) == 0) {
+        for (int i = 0; i < m->n_layers; i++) {
+            if (!m->sx_dev[i]) continue;
+            m->sx_on[i] = 1;
+            m->sx_dev[i][m->ne] = 1;
+        }
+        *h->shared_used = n;
+        printf("[moe-split] %d CPU layers' shared experts run on the GPU with the host's bits "
+               "(checked: layer %d, %d rows)\n", n, m->l0 + first, HC_CHECK_ROWS);
+        return;
+    }
+    (void)cudaGetLastError();
+    if (n > 0 || !ok)
+        fprintf(stderr, "Warning: [moe-split] shared experts stay on the CPU: %s\n", why);
+    sx_free(m);
+}
+
+/* The device's shared picks of part layer i: rows row[0..n) of the Q8_0
+ * rows in sx_x0h (x0_row bytes each; moved to the front in list order),
+ * outputs to sx_y in list order. Queued on the stream after any cached
+ * picks; the event the caller records after it marks both back. 0 or -1. */
+static int sx_run(CuModel *m, int i, int n_rows, const int *row, int n, size_t x0_row) {
+    cudaStream_t s = m->dev->stream;
+    const CuExperts *x = &m->L[i].ex;
+    const size_t q80 = cu_hx_q80_bytes(), nb = (size_t)(m->dim / 32);
+    if (x0_row != nb * q80) return -1;
+    /* The picks' rows to the front in list order. The list's rows ascend
+     * and repeat none (one shared pick a row), so row[k] >= k and a move
+     * never overwrites a row a later pick reads. */
+    unsigned char *dst = (unsigned char *)m->sx_in;
+    for (int k = 0; k < n; k++) {
+        if (row[k] < k || row[k] >= n_rows || (k > 0 && row[k] <= row[k - 1])) return -1;
+        if (k != row[k])
+            memmove(m->sx_x0h + (size_t)k * x0_row, m->sx_x0h + (size_t)row[k] * x0_row, x0_row);
+    }
+    if (cudaMemcpyAsync(dst, m->sx_x0h, (size_t)n * x0_row, cudaMemcpyHostToDevice, s) !=
+        cudaSuccess)
+        return -1;
+    float *g = (float *)(void *)(dst + m->sx_x0);
+    float *u = g + (size_t)m->max_rows * (size_t)m->shid;
+    float *y = u + (size_t)m->max_rows * (size_t)m->shid;
+    m->sx_picks += (unsigned long long)n;
+    if (cu_hx_shared((void *)s, x->sh1.q, x->sh3.q, x->sh2.q, dst, n, m->dim, m->shid, g, u, y,
+                     m->hc_poly) != 0)
+        return -1;
+    return cudaMemcpyAsync(m->sx_y, y, (size_t)n * (size_t)m->dim * 4, cudaMemcpyDeviceToHost,
+                           s) == cudaSuccess ? 0 : -1;
+}
+/* The bits check for part layer i's shared expert: the host's output for
+ * HC_CHECK_ROWS rows (DvHostFfn.expert_ref of expert ne, which also gives
+ * their Q8_0 rows) against cu_hx_shared, with the cache's SiLU form when
+ * hc_setup checked one, else each form in turn (hc_poly gets the one that
+ * matches). 0, or -1 with why set. */
+static int sx_check(CuModel *m, int i, char *why, size_t why_cap) {
+    const int R = HC_CHECK_ROWS, dim = m->dim;
+    float *x = (float *)malloc((size_t)R * dim * sizeof(float));
+    float *ref = (float *)malloc((size_t)R * dim * sizeof(float));
+    int rc = -1;
+    snprintf(why, why_cap, "the host gave no reference for layer %d's shared expert", m->l0 + i);
+    /* Rows of moderate size with a few large values, as hc_check's. */
+    for (int k = 0; x && k < R * dim; k++) {
+        const unsigned v = (unsigned)k * 2654435761u + 12345u;
+        x[k] = ((float)(v >> 8) / 16777216.0f - 0.5f) * ((k % 61) == 0 ? 12.0f : 2.0f);
+    }
+    int row[HC_CHECK_ROWS];
+    for (int k = 0; k < R; k++) row[k] = k;
+    const size_t x0_row = (size_t)(dim / 32) * cu_hx_q80_bytes();
+    if (x && ref && R <= m->max_rows &&
+        m->host->expert_ref(m->host->ud, m->l0 + i, m->ne, x, R, m->sx_x0h, ref) == 0) {
+        const int forms = m->hc ? 1 : 2;
+        size_t first = 0;
+        for (int f = 0; rc < 0 && f < forms; f++) {
+            if (!m->hc) m->hc_poly = f;
+            if (sx_run(m, i, R, row, R, x0_row) != 0 ||
+                cudaEventRecord(m->sx_ev, m->dev->stream) != cudaSuccess ||
+                cudaEventSynchronize(m->sx_ev) != cudaSuccess) {
+                snprintf(why, why_cap, "a " CU_API " error in the shared expert's kernels");
+                break;
+            }
+            /* DAVROS_CU_SX_PLANT=1 (tests): a kernel one ulp off, which the
+             * check must refuse. */
+            if (getenv("DAVROS_CU_SX_PLANT")) m->sx_y[7] = nextafterf(m->sx_y[7], INFINITY);
+            size_t k = 0;
+            while (k < (size_t)R * dim && memcmp(&m->sx_y[k], &ref[k], 4) == 0) k++;
+            if (k == (size_t)R * dim) rc = 0;
+            else if (f == 0 || k > first) {
+                first = k;
+                snprintf(why, why_cap, "the GPU's shared-expert outputs differ from the host's "
+                         "(layer %d, output %zu of %zu: host %.9g, GPU %.9g)", m->l0 + i, k,
+                         (size_t)R * dim, (double)ref[k], (double)m->sx_y[k]);
+            }
+        }
+    }
+    m->sx_picks = 0;   /* the check's picks are not a step's */
+    free(x);
+    free(ref);
+    return rc;
+}
+
 /* DvHostDev for run_cached: the launch copies the rows and lists the host
- * gives into hc_host, counts the hits, and queues the device's picks. */
+ * gives into hc_host, counts the hits, and queues the device's picks: the
+ * cached experts' on cu_hx_experts, then the shared expert's (expert ne,
+ * the list's last) on cu_hx_shared. */
 typedef struct { CuModel *m; int i; } HcRun;
+
+/* The event a run_cached launch of part layer i records after its picks:
+ * sx_ev where the layer's shared expert runs here, else the cache's. */
+static cudaEvent_t hc_done_ev(const CuModel *m, int i) {
+    return m->sx_on && m->sx_on[i] ? m->sx_ev : m->hc_ev;
+}
 
 static int hc_launch(void *arg, const DvHostRoute *dv) {
     HcRun *r = (HcRun *)arg;
     CuModel *m = r->m;
-    CuHotLayer *y = &m->hc[r->i];
-    const int n = m->hc_rows;
-    for (int j = 0; dv->pick && j < n * m->top_k; j++)
-        if (dv->pick[j] >= 0 && dv->pick[j] < m->ne) y->hits[dv->pick[j]] += 1.0f;
-    m->hc_picks += (unsigned long long)n * (unsigned long long)m->top_k;
-    m->hc_dev += (unsigned long long)dv->n_dev;
-    if (dv->xq_row != (size_t)(m->dim / 256) * cu_hx_q8k_bytes() ||
-        dv->n_dev > m->max_rows * m->top_k)
+    const int n = m->hc_rows, has_c = m->hc && m->hc[r->i].n > 0;
+    /* The shared picks are the list's last (expert ne), one a row at most. */
+    int n_sh = 0;
+    while (n_sh < dv->n_dev && dv->expert[dv->n_dev - 1 - n_sh] == m->ne) n_sh++;
+    const int n_c = dv->n_dev - n_sh;
+    if (dv->n_dev > m->max_rows * (m->top_k + 1) || n_sh > n || n_c > m->max_rows * m->top_k ||
+        (n_sh > 0 && (!m->sx_on || !m->sx_on[r->i] || !dv->x0)) || (n_c > 0 && !has_c))
         return -1;
-    memcpy(m->hc_host + m->hc_xq, dv->xq, (size_t)n * dv->xq_row);
-    int *slot = (int *)(m->hc_host + m->hc_lists);
-    int *row = slot + (size_t)m->max_rows * (size_t)m->top_k;
-    for (int j = 0; j < dv->n_dev; j++) {
-        slot[j] = y->slot_of[dv->expert[j]];
-        row[j] = dv->row[j];
-        if (slot[j] < 0) return -1;
+    m->hc_rows_sh = n_sh;
+    m->hc_entries = n_c;
+    if (has_c) {
+        CuHotLayer *y = &m->hc[r->i];
+        for (int j = 0; dv->pick && j < n * m->top_k; j++)
+            if (dv->pick[j] >= 0 && dv->pick[j] < m->ne) y->hits[dv->pick[j]] += 1.0f;
+        m->hc_picks += (unsigned long long)n * (unsigned long long)m->top_k;
+        m->hc_dev += (unsigned long long)n_c;
+        if (dv->xq_row != (size_t)(m->dim / 256) * cu_hx_q8k_bytes()) return -1;
+        memcpy(m->hc_host + m->hc_xq, dv->xq, (size_t)n * dv->xq_row);
+        int *slot = (int *)(m->hc_host + m->hc_lists);
+        int *row = slot + (size_t)m->max_rows * (size_t)m->top_k;
+        for (int j = 0; j < n_c; j++) {
+            slot[j] = y->slot_of[dv->expert[j]];
+            row[j] = dv->row[j];
+            if (slot[j] < 0) return -1;
+        }
+        if (hc_run_noev(m, r->i, n, n_c) != 0) return -1;
     }
-    return hc_run(m, r->i, n, dv->n_dev);
+    if (n_sh > 0) {
+        memcpy(m->sx_x0h, dv->x0, (size_t)n * dv->x0_row);
+        if (sx_run(m, r->i, n, dv->row + n_c, n_sh, dv->x0_row) != 0) return -1;
+    }
+    return cudaEventRecord(hc_done_ev(m, r->i), m->dev->stream) == cudaSuccess ? 0 : -1;
 }
 
+/* The device's outputs in the list's order: the cached picks' in hc_host,
+ * then the shared picks', which are copied after them (pinned to pinned,
+ * a few KB). */
 static const float *hc_wait(void *arg) {
     HcRun *r = (HcRun *)arg;
-    if (cudaEventSynchronize(r->m->hc_ev) != cudaSuccess) return NULL;
-    return (const float *)(r->m->hc_host + r->m->hc_y);
+    CuModel *m = r->m;
+    if (cudaEventSynchronize(hc_done_ev(m, r->i)) != cudaSuccess) return NULL;
+    if (m->hc_rows_sh == 0) return (const float *)(m->hc_host + m->hc_y);
+    if (m->hc_entries == 0) return m->sx_y;
+    float *y = (float *)(m->hc_host + m->hc_y);
+    memcpy(y + (size_t)m->hc_entries * (size_t)m->dim, m->sx_y,
+           (size_t)m->hc_rows_sh * (size_t)m->dim * 4);
+    return y;
 }
 
 /* The MoE split's wait for the segment whose end event ev was just
@@ -5820,11 +6096,13 @@ static int seg_wait(CuModel *m, cudaEvent_t ev) {
  * picks where it has a cache layer, else the host's alone. */
 static int host_layer_ffn(CuModel *m, int i, int n) {
     const DvHostFfn *h = m->host;
-    if (!m->hc || !m->hc[i].n) return h->run(h->ud, m->l0 + i, m->hx_h, n);
+    const int cached = m->hc && m->hc[i].n, shared = m->sx_on && m->sx_on[i];
+    if (!cached && !shared) return h->run(h->ud, m->l0 + i, m->hx_h, n);
     HcRun r = { m, i };
     const DvHostDev dev = { hc_launch, hc_wait, &r };
     m->hc_rows = n;
-    return h->run_cached(h->ud, m->l0 + i, m->hx_h, n, m->hc[i].on_dev, &dev);
+    return h->run_cached(h->ud, m->l0 + i, m->hx_h, n, shared ? m->sx_dev[i] : m->hc[i].on_dev,
+                         &dev);
 }
 
 /* The MoE split (m->host): one segment of a step, the layers from part

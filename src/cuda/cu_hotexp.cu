@@ -307,6 +307,123 @@ __global__ void hx_down_kernel(const uint8_t *w2, size_t stride, int q6, const H
 
 extern "C" size_t cu_hx_q8k_bytes(void) { return sizeof(HxQ8K); }
 
+/* ── The shared expert with the host's bits (row 5-305) ────────────────────
+ * Q8_0 gate, up and down in the GEMV's device layout (codes [d][n], then
+ * the f16 scales [d][n / 32]) on the host's Q8_0 activations
+ * (TnQ8_0ActBlock, 40 bytes: d, s, 32 codes), as tn_dot_q8_0_q8_0: per
+ * block the exact int32 dot, then acc = fma(dw * da, (float)isum, acc)
+ * block by block in order. Between them SiLU as hx_act_kernel's and the
+ * hidden row's Q8_0 as tn_quantize_q8_0_act: d = amax / 127, codes
+ * rint(v * (127 / amax)) clamped to +-127. */
+struct HxQ80 {
+    float d, s;
+    int8_t qs[32];
+};
+
+/* Output row j of a Q8_0 matrix of n columns and d rows (device layout) on
+ * the Q8_0 row a, by one warp; the result in lane 0. Lane L takes block
+ * b0 + L of each pass of 32 blocks and its exact int32 dot; every lane
+ * then runs the host's fma chain over the pass's blocks in order. */
+static __device__ float hx_q80_row(const uint8_t *w, int n, int d, int j, const HxQ80 *a) {
+    const int L = threadIdx.x & 31, nb = n / 32;
+    const uint32_t *codes = (const uint32_t *)(w + (size_t)j * n);
+    const uint16_t *sc = (const uint16_t *)(w + (size_t)d * n) + (size_t)j * nb;
+    float acc = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int b = b0 + L;
+        int isum = 0;
+        float c = 0.0f;
+        if (b < nb) {
+            const uint32_t *wq = codes + 8 * b, *aq = (const uint32_t *)a[b].qs;
+#pragma unroll
+            for (int k = 0; k < 8; k++) isum = cu_dp4a((int)wq[k], (int)aq[k], isum);
+            c = __fmul_rn(hx_h2f(sc[b]), a[b].d);
+        }
+        const int kn = min(32, nb - b0);
+        for (int t = 0; t < kn; t++)
+            acc = __fmaf_rn(CU_SHFL(c, t), (float)CU_SHFL(isum, t), acc);
+    }
+    return acc;
+}
+
+/* Gate and up rows of the shared expert, warp a row: activation row
+ * blockIdx.y, hidden column blockIdx.x * HX_WARPS + warp. */
+__global__ void hx_sh_gateup_kernel(const uint8_t *w1, const uint8_t *w3, const HxQ80 *xa,
+                                    int dim, int sh, float *g, float *u) {
+    const int j = blockIdx.x * HX_WARPS + (threadIdx.x >> 5), i = blockIdx.y;
+    if (j >= sh) return;
+    const HxQ80 *a = xa + (size_t)i * (dim / 32);
+    const float vg = hx_q80_row(w1, dim, sh, j, a);
+    const float vu = hx_q80_row(w3, dim, sh, j, a);
+    if ((threadIdx.x & 31) == 0) {
+        g[(size_t)i * sh + j] = vg;
+        u[(size_t)i * sh + j] = vu;
+    }
+}
+
+/* SiLU(g) * u of one 32-element block, an element a lane, into hq. */
+template <int POLY>
+static __device__ void hx_sh_act_block(const float *g, const float *u, HxQ80 *hq) {
+    const int L = threadIdx.x & 31;
+    const float x = g[L];
+    float s;
+    if (POLY) {
+        const float e = hx_exp_poly16(__fsub_rn(0.0f, x));
+        s = __fmul_rn(x, __fdiv_rn(1.0f, __fadd_rn(1.0f, e)));
+    } else {
+        s = __fdiv_rn(x, __fadd_rn(1.0f, hx_expf_glibc(-x)));
+    }
+    const float v = __fmul_rn(s, u[L]);
+    float amax = fabsf(v);
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, CU_SHFL_XOR(amax, o));
+    const float d = __fdiv_rn(amax, 127.0f);
+    const float id = amax > 0.0f ? __fdiv_rn(127.0f, amax) : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(__fmul_rn(v, id))));
+    int sum = q;
+    for (int o = 16; o; o >>= 1) sum += CU_SHFL_XOR(sum, o);
+    hq->qs[L] = (int8_t)q;
+    if (L == 0) {
+        hq->d = d;
+        hq->s = __fmul_rn(d, (float)sum);
+    }
+}
+
+/* Down rows of the shared expert into y [rows][dim]: each block first
+ * forms row blockIdx.y's hidden Q8_0 in shared memory (hx_sh_act_block, a
+ * warp per 32-element block), then a warp per output. sh is at most
+ * HX_SH_MAX. */
+#define HX_SH_MAX 4096
+template <int POLY>
+__global__ void hx_sh_down_kernel(const uint8_t *w2, const float *g, const float *u, int dim,
+                                  int sh, float *y) {
+    __shared__ HxQ80 hq[HX_SH_MAX / 32];
+    const int w = threadIdx.x >> 5, i = blockIdx.y, nb = sh / 32;
+    for (int b = w; b < nb; b += HX_WARPS)
+        hx_sh_act_block<POLY>(g + (size_t)i * sh + 32 * b, u + (size_t)i * sh + 32 * b, &hq[b]);
+    __syncthreads();
+    const int o = blockIdx.x * HX_WARPS + w;
+    if (o >= dim) return;
+    const float v = hx_q80_row(w2, sh, dim, o, hq);
+    if ((threadIdx.x & 31) == 0) y[(size_t)i * dim + o] = v;
+}
+
+extern "C" size_t cu_hx_q80_bytes(void) { return sizeof(HxQ80); }
+
+extern "C" int cu_hx_shared(void *st, const void *w1, const void *w3, const void *w2,
+                            const void *x0, int rows, int dim, int sh, float *g, float *u,
+                            float *y, int poly) {
+    if (rows <= 0) return 0;
+    if (dim % 32 || sh % 32 || sh > HX_SH_MAX) return -1;
+    const unsigned T = 32 * HX_WARPS;
+    hx_sh_gateup_kernel<<<dim3((unsigned)((sh + HX_WARPS - 1) / HX_WARPS), (unsigned)rows), T, 0,
+                          ST(st)>>>((const uint8_t *)w1, (const uint8_t *)w3, (const HxQ80 *)x0,
+                                    dim, sh, g, u);
+    const dim3 gd((unsigned)((dim + HX_WARPS - 1) / HX_WARPS), (unsigned)rows);
+    if (poly) hx_sh_down_kernel<1><<<gd, T, 0, ST(st)>>>((const uint8_t *)w2, g, u, dim, sh, y);
+    else      hx_sh_down_kernel<0><<<gd, T, 0, ST(st)>>>((const uint8_t *)w2, g, u, dim, sh, y);
+    return LAUNCHED();
+}
+
 /* Q6_K's 210-byte GGUF blocks into plain_host's layout: every block's 192
  * bytes of ql and qh, then a 20-byte tail each, its 16 scales and d as f32
  * (exact). A thread an output byte of the first part, so a warp reads and
