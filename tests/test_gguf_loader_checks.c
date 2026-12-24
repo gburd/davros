@@ -1840,9 +1840,10 @@ static int dfc_piece(const char *piece, void *ud) {
     return 0;
 }
 
-/* Runs DFCN greedy requests of DFCT tokens on bc (spec_tokens spec), each
- * a DFCP-token prompt of ids, to the end; their text into g_dfc_text. */
-static int dfc_run(BatchCore *bc, int spec) {
+/* Runs DFCN greedy requests of DFCT tokens on bc (spec_tokens spec, the
+ * last request's last when last >= 0), each a DFCP-token prompt of ids, to
+ * the end; their text into g_dfc_text. */
+static int dfc_run(BatchCore *bc, int spec, int last) {
     static GenerationParams gp[DFCN];
     static BatchCoreJob jobs[DFCN];
     static atomic_int ab[DFCN];
@@ -1856,7 +1857,7 @@ static int dfc_run(BatchCore *bc, int spec) {
         gp[i].max_tokens = DFCT;
         gp[i].ignore_eos = true;
         gp[i].sampler.temperature = 0.0f;
-        gp[i].spec_tokens = spec;
+        gp[i].spec_tokens = i == DFCN - 1 && last >= 0 ? last : spec;
         atomic_store(&ab[i], 0);
         jobs[i].prompt = "";
         jobs[i].gp = &gp[i];
@@ -1934,6 +1935,7 @@ static struct {
     SpecBatchScratch sb, bsb;
     const float *taps;      /* the last end's taps (end_taps) */
     int wide, ctx_rows, blocks;
+    int slot_rows[DFCN];    /* context rows each part slot got */
     float logits[DFCN * 16 * DFV];
     int drafts[DFCN * 16];
 } g_odd;
@@ -1952,6 +1954,7 @@ static int odd_ctx(DvPart *p, const int *rows, const int *pos, const int *slot, 
     for (int k = 0; k < n; k++) {
         memcpy(t[k], g_odd.taps + (size_t)rows[k] * g_odd.wide, (size_t)g_odd.wide * 4);
         rs[k] = &g_odd.st[slot[k]];
+        if (slot[k] >= 0 && slot[k] < DFCN) g_odd.slot_rows[slot[k]]++;
     }
     g_odd.ctx_rows += n;
     return dflash_inject(&t[0][0], DFT, pos, rs, n, &g_odd.sb, g_odd.dc, &g_odd.bw, g_odd.dmc,
@@ -2119,7 +2122,8 @@ static void dflash_beside_a_part(int slow) {
          * ask): the draft costs nothing, no taps read and no
          * pass. Run 5: the draft on the part (draft_on_part: the module's
          * draft_ctx and draft_block, here the CPU's passes from the part's
-         * taps): the text without drafts, and drafts kept. */
+         * taps): the text without drafts, and drafts kept; one request does
+         * not draft and its slot gets no context rows (row 3-139). */
         static PrefixCache pc;
         prefix_cache_init(&pc, M.state->max_seq_len);
         const DvBackendOps *ops[1] = { run == 2 ? &no_taps : run == 5 ? &on_part
@@ -2156,7 +2160,7 @@ static void dflash_beside_a_part(int slow) {
         g_ov_gap = g_ov_pgap = g_ov_in = g_ov_taps = g_ov_set = g_ov_kept = 0;
         g_ov_live = 1;
         g_ov_prompt = 0;
-        const int fin = dfc_run(bc, run == 4 ? 0 : run ? DFB - 1 : 0);
+        const int fin = dfc_run(bc, run == 4 ? 0 : run ? DFB - 1 : 0, run == 5 ? 0 : -1);
         const long long prop = batch_core_spec_proposed(bc), acc = batch_core_spec_accepted(bc);
         const char *why = batch_core_spec_note(bc);
         int same = 1;
@@ -2185,12 +2189,19 @@ static void dflash_beside_a_part(int slow) {
             TEST_ASSERT(g_ov_set == 1, "the part gets the draft's taps once, at the first step");
         }
         if (run == 5) {
-            printf("    the draft on the part: %lld drafts, %lld kept; %d context rows, %d blocks "
-                   "through its ops\n", prop, acc, g_odd.ctx_rows, g_odd.blocks);
+            /* One request of DFCN does not draft: one slot gets no context rows. */
+            int empty = 0;
+            for (int i = 0; i < DFCN; i++) empty += g_odd.slot_rows[i] == 0;
+            printf("    the draft on the part: %lld drafts, %lld kept; %d context rows, %d slot(s) "
+                   "without any, %d blocks through its ops\n", prop, acc, g_odd.ctx_rows, empty,
+                   g_odd.blocks);
             TEST_ASSERT(same && !why && acc > 0 && acc <= prop && g_odd.blocks > 0 &&
                             g_odd.ctx_rows > 0,
                         "the draft on the part: the text without drafts, drafts kept through "
                         "its ops");
+            TEST_ASSERT(empty == 1,
+                        "the draft on the part: no context rows for a request that does not "
+                        "draft");
             for (int i = 0; i < DFCN; i++)
                 run_state_free_model(&g_odd.st[i], &Dm.config, &Dm.moe_config);
             spec_batch_scratch_free(&g_odd.sb);

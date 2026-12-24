@@ -2296,7 +2296,10 @@ static int df_context_holds(const Slot *sl, int pos) {
  * drafts it accepted), from the step's taps (df_taps). A session whose
  * context does not reach its first row (rows a prefix-cache hit took from
  * another slot's blocks, or a preempted job) starts over only at position
- * 0: until then it drafts nothing (mtp_n -1). */
+ * 0: until then it drafts nothing (mtp_n -1). A session whose request
+ * never drafts (spec_tokens 0) gets no context rows: it never asks for a
+ * block, and the context pass of a draft on the part runs on the device
+ * between the target's steps. */
 static void df_process(BatchCore *bc, const Group *gr) {
     const int wide = bc->df_w.dflash->n_taps * bc->cfg->dim;
     int n = 0;
@@ -2306,6 +2309,10 @@ static void df_process(BatchCore *bc, const Group *gr) {
         while (kept < gr->count[gr->order[o]] && !gr->row_spec[r + kept]) kept++;
         kept += sl->sp_kept;
         if (!sl->job || sl->job->g.done || kept == 0) continue;
+        if (sl->job->g.gp->spec_tokens <= 0) {
+            sl->mtp_n = -1;
+            continue;
+        }
         if (gr->row_pos[r] != sl->mtp_n && !df_context_holds(sl, gr->row_pos[r])) {
             sl->mtp_n = -1;
             prefix_cache_truncate(&sl->dpc, 0);
