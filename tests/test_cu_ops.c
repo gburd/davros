@@ -127,16 +127,39 @@ static void *dev_copy(const void *h, size_t bytes) {
     return p;
 }
 
+/* The errors below are infinite, not NaN, when an output or the error is
+ * not finite: "e > worst" and fmax() both pass over a NaN, so a NaN error
+ * would leave worst at 0 and pass every bound. */
 static double rel_l2(const float *a, const double *b, size_t n) {
     double num = 0, den = 0;
-    for (size_t i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += b[i] * b[i]; }
-    return sqrt(num / (den > 0 ? den : 1));
+    int finite = 1;
+    for (size_t i = 0; i < n; i++) {
+        double d = (double)a[i] - b[i];
+        num += d * d;
+        den += b[i] * b[i];
+        finite &= isfinite(a[i]) != 0;
+    }
+    const double e = sqrt(num / (den > 0 ? den : 1));
+    return finite && isfinite(e) ? e : INFINITY;
 }
 
 static double rel_l2f(const float *a, const float *b, size_t n) {
     double num = 0, den = 0;
-    for (size_t i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
-    return sqrt(num / (den > 0 ? den : 1));
+    int finite = 1;
+    for (size_t i = 0; i < n; i++) {
+        double d = (double)a[i] - b[i];
+        num += d * d;
+        den += (double)b[i] * b[i];
+        finite &= isfinite(a[i]) != 0;
+    }
+    const double e = sqrt(num / (den > 0 ? den : 1));
+    return finite && isfinite(e) ? e : INFINITY;
+}
+
+/* |got - want|, infinite when either is not finite. */
+static double abs_err(double got, double want) {
+    const double e = fabs(got - want);
+    return isfinite(got) && isfinite(e) ? e : INFINITY;
 }
 
 /* ── Part 1: the Q8_0 GEMV ─────────────────────────────────────────────── */
@@ -610,9 +633,9 @@ static void rope_parts(void) {
             for (int h = 0; h < NK; h++) memcpy(kr + h * HD, pk + h * rot, (size_t)rot * 4);
         }
         double worst = 0;
-        for (int i = 0; i < R * NQ * HD; i++) worst = fmax(worst, fabs((double)g[i] - q[i]));
+        for (int i = 0; i < R * NQ * HD; i++) worst = fmax(worst, abs_err(g[i], q[i]));
         for (int i = 0; i < R * NK * HD; i++)
-            worst = fmax(worst, fabs((double)g[R * NQ * HD + i] - k[i]));
+            worst = fmax(worst, abs_err(g[R * NQ * HD + i], k[i]));
         static const char *const kn[3] = { "plain", "YaRN", "partial rotary 96 of 128" };
         char what[96];
         snprintf(what, sizeof(what), "cu_rope (%s, %s pairs) matches rope.c", kn[kind],
@@ -1599,7 +1622,7 @@ static void qsa_parts(void) {
             const float *cp = st[s].q4_qsa + (size_t)P * D + (size_t)b * D;
             const float *gp = pool + ((size_t)s * NB + b) * D;
             for (int i = 0; i < D; i++) {
-                const double e = fabs((double)cp[i] - gp[i]);
+                const double e = abs_err(gp[i], cp[i]);
                 if (e > worst) worst = e;
             }
         }
@@ -1701,7 +1724,8 @@ static void route_v3_parts(void) {
             memcpy(sc, lg + (size_t)r * ne, (size_t)ne * 4);
             moe_router_select(sc, cp, cw, ne, k, &o);
             for (int i = 0; i < k; i++)
-                bad += cp[i] != p[r * k + i] || fabsf(cw[i] - w[r * k + i]) > 1e-6f * fabsf(cw[i]);
+                bad += cp[i] != p[r * k + i] ||
+                       abs_err(w[r * k + i], cw[i]) > 1e-6f * fabsf(cw[i]);
             const MoERouterOpts o2 = { MOE_GATING_SIGMOID, 1, 2.5f, NULL, NULL, grp, 4 };
             memcpy(s2, lg + (size_t)r * ne, (size_t)ne * 4);
             moe_router_select(s2, p2, w2, ne, k, &o2);
@@ -1996,21 +2020,21 @@ static void gpt_oss_pieces(void) {
     double worst[3] = { 0, 0, 0 };
     gpt_oss_route(lg, bias, pr, wr);
     const int picks_same = ok && memcmp(pick, pr, sizeof(pick)) == 0;
-    for (int i = 0; ok && i < GR_E; i++) worst[0] = fmax(worst[0], fabs(wgt[i] - wr[i]));
+    for (int i = 0; ok && i < GR_E; i++) worst[0] = fmax(worst[0], abs_err(wgt[i], wr[i]));
     for (int s = 0; ok && s < 2; s++)
         for (int i = 0; i < GR_E; i++) {
             const int o = s ? er[i] : i;
             for (int j = 0; j < GR_D; j++) {
                 const float want = y[o * GR_D + j] + eb[eid[i] * GR_D + j];
                 worst[1] = fmax(worst[1],
-                                fabs(yb[s][o * GR_D + j] - want) / fmax(1.0, fabs(want)));
+                                abs_err(yb[s][o * GR_D + j], want) / fmax(1.0, fabs(want)));
             }
         }
     for (int i = 0; ok && i < GR_N; i++) {
         const float x = g[i] < 7.0f ? g[i] : 7.0f;
         const float v = u[i] < -7.0f ? -7.0f : u[i] > 7.0f ? 7.0f : u[i];
         const float want = x / (1.0f + expf(-1.702f * x)) * (v + 1.0f);
-        worst[2] = fmax(worst[2], fabs(gg[i] - want) / fmax(1.0, fabs(want)));
+        worst[2] = fmax(worst[2], abs_err(gg[i], want) / fmax(1.0, fabs(want)));
     }
     printf("  GPT-OSS MoE pieces: picks %s, weights %.1e, expert bias %.1e, swiglu_oai %.1e\n",
            picks_same ? "same" : "differ", worst[0], worst[1], worst[2]);

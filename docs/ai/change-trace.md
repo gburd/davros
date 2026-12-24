@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: test_cu_ops' reference checks fail on a non-finite error (wip/w9-tests5, row 1-92)
+
+- What: rel_l2() and rel_l2f() return infinity when an output element or the error is not
+  finite, and a new abs_err() does the same for the absolute-error checks (RoPE, the indexer's
+  pooled keys, GPT-OSS's route weights, expert bias and swiglu_oai, the sigmoid router's
+  weights).
+- Why: every check kept its worst error with `e > worst` or fmax(), and both pass over a NaN, so
+  a NaN error left worst at 0 and passed (w9-qwen36cu's Q5_K block-size plant was caught only
+  by the add-into-output checks).
+- Affected: tests/test_cu_ops.c.
+
 ### 2026-12-24: test_vk_model's part 23 plants no residual scale on a MoE model (wip/w9-tests5, row 1-93)
 
 - What: part23_granite_nope_softcap() plants Granite's residual scale (0.5) only on a dense
