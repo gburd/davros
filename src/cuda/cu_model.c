@@ -36,6 +36,11 @@
  * steps recur; larger mixed and prefill steps vary and launch directly). */
 #define CU_GRAPH_MAX_ROWS 64
 #define CU_GRAPH_CACHE 48
+/* How long the MoE split's device thread polls for a segment's end before
+ * it sleeps on the event (seg_wait). A decode segment's kernels run about
+ * 90-130 us (thor, Qwen3.6-35B-A3B, 1-4 rows), and waking from the event's
+ * blocking sync took about 19 us of each (40 segments a token). */
+#define CU_SEG_POLL_NS 500000LL
 /* The most EOS-mask entries a step's greedy rows carry together (DvStep.mask:
  * 16 KB pinned, its copy a few us); a row past it gets its logits back. */
 #define CU_MASK_MAX 4096
@@ -839,6 +844,7 @@ struct CuModel {
     cudaEvent_t st_pev;
     unsigned char *st_used;
     unsigned long long st_copied;
+    unsigned long long seg_polled;   /* the split's segments whose end seg_wait's poll saw */
     /* The MoE split's cache of hot experts with the host's bits (row
      * 5-245, DvHostFfn.run_cached): part layer i keeps hc[i].n of its
      * experts in hc[i].w (gate, up, down at strides s13, s13, s2, GGUF's
@@ -3221,6 +3227,7 @@ size_t cu_model_device_bytes(const CuModel *m) { return m ? m->device_bytes : 0;
 unsigned long long cu_model_hc_device_picks(const CuModel *m) { return m ? m->hc_dev : 0; }
 unsigned long long cu_model_st_gathered(const CuModel *m) { return m ? m->st_gathered : 0; }
 unsigned long long cu_model_st_copied(const CuModel *m) { return m ? m->st_copied : 0; }
+unsigned long long cu_model_seg_polled(const CuModel *m) { return m ? m->seg_polled : 0; }
 size_t cu_model_arena_unused(const CuModel *m) { return m ? m->arena_cap - m->arena_used : 0; }
 int cu_model_small_allocs(const CuModel *m) { return m ? m->small_allocs : 0; }
 
@@ -5657,6 +5664,24 @@ static const float *hc_wait(void *arg) {
     return (const float *)(r->m->hc_host + r->m->hc_y);
 }
 
+/* The MoE split's wait for the segment whose end event ev was just
+ * recorded, before the host's FFN reads its rows: polled for up to
+ * CU_SEG_POLL_NS, then the event's blocking sync. The device thread is the
+ * host pool's dispatching thread, and no expert runs while a segment does,
+ * so the poll takes no core the host's experts could use. 0, or -1 on a
+ * device error. */
+static int seg_wait(CuModel *m, cudaEvent_t ev) {
+    const long long t0 = mono_ns();
+    cudaError_t q;
+    while ((q = cudaEventQuery(ev)) == cudaErrorNotReady && mono_ns() - t0 < CU_SEG_POLL_NS) {}
+    if (q == cudaSuccess) {
+        m->seg_polled++;
+        return 0;
+    }
+    if (q != cudaErrorNotReady) return -1;
+    return cudaEventSynchronize(ev) == cudaSuccess ? 0 : -1;
+}
+
 /* Part layer i's host FFN for the n rows in hx_h: with the device's cached
  * picks where it has a cache layer, else the host's alone. */
 static int host_layer_ffn(CuModel *m, int i, int n) {
@@ -6702,8 +6727,7 @@ static void queue_step(CuModel *m, int n, int nw) {
              * adds the last one's); the host's experts are not GPU time. */
             float ms = 0.0f;
             if (m->failed || cudaEventRecord(d->ev_end[d->cur], d->stream) != cudaSuccess ||
-                cudaEventSynchronize(d->ev_end[d->cur]) != cudaSuccess ||
-                host_layer_ffn(m, stop, n) != 0) {
+                seg_wait(m, d->ev_end[d->cur]) != 0 || host_layer_ffn(m, stop, n) != 0) {
                 m->failed = 1;
                 break;
             }

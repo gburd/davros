@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the CUDA MoE split polls for a segment's end (wip/w9-splitdec, row 5-305)
+
+- What: queue_step's split loop waits for each segment through seg_wait: cudaEventQuery for up
+  to CU_SEG_POLL_NS (500 us), then the end event's blocking sync (ev_end is
+  cudaEventBlockingSync). cu_model_seg_polled counts the segments the poll saw end.
+- Why: a decode step hands its rows to the host once per CPU layer (40 for Qwen3.6-35B-A3B),
+  and waking from the blocking sync took about 19 us of each 440 us hand-off (thor nsys,
+  c1). The device thread is the host pool's dispatching thread and idles while a segment
+  runs, so the poll takes no CPU from the experts (simd pool 14.06 vs 14.08 cores).
+- Caveats: the device thread uses 0.94 cores instead of 0.82-0.89 while the split decodes.
+  A segment longer than 500 us (a long prompt step's) still sleeps.
+- Affected: src/cuda/cu_model.c, include/cuda/cu_model.h, tests/test_cu_model.c (part 14).
 ### 2026-12-24: matmul_cm clamps its activations as vec4 (wip/w9-gpuvk5, master test failure)
 
 - What: matmul_cm.comp's As loads clamp each vec4 of activations to +-65504 once, then convert

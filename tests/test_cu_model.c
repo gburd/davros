@@ -2521,6 +2521,10 @@ static void moe_split(CuDev *d, LoadedModel *M, ThreadPool *tp) {
                h.calls - calls0);
         TEST_ASSERT(h.calls - calls0 == 8ULL * (unsigned long long)nh,
                     "each step hands each host layer's rows to the host once");
+        printf("  MoE split: %llu of %llu segments ended within the device thread's poll\n",
+               cu_model_seg_polled(p), 8ULL * (unsigned long long)nh);
+        TEST_ASSERT(cu_model_seg_polled(p) > 0,
+                    "the device thread polls for a split segment's end before it sleeps");
         TEST_ASSERT(e[4] < SPLIT_MAX_REL,
                     "MoE split single rows: the median row's logits within SPLIT_MAX_REL of "
                     "the CPU");
