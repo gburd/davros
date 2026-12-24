@@ -994,6 +994,10 @@ done
 # (a load by name loads it again, on demand).
 if [[ " ${E2E_SERVER_ARGS:-} " == *" --isolate-engine "* ]]; then
     cp "$TMP/dir/second.gguf" "$TMP/dir/third.gguf"
+    # No core: dumping one keeps a crashed engine process alive for minutes
+    # (systemd-coredump on arnold: 66-126 s), past the waits below. The
+    # check after the first crash makes that silent stretch on purpose.
+    ulimit -c 0
     export DAVROS_TEST_FAULT=abort
     start_server --serve-model "second=$TMP/dir/second.gguf" --models-dir "$TMP/dir" || exit 1
     unset DAVROS_TEST_FAULT
@@ -1050,6 +1054,35 @@ print(" ".join(m["id"] for m in json.load(sys.stdin)["features"]["models"]["serv
                 "same text" \
         || fail "--isolate-engine served models after a crash: load $lc, restarts $restarts," \
                 "before '${before:0:80}' after '${after:0:80}'"
+    # An engine process that stops answering before it ends, as one
+    # dumping core does: requests for both served models wait for the next
+    # process and get their text, and a run-time load asked of the stopped
+    # one answers a retryable 503 and loads on the retry.
+    kid=$(pgrep -P "$SERVER_PID" | head -1)
+    kill -STOP "$kid"
+    run 2 '[["second",1],["third",1]]' > "$TMP/held.json" &
+    HP=$!
+    curl -s -o /dev/null -w '%{http_code}' --max-time 120 -X POST "$URL/v1/models/load" \
+         -d '{"name":"first"}' > "$TMP/held-load" &
+    LP=$!
+    sleep 1
+    kill -KILL "$kid"
+    wait "$HP" "$LP"
+    for _ in $(seq 1 240); do
+        [ "$(curl -s -o /dev/null -w '%{http_code}' "$URL/ready")" = 200 ] && break
+        sleep 0.25
+    done
+    held=$(cat "$TMP/held.json") hl=$(cat "$TMP/held-load")
+    hl2=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 -X POST "$URL/v1/models/load" \
+          -d '{"name":"first"}')
+    r1=$(isorestarts)
+    [ "$r1" = $((restarts + 1)) ] && [ "$held" = "$before" ] && [ "$hl" = 503 ] &&
+        [ "$hl2" = 200 ] \
+        && pass "--isolate-engine: a stopped engine process's requests follow the restart," \
+                "its load answers 503 and the retry 200" \
+        || fail "--isolate-engine stopped engine process: restarts $restarts -> $r1, load $hl" \
+                "then $hl2, held '${held:0:80}'"
+    restarts=$r1
     u=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/v1/models/unload" \
         -d '{"name":"second"}')
     crash

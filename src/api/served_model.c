@@ -921,10 +921,14 @@ static void *served_shell_load(ApiContext *ctx, const char *path, const ModelLoa
         if (!a || a[0] != '+' ||
             sscanf(a + 1, "%lld %d %d", &child_bytes, &child_ctx, &trained) != 3) {
             /* The engine process's reason; a retry status it gave rides
-             * in the text ("retry"). */
+             * in the text ("retry"). No answer at all means the engine
+             * process ended (or none ran) before it answered: the next one
+             * may load it, so that is a retry too. */
             snprintf(why, why_cap, "%s",
-                     a && a[0] && a[0] != '+' ? a : "the engine process did not load it");
-            if (a && strstr(a, "retry")) *bytes = MODEL_LOAD_RETRY;
+                     a && a[0] && a[0] != '+' ? a
+                     : a ? "the engine process did not load it"
+                         : "the engine process restarted before it answered the load; retry");
+            if (!a || strstr(a, "retry")) *bytes = MODEL_LOAD_RETRY;
             free(a);
             link_k_give(ctx, k);
             return NULL;
@@ -1130,6 +1134,7 @@ int served_models_link(ApiContext *ctx, EngineLink *l) {
             l->eng[m->link_k] = &m->sh;
             m->sh.link = l;
             m->sh.link_index = m->link_k;
+            m->sh.reg = l->reg;   /* engine_wait_restart() follows a restart by name */
         }
         model_registry_release(e);
     }

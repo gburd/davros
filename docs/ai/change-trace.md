@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: --serve-model models follow an engine-process restart (wip/w9-iso2, row 2-38)
+
+- What: served_models_link() gives each --serve-model shell the app registry (sh.reg), as
+  set_engine() does for a run-time load, so a request queued on it when the engine process ends
+  follows the restart (engine_wait_restart() finds the next link by name). A run-time load that
+  the engine process never answered (the call ended with the process) is MODEL_LOAD_RETRY, a
+  503, not 422. tests/e2e_models.sh's crash checks run with ulimit -c 0, and a new check stops
+  the engine process (SIGSTOP), sends requests for both served models and a load, then kills it.
+- Why: without sh.reg, engine_wait_restart() returned at once for 'second', which answered 503
+  "the engine went down and none came back" while 'third' (a run-time load) followed. That shows
+  only when a request reaches the dying process: on arnold systemd-coredump kept the aborted
+  child 66-126 s, /ready stayed 200 until the link saw its end, and the check's requests landed
+  in that window; with ulimit -c 0 master passes 37/0 there. The same window made the later
+  on-demand load of 'second' a call to a dead process (422).
+- Affected: src/api/served_model.c, tests/e2e_models.sh, CHANGELOG.md.
+
 ### 2026-12-24: the 8-bit expert GEMV puts several weight rows on a warp for short rows (row 5-301)
 
 - What: gemv_kq8_body takes G lane groups (template parameter, default 1); cu_moe_gemv_kq8's
