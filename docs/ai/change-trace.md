@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: the 8-bit expert GEMV puts several weight rows on a warp for short rows (row 5-301)
+
+- What: gemv_kq8_body takes G lane groups (template parameter, default 1); cu_moe_gemv_kq8's
+  launcher picks G 4 for rows of at most two super-blocks and 2 for at most four, when R x WR
+  leaves room in the warp's value array. A lane does what lane L % (32 / G) did at G 1 and holds +0
+  for the other groups' rows, so q8_reduce_rows gives the same bits.
+- Why: an expert's down projection is as wide as its hidden layer (512 on Qwen4 and Qwen3.6: two
+  super-blocks), so 24 of 32 lanes sat idle; at four rows the GEMV took 58.6 us alone, 23.1 now.
+- Affected: src/cuda/cu_kernels.cu, tests/test_cu_ops.c.
 ### 2026-12-24: Q5_K routed experts on Vulkan (row 5-300)
 
 - What: expert_type maps GGUF Q5_K to WT_Q5K (GGUF blocks unchanged, as the dense Q5_K native form

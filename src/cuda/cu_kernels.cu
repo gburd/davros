@@ -1070,27 +1070,35 @@ static __device__ __forceinline__ float kq_quarter_dot(const KQuarter &o, const 
 #ifndef KQ8_WARPS
 #define KQ8_WARPS 8   /* warps per block: they share the staged activations */
 #endif
-template <int R, int WR, int Q, class Rows>
+template <int R, int WR, int Q, class Rows, int G = 1>
 static __device__ __forceinline__ void
 gemv_kq8_body(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
               float *__restrict__ out, int n, int d, int rows, int rows_all, const Rows &src,
               int acc, int bx, int4 (*xs)[4][32], float (*xss)[KQ8_SB]) {
-    constexpr int CNT = R * WR, RS = R < KQ8_STAGE ? R : KQ8_STAGE;
-    const int lane = threadIdx.x & 31, qt = lane & 3, sbl = lane >> 2;
-    const int j0 = (bx * KQ8_WARPS + (threadIdx.x >> 5)) * WR;
+    /* G > 1 (rows of at most KQ8_SB / G super-blocks): the warp's lanes in G
+     * groups of 32 / G, group grp on weight rows WR grp .. WR grp + WR - 1
+     * of the warp's G WR, a lane on the same super-block and quarter as
+     * lane L % (32 / G) would be at G 1. Its values for the other groups'
+     * rows stay +0, so q8_reduce_rows sums each output's partials in the
+     * order G 1 does, with +0 added: the same bits. */
+    constexpr int CNT = R * WR * G, RS = R < KQ8_STAGE ? R : KQ8_STAGE, GL = 32 / G;
+    const int lane = threadIdx.x & 31, qt = lane & 3, sbl = (lane % GL) >> 2, grp = lane / GL;
+    const int j0 = (bx * KQ8_WARPS + (threadIdx.x >> 5)) * WR * G;
     const int nb = n / 256;
     const float *xsc = (const float *)(xq + (size_t)rows_all * n);
     float v[CNT];
 #pragma unroll
     for (int i = 0; i < CNT; i++) v[i] = 0.0f;
-    for (int b0 = 0; b0 < nb; b0 += KQ8_SB) {
-        const int kn = min(KQ8_SB, nb - b0), b = b0 + (sbl < kn ? sbl : 0);
+    for (int b0 = 0; b0 < nb; b0 += KQ8_SB / G) {
+        const int kn = min(KQ8_SB / G, nb - b0), b = b0 + (sbl < kn ? sbl : 0);
         /* This lane's weight quarters first: their loads are in flight
          * while the block stages the activations. */
         KQuarter wq[WR];
 #pragma unroll
-        for (int k = 0; k < WR; k++)
-            kq_quarter<Q>(w, n, d, j0 + k < d ? j0 + k : d - 1, b, qt, wq[k]);
+        for (int k = 0; k < WR; k++) {
+            const int j = j0 + grp * WR + k;
+            kq_quarter<Q>(w, n, d, j < d ? j : d - 1, b, qt, wq[k]);
+        }
         /* The activation rows in groups of RS. One group's staging leaves
          * room for more blocks an SM than all R rows' would (R 16 on a T4:
          * 33 KB a block, one block of its 64 KB). */
@@ -1117,20 +1125,25 @@ gemv_kq8_body(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
             }
             __syncthreads();
             if (sbl >= kn) continue;
+            const int sl = lane % GL;   /* the staged slot of this lane's super-block, quarter */
     #pragma unroll
             for (int r = 0; r < RS; r++) {
                 if (h + r >= rows) continue;
-                const int4 x4[4] = { xs[r][0][lane], xs[r][1][lane], xs[r][2][lane],
-                                     xs[r][3][lane] };
+                const int4 x4[4] = { xs[r][0][sl], xs[r][1][sl], xs[r][2][sl], xs[r][3][sl] };
                 const float sx = xss[r][sbl];
     #pragma unroll
-                for (int k = 0; k < WR; k++)
-                    v[k * R + h + r] =
-                        __fmaf_rn(kq_quarter_dot<Q>(wq[k], x4), sx, v[k * R + h + r]);
+                for (int g = 0; g < G; g++) {
+                    if (g != grp) continue;
+    #pragma unroll
+                    for (int k = 0; k < WR; k++) {
+                        float *vi = &v[(g * WR + k) * R + h + r];
+                        *vi = __fmaf_rn(kq_quarter_dot<Q>(wq[k], x4), sx, *vi);
+                    }
+                }
             }
         }
     }
-    q8_reduce_rows<R, WR>(v, lane, j0, d, rows, src, out, acc);
+    q8_reduce_rows<R, WR * G>(v, lane, j0, d, rows, src, out, acc);
 }
 
 template <int R, int WR, int Q>
@@ -1285,7 +1298,7 @@ struct Q8Entries {
  * experts (most of which no row picked), and has room for any step. Each
  * entry's result has the bits of cu_gemv_kq8 of its row on its expert's
  * weights, whatever the group. */
-template <int R, int WR, int Q>
+template <int R, int WR, int Q, int G>
 __global__ void __launch_bounds__(KQ8_WARPS * 32)
 moe_gemv_kq8_kernel(const uint8_t *__restrict__ w, size_t stride, const int8_t *__restrict__ xq,
                     float *__restrict__ out, const int *__restrict__ eid,
@@ -1298,8 +1311,8 @@ moe_gemv_kq8_kernel(const uint8_t *__restrict__ w, size_t stride, const int8_t *
     if ((z - first) % R) return;   /* block-uniform: not a group's first entry */
     const int nr = min(R, __ldg(ofs + e + 1) - z);
     const Q8Entries src = { er, z, k, gather, scatter };
-    gemv_kq8_body<R, WR, Q>(w + (size_t)e * stride, xq, out, n, d, nr, rows_all, src, 0,
-                            (int)blockIdx.y, xs, xss);
+    gemv_kq8_body<R, WR, Q, Q8Entries, G>(w + (size_t)e * stride, xq, out, n, d, nr, rows_all,
+                                          src, 0, (int)blockIdx.y, xs, xss);
 }
 
 template <int R, int Q>
@@ -1307,14 +1320,27 @@ static void moe_gemv_kq8_launch(cudaStream_t st, int wr, const uint8_t *w, size_
                                 const int8_t *x, float *out, const int *eid, const int *ofs,
                                 const int *er, int n, int d, int k, int entries, int rows_all,
                                 int gather, int scatter) {
-    const dim3 g((unsigned)entries, (unsigned)((d + KQ8_WARPS * wr - 1) / (KQ8_WARPS * wr)));
+    /* Rows of few super-blocks (an expert's down projection, n its hidden
+     * width: Qwen4-35B-A3B's 512 is 2) leave most of a warp's lanes idle at
+     * one row a lane group; G groups of lanes then take G WR rows a warp
+     * (gemv_kq8_body), with the same bits. */
+    const int nb = n / 256, G = R * wr <= 8 && nb <= KQ8_SB / 4 ? 4
+                                : R * wr <= 16 && nb <= KQ8_SB / 2 ? 2 : 1;
+    const int per = KQ8_WARPS * wr * G;
+    const dim3 g((unsigned)entries, (unsigned)((d + per - 1) / per));
     const dim3 b(KQ8_WARPS * 32);
-#define MKQ(WR)                                                                                \
-    moe_gemv_kq8_kernel<R, WR, Q><<<g, b, 0, st>>>(w, stride, x, out, eid, ofs, er, n, d, k, \
-                                                   rows_all, gather, scatter)
-    if (wr == 1) MKQ(1);
-    else if (wr == 2) MKQ(2);
-    else MKQ(4);
+#define MKQ(WR, G)                                                                             \
+    moe_gemv_kq8_kernel<R, WR, Q, G><<<g, b, 0, st>>>(w, stride, x, out, eid, ofs, er, n, d, k, \
+                                                      rows_all, gather, scatter)
+    /* Only the G a (R, WR) can take is instantiated (the others' arrays would spill). */
+#define MKG(WR)                                   \
+    if (G == 4) MKQ(WR, (R * WR <= 8 ? 4 : 1));   \
+    else if (G == 2) MKQ(WR, (R * WR <= 16 ? 2 : 1)); \
+    else MKQ(WR, 1)
+    if (wr == 1) { MKG(1); }
+    else if (wr == 2) { MKG(2); }
+    else { MKG(4); }
+#undef MKG
 #undef MKQ
 }
 

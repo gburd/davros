@@ -1058,13 +1058,13 @@ static void kq8_type(int wt, const char *name, const float *x, const float *x_d,
  * up: entry i reads row er[i] / QK) and scatter (down: entry i reads row i
  * and writes row er[i]): every entry has the bits cu_gemv_kq8 gives its
  * row on its expert's weights. */
-static void moe_kq8_type(int wt, const char *name, float *wf) {
+static void moe_kq8_type(int wt, const char *name, float *wf, int n) {
     enum { QE = 5, QK = 3, QE_ROWS = GR * QK };
     const size_t bs = wt == CU_WT_Q4K ? 144 : wt == CU_WT_Q5K ? 176 : 212;
-    const size_t one = (size_t)FD * GN / 256 * bs;
-    const size_t stride = (one + 255) / 256 * 256, xqb = (size_t)QE_ROWS * (GN + GN / 256 * 4);
+    const size_t one = (size_t)FD * n / 256 * bs;
+    const size_t stride = (one + 255) / 256 * 256, xqb = (size_t)QE_ROWS * (n + n / 256 * 4);
     unsigned char *w_d = (unsigned char *)dev_copy(NULL, stride * QE);
-    float *x = (float *)malloc((size_t)QE_ROWS * GN * 4), *x_d = NULL;
+    float *x = (float *)malloc((size_t)QE_ROWS * n * 4), *x_d = NULL;
     float *a = (float *)malloc((size_t)QE_ROWS * FD * 4);
     float *b = (float *)malloc((size_t)QE_ROWS * FD * 4);
     float *o_d = (float *)dev_copy(NULL, (size_t)QE_ROWS * FD * 4);
@@ -1079,8 +1079,8 @@ static void moe_kq8_type(int wt, const char *name, float *wf) {
              cudaMemcpy(w_d + e * stride, we, one, cudaMemcpyDeviceToDevice) == cudaSuccess;
         cudaFree(we);
     }
-    for (int i = 0; ok && i < QE_ROWS * GN; i++) x[i] = frand();
-    x_d = ok ? (float *)dev_copy(x, (size_t)QE_ROWS * GN * 4) : NULL;
+    for (int i = 0; ok && i < QE_ROWS * n; i++) x[i] = frand();
+    x_d = ok ? (float *)dev_copy(x, (size_t)QE_ROWS * n * 4) : NULL;
     ok = ok && x_d;
     TEST_ASSERT(ok, "8-bit expert GEMV: experts, activations and buffers");
     int same[2] = { 0, 0 }, total = 0;
@@ -1096,13 +1096,13 @@ static void moe_kq8_type(int wt, const char *name, float *wf) {
         /* Gather from r rows, then scatter from E rows. */
         for (int sc = 0; ok && sc < 2; sc++) {
             const int nx = sc ? E : r;
-            ok = cu_quant_q8k(NULL, x_d, xq_d, GN, nx) == 0 &&
-                 cu_moe_gemv_kq8(NULL, w_d, stride, wt, xq_d, o_d, eid_d, ofs_d, er_d, GN, FD,
+            ok = cu_quant_q8k(NULL, x_d, xq_d, n, nx) == 0 &&
+                 cu_moe_gemv_kq8(NULL, w_d, stride, wt, xq_d, o_d, eid_d, ofs_d, er_d, n, FD,
                                  QK, E, nx, !sc, sc) == 0 &&
                  cudaMemcpy(a, o_d, (size_t)E * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
             int good = ok;
             for (int e = 0; ok && e < QE; e++) {
-                ok = cu_gemv_kq8(NULL, w_d + e * stride, wt, xq_d, ref_d, GN, FD, nx, 0) == 0 &&
+                ok = cu_gemv_kq8(NULL, w_d + e * stride, wt, xq_d, ref_d, n, FD, nx, 0) == 0 &&
                      cudaMemcpy(b, ref_d, (size_t)nx * FD * 4, cudaMemcpyDeviceToHost) ==
                          cudaSuccess;
                 for (int i = 0; ok && i < E; i++) {
@@ -1116,7 +1116,7 @@ static void moe_kq8_type(int wt, const char *name, float *wf) {
         total++;
     }
     printf("  %s experts on 8-bit activations (%d of %dx%d, top %d): 1..%d rows, gather %d/%d and "
-           "scatter %d/%d steps with cu_gemv_kq8's bits\n", name, QE, FD, GN, QK, GR, same[0],
+           "scatter %d/%d steps with cu_gemv_kq8's bits\n", name, QE, FD, n, QK, GR, same[0],
            total, same[1], total);
     TEST_ASSERT(ok, "8-bit expert GEMV steps");
     TEST_ASSERT(same[0] == GR, "8-bit expert GEMV, gather: each entry has cu_gemv_kq8's bits");
@@ -1186,9 +1186,16 @@ static void fgemv_parts(void) {
         kq8_type(CU_WT_Q6K, "Q6_K", x, x_d, out_d, wf, one, out);
         kq8_type(CU_WT_Q5K, "Q5_K", x, x_d, out_d, wf, one, out);
         kq8_segs(x_d, wf);
-        moe_kq8_type(CU_WT_Q4K, "Q4_K", wf);
-        moe_kq8_type(CU_WT_Q6K, "Q6_K", wf);
-        moe_kq8_type(CU_WT_Q5K, "Q5_K", wf);
+        moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, GN);
+        moe_kq8_type(CU_WT_Q6K, "Q6_K", wf, GN);
+        moe_kq8_type(CU_WT_Q5K, "Q5_K", wf, GN);
+        /* Rows of 1 to 4 super-blocks (an expert's down projection: 512 wide on Qwen4), which
+         * take several weight rows a warp (row 5-301). A prefix of a Q4_K or Q5_K matrix's
+         * blocks is a matrix of fewer columns. */
+        moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, 256);
+        moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, 512);
+        moe_kq8_type(CU_WT_Q5K, "Q5_K", wf, 768);
+        moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, 1024);
     }
     cudaFree(x_d); cudaFree(out_d);
     free(wf); free(x); free(one); free(out);
