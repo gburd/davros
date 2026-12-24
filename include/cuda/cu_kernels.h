@@ -376,16 +376,18 @@ int cu_list_rows(void *st, const float *src, float *dst, const int *list, int ca
  * cu_q35_conv: the depthwise causal conv1d (k taps, 2..8) of x [rows][c]
  * with each slot's history hist [slot][nlin][k - 1][c] at linear layer
  * li, then SiLU, into out [rows][c]; kern [c][k], a channel's taps
- * contiguous. */
+ * contiguous. With gated set it is LFM2's gated short conv (nemotron_h.c's
+ * shortconv_rows): x is [rows][3 c] of [b | c | x], the conv runs over b *
+ * x (the history keeps that), and out is c * conv, no SiLU. */
 int cu_q35_conv(void *st, const float *x, float *out, float *hist, const float *kern,
                 const int *pos, const int *slot, const int *ord, int rows, int c, int k, int li,
-                int nlin);
+                int nlin, int gated);
 /* Tests: cu_q35_conv a thread per channel over the step's rows in turn at
  * every row count: the bits cu_q35_conv (the rows in parallel from 8 rows)
  * must give. */
 int cu_q35_conv_ref(void *st, const float *x, float *out, float *hist, const float *kern,
                     const int *pos, const int *slot, const int *ord, int rows, int c, int k,
-                    int li, int nlin);
+                    int li, int nlin, int gated);
 /* The recurrence of nv v-heads of state width 128 (a block per v-head and slot)
  * over xc [rows][(2 nk + nv) * 128] ([q | k | v], the conv's output):
  * per row q and k of the row's k-head L2-normed, beta = sigmoid(beta),

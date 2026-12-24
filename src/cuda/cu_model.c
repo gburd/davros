@@ -15,6 +15,7 @@
 #include "transformer/gemma4.h"
 #include "transformer/qwen4.h"
 #include "transformer/qwen4_qsa.h"
+#include "transformer/nemotron_h.h"
 
 #include <limits.h>
 #include <math.h>
@@ -541,6 +542,11 @@ typedef struct {
     int       lin, li;
     CuW       lqkv, lz, la, lb, lout;
     float    *lconv, *lssm_a, *ldtb, *lnorm;
+    /* An LFM2 short-conv layer (sc set; si its index among the part's, for scs; no KV): in_proj
+     * [3 dim] x [dim], out_proj [dim] x [dim] and the taps [dim][K]. */
+    int       sc, si;
+    CuW       sc_in, sc_out;
+    float    *sc_conv;
     /* Qwen4's sparse attention indexer of a full layer (qsa set; qi its
      * index among the part's indexer layers): the key and query
      * projections and their norms (qwen4_qsa.h). */
@@ -596,7 +602,7 @@ static void rb_bytes(size_t b[4], int n_slots, int cap, int n_lin, int nv, int s
 }
 /* A layer's projections, in CuLayer order (those it does not hold have no
  * weights: q and tr NULL). */
-#define CU_LAYER_WS 19
+#define CU_LAYER_WS 21
 static void layer_ws(CuLayer *y, CuW **ws) {
     /* Gemma 4's F32 tail weights, an F32 shared expert and Qwen3.5's F32 alpha and beta run on
      * the F32 GEMV alone (tail_mm), no projection kernel: an empty entry. */
@@ -609,7 +615,7 @@ static void layer_ws(CuLayer *y, CuW **ws) {
                             y->la.wt == CU_WT_F32 ? &none : &y->la,
                             y->lb.wt == CU_WT_F32 ? &none : &y->lb, &y->lout, &y->xk, &y->xq,
                             y->pg.wt == CU_WT_F32 ? &none : &y->pg,
-                            y->pp.wt == CU_WT_F32 ? &none : &y->pp };
+                            y->pp.wt == CU_WT_F32 ? &none : &y->pp, &y->sc_in, &y->sc_out };
     memcpy(ws, t, sizeof(t));
 }
 
@@ -706,6 +712,12 @@ struct CuModel {
      * linear layers' scratch rows and the full layers' [Q | gate] rows. */
     int q35, n_lin, n_kvl, nkh, nv, ss, ck, conv, vd;
     float *rs, *cs, *sqkv, *sconv, *sz, *score, *sbeta, *salpha, *qg;
+    /* LFM2's short convolutions (record_sconv; MoEConfig.sconv_layers): the part's n_sc conv
+     * layers of sc_k taps, each slot's history scs [slot][n_sc][sc_k - 1][dim] (b * x), and the
+     * step's in_proj rows sbcx [rows][3 dim] and conv output sco [rows][dim]. cu_q35_conv runs
+     * the conv in its gated form. */
+    int n_sc, sc_k;
+    float *scs, *sbcx, *sco;
     /* Draft rows' undo (cu_model_seq_arm, cu_model_seq_settle; the Vulkan module's rb_*,
      * the same contract). rb_n[s] > 0: slot s's rows at positions [rb_p0[s], rb_p0[s] +
      * rb_n[s]) in the next step are drafts. That step (plan_rb) lists the armed slots' rows,
@@ -987,6 +999,7 @@ static PartShape part_shape(const Config *cfg, const MoEConfig *mc, int l0, int 
         /* A Gated DeltaNet layer (Qwen3.5) keeps no KV; nor does a layer that reads an earlier
          * layer's (Gemma 4), whose widths the scratch still takes. */
         if (mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)) continue;
+        if (moe_layer_is_sconv(mc, l)) continue;   /* LFM2's short convolutions */
         const int hd = layer_hd(cfg, mc, l), kvd = hd * layer_nk(cfg, mc, l);
         if (hd > s.hd) s.hd = hd;
         if (kvd > s.kvd) s.kvd = kvd;
@@ -1005,10 +1018,14 @@ static int swa_width(const Config *cfg, const MoEConfig *mc) {
 }
 
 /* A part's attention layers among [l0, l1): every layer, or Qwen3.5's
- * full-attention ones (the only layers with KV). */
+ * full-attention ones, or LFM2's attention ones (the only layers with KV). */
 static int kv_layers(const MoEConfig *mc, int l0, int l1) {
-    if (!(mc && mc->has_linear_attn)) return l1 - l0;
     int n = 0;
+    if (mc && mc->sconv_layers) {
+        for (int l = l0; l < l1; l++) n += !moe_layer_is_sconv(mc, l);
+        return n;
+    }
+    if (!(mc && mc->has_linear_attn)) return l1 - l0;
     for (int l = l0; l < l1; l++) n += q35_layer_is_full_attn(mc, l);
     return n;
 }
@@ -1375,13 +1392,44 @@ const char *cu_model_supported(const Config *cfg, const TransformerWeights *w, c
     return cu_model_supported_split(cfg, w, mc, NULL);
 }
 
+/* Dense LFM2's short-conv layers as record_sconv takes them, or why not (the Vulkan module's
+ * sconv_supported): the hybrid stack's layers in the loader's views, every layer marked a
+ * short conv in sconv_layers one, taps cu_q35_conv holds in registers (2 to 8). */
+static const char *sconv_unsupported(const Config *cfg, const TransformerWeights *w,
+                                     const MoEConfig *mc) {
+    const NemotronHWeights *nw = w->nemo;
+    if (!nw || nw->ink || nw->n_layers != cfg->n_layers || cfg->n_layers > 64)
+        return "an LFM2 model without its layer views is not one the " CU_API " path knows";
+    if (nw->conv_len < 2 || nw->conv_len > 8)
+        return "an LFM2 short convolution of other than 2 to 8 taps is not on the " CU_API " path";
+    if (nw->head_dim != cfg->dim / cfg->n_heads || nw->n_kv_heads != cfg->n_kv_heads)
+        return "an LFM2 attention shape the " CU_API " path does not know";
+    for (int l = 0; l < cfg->n_layers; l++) {
+        const NemoLayer *L = &nw->layers[l];
+        if ((L->kind == NEMO_SHORTCONV) != moe_layer_is_sconv(mc, l) ||
+            (L->kind != NEMO_SHORTCONV && L->kind != NEMO_ATTN) || !L->ffn.gate ||
+            L->ffn.router)
+            return "an LFM2 layer the " CU_API " path does not know";
+        if (L->kind == NEMO_SHORTCONV &&
+            (map_type(L->conv.in_type) < 0 || map_type(L->conv.in_type) == CU_WT_TR ||
+             map_type(L->conv.out_type) < 0 || map_type(L->conv.out_type) == CU_WT_TR))
+            return "an LFM2 short-conv projection type the " CU_API " module does not read";
+    }
+    return NULL;
+}
+
 const char *cu_model_supported_split(const Config *cfg, const TransformerWeights *w,
                                      const MoEConfig *mc, const unsigned char *host) {
     if (!cfg || !w) return "no model";
     if (!g_host || !g_host->dequant) return "the " CU_API " module was not given the host's helpers";
-    if (w->q35_is_q2_0_model || (mc && (mc->is_ssm || mc->is_nemotron_h || mc->is_rwkv7)))
-        return "only attention models, and Qwen3.5/3.6's Gated DeltaNet, run on " CU_API
-               " so far";
+    if (w->q35_is_q2_0_model ||
+        (mc && (mc->is_ssm || (mc->is_nemotron_h && !mc->sconv_layers) || mc->is_rwkv7)))
+        return "only attention models, Qwen3.5/3.6's Gated DeltaNet and LFM2's short "
+               "convolutions run on " CU_API " so far";
+    if (mc && mc->sconv_layers) {
+        const char *why = sconv_unsupported(cfg, w, mc);
+        if (why) return why;
+    }
     if (mc && mc->has_mla) {
         const char *why = mla_unsupported(cfg, w, mc);
         if (why) return why;
@@ -1452,7 +1500,8 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
      * wide-head attention's, qwen3moe_attention.c's; MLA's V is the latent (record_mla). */
     for (int l = 0; l < cfg->n_layers; l++)
         if (!w->wv[l] && !(mc && (mc->has_qk_norm || mc->has_mla)) &&
-            !(mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)))
+            !(mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)) &&
+            !moe_layer_is_sconv(mc, l))
             return "a layer without attn_v outside the wide-head attention";
     if (cfg->ple_dim > 0 && (!w->g4 || !w->g4->tok || !g_host->dequant ||
                              gguf_row_bytes((GGUFType)w->g4->tok_type,
@@ -1495,7 +1544,7 @@ const char *cu_model_supported_split(const Config *cfg, const TransformerWeights
         /* An MLA layer has no wq .. wo of the generic attention (mla_unsupported checks its
          * own), as a Gated DeltaNet layer has none. */
         const int lin = (mc && mc->has_linear_attn && !q35_layer_is_full_attn(mc, l)) ||
-                        (mc && mc->has_mla);
+                        (mc && mc->has_mla) || moe_layer_is_sconv(mc, l);
         /* A device MoE layer's dense projections: Gemma 4's branch beside the experts. */
         const int host_l = host && host[l], moe_l = host_l || device_moe(mc, host, l);
         const int no_ffn = host_l || (moe_l && !g4_moe(w));
@@ -2468,6 +2517,17 @@ static int upload_linear(CuModel *m, CuLayer *y, int l) {
     return y->lconv && y->lssm_a && y->ldtb && y->lnorm ? 0 : -1;
 }
 
+/* LFM2's short-conv layer l into y (y->sc set), in part_layout's order: in_proj, out_proj,
+ * then the taps. 0, or -1 when an upload failed. */
+static int upload_sconv(CuModel *m, CuLayer *y, int l) {
+    const NemoShortConv *C = &m->w->nemo->layers[l].conv;
+    if (upload_weight(m, &y->sc_in, C->in_proj, C->in_type, m->dim, 3 * m->dim) != 0 ||
+        upload_weight(m, &y->sc_out, C->out_proj, C->out_type, m->dim, m->dim) != 0)
+        return -1;
+    y->sc_conv = (float *)dev_upload(m, C->conv, (size_t)m->dim * (size_t)m->sc_k * 4);
+    return y->sc_conv ? 0 : -1;
+}
+
 /* MLA layer l into y (record_mla's weights, CuLayer's comment): the query (or its LoRA, its
  * norm and q_b), the KV compression, the latent's norm, k_b and v_b as per-head stacks in the
  * GEMV's layout, and wo. 0, or -1 when an upload failed. */
@@ -2521,7 +2581,7 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     y->kv_src = src_l != l ? src_l - m->l0 : -1;
     y->hid = w->ffn_dim ? w->ffn_dim[l] : m->full_hidden;
     /* A Gated DeltaNet layer (y->lin) holds no KV: the next layer's starts where its would. */
-    y->kv_ofs = l == m->l0 ? 0 : y[-1].kv_ofs + (y[-1].lin ? 0 : y[-1].kvd);
+    y->kv_ofs = l == m->l0 ? 0 : y[-1].kv_ofs + (y[-1].lin || y[-1].sc ? 0 : y[-1].kvd);
     y->no_wv = !w->wv[l];
     if (w->g4 && w->g4->out_scale && w->g4->out_scale[l]) y->out_scale = *w->g4->out_scale[l];
     int dim = m->dim, fq = m->tp_n > 1 ? m->full_qd : y->qd, fh = y->hid;
@@ -2541,8 +2601,9 @@ static int upload_layer(CuModel *m, CuLayer *y, const MoEConfig *mc, int l) {
     /* Gemma 4's dense branch beside a device layer's experts (record_g4_moe). */
     const int np = host_l || (device_moe(mc, NULL, l) && !g4_moe(w)) ? 4 : 7;
     if (y->lin && upload_linear(m, y, l) != 0) return -1;
+    if (y->sc && upload_sconv(m, y, l) != 0) return -1;
     if (m->mla && upload_mla(m, y, l) != 0) return -1;
-    for (int i = y->lin || m->mla ? 4 : 0; i < np; i++) {
+    for (int i = y->lin || y->sc || m->mla ? 4 : 0; i < np; i++) {
         if (y->kv_src >= 0 && (i == 1 || i == 2)) continue;   /* no K or V of its own */
         if (src[i] && upload_proj(m, ws, i, src[i], ty[i], nn[i], dd[i]) != 0) return -1;
     }
@@ -2639,6 +2700,14 @@ static int alloc_buffers(CuModel *m) {
     m->att = (float *)dev_take(m, R * qd * 4);
     m->hb = (float *)dev_take(m, R * hid * 4);
     m->hb2 = (float *)dev_take(m, R * hid * 4);
+    if (m->n_sc > 0) {
+        /* LFM2: each slot's short-conv history, and the conv layers' rows. */
+        m->scs = (float *)dev_take(m, (size_t)m->n_slots * (size_t)m->n_sc *
+                                          (size_t)(m->sc_k - 1) * (size_t)m->dim * 4);
+        m->sbcx = (float *)dev_take(m, R * 3 * (size_t)m->dim * 4);
+        m->sco = (float *)dev_take(m, R * (size_t)m->dim * 4);
+        if (!m->scs || !m->sbcx || !m->sco) return -1;
+    }
     if (m->q35) {
         /* The per-slot state: the recurrent state and the conv history. */
         const size_t ns = (size_t)m->n_slots * (size_t)m->n_lin;
@@ -2924,7 +2993,8 @@ static void rope_setup(CuModel *m, const Config *cfg, const MoEConfig *mc) {
     m->rope_swa.freq_scale = 1.0f;
     m->rope_swa.ext_factor = 0.0f;
     m->rope_swa.attn_factor = 1.0f;
-    if (m->q35) {
+    /* Qwen3.5 and LFM2 rotate NEOX pairs, unscaled (LFM2: nemotron_h.c's attn_rows). */
+    if (m->q35 || m->n_sc) {
         r->layout = 1;
         r->freq_scale = r->attn_factor = 1.0f;
         r->ext_factor = 0.0f;
@@ -2998,7 +3068,7 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         if (err && err_cap) snprintf(err, err_cap, "bad part: layers %d-%d", l0, l1 - 1);
         return NULL;
     }
-    if (!mc && w->qwen3moe_attn_q_norm && w->qwen3moe_attn_q_norm[l0]) {
+    if (!mc && (w->nemo || (w->qwen3moe_attn_q_norm && w->qwen3moe_attn_q_norm[l0]))) {
         if (err && err_cap) snprintf(err, err_cap, "this model needs its MoEConfig (DvPartSpec.mc)");
         return NULL;
     }
@@ -3081,7 +3151,9 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         m->vd = mc->ssm_inner_size; m->conv = 2 * m->nkh * m->ss + m->vd;
     }
     m->n_kvl = kv_layers(mc, l0, l1);
-    m->n_lin = l1 - l0 - m->n_kvl;
+    m->n_lin = m->q35 ? l1 - l0 - m->n_kvl : 0;
+    for (int l = l0; mc && mc->sconv_layers && l < l1; l++) m->n_sc += moe_layer_is_sconv(mc, l);
+    if (m->n_sc > 0) m->sc_k = w->nemo->conv_len;
     m->rb_cap = rb_cap_rows(n_slots, max_rows);
     m->ple = -1;
     if (w->q4) {
@@ -3138,10 +3210,12 @@ static CuModel *model_create(CuDev *d, const Config *cfg, const TransformerWeigh
         FAIL("out of device memory uploading the weights");
     }
     m->device_bytes = alloc_cost(m->arena_cap);
-    for (int i = 0, nl = 0, nq_ = 0; i < m->n_layers; i++) {
+    for (int i = 0, nl = 0, nq_ = 0, ns_ = 0; i < m->n_layers; i++) {
         CuLayer *y = &m->L[i];
         y->lin = m->q35 && !q35_layer_is_full_attn(mc, l0 + i);
         if (y->lin) y->li = nl++;
+        y->sc = moe_layer_is_sconv(mc, l0 + i);
+        if (y->sc) y->si = ns_++;
         y->qsa = m->qsa_layers > 0 && !y->lin;
         if (y->qsa) y->qi = nq_++;
         if (upload_layer(m, y, mc, l0 + i) != 0) FAIL("out of device memory uploading the weights");
@@ -3403,6 +3477,19 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE(q35nv * 4);
             PIECE((size_t)mc->ssm_state_size * 4);
         }
+        if (moe_layer_is_sconv(mc, l)) {   /* upload_sconv, in its order */
+            const NemoShortConv *C = &w->nemo->layers[l].conv;
+            const int st[2] = { C->in_type, C->out_type }, sd[2] = { 3 * (int)dim, (int)dim };
+            const void *ss[2] = { C->in_proj, C->out_proj };
+            for (int k = 0; k < 2; k++) {
+                const size_t b = weight_bytes(ss[k], st[k], (int)dim, sd[k]);
+                if (b == 0) return 0;
+                PIECE(b);
+                const size_t h = dim * (size_t)sd[k] * 2;
+                if (map_type(st[k]) != CU_WT_F16 && h > *tmp) *tmp = h;
+            }
+            PIECE(dim * (size_t)w->nemo->conv_len * 4);
+        }
         if (mc && mc->has_mla) {   /* upload_mla, in its order */
             const int nq = cfg->n_heads, lora = mc->kv_lora_rank, rope = mc->qk_rope_head_dim;
             const int nope = mc->qk_nope_head_dim, vd = mc->v_head_dim;
@@ -3432,7 +3519,8 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
             PIECE((size_t)nq * plain_bytes(kt, nope, lora));
             PIECE((size_t)nq * plain_bytes(vt, lora, vd));
         }
-        for (int i = lin || (mc && mc->has_mla) ? 4 : 0; i < np; i++) {
+        for (int i = lin || moe_layer_is_sconv(mc, l) || (mc && mc->has_mla) ? 4 : 0; i < np;
+             i++) {
             if (!src[i] || (shared_kv && (i == 1 || i == 2))) continue;   /* V from K (Gemma 4) */
             int pn, pd, ts = ty[i];
             size_t b = proj_bytes(i, src[i], &ts, nn[i], dd[i], &sh, (int)hd, n, &pn, &pd);
@@ -3579,6 +3667,13 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
     if (qd > wide) wide = qd;
     const size_t rows[8] = { R * dim, R * dim, R * qd, R * kvd, R * kvd, R * qd, R * hid, R * hid };
     for (int k = 0; k < 8; k++) PIECE(rows[k] * 4);
+    if (mc && mc->sconv_layers) {   /* alloc_buffers' short-conv history and rows */
+        size_t sc = 0;
+        for (int l = l0; l < l1; l++) sc += (size_t)moe_layer_is_sconv(mc, l);
+        PIECE((size_t)n_slots * sc * (size_t)(w->nemo->conv_len - 1) * dim * 4);
+        PIECE(R * 3 * dim * 4);
+        PIECE(R * dim * 4);
+    }
     if (q35) {   /* alloc_buffers' state for its slots and the linear layers' scratch */
         const size_t ns = (size_t)n_slots * (size_t)(l1 - l0 - kv_layers(mc, l0, l1));
         const size_t ss = (size_t)mc->ssm_state_size;
@@ -4333,6 +4428,7 @@ unsigned cu_model_extras(const CuModel *m, const char *why[2]) {
                                    "part yet"
                    : m->q4 || m->q35 ? "LoRA adapters and steering do not run on Qwen3.5 or "
                                        "Qwen4 (nor on the CPU)"
+                   : m->n_sc ? "LoRA adapters and steering do not run on LFM2 (nor on the CPU)"
                    : m->g4_pw > 0 || m->w->g4 ? "LoRA adapters and steering do not run on a "
                                                 CU_API " Gemma 4 part yet"
                    : m->mla ? "LoRA adapters and steering do not run on a "
@@ -4671,7 +4767,7 @@ static void record_linear(CuModel *m, int l, int n) {
     if (m->rb_on) record_rb_rows(m, y->li);
     /* Step 2: the causal conv + SiLU, then the recurrence and gated norm. */
     CHK(cu_q35_conv(st, m->sqkv, m->sconv, m->cs, y->lconv, pos, slot, ord, n, m->conv, m->ck,
-                    y->li, m->n_lin));
+                    y->li, m->n_lin, 0));
     CHK(cu_q35_delta(st, m->sconv, m->sz, m->sbeta, m->salpha, m->rs, m->score, y->lssm_a,
                      y->ldtb, y->lnorm, pos, slot, ord, n, m->nkh, m->nv, y->li, m->n_lin,
                      m->q35 == 2, m->q4 != NULL, m->cfg->rms_norm_eps, m->n_slots));
@@ -4764,9 +4860,31 @@ static void record_mla(CuModel *m, int l, int n) {
     mm(m, &y->wo, m->att, m->x, n, 1);
 }
 
+/* An LFM2 short-conv layer for n rows (nemotron_h.c's shortconv_rows): [b | c | x] =
+ * in_proj(rmsnorm(x)), then x += out_proj(c * conv(b * x)), the history in scs
+ * (cu_q35_conv's gated form, rows in step order). */
+static void record_sconv(CuModel *m, int l, int n) {
+    void *st = (void *)m->dev->stream;
+    const int R = m->max_rows;
+    const int *pos = (const int *)(m->meta_d + (size_t)R * m->dim * 4), *slot = pos + R;
+    const int *ord = pos + 6 * R;
+    const CuLayer *y = &m->L[l];
+    const CuW *in[1] = { &y->sc_in };
+    norm_rows(m, y->rms_att, in, 1, n);
+    mm(m, &y->sc_in, m->xb, m->sbcx, n, 0);
+    CHK(cu_q35_conv(st, m->sbcx, m->sco, m->scs, y->sc_conv, pos, slot, ord, n, m->dim, m->sc_k,
+                    y->si, m->n_sc, 1));
+    m->xh_of = m->xq_of = m->xr_of = NULL;
+    mm(m, &y->sc_out, m->sco, m->x, n, 1);
+}
+
 static void record_attn(CuModel *m, int l, int n) {
     if (m->L[l].lin) {
         record_linear(m, l, n);
+        return;
+    }
+    if (m->L[l].sc) {
+        record_sconv(m, l, n);
         return;
     }
     if (m->mla) {
@@ -7121,6 +7239,8 @@ const char *cu_tp_supported(const Config *cfg, const TransformerWeights *w, cons
     if (why) return why;
     if (n > 1 && mc && mc->has_linear_attn)
         return "tensor parallel does not split Gated DeltaNet layers yet";
+    if (n > 1 && mc && mc->sconv_layers)
+        return "tensor parallel does not split LFM2's short convolutions yet";
 #if defined(DAVROS_HIP)
     /* Not run on an AMD GPU yet. The spin needs the group's mapped flags
      * coherent while a kernel runs: enabling it means passing
@@ -7591,9 +7711,9 @@ int cu_model_qsa_sel(const CuModel *m, int rows, int *sel, int *nsel, int *strid
 }
 
 int cu_model_kv_info(const CuModel *m, int *q8, size_t *bytes_per_pos) {
-    /* Qwen3.5's state is not a per-position quantity: no checkpoint of it. MLA's one row
-     * (K = V) has no export form yet. A paged model's slots name no KV. */
-    if (!m || m->tp_n > 1 || m->q35 || m->mla || m->paged) return -1;
+    /* Qwen3.5's and LFM2's state is not a per-position quantity: no checkpoint of it. MLA's
+     * one row (K = V) has no export form yet. A paged model's slots name no KV. */
+    if (!m || m->tp_n > 1 || m->q35 || m->n_sc || m->mla || m->paged) return -1;
     const size_t row = (size_t)m->pos_elems;   /* every layer's heads x width */
     *q8 = m->kv_q8;
     *bytes_per_pos = 2u * (m->kv_q8 ? row / 32u * 34u : row * 2u);
@@ -7702,12 +7822,12 @@ static int kv_io(CuModel *m, int slot, int p0, int p1, unsigned char *out,
 }
 
 int cu_model_kv_read(CuModel *m, int slot, int p0, int p1, void *dst) {
-    if (!m || m->q35) return -1;
+    if (!m || m->q35 || m->n_sc) return -1;
     return kv_io(m, slot, p0, p1, (unsigned char *)dst, NULL);
 }
 
 int cu_model_kv_write(CuModel *m, int slot, int p0, int p1, const void *src) {
-    if (!m || m->q35) return -1;
+    if (!m || m->q35 || m->n_sc) return -1;
     return kv_io(m, slot, p0, p1, NULL, (const unsigned char *)src);
 }
 
@@ -7789,7 +7909,7 @@ static int rb_replay(CuModel *m, int slot, int rows) {
         if (!y->lin) continue;
         const size_t li = (size_t)y->li;
         CHK(cu_q35_conv(st, m->rb_qkv + (li * cap + (size_t)k0) * cw, m->sconv, m->cs, y->lconv,
-                        pos, slt, ord, rows, m->conv, m->ck, y->li, m->n_lin));
+                        pos, slt, ord, rows, m->conv, m->ck, y->li, m->n_lin, 0));
         CHK(cu_q35_delta(st, m->sconv, m->sz, m->rb_beta + (li * cap + (size_t)k0) * nv,
                          m->rb_alpha + (li * cap + (size_t)k0) * nv, m->rs, m->score, y->lssm_a,
                          y->ldtb, y->lnorm, pos, slt, ord, rows, m->nkh, m->nv, y->li, m->n_lin,

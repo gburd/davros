@@ -689,7 +689,9 @@ static void q35_scan_parts(void) {
     TEST_ASSERT(same_state, "cu_q35_delta: the states of cu_q35_delta_ref, bit for bit");
     /* The short conv on the same step (the rows in parallel, row 5-276)
      * against cu_q35_conv_ref: outputs and every slot's history, bit for
-     * bit; 4 taps, the q | k | v width as channels. */
+     * bit; 4 taps, the q | k | v width as channels. Then LFM2's gated form
+     * (row 5-271) over a third of those channels, each row's [b | c | x] the
+     * row's own C values. */
     enum { CK = 4 };
     const size_t hn = (size_t)NS * NL * (CK - 1) * C;
     float *kw = (float *)malloc((size_t)C * CK * 4), *h0 = (float *)malloc(hn * 4);
@@ -702,28 +704,58 @@ static void q35_scan_parts(void) {
     float *h_d = (float *)dev_copy(NULL, hn * 4);
     float *co_d = (float *)dev_copy(NULL, (size_t)R * C * 4);
     cok = cok && kw_d && h_d && co_d;
-    /* The whole step (the rows kernel), then its first 3 step rows alone
-     * (slot 0's decode row and two of slot 2's: the one-pass kernel). */
-    int conv_out = cok, conv_hist = cok;
-    for (int nr = R; cok && nr > 0; nr = nr == R ? 3 : 0) {
-        for (int pass = 0; cok && pass < 2; pass++) {
-            cok = cudaMemcpy(h_d, h0, hn * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-                  cudaMemset(co_d, 0, (size_t)R * C * 4) == cudaSuccess &&
-                  (pass ? cu_q35_conv(NULL, xc_d, co_d, h_d, kw_d, p_d, s_d, ord_d, nr, (int)C,
-                                      CK, LI, NL)
-                        : cu_q35_conv_ref(NULL, xc_d, co_d, h_d, kw_d, p_d, s_d, ord_d, nr,
-                                          (int)C, CK, LI, NL)) == 0 &&
-                  cudaMemcpy(pass ? c2 : c1, co_d, (size_t)R * C * 4, cudaMemcpyDeviceToHost) ==
-                      cudaSuccess &&
-                  cudaMemcpy(pass ? g2 : g1, h_d, hn * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+    for (int gated = 0; gated < 2; gated++) {
+        /* The whole step (the rows kernel), then its first 3 step rows alone
+         * (slot 0's decode row and two of slot 2's: the one-pass kernel). */
+        const int cw = gated ? (int)C / 3 : (int)C;
+        int conv_out = cok, conv_hist = cok;
+        for (int nr = R; cok && nr > 0; nr = nr == R ? 3 : 0) {
+            for (int pass = 0; cok && pass < 2; pass++) {
+                cok = cudaMemcpy(h_d, h0, hn * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemset(co_d, 0, (size_t)R * C * 4) == cudaSuccess &&
+                      (pass ? cu_q35_conv(NULL, xc_d, co_d, h_d, kw_d, p_d, s_d, ord_d, nr, cw,
+                                          CK, LI, NL, gated)
+                            : cu_q35_conv_ref(NULL, xc_d, co_d, h_d, kw_d, p_d, s_d, ord_d, nr,
+                                              cw, CK, LI, NL, gated)) == 0 &&
+                      cudaMemcpy(pass ? c2 : c1, co_d, (size_t)R * C * 4,
+                                 cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(pass ? g2 : g1, h_d, hn * 4, cudaMemcpyDeviceToHost) ==
+                          cudaSuccess;
+            }
+            conv_out &= cok && memcmp(c1, c2, (size_t)R * C * 4) == 0;
+            conv_hist &= cok && memcmp(g1, g2, hn * 4) == 0;
         }
-        conv_out &= cok && memcmp(c1, c2, (size_t)R * C * 4) == 0;
-        conv_hist &= cok && memcmp(g1, g2, hn * 4) == 0;
+        /* The gated form against the CPU's sum (nemotron_h.c's order, over the stored
+         * history and the step's earlier rows): the 3-row pass left slot 0's decode row, a
+         * row with a stored history, in row ord[0]. */
+        double gerr = 0;
+        if (gated && cok) {
+            const int r = ord[0], sl = dslot[r];
+            /* The kernel's strides at cw channels: rows of 3 cw, histories of cw. */
+            const float *row = xc + (size_t)r * 3 * (size_t)cw;
+            const float *hs = h0 + ((size_t)sl * NL + LI) * (CK - 1) * (size_t)cw;
+            for (int c = 0; c < cw; c++) {
+                const float *wc = kw + (size_t)c * CK;
+                float acc = wc[CK - 1] * (row[c] * row[2 * cw + c]);
+                for (int k = 0; k < CK - 1; k++) acc += wc[k] * hs[(size_t)k * cw + c];
+                const double e = fabs((double)row[cw + c] * acc - c1[(size_t)r * cw + c]);
+                if (e > gerr) gerr = e;
+            }
+        }
+        printf("  %s, %d and 3 rows: outputs %s, histories %s cu_q35_conv_ref's\n",
+               gated ? "LFM2's gated short conv" : "short conv", R,
+               conv_out ? "equal" : "differ from", conv_hist ? "equal" : "differ from");
+        TEST_ASSERT(conv_out, gated ? "cu_q35_conv gated: the outputs of cu_q35_conv_ref"
+                                    : "cu_q35_conv: the outputs of cu_q35_conv_ref, bit for bit");
+        TEST_ASSERT(conv_hist, gated ? "cu_q35_conv gated: the histories of cu_q35_conv_ref"
+                                     : "cu_q35_conv: the histories of cu_q35_conv_ref, bit for "
+                                       "bit");
+        if (gated) {
+            printf("  LFM2's gated short conv: a decode row against the CPU's sum, worst %.2e\n",
+                   gerr);
+            TEST_ASSERT(cok && gerr < 1e-5, "cu_q35_conv gated: c * conv(b * x) over the history");
+        }
     }
-    printf("  short conv, %d and 3 rows: outputs %s, histories %s cu_q35_conv_ref's\n", R,
-           conv_out ? "equal" : "differ from", conv_hist ? "equal" : "differ from");
-    TEST_ASSERT(conv_out, "cu_q35_conv: the outputs of cu_q35_conv_ref, bit for bit");
-    TEST_ASSERT(conv_hist, "cu_q35_conv: the histories of cu_q35_conv_ref, bit for bit");
     cudaFree(kw_d); cudaFree(h_d); cudaFree(co_d);
     free(kw); free(h0); free(c1); free(c2); free(g1); free(g2);
     cudaFree(xc_d); cudaFree(z_d); cudaFree(bt_d); cudaFree(al_d); cudaFree(st_d); cudaFree(o_d);

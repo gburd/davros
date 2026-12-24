@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: LFM2 dense on Vulkan and CUDA (wip/w9-lfm2gpu, row 5-271)
+
+- What: the loader fills the standard per-layer arrays (wq .. wo, w1 .. w3, the norms,
+  q35_attn_q_norm / k_norm) as zero-copy views of a dense LFM2's hybrid-stack layers
+  (lfm2_layer_views), and MoEConfig.sconv_layers marks its short-conv layers (bit l, at most 64
+  layers). The GPU modules run LFM2's attention layers through their attention, KV and FFN code
+  unchanged (NEOX RoPE over the whole head, unscaled; per-head Q/K norms), and a short-conv layer
+  as in_proj, the conv, out_proj: q35_conv.comp and cu_q35_conv gain a gated mode (the input
+  row is [b | c | x], the conv runs over b * x, the output is c * conv, no SiLU), each slot's
+  history in scs [slot][conv layer][K - 1][dim] beside the KV, a row at position 0 starting
+  from zeros. A short-conv layer holds no KV (part_shape, kv_layers).
+- Why: LFM2 / LFM2.5 dense was the most-downloaded family the GPU refused (3.7M HF GGUF
+  downloads, 2026-12-21).
+- Caveats: whole model on one GPU only. cpu_supported() refuses LFM2 in a CPU part (its state
+  is per sequence, as Qwen3.5's), so `--gpu-layers N` below all fails at start with that reason
+  and auto falls back to the GPU alone or the CPU. No KV export (kv_info -1), no LoRA or
+  steering (the CPU has neither for the hybrid stack), no speculative decoding (no undo of the
+  conv history; batch_core_spec_refusal returns no device reason since the CPU cannot step
+  LFM2 back either), no tensor parallel. lfm2moe (LFM2.5-24B-A2B) and Inkling 2 stay CPU-only.
+- Affected: include/core/moe_config.h, src/core/gguf_loader.c, src/gpu/vk_model.c,
+  src/gpu/shaders/q35_conv.comp, src/cuda/cu_model.c, src/cuda/cu_kernels.cu,
+  src/backend/cpu_backend.c, src/cli/main.c, src/engine/batch_core.c, tools/mktiny_lfm2.py,
+  tests (test_vk_model, test_cu_model, test_cu_ops, test_backend_split, e2e_gpu_split).
+
 ### 2026-12-24: the portable build's MXFP4 kernels have copies (wip/w9-cpumoe4-dist, row 4-56)
 
 - What: transformer/mxfp4_dot joins KERNEL_TUS (Makefile) and DAVROS_KERNEL_SRCS (CMake):

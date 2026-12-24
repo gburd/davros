@@ -3213,12 +3213,25 @@ extern "C" int cu_list_rows(void *st, const float *src, float *dst, const int *l
 #define Q35_KMAX 8
 #define Q35_SS 128
 
+/* Row r's conv input at channel c: x itself, or under gated (LFM2's short conv) b * x of
+ * its [b | c | x] row of 3 C. */
+__device__ __forceinline__ float conv_in(const float *x, int r, int C, int c, int gated) {
+    return gated ? x[(size_t)r * 3 * C + c] * x[(size_t)r * 3 * C + 2 * C + c]
+                 : x[(size_t)r * C + c];
+}
+
+/* Row r's output from its conv sum acc: SiLU(acc), or under gated the row's c * acc. */
+__device__ __forceinline__ float conv_out(const float *x, int r, int C, int c, int gated,
+                                          float acc) {
+    return gated ? x[(size_t)r * 3 * C + C + c] * acc : acc / (1.0f + expf(-acc));
+}
+
 /* A thread per channel walks the step's rows in order, the history in
  * registers (q35_conv.comp). cu_q35_conv_ref: the bits q35_conv_rows_kernel
  * must give. */
 __global__ void q35_conv_kernel(const float *x, float *out, float *hist, const float *kern,
                                 const int *pos, const int *slot, const int *ord, int rows, int C,
-                                int K, int li, int nlin) {
+                                int K, int li, int nlin, int gated) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int nh = K - 1;
@@ -3230,13 +3243,13 @@ __global__ void q35_conv_kernel(const float *x, float *out, float *hist, const f
         const int fresh = pos[r] == 0;
         if (fresh || k == 0 || slot[ord[k - 1]] != sl)
             for (int i = 0; i < nh; i++) h[i] = fresh ? 0.0f : hs[(size_t)i * C + c];
-        const float xv = x[(size_t)r * C + c];
+        const float xv = conv_in(x, r, C, c, gated);
         float acc = 0.0f;
         for (int i = 0; i < nh; i++) acc += w[i] * h[i];
         acc += w[nh] * xv;
         for (int i = 0; i + 1 < nh; i++) h[i] = h[i + 1];
         if (nh > 0) h[nh - 1] = xv;
-        out[(size_t)r * C + c] = acc / (1.0f + expf(-acc));
+        out[(size_t)r * C + c] = conv_out(x, r, C, c, gated, acc);
         if (k + 1 == rows || slot[ord[k + 1]] != sl)
             for (int i = 0; i < nh; i++) hs[(size_t)i * C + c] = h[i];
     }
@@ -3244,11 +3257,12 @@ __global__ void q35_conv_kernel(const float *x, float *out, float *hist, const f
 
 extern "C" int cu_q35_conv_ref(void *st, const float *x, float *out, float *hist, const float *kern,
                                const int *pos, const int *slot, const int *ord, int rows,
-                               int c, int k, int li, int nlin) {
+                               int c, int k, int li, int nlin, int gated) {
     if (rows <= 0) return 0;
     if (k < 1 || k > Q35_KMAX) return -1;
     q35_conv_kernel<<<(unsigned)((c + 255) / 256), 256, 0, ST(st)>>>(x, out, hist, kern, pos, slot,
-                                                                    ord, rows, c, k, li, nlin);
+                                                                    ord, rows, c, k, li, nlin,
+                                                                    gated);
     return LAUNCHED();
 }
 
@@ -3261,7 +3275,7 @@ extern "C" int cu_q35_conv_ref(void *st, const float *x, float *out, float *hist
 #define Q35_CONV_RY 8
 __global__ void __launch_bounds__(32 * Q35_CONV_RY) q35_conv_rows_kernel(
     const float *x, float *out, float *hist, const float *kern, const int *pos, const int *slot,
-    const int *ord, int rows, int C, int K, int li, int nlin) {
+    const int *ord, int rows, int C, int K, int li, int nlin, int gated) {
     const int c = blockIdx.x * 32 + threadIdx.x, nh = K - 1;
     const int cc = c < C ? c : C - 1;   /* threads past C compute a copy and store nothing */
     float w[Q35_KMAX];
@@ -3277,13 +3291,13 @@ __global__ void __launch_bounds__(32 * Q35_CONV_RY) q35_conv_rows_kernel(
         for (int i = 0; i < nh; i++) {
             /* Tap i is the sequence element nh - i rows back. */
             const int back = nh - i;
-            const float h = back <= m ? x[(size_t)ord[k - back] * C + cc]
+            const float h = back <= m ? conv_in(x, ord[k - back], C, cc, gated)
                             : fresh ? 0.0f : hs[(size_t)(i + m) * C + cc];
             acc += w[i] * h;
         }
-        const float xv = x[(size_t)r * C + cc];
+        const float xv = conv_in(x, r, C, cc, gated);
         acc += w[nh] * xv;
-        if (c < C) out[(size_t)r * C + c] = acc / (1.0f + expf(-acc));
+        if (c < C) out[(size_t)r * C + c] = conv_out(x, r, C, c, gated, acc);
     }
     __syncthreads();   /* every row's reads of the stored histories are done */
     /* Each slot's last row in the step: the history its next step reads. */
@@ -3298,7 +3312,7 @@ __global__ void __launch_bounds__(32 * Q35_CONV_RY) q35_conv_rows_kernel(
         /* The run's last nh inputs, row k's own the newest. */
         for (int i = 0; i < nh; i++) {
             const int back = nh - 1 - i;
-            h[i] = back <= m ? x[(size_t)ord[k - back] * C + c]
+            h[i] = back <= m ? conv_in(x, ord[k - back], C, c, gated)
                    : fresh ? 0.0f : hs[(size_t)(i + m + 1) * C + c];
         }
         for (int i = 0; i < nh; i++) hs[(size_t)i * C + c] = h[i];
@@ -3307,17 +3321,17 @@ __global__ void __launch_bounds__(32 * Q35_CONV_RY) q35_conv_rows_kernel(
 
 extern "C" int cu_q35_conv(void *st, const float *x, float *out, float *hist, const float *kern,
                            const int *pos, const int *slot, const int *ord, int rows, int c,
-                           int k, int li, int nlin) {
+                           int k, int li, int nlin, int gated) {
     if (rows <= 0) return 0;
     if (k < 1 || k > Q35_KMAX) return -1;
     /* Both kernels give the same bits; a decode-sized step is faster as one
      * pass a channel (3.9 against 4.3 us at 1 to 4 rows, Qwen4 on sm_120). */
     if (rows < Q35_CONV_RY)
         q35_conv_kernel<<<(unsigned)((c + 255) / 256), 256, 0, ST(st)>>>(
-            x, out, hist, kern, pos, slot, ord, rows, c, k, li, nlin);
+            x, out, hist, kern, pos, slot, ord, rows, c, k, li, nlin, gated);
     else
         q35_conv_rows_kernel<<<(unsigned)((c + 31) / 32), dim3(32, Q35_CONV_RY), 0, ST(st)>>>(
-            x, out, hist, kern, pos, slot, ord, rows, c, k, li, nlin);
+            x, out, hist, kern, pos, slot, ord, rows, c, k, li, nlin, gated);
     return LAUNCHED();
 }
 
