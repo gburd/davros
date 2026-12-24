@@ -523,8 +523,12 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     run-time adapters load in the child and again in each new one. On floki's RTX 3070 Ti it
     served within 1-3% of the in-process server (Qwen3.5-0.8B, SmolLM2-1.7B and the Qwen3-30B-A3B
     split, c1/c4/c16, measured on the stack of 2026-12-20), where the proxy cost 9-16% on
-    Qwen3.5-0.8B; on a c7i CPU 0.990-0.997. Open: the server maps the primary's weights too
-    (about 400 MB of repacked rows a second time for SmolLM2-1.7B: row 2-20). (**2026-12-23**,
+    Qwen3.5-0.8B; on a c7i CPU 0.990-0.997. (**2026-12-24**, rows 2-20, 2-39, 2-40, 2-41: the server
+    reads only each model's header, not its weights: on a c7i SmolLM2-1.7B's server holds 15 MB
+    instead of 2.08 GB and is up in 12 s instead of 26; encoders and rerankers it still loads whole
+    (row 2-44). A call made while no engine process serves gets an answer at once, and `/ready`
+    is 503 once the engine process has sent nothing for 10 s, which covers a core being written.)
+    (**2026-12-23**,
     row 2-17: `--isolate-engine` runs on Windows, MSVC and clang-cl, on libxtc v2026.12.21's
     report-50 fix; e2e_engine_process 47/47 and e2e_engine_restart 16/16 on wini.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
