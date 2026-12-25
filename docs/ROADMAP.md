@@ -1307,8 +1307,8 @@ and a placement planner decides which device runs which layers and which rows.
    29.28 where it was 1.30x; 1 and 4 requests and Qwen4 unchanged; KL unchanged within the
    bootstrap. The bit switch is in 3.18's list.)
    (**2026-12-25**, row 5-305: the MoE split's device thread polls for a segment's end, the CPU's
-   Q5_K row dot sums a block in vector registers, and each CPU layer's Q8_0 shared expert runs on the
-   GPU with the host's arithmetic (backend ABI 32), all with the same bits. thor, the owner's
+   Q5_K row dot sums a block in vector registers, and each CPU layer's Q8_0 shared expert runs on
+   the GPU with the host's arithmetic (backend ABI 32), all with the same bits. thor, the owner's
    Qwen3.6-35B-A3B UD-Q4_K_M as the CUDA split, against llama.cpp v1.1.1 at identical config (2048
    tokens a pass on both): decode 0.937x / 0.876x / 0.796x llama.cpp's time a token at 1/4/16
    requests, where master was 1.010x / 0.956x / 0.896x. The earlier 1.13x-1.30x compared 512
