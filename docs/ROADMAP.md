@@ -682,6 +682,15 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    ([report](reports/gpu-paged-kv-2026-12-22.md)). Open: paged KV with `--kv-disk-dir`, in data
    mode, through `--isolate-engine`'s proxy, for tensor-parallel parts and for Qwen4's indexer
    keys; the device draft's KV in blocks (3-141).)
+   (**2026-12-25**, row 5-283: a Vulkan part's KV can pass a device's largest buffer at a model's
+   default context with several slots (llvmpipe and NVK allocate 2 GiB at most; the UHD 630 and
+   the Arc 140V make buffers of 4 GiB at most). The KV now splits into several buffers at the
+   smaller of `maxMemoryAllocationSize` and `maxBufferSize`, with the one-buffer bits, and a part
+   that fits one buffer builds the same pipelines as before. Any other buffer past
+   `maxBufferSize` is refused with the limit named; Intel's driver used to accept one, so such a
+   start (about 7,000 rows a pass at a 152k vocabulary) no longer begins there. Between the two
+   limits the driver is asked, as before. Open: splitting or capping those other buffers
+   (5-323); the Arc 140V has not run this change.)
 4. API: (**done 2026-11-16**: `logprobs`/`top_logprobs`, `n` > 1 with `--max-n`, `logit_bias`,
    `min_tokens`, `stop_token_ids`, `echo` and token-id prompts on `/v1/completions`; responses
    checked against the openai client's models, `tests/e2e_sampling_api.sh`). (**2026-11-17**:
