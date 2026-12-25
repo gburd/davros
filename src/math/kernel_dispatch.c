@@ -34,6 +34,7 @@ int tn_kernel_copy_level(void) { return 0; }
 #else /* TN_KERNEL_DISPATCH */
 
 #include "core/isa_check.h"
+#include "math/batched_matmul.h"
 #include "math/cpu_features.h"
 #include "math/matmul_f16.h"
 #include "math/matmul_iq2xxs.h"
@@ -55,6 +56,7 @@ int tn_kernel_copy_level(void) { return 0; }
 #include "quant/rht.h"
 #include "transformer/mxfp4_dot.h"
 #include "quant/trellis.h"
+#include "sampling/sampling.h"
 
 /* Until the constructor runs, the baseline copy, which runs anywhere. */
 static int g_kcopy = TN_KCOPY_BASE;
@@ -93,6 +95,31 @@ static void kernel_copy_pick(void) {
     (g_kcopy == TN_KCOPY_AVX512 ? name##__avx512                  \
      : g_kcopy == TN_KCOPY_AVX2 ? name##__avx2 : name##__base)
 #endif
+
+/* ── batched_matmul, batched_matmul_f16 ── */
+KCOPY_DECL(tn_ternary_matmul_packed_batch);
+void tn_ternary_matmul_packed_batch(float *out, const float *x, const tn_u8 *packed_w, int n, int d,
+                                    float scale, int n_tokens, ThreadPool *tp) {
+    KCOPY_PICK(tn_ternary_matmul_packed_batch)(out, x, packed_w, n, d, scale, n_tokens, tp);
+}
+
+KCOPY_DECL(tn_matmul_f32_batch);
+void tn_matmul_f32_batch(float *out, const float *x, const float *w, int n, int d, int n_tokens,
+                         ThreadPool *tp) {
+    KCOPY_PICK(tn_matmul_f32_batch)(out, x, w, n, d, n_tokens, tp);
+}
+
+KCOPY_DECL(tn_matmul_f16_batch);
+void tn_matmul_f16_batch(float *out, const float *x, const tn_u16 *w, int n, int d, int n_tokens,
+                         ThreadPool *tp) {
+    KCOPY_PICK(tn_matmul_f16_batch)(out, x, w, n, d, n_tokens, tp);
+}
+
+KCOPY_DECL(tn_matmul_bf16w_batch);
+void tn_matmul_bf16w_batch(float *out, const float *x, const tn_u16 *w, int n, int d,
+                           int n_tokens, ThreadPool *tp) {
+    KCOPY_PICK(tn_matmul_bf16w_batch)(out, x, w, n, d, n_tokens, tp);
+}
 
 /* ── matmul_f16 ── */
 KCOPY_DECL(parallel_matmul_f16);
@@ -680,6 +707,12 @@ KCOPY_DECL(tr_ldlq_env_init);
 TernaryError tr_ldlq_env_init(TrLdlqEnv *env, const float *h, int n, uint64_t sign_seed,
                               ThreadPool *tp) {
     return KCOPY_PICK(tr_ldlq_env_init)(env, h, n, sign_seed, tp);
+}
+
+/* ── temperature ── */
+KCOPY_DECL(apply_temperature);
+void apply_temperature(float *logits, int vocab_size, float temperature) {
+    KCOPY_PICK(apply_temperature)(logits, vocab_size, temperature);
 }
 
 #endif /* TN_KERNEL_DISPATCH */

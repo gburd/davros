@@ -59,6 +59,10 @@ const char *tn_kernel_copy_name(void);
 #define TN_KCOPY_(name, tag) TN_KCOPY__(name, tag)
 #define TN_KCOPY(name) TN_KCOPY_(name, TN_KERNEL_TAG)
 
+#define tn_ternary_matmul_packed_batch TN_KCOPY(tn_ternary_matmul_packed_batch)
+#define tn_matmul_f32_batch TN_KCOPY(tn_matmul_f32_batch)
+#define tn_matmul_f16_batch TN_KCOPY(tn_matmul_f16_batch)
+#define tn_matmul_bf16w_batch TN_KCOPY(tn_matmul_bf16w_batch)
 #define parallel_matmul_f16 TN_KCOPY(parallel_matmul_f16)
 #define tn_f16_row_dot TN_KCOPY(tn_f16_row_dot)
 #define tn_dot_iq2xxs_q8k TN_KCOPY(tn_dot_iq2xxs_q8k)
@@ -163,6 +167,7 @@ const char *tn_kernel_copy_name(void);
 #define tr_encode_ldlq TN_KCOPY(tr_encode_ldlq)
 #define tr_ldlq_env_free TN_KCOPY(tr_ldlq_env_free)
 #define tr_ldlq_env_init TN_KCOPY(tr_ldlq_env_init)
+#define apply_temperature TN_KCOPY(apply_temperature)
 #endif /* TN_KERNEL_COPY */
 
 #endif /* DAVROS_MATH_KERNEL_COPIES_H */

@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: the portable build's F16 and ternary batch kernels have copies (wip/w9-small7, rows 4-57, 4-58)
+
+- What: math/batched_matmul, math/batched_matmul_f16 and sampling/temperature join KERNEL_TUS
+  (Makefile) and DAVROS_KERNEL_SRCS (CMake): kernel_copies.h renames their five external functions
+  (tn_ternary_matmul_packed_batch, tn_matmul_f32_batch, tn_matmul_f16_batch, tn_matmul_bf16w_batch,
+  apply_temperature) and kernel_dispatch.c's wrappers call the CPU's copy. New `make
+  check-dist-isa`, run by `make test`: a dry run of make dist's rules for every TU with an AVX2,
+  AVX-512, F16C or FMA `#if` fails when one gets no ISA flag (DIST_BASELINE_TUS excepted:
+  isa_need, gemm_tiled_neon and the old vision path).
+- Why: those TUs pick their F16C widening, AVX2 ternary unpack and AVX-512 multiply at compile
+  time and were compiled once at x86-64-v2, so every dist binary ran them scalar: F16 and BF16
+  batches under the tiled GEMM's 8 rows (short prompt chunks, batched decode of a few requests,
+  speculative verification). arnold (i7-8850H, 6 threads pinned, 6 rounds rotated, shared host):
+  SmolLM2-135M F16 pp64 at --chunk 4 dist 67 -> 176 tok/s (release 183), tg32 at --batch 4 63 ->
+  182; BitNet I2_S pp64 1.12x; every logit equal across dist and release, old and new.
+- Check: with the KERNEL_TUS line removed check-dist-isa names the three files; with 4-56's
+  mxfp4_dot removed it names that one.
+- Affected: Makefile, CMakeLists.txt, include/math/kernel_copies.h, src/math/kernel_dispatch.c,
+  docs/RELEASING.md, CHANGELOG.md.
+
 ### 2026-12-25: the CUDA MoE split's staging fill with streaming stores (wip/w9-splitdec, row 5-280)
 
 - What: include/backend/nt_copy.h, dv_nt_copy: plain stores up to the destination's first 64-byte

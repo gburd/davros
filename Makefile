@@ -183,6 +183,7 @@ KERNEL_TUS := math/matmul_q4k math/matmul_q4k_x8 math/matmul_q2k math/matmul_q8_
               math/quantize_i8 math/parallel_matmul math/matmul_q6k math/q8_0_act \
               math/matmul_nvfp4 math/matmul_iq2xxs math/matmul_iq23 math/matmul_kq \
               math/matmul_trellis transformer/mxfp4_dot \
+              math/batched_matmul math/batched_matmul_f16 sampling/temperature \
               quant/rht quant/trellis_enc quant/trellis_ldlq
 KERNEL_OBJS := $(addprefix build/,$(addsuffix .o,$(KERNEL_TUS)))
 # KERNEL_COPIES=1 (set by `make dist` on x86-64 and Linux AArch64): three
@@ -752,6 +753,37 @@ check-contract:
 	        *) echo "check-contract: build/$$t.o is not compiled with -ffp-contract=off"; bad=1;; esac; \
 	 done; [ $$bad = 0 ] && echo "check-contract: $(words $(NO_FMA_CONTRACT_TUS)) files ok"
 
+# The portable build compiles a TU at the baseline unless a rule gives it
+# more, so a TU that picks an AVX2 or AVX-512 path at compile time and is in
+# none of KERNEL_TUS, AVX2_TUS, AVX512_TUS or the DISPATCH_DEFS rules runs
+# its scalar path in every released binary.  A dry run of make dist's rules
+# for each such TU (as check-contract does) shows it gets an ISA flag.
+# DIST_BASELINE_TUS stay at the baseline on purpose: isa_need records the
+# baseline's own flags, gemm_tiled_neon guards NEON code, and the old
+# vision path is single-threaded and due to be replaced.  x86-64 only;
+# NB: CMake's DAVROS_KERNEL_SRCS must list the same kernel TUs.
+DIST_BASELINE_TUS := core/isa_need math/gemm_tiled_neon multimodal/vision_encoder \
+                     multimodal/vision_projector
+DIST_ISA_MACROS := TN_HAS_(AVX2|AVX512[A-Z0-9]*|AVXVNNI)|__(AVX2|AVX512[A-Z0-9]*|F16C|FMA)__
+DIST_ISA_GUARD := ^[[:space:]]*\#[[:space:]]*(el)?if.*($(DIST_ISA_MACROS))
+check-dist-isa:
+	@[ -n "$(ISA_AVX2)" ] || { echo "check-dist-isa: not an x86-64 build, skipped"; exit 0; }; \
+	 tus=$$(find src -name '*.c' ! -path 'src/gpu/*' ! -path 'src/cuda/*' ! -path 'src/ov/*' \
+	        -exec grep -lE '$(DIST_ISA_GUARD)' {} + | sed 's,^src/,,; s,\.c$$,,' | sort); \
+	 objs=; ws=; for t in $$tus; do \
+	    case " $(DIST_BASELINE_TUS) " in *" $$t "*) continue;; esac; \
+	    case " $(KERNEL_TUS) " in *" $$t "*) o=build/$$t.avx2.o;; *) o=build/$$t.o;; esac; \
+	    objs="$$objs $$o"; ws="$$ws -W src/$$t.c"; done; \
+	 lines=$$($(MAKE) --no-print-directory -n -k -o $(XTC_LIB) $$ws CFLAGS="$(CFLAGS_DIST)" \
+	          $(DIST_ISA) KERNEL_COPIES=1 $$objs 2>/dev/null); \
+	 bad=0; n=0; for o in $$objs; do \
+	    t=$${o#build/}; t=$${t%.o}; t=$${t%.avx2}; n=$$((n + 1)); \
+	    case "$$(printf '%s\n' "$$lines" | grep -F " src/$$t.c")" in \
+	        *-mavx2*|*-mavx512*|*-mavxvnni*|*-DTN_FORCE_DISPATCH*) ;; \
+	        *) echo "check-dist-isa: src/$$t.c picks AVX paths at compile time but make dist" \
+	                "builds it only at the baseline (add it to KERNEL_TUS)"; bad=1;; esac; \
+	 done; [ $$bad = 0 ] && echo "check-dist-isa: $$n files ok"
+
 # Calibration decides which backends to benchmark from the same macros.
 build/core/calibration.o: src/core/calibration.c
 	@mkdir -p $(dir $@)
@@ -963,7 +995,7 @@ test-packed: build/tests/test_packed_weights
 # release flags -- so only the test drivers ran under ASan/UBSan, never the
 # engine code they exercise. Sharing the `debug` variant means the usual
 # release -> test -> debug sequence still rebuilds only once.
-test: check-contract
+test: check-contract check-dist-isa
 	$(call ensure_variant,debug)
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) $(SAN)" run-tests
@@ -1106,7 +1138,7 @@ $(DST_BUILD)/kvstore_bug%: tests/dst/kvstore.c $(DST_KV_SRCS) $(XTC_SIM_LIB) FOR
 	    $(foreach src,tests/dst/kvstore.c $(DST_KV_SRCS),$@.o.d/$(subst /,_,$(src)).o) \
 	    $(DST_KV_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
 
-.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval check-contract
+.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval check-contract check-dist-isa
 FORCE_DST_OBJS:
 	@$(MAKE) --no-print-directory test-objs >/dev/null
 

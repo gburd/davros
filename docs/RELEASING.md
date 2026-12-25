@@ -116,6 +116,8 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
   `main`. `davros --version` prints it (`Model kernels: AVX-512`), as do the
   start-up `Active:` line and `GET /v1/config` (`runtime.model_kernels`), and
   `TN_CPU_DISABLE=avx512f` or `=avx2` steps it down for a test.
+  `make check-dist-isa` (part of `make test`) fails when a TU that picks an AVX2
+  or AVX-512 path at compile time would be built only at the baseline.
 - Before `main`, `src/core/isa_check.c` compares the features the build's
   global flags use with the CPU and exits 1 with a message naming any that are
   missing, instead of a `SIGILL` later.
