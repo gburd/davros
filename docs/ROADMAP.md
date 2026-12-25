@@ -1292,6 +1292,13 @@ and a placement planner decides which device runs which layers and which rows.
    requests, never the +10% `--placement auto` needs
    ([report](reports/npu-arc-contention-wini-2026-12-10.md)). `--device` with a GPU beside
    `openvino` stays refused and cites the report. Open: a discrete GPU beside an NPU (5-216).)
+   (**2026-12-24**, P0 item 5: `--placement auto` on wini (Arc 140V, Lunar Lake, its NPU): no mix of
+   the CPU, the Arc and the NPU beats the Arc alone for SmolLM2-135M/1.7B and Qwen3-0.6B, and auto
+   now picks the Arc alone for all three: data mode must also win on prompt rows, each device's
+   prompt step timed alone and beside the other (SmolLM2-135M read data +36% on decode alone and
+   served 32% below the Arc at one request); the pick flipped on 16 of 18 starts before, 0 of 13
+   after ([report](reports/placement-auto-wini-2026-12-24.md)). Open: data's admission still
+   weighs decode rates alone, and the decode test's start-to-start noise near the bar.)
    (**2026-12-22**, rows 5-262, 5-269: a streamed CUDA prompt step routes on the GPU first and
    copies only the experts its rows pick (a 265-token Qwen3-30B-A3B prompt copied 12.4 GB before),
    shared-expert models and Qwen4 stream too (the shared expert stays on the GPU), and the CUDA
