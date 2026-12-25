@@ -1300,6 +1300,12 @@ and a placement planner decides which device runs which layers and which rows.
    TTFT 1.06x/0.63x, tok/s 0.95x/1.30x. floki Qwen3-30B-A3B TTFT 913 against 763 ms: its PCIe copy
    bounds it. Open: a stream count keyed by the GPU's host link, hot experts kept resident for
    streamed steps, filling only the picked experts, and the same pick-only copy on Vulkan.)
+   (**2026-12-25**, row 5-302: CUDA decode steps keep K-quant experts on the 8-bit GEMV while the
+   step gives each expert at most 4 entries on average (rows x top_k / experts: to 64 rows for
+   Qwen3-Coder, 128 for Qwen4), and the GEMV takes an expert's entries 8 at a time. thor,
+   Qwen3-Coder-30B-A3B whole, 16 requests: TPOT 37.95 to 30.72 ms (0.81x master), 1.05x llama.cpp's
+   29.28 where it was 1.30x; 1 and 4 requests and Qwen4 unchanged; KL unchanged within the
+   bootstrap. The bit switch is in 3.18's list.)
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
@@ -1853,7 +1859,7 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | Question | Decision |
 |---|---|
 | 5.4's MoE split done-when (row 5-126) | Throughput at least the best of the CPU alone, the GPU alone and the in-turn split, and the planner moves experts to the GPU when VRAM allows. Not "both devices above 80% busy": the host's routed-expert work is about 2.4 times the GPU's on the measured hosts, so the CPU bounds any overlap. |
-| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. On Vulkan a prompt step's matmul kernels follow the step's row count, so a prompt-cache hit that shortens a prompt step can change its bits (row 5-290, 2026-12-23; batch-invariant Vulkan prompt rows are row 5-296). |
+| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. On Vulkan a prompt step's matmul kernels follow the step's row count, so a prompt-cache hit that shortens a prompt step can change its bits (row 5-290, 2026-12-23; batch-invariant Vulkan prompt rows are row 5-296). On CUDA a decode step's routed experts follow the step's entries per expert (the 8-bit GEMV through 4 on average, cu_moe_gemm past it; row 5-302, 2026-12-25), and F16 weights, BF16 ones included, take cuBLAS from 9 rows (CU_GEMV_F16_ROWS), so a step past either switch can change its rows' bits; same_kernel_rows reports both. |
 | 3.9's multi-socket measurement (row 3-19) | One run on a 2-socket EC2 metal host, `--engines 2` one engine per node against `--engines 1`, in a report; done whatever the result, the default changed only on a measured gain. |
 | CI on Codeberg (row 4-01, Stage 4.0) | Not planned for Stages 1-5. Every merge is gated by the EC2 and LAN matrix instead. |
 | Jina encoders and rerankers (rows 3-35, 5-88) | Not planned (v2 is CC-BY-NC and the converter refuses v1). NeoBERT and EuroBERT stay in 5.13. |
