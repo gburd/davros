@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: /metrics under --isolate-engine counts what the engine process did (wip/w9-small8, row 1-97)
+
+- What: the engine process sends a snapshot of the moment (child_snap_fill(), child_snap_send())
+  just ahead of its answer to the server's /metrics call (child_text_main, EP_TEXT_METRICS), and
+  handle_get_metrics() asks for the engine process's page before it totals the engines' counters
+  (engine_totals(), the device mirrors), not after. Both go through the parent link's mailbox in
+  order, so the link stores the snapshot before it answers the call.
+- Why: e2e_engine_process's "spec: drafts proposed" check failed about 1 run in 5. The engine
+  process drafted every time (15 proposed, 10 kept, the same text in 30 of 30 runs); the server
+  read davros_spec_proposed_total from the child's last EP_SNAPSHOT, which child_snap_main sends
+  only while an engine is busy at a 100 ms tick (or was at the last one sent), else once a
+  second. The check's two requests take 57 and 28 ms: when both fell between two ticks, the
+  counters stayed at 0 for up to a second (c7i, 5 of 30 runs: 0 at once, 0 after 0.3 s, 15
+  after 1.5 s; in process 0 of 30). Not row 3-148's mechanism: there an earlier request's state
+  stopped the draft itself; here the drafts were made and the read was old.
+- Tests: the 'spec' leg sends a plain request sharing the prefix first ("speculative": false,
+  0 proposed), then three drafting requests on the same server; each read of the counter right
+  after an answer must equal the read 1.3 s later. Fails with either half of the fix removed.
+- Affected: src/engine/engine_link.c, src/api/http_server.c, tests/e2e_engine_process.sh,
+  docs/design/engine-process.md.
+- Not changed: /load, /ready and /v1/config still read the last timed snapshot (proposed row).
+
 ### 2026-12-26: davros_main keeps no model header on the stack (wip/w9-xtc1225-stack, row 4-63)
 
 - What: davros_main()'s frame was 4,674,272 bytes (gcc release; 6.1 MB at -O0): it held a

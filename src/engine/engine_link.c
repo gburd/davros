@@ -1549,6 +1549,23 @@ char *(*engine_child_text)(uint8_t what, const void *body, size_t n);
 typedef struct { EngineChild *ch; uint64_t tag; uint8_t what; size_t n; unsigned char body[]; }
     ChildText;
 
+/* The engines' state now, less the send's own fields (sent_ns, seq). */
+static void child_snap_fill(const EngineChild *ch, EpSnapshot *s) {
+    memset(s, 0, sizeof(*s));
+    s->n_engines = ch->n_eng;
+    s->restarts = engine_child_restarts ? engine_child_restarts() : 0;
+    for (int k = 0; k < ch->n_eng; k++)
+        if (ch->eng[k]) engine_snapshot_fill(ch->eng[k], &s->eng[k]);
+}
+
+/* Sends snapshot s to the parent link; returns 1 when it took it. */
+static int child_snap_send(const EngineChild *ch, const EpSnapshot *s) {
+    uint8_t m[1 + sizeof(EpSnapshot)];
+    m[0] = PL_SNAPSHOT;
+    memcpy(m + 1, s, sizeof(*s));
+    return xtc_send(ch->link_pid, m, sizeof(m)) == XTC_OK;
+}
+
 static void child_text_main(void *arg) {
     ChildText *ct = (ChildText *)arg;
     const uint8_t what = ct->tag == 0 ? (uint8_t)(ct->what | EP_STATE_REPLAY) : ct->what;
@@ -1559,6 +1576,16 @@ static void child_text_main(void *arg) {
         free(t);
         free(ct);
         return;
+    }
+    /* The /metrics page goes out behind a snapshot of the same moment: the
+     * server totals the engines' counters from its last snapshot, which
+     * child_snap_main may have sent up to a second before the work that
+     * the page already counts. */
+    if (ct->what == EP_TEXT_METRICS) {
+        EpSnapshot now;
+        child_snap_fill(ct->ch, &now);
+        now.sent_ns = xtc_clock_mono();
+        (void)child_snap_send(ct->ch, &now);
     }
     size_t n = t ? strlen(t) : 0;
     char *m = (char *)malloc(1 + sizeof(ct->tag) + n);
@@ -1785,25 +1812,18 @@ static int snap_flags_differ(const EpSnapshot *a, const EpSnapshot *b) {
 
 static void child_snap_main(void *arg) {
     EngineChild *ch = (EngineChild *)arg;
-    uint8_t m[1 + sizeof(EpSnapshot)];
     EpSnapshot prev, cur;
     memset(&prev, 0, sizeof(prev));
     int64_t last = 0;
     for (int32_t seq = 1;; seq++) {
-        memset(&cur, 0, sizeof(cur));
-        cur.n_engines = ch->n_eng;
-        cur.restarts = engine_child_restarts ? engine_child_restarts() : 0;
-        for (int k = 0; k < ch->n_eng; k++)
-            if (ch->eng[k]) engine_snapshot_fill(ch->eng[k], &cur.eng[k]);
+        child_snap_fill(ch, &cur);
         int64_t now = xtc_clock_mono();
         int due = snap_busy(&cur) || snap_busy(&prev) || snap_flags_differ(&cur, &prev) ||
                   now - last >= 10 * EP_SNAPSHOT_NS;
         if (due) {
             cur.sent_ns = now;
             cur.seq = seq;
-            m[0] = PL_SNAPSHOT;
-            memcpy(m + 1, &cur, sizeof(cur));
-            if (xtc_send(ch->link_pid, m, sizeof(m)) == XTC_OK) {
+            if (child_snap_send(ch, &cur)) {
                 prev = cur;
                 last = now;
             }

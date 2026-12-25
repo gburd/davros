@@ -34,7 +34,8 @@
 #     (5 restarts a minute; the 6th death) the server exits 70;
 #   - an engine process that fails before its hello fails the start (exit 1);
 #   - requests past the channel's socket buffer and 1 MiB cap cross whole;
-#   - --spec auto follows the engine process's parts (no drafts on the CPU);
+#   - --spec auto follows the engine process's parts (no drafts on the CPU),
+#     and /metrics counts a request's drafts as soon as it is answered;
 #   - with a 1 MiB main-thread stack limit a prompt run answers, and the
 #     server and its engine process start and answer (no Windows: no ulimit);
 #   - the engine process frees the requests it served (its RSS stays flat).
@@ -524,26 +525,53 @@ if want startfail; then
 fi
 
 # --spec auto is resolved where the parts are: on --device cpu the engine
-# process's requests draft nothing, as in process; --spec ngram drafts.
-spec_proposed() {
-    for _ in 1 2; do
-        curl -s -m 60 -o /dev/null "http://127.0.0.1:$PORT/v1/chat/completions" \
-            -H 'Content-Type: application/json' \
-            -d '{"messages":[{"role":"user","content":"Count from one to forty in words."}],
-                 "max_tokens":48,"temperature":0}'
-    done
+# process's requests draft nothing, as in process; --spec ngram drafts. The
+# counters are read right after each answer: /metrics counts all the engine
+# process did before the scrape (row 1-97: it read the engine process's last
+# timed snapshot, up to a second old once the engines went idle, so a read
+# after two short requests said 0 drafts in about 1 run in 5).
+spec_ask() {  # spec_ask [extra json]
+    curl -s -m 60 -o /dev/null "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H 'Content-Type: application/json' \
+        -d "{\"messages\":[{\"role\":\"user\",\"content\":\"Count from one to forty in words.\"}],
+             \"max_tokens\":48,\"temperature\":0${1:-}}"
+}
+spec_count() {  # spec_count proposed|accepted
     curl -s -m 10 "http://127.0.0.1:$PORT/metrics" |
-        awk '/^davros_spec_proposed_total/ { n += $2 } END { print n + 0 }'
+        awk -v k="davros_spec_${1}_total" '$1 == k { n += $2 } END { print n + 0 }'
+}
+# A plain request first (it shares the drafting requests' prefix and leaves
+# its KV in the prompt cache), then three drafting requests: each read at
+# once must be what the same read says 1.3 s later, past the engine process's
+# next timed snapshot. Prints: the proposed count after the plain request,
+# the reads that differed, the last proposed and accepted counts, each
+# round's two reads.
+spec_rounds() {
+    local plain now late=0 stale=0 trace=
+    spec_ask ',"speculative":false'
+    plain=$(spec_count proposed)
+    for _ in 1 2 3; do
+        spec_ask
+        now=$(spec_count proposed); sleep 1.3; late=$(spec_count proposed)
+        [ "$now" = "$late" ] || stale=$((stale + 1))
+        trace="$trace $now/$late"
+    done
+    echo "$plain $stale $late $(spec_count accepted)$trace"
 }
 if want spec && [ "$DEV" = cpu ]; then
-    auto=; ngram=
-    start_server -- && { auto=$(spec_proposed); stop_server spec-auto; } ||
+    auto=; plain=; stale=; ngram=; acc=; trace=
+    start_server -- &&
+        { spec_ask; spec_ask; auto=$(spec_count proposed); stop_server spec-auto; } ||
         fail "spec: server did not start"
-    start_server -- --spec ngram && { ngram=$(spec_proposed); stop_server spec-ngram; } ||
+    start_server -- --spec ngram &&
+        { read -r plain stale ngram acc trace <<< "$(spec_rounds)"; stop_server spec-ngram; } ||
         fail "spec: --spec ngram server did not start"
-    [ "$auto" = 0 ] && [ "${ngram:-0}" -gt 0 ] \
-        && pass "spec: --spec auto drafts nothing on the CPU, --spec ngram drafts ($ngram)" \
-        || fail "spec: drafts proposed: auto '$auto', ngram '$ngram'"
+    [ "$auto" = 0 ] && [ "$plain" = 0 ] && [ "${ngram:-0}" -gt 0 ] \
+        && pass "spec: --spec auto drafts nothing on the CPU, ngram drafts ($ngram, $acc kept)" \
+        || fail "spec: drafts proposed: auto '$auto', plain request '$plain', ngram '$ngram'"
+    [ "$stale" = 0 ] \
+        && pass "spec: /metrics counts a request's drafts at once (at once/1.3 s later: $trace)" \
+        || fail "spec: /metrics read old draft counts (at once/1.3 s later: $trace)"
 fi
 
 # Requests larger than the channel's socket buffer and than its 1 MiB

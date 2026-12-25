@@ -308,8 +308,11 @@ wait for a step:
   `_started()`), the device workers' busy seconds and job counts, GPU busy time, the prefix
   caches' and the prompt store's hits and sizes, served models' and LoRA adapters' state,
   and the expert-use counters. The parent's `/metrics` mirrors, `/ready`, `/load` and
-  `/v1/config` read the last snapshot. A snapshot is at most 100 ms old under load; idle, the
-  last one is exact, because nothing changed after it.
+  `/v1/config` read the last snapshot. A snapshot is at most 100 ms old under load; once the
+  engines are idle the child sends one a second, so after a short burst the last one can be up
+  to a second behind. `/metrics` does not read a snapshot that old: the child sends one of the
+  same moment just ahead of its answer to the `/metrics` call, and the parent totals the
+  counters after that answer, so a scrape counts all the engine process did before it.
 - **A request with a bound** (`EP_CALL`, answered by `EP_REPLY`): what is too large or too
   rare to push. `/debug/*` (the child's `xtc_dump`, its tail ring and its procs, each read on
   the child's blocking pool), `/v1/kv_blocks`' snapshot when it is not kept in the parent,

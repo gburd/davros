@@ -1249,10 +1249,9 @@ static int server_family(const char *name, size_t len) {
  * page joins the server's so that each family appears once. Both processes
  * make the rt_stats histograms (davros_stats_init()), so a family both pages
  * hold is taken from the engine process, which runs the steps, except the
- * ones the server records (server_family()). */
-static int metrics_child_page(ApiContext *ctx, char *buf, size_t cap, size_t *len) {
-    char *page = engine_link_text(&ctx->elink, EP_TEXT_METRICS, 2000LL * 1000 * 1000);
-    if (!page) return 0;   /* no engine process up (or it did not answer): the server's page */
+ * ones the server records (server_family()). page is the engine process's
+ * (handle_get_metrics() asked for it); freed here. */
+static int metrics_child_page(char *page, char *buf, size_t cap, size_t *len) {
     char *own = (char *)malloc(*len + 1);
     if (!own) { free(page); return -1; }
     memcpy(own, buf, *len + 1);
@@ -1303,6 +1302,15 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     enum { METRICS_CAP = 256 * 1024 };   /* the page was 22.5 KiB on 2026-11-18 */
     char *buf = c->out = (char *)malloc(METRICS_CAP);
     if (!buf) { send_error_ex(c, 500, "OOM", extra_headers); return; }
+    /* --isolate-engine: the engine process's page, asked for before anything
+     * below reads the engines' counters. Its answer comes behind a snapshot
+     * of the same moment (child_text_main), so the totals below count all
+     * the engine process did before this scrape, not what its last timed
+     * snapshot held (up to a second old once the engines are idle). NULL:
+     * no engine process is up, or it did not answer: the server's page. */
+    char *child = isolated_parent(ctx)
+                      ? engine_link_text(&ctx->elink, EP_TEXT_METRICS, 2000LL * 1000 * 1000)
+                      : NULL;
     size_t n = metrics_render(&ctx->metrics, buf, METRICS_CAP);
     /* Phase 23: generation slots (engine units) and the parallel KV, summed
      * over --engines N (per engine: davros_engine_* below). */
@@ -1487,8 +1495,10 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
     /* Everything in libxtc's metric registry: the latency histograms and
      * the plain counters and gauges, each with its help text; under
      * --isolate-engine the engine process's families from its page. */
-    if (len >= METRICS_CAP - 1 || davros_stats_render(buf, METRICS_CAP, &len) != 0 ||
-        (isolated_parent(ctx) && metrics_child_page(ctx, buf, METRICS_CAP, &len) != 0)) {
+    int fits = len < METRICS_CAP - 1 && davros_stats_render(buf, METRICS_CAP, &len) == 0;
+    if (!fits) free(child);
+    else if (child) fits = metrics_child_page(child, buf, METRICS_CAP, &len) == 0;
+    if (!fits) {
         /* A truncated page would drop metrics without a sign: refuse it. */
         DLOG_ERROR("[API] /metrics: the page does not fit in {} bytes", (int)METRICS_CAP);
         c->out = NULL;
