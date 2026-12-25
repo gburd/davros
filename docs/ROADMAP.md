@@ -525,9 +525,13 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     split, c1/c4/c16, measured on the stack of 2026-12-20), where the proxy cost 9-16% on
     Qwen3.5-0.8B; on a c7i CPU 0.990-0.997. (**2026-12-24**, rows 2-20, 2-39, 2-40, 2-41: the server
     reads only each model's header, not its weights: on a c7i SmolLM2-1.7B's server holds 15 MB
-    instead of 2.08 GB and is up in 12 s instead of 26; encoders and rerankers it still loads whole
-    (row 2-44). A call made while no engine process serves gets an answer at once, and `/ready`
-    is 503 once the engine process has sent nothing for 10 s, which covers a core being written.)
+    instead of 2.08 GB and is up in 12 s instead of 26; for an encoder or a reranker it reads the
+    heads its requests need from the header too (a gte-reranker Q8_0 server holds 15 MB instead of
+    166 MB; row 2-44), and it takes each model's context from the engine process (row 2-43). A call
+    made while no engine process serves gets an answer at once, `/ready` is 503 once the engine
+    process has sent nothing for 10 s, which covers a core being written, and an unloaded served
+    model's shell is freed only once the link no longer serves it, across an engine process's
+    restart too (row 2-42, a use-after-free).)
     (**2026-12-23**,
     row 2-17: `--isolate-engine` runs on Windows, MSVC and clang-cl, on libxtc v2026.12.21's
     report-50 fix; e2e_engine_process 47/47 and e2e_engine_restart 16/16 on wini.)
