@@ -779,6 +779,11 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    `--spec off` at 1 / 4 / 16 requests; default requests 1.000x. The draft adds 2.7 GB of GPU memory
    and stays opt-in while the 16-request cell is below 1.0x. Open: Vulkan, the draft's KV in paged
    blocks, and the context pass skipped for slots the policy does not draft.)
+   (**2026-12-25**, row 3-142: a CPU DFlash draft keeps drafting after a prefix-cache hit whose
+   prefix another slot's draft holds: a returning turn served on another slot takes that slot's
+   draft context, and a request sharing a running request's prefix copies it. Open: a hit whose
+   prefix no draft holds drafts nothing (3-148, which a plain request before a drafting one makes
+   the common case), the CPU draft's KV in the target's blocks (3-149), and MTP drafts (3-150).)
 8. Multi-LoRA per request, adapter id in the block hash. (M)
 9. NUMA: `--engines N`, one engine proc + device thread + pool per node, a router proc by
    prefix hash; each engine restarts on its own. (M) (**2026-11-22**: `--engines N` built: each
@@ -1126,6 +1131,13 @@ and publishes only on a tag ([RELEASING.md](RELEASING.md)). `make install` and a
 for tarball builds; `make dist` names the missing `libstdc++.a` and its package before it
 compiles; the Ubuntu 22.04 and Alpine Vulkan builds have no warnings. Open: the v1.0.0 tag and
 release (the owner's); the CUDA, HIP and OpenVINO modules are not packaged.)
+(**2026-12-25**, rows 4-56, 4-57, 4-58, 4-59: the portable build's kernels. `make dist` compiles a
+file at the baseline unless a rule gives it more, so a file that picks its AVX path at compile
+time ran scalar in every released binary: MXFP4's dot (GPT-OSS 7.46 against 28.4 tok/s), F16 and
+ternary batches (F16 4-row steps 67 against 183 tok/s) and the temperature pass. Each now has
+baseline, AVX2 and AVX-512 copies chosen at run time; `make check-dist-isa`, part of `make test`,
+fails for any such file without a rule; and the release check runs the released binary beside a
+native build on each model given (same greedy text, at least 0.9x the decode rate).)
 
 ### Stage 5: Devices, placement and models (models §4–§5)
 
@@ -1195,7 +1207,9 @@ and a placement planner decides which device runs which layers and which rows.
    the sliding layers' own RoPE base); GPT-OSS-20B's greedy text equals the CPU's on Vulkan (3
    chat prompts) and on CUDA with `--n-cpu-moe 16` on an 8 GB RTX. On a GPU that uses host memory a step runs as submits of
    bounded work with bounded dispatches, so a 256-row GPT-OSS-20B step on a UHD 630 runs with no
-   i915 reset and the same bits; moe_mm skips a tile's columns past its expert by subgroup (RTX
+   i915 reset and the same bits (matmul_q8 on emulated integer dots too, which only the tests
+   force: row 5-312, a 0.47-0.63 s dispatch against i915's 640 ms preemption timeout);
+   moe_mm skips a tile's columns past its expert by subgroup (RTX
    moe_mm -41-49%). A step run as several submits fails when the kernel cancelled an earlier one,
    not only the last. Against llama.cpp with identical settings on floki's RTX 3070 Ti, GPT-OSS-20B
    with `--n-cpu-moe 16` serves 0.26-0.29x llama.cpp CUDA
