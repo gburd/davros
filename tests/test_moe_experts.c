@@ -43,6 +43,7 @@
 #include "math/matmul_q5_0.h"
 #include "math/q8_0_amx.h"
 #include "math/mxfp4_amx.h"
+#include "memory/aligned_alloc.h"
 #include "math/matmul_nvfp4.h"
 #include "math/q8_0_act.h"
 #include "transformer/mxfp4_dot.h"
@@ -911,7 +912,8 @@ static void test_mxfp4_be_experts(void) {
         TnQ8_0ActBlock *a = (TnQ8_0ActBlock *)malloc(sizeof(TnQ8_0ActBlock) * 17 * nbd);
         for (int t = 0; t < 17; t++) tn_quantize_q8_0_act(a + (size_t)t * nbd, x[t], nbd);
         void *scratch = NULL;
-        int ok = posix_memalign(&scratch, 64, tn_mxfp4_be_scratch_bytes(nbd)) == 0;
+        scratch = tn_aligned_alloc(tn_mxfp4_be_scratch_bytes(nbd), 64);
+        int ok = scratch != NULL;
         static const int ns[] = { 1, 15, 16, 17 };
         for (int c = 0; ok && c < 4; c++) {
             float o[17][16];
@@ -924,7 +926,7 @@ static void test_mxfp4_be_experts(void) {
                     ok &= o[t][k] == mxfp4_be_ref(g + (size_t)k * gr, a + (size_t)t * nbd, nbd);
         }
         TEST_ASSERT(ok, "MXFP4 unit == the block-exact reference at 1, 15, 16 and 17 vectors");
-        free(scratch);
+        tn_aligned_free(scratch);
         free(a);
     }
     TnMoEExpertJob ex[ME];
