@@ -911,6 +911,7 @@ static void fixed_bytes(CuDev *d, const LoadedModel *M) {
  * (alternating; i0 -1: rank r on device r), against gm, the one-part
  * model, on the same steps. */
 static void tp_invariance(CuTp *g, const int *seq, int V, int n);
+static int near_tie(const float *cl, int V, int a, int b);
 static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const int *seq, int n,
                             int nccl) {
     char err[256] = "";
@@ -1061,7 +1062,15 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
             const double o = max_diff(b, c, V);
             if (o > own) own = o;
         }
-        same &= argmax(a, V) == argmax(b, V);
+        /* Each rounds its own 8-bit cache: a near tie in the one part's logits
+         * may go either way (SmolLM2-135M Q8_0 on an L4, position 21: a gap
+         * of 5.8e-4 of the range). */
+        const int ta = argmax(a, V), tb = argmax(b, V);
+        if (ta != tb && near_tie(b, V, tb, ta))
+            printf("  tensor parallel x%d: near tie at position %d: TP %d, one part %d\n", n, p,
+                   ta, tb);
+        else
+            same &= ta == tb;
         xsame &= cu_tp_test_same_x(g, 1);
     }
     printf("  tensor parallel x%d: 16 decode steps, max |logit diff| %.2e of the range, argmax %s, "

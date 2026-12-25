@@ -1,8 +1,20 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-25: tensor_parallel's decode argmax allows a near tie (wip/w9-gpuvk6, row 1-55)
+
+- What: test_cu_model's tensor_parallel decode loop takes a TP argmax that differs from the one
+  part's as a near tie (printed, both go on) when the one part's logits of the two ids lie within
+  KV16_MAX_DIFF of the range (near_tie(), as greedy() does); any other difference fails.
+- Why: SmolLM2-135M Q8_0 on an L4 (sm_89, driver 620.70.10) failed "decode within its bound,
+  same ids" on master, 2 of 2 runs: at position 21 of the 8-bit cache the one part picks 2844
+  over 13329 by 5.8e-4 of the range, TP picks 13329 by 3.2e-4, and the F16-cache part beside
+  them picks 13329 too. Each rounds its own 8-bit cache (rows 1-52, 1-89), so a gap that small
+  goes either way; the max-diff bound held (7.3e-3 against 1.78e-2).
+- Affected: tests/test_cu_model.c only.
 
 ### 2026-12-24: MXFP4 experts on block-exact AMX units (wip/w9-cpumoe4, row 5-298)
 
