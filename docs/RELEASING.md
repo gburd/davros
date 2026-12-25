@@ -21,7 +21,8 @@ git commit -m "Release v1.0.0" CHANGELOG.md
 # 2. Build and check every artefact on a Linux host with podman (or CONTAINER=docker):
 git tag -a v1.0.0 -m "davros v1.0.0"
 sh tools/release/build-all.sh v1.0.0 /scratch/davros-v1.0.0
-sh tools/release/check-all.sh /scratch/davros-v1.0.0 models/smollm2.gguf
+sh tools/release/check-all.sh /scratch/davros-v1.0.0 models/smollm2.gguf \
+    models/smollm2-q8_0.gguf models/smollm2-q4_k_m.gguf models/gpt-oss-20b-MXFP4.gguf
 # 3. Push the tag: the workflow rebuilds, rechecks and publishes the GitHub release.
 git push origin v1.0.0
 # 4. Attach the files from step 2 (minus the *.log files) to the Codeberg release by hand.
@@ -177,8 +178,13 @@ curl -fsSL -o models/smollm2.gguf \
 
 `tools/release/check-all.sh` runs these checks on every artefact (the version, `--help`, each
 SIMD tier, the static link, the Vulkan module of each package and, with a model, the golden
-prompt); the release workflow runs it after the builds, and skips only the golden prompt when the
-HuggingFace download fails.
+prompt); the release workflow runs it after the builds, and skips only the golden prompt and the
+dist leg when the HuggingFace download fails.  Its dist leg runs the glibc tarball's binary beside
+a `make release` build of the source tarball, on the same CPU and compiler, on every model given:
+the greedy text must be the same and the decode rate within 10% (`DIST_MIN_RATIO`), so a kernel
+the portable build left at the baseline fails the release.  Give it one model per weight family
+(F16, Q8_0, Q4_K and, on a host with the memory, GPT-OSS's MXFP4); the workflow gives SmolLM2-135M
+in F16, Q8_0 and Q4_K_M.
 
 ## Versioning
 

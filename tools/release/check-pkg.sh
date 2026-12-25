@@ -7,7 +7,9 @@
 # it installs the package with the distro's tool, runs the checks below on
 # /usr/bin/davros, removes the package and fails if any of its files is
 # left.  For gnu and musl it runs the binary from its tarball; for src it
-# builds the source tarball with `make release` and runs that.
+# builds the source tarball with `make release` and runs that; for dist it
+# compares the gnu tarball's binary with that build (dist_compare, models
+# under /models).
 #
 # The checks: `--version` names <version>; `--help` prints the usage (it
 # exits 1, as any argument error does); for the packages, `--list-devices`
@@ -80,6 +82,72 @@ check_removed() {
     echo "ok $fmt removed cleanly"
 }
 
+# One greedy run of binary $1 on model $2: its text to $3, its decode rate
+# (the "[gen] N tok/s" line) on stdout.  The prompt and length are fixed and
+# the end-of-sequence token is ignored, so both builds decode the same steps.
+dist_run() {
+    "$1" --model "$2" --prompt "Write a short story about a lighthouse keeper." \
+        --max-tokens "$tokens" --ignore-eos --temperature 0 --threads "$threads" \
+        --no-update-check >"$3" 2>/tmp/run.err || fail "$1 on $2 exited $?"
+    sed -n 's/^\[gen\] \([0-9.]*\) tok\/s.*/\1/p' /tmp/run.err | tail -n 1
+}
+
+# The released binary $1 against the native build $2 on each /models/*.gguf:
+# a run of the native build first (both share one HOME, so its calibration
+# serves every later run), then DIST_ROUNDS (default 5) rounds that
+# alternate which goes first, each build's best rate kept.  DIST_TOKENS
+# (default 128) tokens a run on DIST_THREADS (default 4) threads.
+dist_compare() {
+    min=${DIST_MIN_RATIO:-0.9}
+    rounds=${DIST_ROUNDS:-5}
+    tokens=${DIST_TOKENS:-128}
+    threads=${DIST_THREADS:-4}
+    export HOME=/tmp/home
+    mkdir -p "$HOME"
+    kern=$("$1" --version 2>/dev/null | sed -n 's/^Model kernels: //p')
+    found=0 bad=
+    for m in /models/*.gguf; do
+        [ -f "$m" ] || continue
+        found=1
+        dist_run "$2" "$m" /tmp/warm.txt >/dev/null
+        best_d=0 best_r=0 r=0
+        while [ "$r" -lt "$rounds" ]; do
+            for b in $([ $((r % 2)) = 0 ] && echo "d n" || echo "n d"); do
+                if [ "$b" = d ]; then
+                    v=$(dist_run "$1" "$m" /tmp/text-d.txt)
+                    best_d=$(echo "$v $best_d" | awk '{print ($1 > $2) ? $1 : $2}')
+                else
+                    v=$(dist_run "$2" "$m" /tmp/text-n.txt)
+                    best_r=$(echo "$v $best_r" | awk '{print ($1 > $2) ? $1 : $2}')
+                fi
+            done
+            r=$((r + 1))
+        done
+        # The text after the start-up report: stdout past its first blank line
+        # (as tests/golden_regression.sh reads it).
+        for b in d n; do
+            awk 'go {print} NF == 0 && !go {go = 1}' "/tmp/text-$b.txt" >"/tmp/gen-$b.txt"
+        done
+        [ -s /tmp/gen-n.txt ] || fail "${m##*/}: the native build wrote no text"
+        # Every model is reported before the leg fails on any of them.
+        why=
+        cmp -s /tmp/gen-d.txt /tmp/gen-n.txt || why="its greedy text differs from the native build's"
+        slow=$(echo "$best_d $best_r $min" | awk '{print ($2 > 0 && $1 >= $3 * $2) ? 0 : 1}')
+        if [ "$slow" = 1 ]; then
+            why="${why:+$why, }it decodes under $min of the native build's rate"
+        fi
+        rates="$best_d tok/s against $best_r"
+        if [ -n "$why" ]; then
+            echo "bad $fmt ${m##*/}: $why ($rates)"
+            bad="${bad:+$bad; }${m##*/}: $why ($rates)"
+        else
+            echo "ok $fmt ${m##*/}: same text, $rates"
+        fi
+    done
+    [ "$found" = 1 ] || echo "skip $fmt: no /models/*.gguf"
+    [ -z "$bad" ] || fail "the released binary ($kern kernels) against the native build: $bad"
+}
+
 case $fmt in
 deb)
     export DEBIAN_FRONTEND=noninteractive
@@ -138,6 +206,24 @@ src)
     [ ! -e .git ] || fail "the tarball has a .git"
     make release -j"$(nproc)" >/tmp/build.log 2>&1 || fail "make release: $(tail -n 3 /tmp/build.log)"
     check_binary ./davros 0
+    ;;
+dist)
+    # The released binary against a -march=native build of the same source
+    # on this CPU, in the image that built it (ubuntu:22.04, so one
+    # compiler): for each model under /models, the same greedy text, and a
+    # decode rate within DIST_MIN_RATIO (default 0.9) of the native build's.
+    # A kernel the portable build compiles only at the baseline shows here
+    # (row 4-56: GPT-OSS's MXFP4 experts ran scalar, 0.26x).
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -q >/dev/null
+    apt-get install -y -q --no-install-recommends gcc g++ make python3 xz-utils >/dev/null
+    mkdir -p /build /tmp/x
+    tar -C /build -xJf "/out/davros-$ver.tar.xz"
+    (cd "/build/davros-$ver" && make release -j"$(nproc)" >/tmp/build.log 2>&1) ||
+        fail "make release: $(tail -n 3 /tmp/build.log)"
+    name=davros-$ver-x86_64-unknown-linux-gnu
+    tar -C /tmp/x -xzf "/out/$name.tar.gz"
+    dist_compare "/tmp/x/$name/davros" "/build/davros-$ver/davros"
     ;;
 *)
     echo "$0: unknown format $fmt" >&2

@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: the release check compares the released binary with a native build (wip/w9-small7, row 4-59)
+
+- What: tools/release/check-pkg.sh's new `dist` format (ubuntu:22.04, the image the glibc tarball
+  is built in): builds the source tarball with `make release`, then for each model under /models
+  runs it and the glibc tarball's binary greedy (128 tokens by default, end-of-sequence ignored),
+  alternating which goes first over DIST_ROUNDS rounds after a calibration run, and fails when the
+  text differs or the released binary's best decode rate is under DIST_MIN_RATIO (0.9) of the
+  native build's. check-all.sh takes several models (the first stays the golden prompt's) and
+  runs the leg when it has any; release.yml fetches SmolLM2-135M in F16, Q8_0 and Q4_K_M.
+- Why: row 4-56 (GPT-OSS's MXFP4 experts scalar in every released binary, 0.26x) passed every
+  release check: they ran only the golden prompt on SmolLM2 F16.
+- Check (arnold, i7-8850H, AVX2): the branch's tarball passes on SmolLM2-135M F16 and Q8_0,
+  SmolLM2-1.7B Q4_K_M and GPT-OSS-20B; with 4-56 reverted it fails on GPT-OSS alone (0.92
+  against 3.54 tok/s), the other three pass. CLI decode is one row a step, so it cannot see a
+  batch-only gap like row 4-57's; `make check-dist-isa` covers those.
+- Affected: tools/release/check-pkg.sh, tools/release/check-all.sh, .github/workflows/release.yml,
+  docs/RELEASING.md.
+
 ### 2026-12-25: the portable build's F16 and ternary batch kernels have copies (wip/w9-small7, rows 4-57, 4-58)
 
 - What: math/batched_matmul, math/batched_matmul_f16 and sampling/temperature join KERNEL_TUS

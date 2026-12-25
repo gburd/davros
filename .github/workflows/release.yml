@@ -105,21 +105,26 @@ jobs:
           mv ../SHA256SUMS .
           cat SHA256SUMS
 
-      - name: Fetch SmolLM2-135M for the golden prompt
-        # A failed download leaves the golden prompt out; every other check still runs.
+      - name: Fetch SmolLM2-135M for the golden prompt and the dist leg
+        # A failed download leaves the golden prompt and the dist leg out; every other check
+        # still runs. F16 is the golden prompt's; with Q8_0 and Q4_K_M the dist leg runs one
+        # model of each weight family whose kernels the portable build copies.
         continue-on-error: true
         run: |
           mkdir -p models
-          curl -fsSL --max-time 300 -o models/smollm2.gguf \
-            https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-f16.gguf
+          hf=https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main
+          for q in f16 Q8_0 Q4_K_M; do
+            curl -fsSL --max-time 300 -o "models/smollm2-$q.gguf" "$hf/SmolLM2-135M-Instruct-$q.gguf" ||
+              rm -f "models/smollm2-$q.gguf"
+          done
 
       - name: Install, run and remove each package in a fresh container
         run: |
-          if [ -s models/smollm2.gguf ]; then
-            CONTAINER=docker sh tools/release/check-all.sh dist "$PWD/models/smollm2.gguf"
-          else
-            CONTAINER=docker sh tools/release/check-all.sh dist
-          fi
+          set --
+          for q in f16 Q8_0 Q4_K_M; do
+            if [ -s "models/smollm2-$q.gguf" ]; then set -- "$@" "$PWD/models/smollm2-$q.gguf"; fi
+          done
+          CONTAINER=docker sh tools/release/check-all.sh dist "$@"
 
       - uses: actions/upload-artifact@v7
         with:
