@@ -1328,6 +1328,10 @@ and a placement planner decides which device runs which layers and which rows.
    requests, where master was 1.010x / 0.956x / 0.896x. The earlier 1.13x-1.30x compared 512
    tokens a pass with llama.cpp's 2048. Open: the split's default tokens a pass for decode-heavy
    load, the router on the GPU (it changes bits).)
+   (**2026-12-25**, row 5-308: the same file runs whole on an NVIDIA A10G through Vulkan (coopmat,
+   22.51 GB on the device): greedy equal to the CPU's on 3 chat prompts; KL 40 x 512 chat-wrapped
+   against llama.cpp v1.1.1's CPU base 6.30e-3, llama.cpp's own Vulkan 6.20e-3, the paired
+   difference not resolved.)
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
