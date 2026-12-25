@@ -7287,6 +7287,9 @@ static void server_teardown(ApiContext *ctx) {
      * check) before it frees the loop (libxtc 2.2.0, report 17). */
     if (ctx->app) xtc_app_destroy(ctx->app);   /* and its registry */
     ctx->app = NULL;
+    /* --isolate-engine: the link proc and its senders went with the loop (a
+     * sender freed there ran no exit hook, so its frame is still held). */
+    engine_link_fini(&ctx->elink);
     engines_reg_clear(ctx);
     /* No proc is left to enter or leave it. */
     xtc_gate_destroy(ctx->req_gate);

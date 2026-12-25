@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: --isolate-engine's server frees the engine link at exit (wip/w9-small8, row 2-45)
+
+- What: server_teardown() calls engine_link_fini(&ctx->elink) right after xtc_app_destroy().
+  The link's tables (the engine process's /v1/config documents, one per start; EngineLinkState;
+  the frame being built for the sender; a SenderCell per incarnation and the frame a sender
+  held) were freed by nothing but the DST harness. Without --isolate-engine, and in the engine
+  process itself, the link was never used and the call frees nothing.
+- Why: the server exited with them: 11 kB in 5 allocations after one request, 17 kB in 8 after
+  one engine restart, 40 kB in 20 at the restart budget. An ASan build exited 1 at every stop
+  for it (and 1 instead of 70 at the restart budget) until row 4-63 made main's ApiContext
+  static, which hid the leak from LeakSanitizer without freeing anything; row 2-51's check (the
+  entry below) shows it again. The call sits after xtc_app_destroy() because a sender proc
+  freed with its loop runs no exit hook: its cell and the frame it holds are the link's to
+  free, and the link proc itself must be gone.
+- Tests (c7i, gcc ASan debug, on top of row 2-51's check): the five exits of a server: SIGTERM
+  after a request 0, after an engine restart 0, the restart budget 70, a failed start 1 (its
+  own code), without --isolate-engine 0, no LeakSanitizer report in any; without this call 1
+  with 5, 7, 7 and 2 reports. ASan e2e_engine_process: 15 of 15 "SIGTERM drains, exit 0" checks
+  (0 of 15 without it); 70 passed, 3 failed, the 3 not about exit codes (no crash dump from a
+  sanitizer build, which installs no fault guard; the 'leak' leg's RSS bound under ASan's
+  allocator). ASan e2e_engine_restart 16 of 16.
+- Affected: src/api/http_server.c.
+
 ### 2026-12-26: a sanitizer build forgets the server's ApiContext before main returns (wip/w9-small8, row 2-51)
 
 - What: src/cli/main.c, the server branch of davros_main: under `#if TN_SANITIZED`, after
