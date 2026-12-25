@@ -1306,6 +1306,14 @@ and a placement planner decides which device runs which layers and which rows.
    Qwen3-Coder-30B-A3B whole, 16 requests: TPOT 37.95 to 30.72 ms (0.81x master), 1.05x llama.cpp's
    29.28 where it was 1.30x; 1 and 4 requests and Qwen4 unchanged; KL unchanged within the
    bootstrap. The bit switch is in 3.18's list.)
+   (**2026-12-25**, row 5-305: the MoE split's device thread polls for a segment's end, the CPU's
+   Q5_K row dot sums a block in vector registers, and each CPU layer's Q8_0 shared expert runs on the
+   GPU with the host's arithmetic (backend ABI 32), all with the same bits. thor, the owner's
+   Qwen3.6-35B-A3B UD-Q4_K_M as the CUDA split, against llama.cpp v1.1.1 at identical config (2048
+   tokens a pass on both): decode 0.937x / 0.876x / 0.796x llama.cpp's time a token at 1/4/16
+   requests, where master was 1.010x / 0.956x / 0.896x. The earlier 1.13x-1.30x compared 512
+   tokens a pass with llama.cpp's 2048. Open: the split's default tokens a pass for decode-heavy
+   load, the router on the GPU (it changes bits).)
 5. **CUDA, then HIP from the same sources.** cuBLAS for prefill, FP8 and FP4 on the hardware
    that has them. Completion through a waiter thread and `xtc_future` (CUDA has no pollable
    fence). (L) (**2026-11-22**: `davros-cuda.so`, `make CUDA=1`, `--device cuda`: dense Llama-family
