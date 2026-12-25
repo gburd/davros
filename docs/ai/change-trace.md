@@ -105,6 +105,36 @@
 - Affected: src/cli/main.c, src/speculative/draft_model.c, src/api/engine_child.c,
   src/runtime/thread_mask.c, include/runtime/xtc_rt.h, Makefile, CMakeLists.txt (comment),
   tests/e2e_engine_process.sh, tests/test_rt_stats.c, README.md, CHANGELOG.md.
+### 2026-12-25: libxtc v2026.12.25 (wip/w9-xtc1225)
+
+- What: third_party/libxtc from af6d6d86 (v2026.12.21) to 61c409e5 (v2026.12.25, the fifth
+  development release of libxtc's 3 line, ABI level 3.0.0 still; 38 commits). No davros source
+  line changes: no signature changed and no field moved. Two option structs grew at their ends
+  (xtc_par_opts_t 80 to 88 bytes with contended_pool, xtc_xproc_sup_t 72 to 88 with notify_up
+  and notify_end). davros fills xtc_par_opts_t in two places, both from XTC_PAR_OPTS_INIT and
+  then by field name (thread_pool.c, backend.c), so contended_pool is 0 (off) there, and it
+  does not use xtc_xproc_sup_t.
+- Why: the release answers davros's libxtc reports 43, 59, 60, 61, 62, 63 and 64. Report 62
+  is the one the bump alone settles: v2026.12.21's io_net.c did not compile on illumos (row
+  4-51). The davros sides of the others (rows 2-37, 2-41, 2-21, 4-52 and the contended_pool
+  measurement) are their own commits.
+- Affected: third_party/libxtc; CHANGELOG.md (the libxtc entry names 2026.12.25);
+  docs/design/libxtc-architecture.md (the pin), docs/ai/project-overview.md (the pin, which
+  still named v2026.12.12), README.md and docs/ROADMAP.md (illumos builds again).
+- Checked on illumos (lixi, gcc 15.3 and clang 23, no local patch): release, debug and
+  `gmake test` at 0 warnings, 175 test binaries each, 16007 checks in the 147 that print a
+  count; 7 of those report 0/0 (the CUDA and Vulkan module tests and test_enc_device), so it is
+  the CPU engine that is shown there. With gcc the e2e of the plain server pass
+  (golden_regression, utf8, parallel, api_concurrency, completions, engine_restart, server_io,
+  json_mode, sampling_api, kv_disk), and with row 4-63's fix under it `--isolate-engine`'s:
+  e2e_crash_dump 23/0, e2e_otlp 18/0, e2e_engine_process 65 passed and 6 failed.
+- Known cost on illumos (row 2-50): those 6 are the abort and segv cases. This release's crash
+  handler ends an engine process's channel before its dump (davros's report 63). On illumos
+  the dying process's EP_STARTED for the crashing job is then still unsent, so the server
+  gives the job to the next engine process, which crashes too: two restarts, and the request
+  queued behind it gets the "died twice" 503 as well. With that shutdown removed from libxtc's
+  dump.c the cases pass (3 of 3), as they do on v2026.12.21 (3 of 3). Linux (40 runs) and
+  FreeBSD (3) restart once.
 
 ### 2026-12-25: the default placement pages a whole-GPU model's KV (wip/w9-place3, row 3-147)
 

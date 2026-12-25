@@ -1088,11 +1088,13 @@ to follow.
    `expf`/`sinf`/`powf` differently in the last bit and flips a near tie;
    [report](reports/platforms-2026-11-24.md). Open: libxtc unpoisoning the fiber stack after
    fault recovery under ASan (three test_server_procs cases skip under ASan on FreeBSD).)
-   (**2026-12-24**, row 4-51: illumos does not build since the libxtc v2026.12.21 pin, whose
-   io_net.c asserts that `xtc_net_addr_t` holds illumos's 256-byte `sockaddr_storage` (libxtc
-   report 62). With that patched locally, `gmake test` passes 175 binaries on illumos with gcc
-   15.3 and clang 23, and on FreeBSD 15.1 with clang 19; FreeBSD's ports gcc14 needs ASLR off
-   and `-lexecinfo` (row 4-53).)
+   (**2026-12-25**, row 4-51: illumos builds again on libxtc v2026.12.25; v2026.12.21's
+   io_net.c asserted that `xtc_net_addr_t` holds illumos's 256-byte `sockaddr_storage` (libxtc
+   report 62). `gmake test` passes 175 binaries on illumos with gcc 15.3 and clang 23 (the CPU
+   engine: no GPU module and no encoder file is exercised there) and on FreeBSD 15.1 with
+   clang 19, and the server's e2e pass on illumos with gcc, `--isolate-engine`'s too except
+   that an engine process's crash there costs two restarts and one more failed request (row
+   2-50). FreeBSD's ports gcc14 needs ASLR off and `-lexecinfo` (row 4-53).)
    (**2026-12-26**, row 4-63: `--isolate-engine` starts on FreeBSD. Its engine process runs
    `davros_main()` on a thread, and that function's frame was 4.67 MB (four model headers of
    1.5 MB each, by value), more than the 2 MB a thread gets there: the engine process died
@@ -1101,8 +1103,9 @@ to follow.
    the build warns when `davros_main`'s frame passes 64 KiB, and the engine process's thread
    asks for 8 MiB whatever the host's default. On FreeBSD 15.1 `e2e_engine_process` passes 71
    checks where the server on the commit before exits before it is ready; on Linux a prompt
-   run and the server work down to `ulimit -s 256`. illumos has the same 2 MB default and
-   waits for the libxtc bump before it builds at all (row 4-51). Open, row 4-66: six functions
+   run and the server work down to `ulimit -s 256`. illumos has the same 2 MB default; it
+   builds on libxtc v2026.12.25 (row 4-51), and there `e2e_engine_process` passes 65 checks
+   and fails 6, the abort and segv cases (row 2-50). Open, row 4-66: six functions
    off the engine process's path still keep a 1.5 MB header on the stack (`davros fit`,
    `--quantize`, the imatrix pass, and a served model's load in the server process).)
 3. Windows: the thread pool, sockets and process spawn through libxtc (it builds with MinGW

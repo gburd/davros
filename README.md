@@ -46,7 +46,8 @@ Installer options, manual install and `davros config` (saved settings):
 
 From source, davros builds and passes its tests on Linux (x86-64, aarch64, and riscv64 with
 vector kernels), FreeBSD 15 (clang, `gmake`; Vulkan through Mesa), illumos (gcc or clang, `gmake`;
-it does not build on the current libxtc pin until libxtc fixes report 62, row 4-51), and
+the CPU engine: it builds, serves and, with `--isolate-engine`, restarts a crashed engine
+process, where a crash costs two restarts and one more failed request, row 2-50), and
 Windows (MSVC with CMake; Vulkan on Intel Arc, CUDA on NVIDIA, and `--quantize` writes the same
 bytes as on Linux), and macOS on Apple silicon (CPU only; no Metal yet). Details:
 [docs/reports/platforms-2026-11-24.md](docs/reports/platforms-2026-11-24.md).
@@ -177,8 +178,8 @@ template; davros replaces it at load with the model card's.
   12 toolkit since CUDA 13 builds 7.5 and later), also a module
   (`davros-cuda.so`): the same models as Vulkan, cuBLAS for
   batched steps, and `--cpu-moe`
-- `--isolate-engine` (Linux, FreeBSD, Windows) runs the whole engine in a child process that
-  the server restarts after a driver crash, a hung step or a lost GPU, for every placement
+- `--isolate-engine` (Linux, FreeBSD, illumos, Windows) runs the whole engine in a child process
+  that the server restarts after a driver crash, a hung step or a lost GPU, for every placement
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 - Tool calling (`tools`, `tool_choice`) in Hermes JSON (Qwen2.5/3), Qwen XML (Qwen3.5/3.6,

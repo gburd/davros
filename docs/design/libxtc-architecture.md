@@ -37,7 +37,7 @@ Measurements quoted here were taken on the authoring host, a 48-CPU x86-64 Linux
 | Supervision | Root `ONE_FOR_ONE` supervisor, intensity set explicitly. Children: `engine`, `http_listener`, `update_checker`, `config_writer`. Request procs are unsupervised (`TEMPORARY`) and are monitored by the listener and the engine. |
 | Fiber stack | 256 KiB, set process-wide with `xtc_runtime_set_stack_size` before `xtc_app_create`. Rule: no model compute, tokenization or template rendering on a fiber. That work runs on a device thread or on the blocking pool. |
 | HTTP | Keep the hand-written parser. Move I/O to `xtc_net_listen` / `xtc_net_accept` / non-blocking `recv`/`send` plus `xtc_proc_wait_fd` with deadlines. No TLS at first (§4). |
-| Build | git submodule `third_party/libxtc` pinned to `v2026.12.21` (ABI 3.0.0; `v2.1.2` when this was written), built out-of-source per davros variant by `dist/configure` (the canonical build), included with `-isystem`. Configure flags: `--with-tls=none --with-io-backend=epoll --with-accel=no` until a GPU phase needs accel. |
+| Build | git submodule `third_party/libxtc` pinned to `v2026.12.25` (ABI 3.0.0; `v2.1.2` when this was written), built out-of-source per davros variant by `dist/configure` (the canonical build), included with `-isystem`. Configure flags: `--with-tls=none --with-io-backend=epoll --with-accel=no` until a GPU phase needs accel. |
 | Sanitizers | ASan/UBSan: libxtc built with the same flags per variant. TSan: libxtc's fiber annotations exist only for clang, so the TSan tier that links libxtc moves to clang. |
 
 ---
@@ -803,8 +803,8 @@ dependency on `generation_mutex` (`http_server.c:610`).
 ### 5.1 How libxtc is consumed
 
 - **Submodule** `third_party/libxtc` (codeberg `gregburd/libxtc`), pinned at tag `v2.1.2` when
-  this was written and at `v2026.12.21` (ABI level 3.0.0, a development release of libxtc's 3
-  line) since 2026-12-21. Initialized without `--recursive`: libxtc's `examples/` submodule is
+  this was written and at `v2026.12.25` (ABI level 3.0.0, a development release of libxtc's 3
+  line) since 2026-12-25. Initialized without `--recursive`: libxtc's `examples/` submodule is
   not needed, and configure says so and skips those tests.
 - **libxtc 3.0's outcome codes.** Every timed wait returns `XTC_E_TIMEDOUT` when it runs out
   (2.x returned `XTC_E_AGAIN` from most of them), and `XTC_E_AGAIN` means only "would block
