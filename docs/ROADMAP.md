@@ -628,6 +628,13 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    up to 8 vectors on the VNNI path (DeepSeek-V2-Lite Q4_K_S pp256 73.5 to 86.0); NEON lane tiles
    for Q4_0 and Q5_0 prompt GEMMs (wixa, SmolLM2-1.7B Q4_0 29.6 to 129.5, Q5_0 26.9 to 99.3).
    Open: Q8_0 repacked for the AMX/VNNI decode GEMV (wave 8 row 3-10); the IQ formats on NEON.)
+   (**2026-12-25**, rows 5-299, 5-298: Q6_K expert down projections with 16+ uses run on the AMX
+   tile unit with the row dot's bits (Qwen3-Coder-30B-A3B pp512 1.068x on a Xeon 8488C); GPT-OSS's
+   MXFP4 experts run on block-exact AMX units where AMX is available: pp512 3.28x at 48 threads
+   (349 to 1148 tok/s), one-request decode 1.36x at 1 thread to 1.005x at 48; the bits change on
+   the AMX tier only (3.18), with KL against llama.cpp's CPU and an RTX PRO 6000 base unresolved
+   either way, and `DAVROS_AMX=0` gives the previous bits. Open: an x8 MXFP4 form for CPUs without
+   AMX (5-320).)
 3. a. Paged KV pool: fixed-size blocks, per-sequence block table, on-demand growth, attention
    kernels reading through the table (dense, GQA, MLA, int8/int4 KV). Greedy text identical to
    contiguous KV. (L)
@@ -1874,7 +1881,7 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | Question | Decision |
 |---|---|
 | 5.4's MoE split done-when (row 5-126) | Throughput at least the best of the CPU alone, the GPU alone and the in-turn split, and the planner moves experts to the GPU when VRAM allows. Not "both devices above 80% busy": the host's routed-expert work is about 2.4 times the GPU's on the measured hosts, so the CPU bounds any overlap. |
-| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. On Vulkan a prompt step's matmul kernels follow the step's row count, so a prompt-cache hit that shortens a prompt step can change its bits (row 5-290, 2026-12-23; batch-invariant Vulkan prompt rows are row 5-296). On CUDA a decode step's routed experts follow the step's entries per expert (the 8-bit GEMV through 4 on average, cu_moe_gemm past it; row 5-302, 2026-12-25), and F16 weights, BF16 ones included, take cuBLAS from 9 rows (CU_GEMV_F16_ROWS), so a step past either switch can change its rows' bits; same_kernel_rows reports both. |
+| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. On Vulkan a prompt step's matmul kernels follow the step's row count, so a prompt-cache hit that shortens a prompt step can change its bits (row 5-290, 2026-12-23; batch-invariant Vulkan prompt rows are row 5-296). On CUDA a decode step's routed experts follow the step's entries per expert (the 8-bit GEMV through 4 on average, cu_moe_gemm past it; row 5-302, 2026-12-25), and F16 weights, BF16 ones included, take cuBLAS from 9 rows (CU_GEMV_F16_ROWS), so a step past either switch can change its rows' bits; same_kernel_rows reports both. On the CPU, GPT-OSS's MXFP4 experts take block-exact AMX units on the AMX tier (row 5-298, 2026-12-25), so an AMX host's bits differ from a host without AMX, or `DAVROS_AMX=0`, for MXFP4 models. |
 | 3.9's multi-socket measurement (row 3-19) | One run on a 2-socket EC2 metal host, `--engines 2` one engine per node against `--engines 1`, in a report; done whatever the result, the default changed only on a measured gain. |
 | CI on Codeberg (row 4-01, Stage 4.0) | Not planned for Stages 1-5. Every merge is gated by the EC2 and LAN matrix instead. |
 | Jina encoders and rerankers (rows 3-35, 5-88) | Not planned (v2 is CC-BY-NC and the converter refuses v1). NeoBERT and EuroBERT stay in 5.13. |
