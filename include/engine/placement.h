@@ -226,6 +226,14 @@ int placement_pick_stable(const PlacementFit *rounds, int n, double margin, Plac
  * request and a tie at 16. */
 int placement_pick_prompts(PlacementChoice *c, const PlacementPrompt *pr, double margin);
 
+/* A data choice this start cannot build (the CPU's copy's KV does not fit
+ * the RAM left, or the GPU part's fixed table does not hold the context
+ * asked): the better device alone, the one data was compared with, and
+ * c->data.won 0. The measured comparisons stay, so the cached entry keeps
+ * its meaning for a start that can build data. Returns c->pick; a choice
+ * that is not data is unchanged. */
+int placement_drop_data(PlacementChoice *c);
+
 /* The noise the stable rule's bar allows for above margin (2026-11-25): on
  * a quiet T4 host data's gain over the GPU for SmolLM2-1.7B Q4_K_M at 16
  * requests read 11.2-11.9% from start to start, so a 10% bar alone took

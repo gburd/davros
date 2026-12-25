@@ -282,9 +282,21 @@ When the server does not page (a module or part that answers `kv_blocks` 0, data
 decides it before the fit). A paged start prints `[GPU] KV in blocks: N blocks of 16
 positions (...)`.
 
-One case keeps the fixed table for now: auto with a model that fits the GPU whole and
-`--parallel` above 1, since `plan_fit` may still choose data mode after the GPU part exists,
-and data mode's routes keep each slot's context. `--placement single` and every split page.
+Auto with a model that fits the GPU whole (`plan_fit`) makes the part paged, as
+`--placement single` does, and probes that part: the probe's decode steps name block `s` for
+slot `s`, and data's prompt step takes one sequence in blocks 0 to 3. When the choice is the
+GPU alone the part stays, so the default start has `--placement single`'s capacity. When it is
+data, whose routes keep each slot's context, `serve_data` frees the part and makes it again
+with the fixed table at the context `device_part_ctx` gives (`gpu_part_as`): a second upload
+of the weights, on the start that probes (1.2 to 4.6 s on a UHD 630 with a 0.6B and a 1.7B
+model). A later start reads the cached pick before it makes the part (`fit_cached_pick`) and
+makes the fixed one at once; if the GPU alone then serves after all (the CPU's copy does not
+fit its KV budget or the RAM left), the part is made again paged. Where the fixed table does
+not hold the context the start asks (it fits nowhere, or it would cut a `--ctx-size` the user
+gave), data is not a choice for that start and the better device alone serves
+(`placement_drop_data`); the cached decision keeps what was measured. The probe's step times on a paged part equal the fixed
+part's (A10G, Qwen3-4B Q8_0: 10.7 / 19.0 ms at 1 and 16 rows on CUDA and 11.0 / 18.4 ms on
+Vulkan, both ways), so the placement cache's entries keep their meaning and their tag.
 
 ## Preemption, admission and the undo snapshots
 

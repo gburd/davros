@@ -548,20 +548,24 @@ static int probe_parts(ApiContext *ctx, const Config *cfg, int rows) {
  * sequence's `rows` rows at positions 0 .. rows - 1 through part p, the
  * last row's logits wanted as a served prompt chunk's are: seconds, or 0
  * when the step failed. The rows write KV in the part's first slot, which
- * a request overwrites from position 0. A part that pages its KV is
- * refused (0): data mode's parts keep the fixed table (build_parts). */
+ * a request overwrites from position 0. A part that pages its KV (auto's
+ * GPU part, plan_fit) takes the sequence in its first four blocks. */
 static double probe_prompt_step(const DvBackendOps *ops, DvPart *p, const Config *cfg, int rows) {
+    static const int seq_blocks[64 / DV_KV_BLOCK] = { 0, 1, 2, 3 };
     int tok[64], pos[64], sl[64];
+    const int *tb[64];
     unsigned char want[64];
     if (rows > 64) rows = 64;
     for (int r = 0; r < rows; r++) {
         tok[r] = cfg->bos_token_id >= 0 ? cfg->bos_token_id : 1;
         pos[r] = r;
         sl[r] = 0;
+        tb[r] = seq_blocks;
         want[r] = r == rows - 1;
     }
-    if (dv_op_has(ops, kv_blocks) && ops->kv_blocks(p) > 0) return 0;
-    DvStep st = { rows, tok, NULL, pos, sl, want, NULL, NULL, NULL };
+    const int blocks = dv_op_has(ops, kv_blocks) ? ops->kv_blocks(p) : 0;
+    if (blocks > 0 && blocks < 64 / DV_KV_BLOCK) return 0;
+    DvStep st = { rows, tok, NULL, pos, sl, want, NULL, NULL, blocks > 0 ? tb : NULL };
     double t0 = secs_now();
     int fd = -1, ok = ops->begin(p, &st, &fd) == 0;
     if (ok && fd >= 0) (void)dv_fence_wait(fd);
@@ -754,6 +758,17 @@ static uint64_t fit_key(const DvBackendOps *ops, DvDevice *gd, const DeviceSetup
                  : placement_cache_key(&k, o->gpu_attention);
 }
 
+/* The pick of plan_fit's cached decision for this start (PLACEMENT_*), or -1 when the cache
+ * holds none or --placement-reprobe asks for a new one.
+ * NB: plan_fit's own load must find what this one does: the same key and conditions. */
+static int fit_cached_pick(const DvBackendOps *ops, DvDevice *gd, const DeviceSetupOptions *o) {
+    char dir[1024];
+    PlacementEntry e;
+    if (o->reprobe || o->model_id == 0 || placement_cache_dir(dir, sizeof(dir)) != 0) return -1;
+    const uint64_t key = fit_key(ops, gd, o, o->gpu_layers, 0, NULL);
+    return placement_cache_load(dir, key, o->slots, &e) ? e.choice.pick : -1;
+}
+
 /* Each step time at its least over the rounds into e, and each drag as
  * the least step beside the other device over the least step alone, as
  * the stable rule's best round takes them (data mode's admission reads
@@ -861,9 +876,12 @@ static int probe_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tra
         }
     }
     /* Data on decode steps must also win on prompt rows; probed only when
-     * the decode rounds chose data. */
+     * the decode rounds chose data (DAVROS_TEST_PLACEMENT_PROMPTS: always,
+     * for the e2e tests on a device where they never do; a choice that is
+     * not data stays). */
+    const char *always = getenv("DAVROS_TEST_PLACEMENT_PROMPTS");
     if (!failed) entry_best(e, (const double (*)[2])g, (const double (*)[2])c, f, n);
-    if (!failed && e->choice.pick == PLACEMENT_DATA)
+    if (!failed && (e->choice.pick == PLACEMENT_DATA || (always && *always)))
         probe_prompts(ops, ctx->parts[0], cp, cfg, pr_rows, &e->choice);
     if (cp) cpu->part_free(cp);
     if (failed) {
@@ -920,9 +938,11 @@ static int data_room(const Config *cfg, const MoEConfig *mc, const DeviceSetupOp
  * left once the GPU's part exists (an integrated GPU's part took its share
  * of that RAM already): when not even 256 positions a request fit
  * (data_room), data is not a choice, and a cached data decision falls back
- * to the better device alone for this start. */
+ * to the better device alone for this start. So does any data decision
+ * when !data_fits: the GPU's part pages its KV, and the fixed table data's
+ * routes need (build_parts) does not hold the context the start asks. */
 static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const TransformerWeights *w,
-                    const MoEConfig *mc, const DeviceSetupOptions *o) {
+                    const MoEConfig *mc, const DeviceSetupOptions *o, int data_fits) {
     const DvBackendOps *ops = ctx->part_ops[0];
     int rows = o->rows < 16 ? o->rows : 16;
     if (rows > o->slots) rows = o->slots;
@@ -949,11 +969,13 @@ static int plan_fit(ApiContext *ctx, DvDevice *cd, const Config *cfg, const Tran
     else if (!cached && have_dir && !cut && placement_cache_save(dir, key, &e) != 0)
         fprintf(stderr, "Warning: [placement] auto: could not write the decision to %s\n", dir);
     PlacementChoice *ch = &e.choice;
-    if (cached && data_no_room && ch->pick == PLACEMENT_DATA) {
-        ch->pick = ch->cpu.won ? PLACEMENT_CPU : PLACEMENT_GPU;
-        ch->data.won = 0;
-        printf("[placement] auto: the cached choice is data, which does not fit the RAM left now: the "
-               "faster device alone for this start\n");
+    const char *no_data = cached && data_no_room ? "the cached choice is data, which does not fit "
+                                                   "the RAM left now"
+                        : !data_fits ? "the choice is data, whose GPU part keeps each request's "
+                                       "whole context, which the device does not hold" : NULL;
+    if (no_data && ch->pick == PLACEMENT_DATA) {
+        (void)placement_drop_data(ch);
+        printf("[placement] auto: %s: the faster device alone for this start\n", no_data);
     }
     ctx->probe_rows = e.probe_rows;
     ctx->probe_t1[0] = e.t1[0]; ctx->probe_tn[0] = e.tn[0];
@@ -1025,6 +1047,54 @@ static int add_cpu_route(ApiContext *ctx, DvDevice *cd, Config *cfg, const Trans
     ctx->part_ops[0] = ctx->part_ops[1]; ctx->part_dev[0] = ctx->part_dev[1]; ctx->parts[0] = ctx->parts[1];
     ctx->part_ops[1] = ops; ctx->part_dev[1] = d; ctx->parts[1] = p;
     return 0;
+}
+
+/* The GPU's part, the only part and made from gs, with ctx_len positions a request and
+ * `blocks` KV blocks (0: the fixed table): made again unless it is so already. Auto's part
+ * pages its KV where the GPU alone serves and keeps the fixed table for data, whose routes
+ * hold each slot's whole context (device_paged). The caller sets the context per request.
+ * Returns 0, or -1 with the device closed and the reason printed. */
+static int gpu_part_as(ApiContext *ctx, const Config *cfg, const TransformerWeights *w,
+                       DvPartSpec *gs, int ctx_len, int blocks, const char *device) {
+    const DvBackendOps *ops = ctx->part_ops[0];
+    DvDevice *gd = ctx->part_dev[0];
+    if (gs->max_seq == ctx_len && gs->kv_blocks == blocks) return 0;
+    ops->part_free(ctx->parts[0]);
+    ctx->n_parts = 0;
+    ctx->draft_part = 0;
+    gs->max_seq = ctx_len;
+    gs->kv_blocks = blocks;
+    return add_draft_part(ctx, ops, gd, cfg, w, gs, device);
+}
+
+/* auto chose data, and the GPU's part, made from gs, is the only part: the CPU's route goes
+ * in front of it (add_cpu_route, which owns cd). fixed > 0: the GPU alone would page, and
+ * the part gets the fixed table at `fixed` positions a request first (gpu_part_as). Returns
+ * 1 when data stands, 0 when the CPU's route could not be made (the GPU alone serves, the
+ * context per request as it was), or -1 with everything closed. */
+static int serve_data(ApiContext *ctx, DvDevice *cd, Config *cfg, const TransformerWeights *w,
+                      const MoEConfig *mc, int max_seq, const DeviceSetupOptions *o,
+                      DvPartSpec *gs, int fixed) {
+    const int seq = cfg->seq_len, limit = ctx->server_config.max_tokens_limit;
+    if (fixed > 0) {
+        printf("[GPU] data: the fixed table, %d positions a request%s\n", fixed,
+               gs->kv_blocks > 0 ? " (the part is made again: the probe ran on its blocks)" : "");
+        if (gpu_part_as(ctx, cfg, w, gs, fixed, 0, o->device) != 0) {
+            dv_backend_cpu()->close(cd);
+            return -1;
+        }
+        if (fixed < seq) cfg->seq_len = fixed;
+        if (limit > fixed) ctx->server_config.max_tokens_limit = fixed;
+    }
+    if (add_cpu_route(ctx, cd, cfg, w, mc, max_seq, o) != 0) {
+        cfg->seq_len = seq;
+        ctx->server_config.max_tokens_limit = limit;
+        return 0;
+    }
+    ctx->placement = "data";
+    /* A warning: plan_fit dropped data where the table would cut a --ctx-size. */
+    if (fixed > 0) (void)device_ctx_cut(o, "GPU's fixed table", fixed, seq);
+    return 1;
 }
 
 /* auto, a split: from how many active requests does the two-group
@@ -1405,20 +1475,17 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     DvDevice *gd = pp.gd, *cd = pp.cd;
     int gl = pp.gl, data = pp.data;
     int n_layers = cfg->n_layers, host_seq = cfg->seq_len, host_limit = ctx->server_config.max_tokens_limit;
-    /* shortcut: auto's probe (plan_fit) may still pick data, whose routes keep each slot's
-     * whole context, so a whole-model part with requests to share keeps the fixed table;
-     * page it when plan_fit can rebuild the part after its pick. */
-    if (pp.auto_fit && o->slots > 1) pp.paged = 0;
     /* Step 1: one context per slot for both parts. Paged, the GPU part first reserves
      * what a contiguous part would (gpu_kv_plan), so paging never admits fewer requests. */
     int ctx_len = max_seq;
+    int ctx_fixed = 0;        /* the context the fixed table gives a request (0: none fits) */
     long long kv_least = 0;   /* paged: the positions the GPU part reserves at least */
     {
         size_t dev = device_room(ops, gd), room = device_part_room(ops, gd, dev);
         GpuPartSize ps = { n_layers - gl, n_layers, max_seq, o->rows,
                            file_bytes(o->model_path), device_attention(o), o->slots, NULL };
         draft_room(ctx, ops, gd, cfg, w, mc, o, &ps, room, gl == n_layers && !data);
-        ctx_len = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots, 0);
+        ctx_len = ctx_fixed = device_part_ctx(ops, gd, cfg, w, mc, &ps, room, o->slots, 0);
         if (pp.paged) ctx_len = gpu_kv_plan(ops, gd, cfg, w, mc, &ps, room, o, ctx_len, &kv_least);
         if (ps.draft) {
             const DvPartSpec ds = { ps.l0, ps.l1, o->slots, ctx_len, o->rows, mc, NULL,
@@ -1515,20 +1582,23 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
             return -1;
         }
     }
-    DvPartSpec gs = { n_layers - gl, n_layers, o->slots, ctx_len, o->rows, mc, NULL,
-                      pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL, blocks };
+    /* auto with a model that fits: the part pages as the GPU alone serves it, and plan_fit
+     * probes that. Data needs the fixed table (serve_data), which must hold the context
+     * asked; a start whose cached decision is data makes that part at once, not twice. */
+    const int data_fits = blocks == 0 || (ctx_fixed > 0 && !(o->ctx_given && ctx_fixed < max_seq));
+    const int fixed_first = pp.auto_fit && blocks > 0 && data_fits &&
+                            fit_cached_pick(ops, gd, o) == PLACEMENT_DATA;
+    DvPartSpec gs = { n_layers - gl, n_layers, o->slots, fixed_first ? ctx_fixed : ctx_len, o->rows,
+                      mc, NULL, pp.attention, ctx->draft_room > 0 ? &ctx->draft_dev : NULL,
+                      fixed_first ? 0 : blocks };
     if (add_draft_part(ctx, ops, gd, cfg, w, &gs, o->device) != 0) {
         device_teardown(ctx);
         return -1;
     }
-    if (blocks > 0)
-        printf("[GPU] KV in blocks: %d blocks of %d positions (%lld positions for %d request%s "
-               "of up to %d)\n", blocks, DV_KV_BLOCK, (long long)blocks * DV_KV_BLOCK, o->slots,
-               o->slots == 1 ? "" : "s", ctx_len);
     /* Step 3: auto with a model that fits: the GPU, the CPU or both. */
     int probe_rows = o->rows < 16 ? o->rows : 16;
     if (pp.auto_fit) {
-        int pick = plan_fit(ctx, cd, cfg, w, mc, o);
+        int pick = plan_fit(ctx, cd, cfg, w, mc, o, data_fits);
         if (pick == PLACEMENT_CPU) {
             cpu->close(cd);
             device_teardown(ctx);
@@ -1538,10 +1608,12 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
             printf("[placement] auto: the model runs on the CPU (%s is slower)\n", ops->device_name(gd));
             return 0;
         }
-        if (pick == PLACEMENT_DATA && add_cpu_route(ctx, cd, cfg, w, mc, max_seq, o) == 0)
-            ctx->placement = "data";
-        else if (pick != PLACEMENT_DATA)
-            cpu->close(cd);
+        int served = 0;   /* data stands */
+        if (pick != PLACEMENT_DATA) cpu->close(cd);
+        else served = serve_data(ctx, cd, cfg, w, mc, max_seq, o, &gs, blocks > 0 ? ctx_fixed : 0);
+        if (served < 0) return -1;
+        /* The GPU alone serves on its blocks, whichever form the part was made in. */
+        if (!served && gpu_part_as(ctx, cfg, w, &gs, ctx_len, blocks, o->device) != 0) return -1;
     } else if (data && probe_parts(ctx, cfg, probe_rows) != 0) {
         /* --placement data: admission needs both devices' step times. */
         fprintf(stderr, "Warning: [placement] data: without the probe's numbers, the GPU alone "
@@ -1565,6 +1637,11 @@ static int build_parts(ApiContext *ctx, Config *cfg, const TransformerWeights *w
     ctx->gpu_ops = ops;
     ctx->gpu_dev = gd;
     ctx->gpu_part = ctx->parts[g];
+    /* Said of the part that serves, by its own count: auto's data has the fixed table. */
+    if (blocks > 0 && ops->kv_blocks(ctx->gpu_part) > 0)
+        printf("[GPU] KV in blocks: %d blocks of %d positions (%lld positions for %d request%s "
+               "of up to %d)\n", blocks, DV_KV_BLOCK, (long long)blocks * DV_KV_BLOCK, o->slots,
+               o->slots == 1 ? "" : "s", ctx_len);
     ctx->gpu_name = ops->device_name(gd);
     ctx->gpu_layers = gl;
     if (o->gpu_attention && strcmp(o->gpu_attention, "gqa") == 0 &&

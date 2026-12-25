@@ -45,6 +45,12 @@
 #     5-271), --gpu-layers 3 is refused with the CPU parts' reason, and auto
 #     serves on the GPU alone when the model fits it whole and on the CPU
 #     alone when it does not.
+#   - row 3-147: auto with the model whole on the GPU and --parallel 4 probes a part that
+#     pages its KV; with the cached pick set to the GPU alone, /v1/config shows
+#     --placement single's capacity (context, positions, block size, admission) and the
+#     same reply; set to data, the part is made once, with the fixed table (a probe that
+#     picks data makes the paged part again); data that the CPU's KV budget refuses leaves
+#     the GPU alone, paged.
 # Skips (exit 0) when ./davros has no module or device for E2E_DEVICE.
 # E2E_DEVICE=cuda (2026-11-21) runs the same checks on davros-cuda.so,
 # E2E_DEVICE=hip on davros-hip.so (the same sources); the llvmpipe checks
@@ -465,6 +471,109 @@ else
  ($(grep -m1 '^\[placement\]' "$TMP/server.log")))"
 fi
 
+# Row 3-147: auto (the default) with the model whole on the GPU and requests to share it
+# pages the part's KV as --placement single does: plan_fit probes the paged part, and only a
+# data pick makes it again with the fixed table data's routes need (a cached data pick makes
+# the fixed part at once). The pick is set through the placement cache (the entry's pick
+# field: 0 the GPU alone, 2 data), so the cached paths run on any device; the probe picks
+# data by itself on a slow GPU (llvmpipe, a UHD 630).
+kv_cap() {   # -> "mode context kv_budget_tokens kv_block_tokens admission"
+    curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/config" | python3 -c '
+import json, sys
+c = json.load(sys.stdin); f = c["features"]; p = f["parallel"]
+print(f["placement"]["mode"], c["model"]["context_length"], p["kv_budget_tokens"],
+      p["kv_block_tokens"], p["admission"])'
+}
+set_pick() {   # <pick>: rewrites the one cached decision of $TMP/pcache
+    local f
+    f=$(ls "$TMP/pcache/placement"/* 2>/dev/null | head -1)
+    [ -n "$f" ] && awk -v v="$1" '{ $4 = v; print }' "$f" > "$f.new" && mv "$f.new" "$f"
+}
+start_server --device "$DEV" --gpu-layers all --parallel 4 --placement single || exit 1
+cap_single=$(kv_cap); ans_single=$(ask)
+stop_server
+mkdir -p "$TMP/pcache"
+DAVROS_CACHE_DIR="$TMP/pcache" DAVROS_PLACEMENT_BUDGET_S=600 DAVROS_TEST_PLACEMENT_PROMPTS=1 \
+    start_server --device "$DEV" --gpu-layers all --parallel 4 || exit 1
+cap_auto=$(kv_cap); ans_auto=$(ask)
+stop_server
+case "$cap_single" in
+    "single "*" 16 estimate")
+        # The probe's own pick: the GPU alone has --placement single's capacity, data the
+        # fixed table. Data's prompt test (run whatever the decode rounds chose:
+        # DAVROS_TEST_PLACEMENT_PROMPTS) times a prompt step on the paged part.
+        pline=$(grep -m1 '^\[placement\] auto: prompt step of' "$TMP/server.log")
+        # A data pick after the probe makes the paged part again with the fixed table: the
+        # "[GPU] KV in blocks" line is the serving part's own count, so none then.
+        again=$(grep -c 'the part is made again' "$TMP/server.log")
+        blk=$(grep -c '^\[GPU\] KV in blocks' "$TMP/server.log")
+        want_blk=1; [ "${cap_auto%% *}" = data ] && want_blk=0
+        if [ "$cap_auto" != "$cap_single" ] &&
+           [ "${cap_auto%% *} ${cap_auto#* * * }" != "data 0 reserve" ]; then
+            fail "auto, the probe's pick: '$cap_auto', --placement single '$cap_single'"
+        elif [ -z "$pline" ] || grep -q 'GPU 0\.000 ms' <<< "$pline"; then
+            fail "auto's prompt probe did not time the paged part: '$pline'"
+        elif [ "$blk" != "$want_blk" ] || [ "$again" != $((1 - want_blk)) ]; then
+            fail "auto after its probe ($cap_auto): $blk blocks lines (want $want_blk),\
+ the part made again $again times (want $((1 - want_blk)))"
+        elif [ "$ans_auto" != "$ans_single" ] && [ "$ans_auto" != "$ref" ]; then
+            fail "auto after its probe ($cap_auto): reply '$ans_auto' is neither device's"
+        else
+            pass "auto probed on the paged part: $cap_auto; ${pline#*auto: }"
+        fi
+        if set_pick 0; then
+            DAVROS_CACHE_DIR="$TMP/pcache" \
+                start_server --device "$DEV" --gpu-layers all --parallel 4 || exit 1
+            cap_gpu=$(kv_cap); ans_gpu=$(ask)
+            stop_server
+            if [ "$cap_gpu" = "$cap_single" ] && [ "$ans_gpu" = "$ans_single" ] &&
+               grep -q '^\[placement\] auto: decision from the cache' "$TMP/server.log"; then
+                pass "auto, the GPU alone: --placement single's capacity and reply ($cap_gpu)"
+            else
+                fail "auto, the GPU alone: '$cap_gpu' (--placement single: '$cap_single'), reply\
+ $([ "$ans_gpu" = "$ans_single" ] && echo same || echo differs)"
+            fi
+            set_pick 2
+            DAVROS_CACHE_DIR="$TMP/pcache" \
+                start_server --device "$DEV" --gpu-layers all --parallel 4 || exit 1
+            cap_data=$(kv_cap); ans_data=$(ask)
+            stop_server
+            if [ "${cap_data%% *} ${cap_data#* * * }" = "data 0 reserve" ] &&
+               { [ "$ans_data" = "$ans_single" ] || [ "$ans_data" = "$ref" ]; } &&
+               grep -q '^\[GPU\] data: the fixed table' "$TMP/server.log" &&
+               ! grep -q 'the part is made again' "$TMP/server.log" &&
+               ! grep -q '^\[GPU\] KV in blocks' "$TMP/server.log"; then
+                pass "auto, data from the cache: the part made once, the fixed table ($cap_data)"
+            else
+                fail "auto, data: '$cap_data', reply '$ans_data',\
+ $(grep -c 'the fixed table' "$TMP/server.log") fixed-table lines,\
+ $(grep -c 'the part is made again' "$TMP/server.log") made again (want 0),\
+ $(grep -c '^\[GPU\] KV in blocks' "$TMP/server.log") blocks lines (want 0)"
+            fi
+            # Data whose CPU copy's KV does not fit its budget (a tiny --kv-ram-fraction, which
+            # also cuts the host's context): the GPU alone after all, its paged part made
+            # once more, as --placement single starts with the same flags.
+            TINYKV=(--device "$DEV" --gpu-layers all --parallel 4 --kv-ram-fraction 0.000001)
+            start_server "${TINYKV[@]}" --placement single || exit 1
+            cap_tiny=$(kv_cap)
+            stop_server
+            DAVROS_CACHE_DIR="$TMP/pcache" start_server "${TINYKV[@]}" || exit 1
+            cap_back=$(kv_cap); ans_back=$(ask)
+            stop_server
+            if [ "$cap_back" = "$cap_tiny" ] && [ "${cap_back#* * * }" = "16 estimate" ] &&
+               [ "$ans_back" = "$ans_single" ] &&
+               grep -q "^Warning: \[placement\] auto: the CPU's copy's KV" "$TMP/server.log"; then
+                pass "auto, data the CPU's KV budget refuses: the GPU alone, paged ($cap_back)"
+            else
+                fail "auto, data refused for the CPU's KV: '$cap_back' (single: '$cap_tiny'),\
+ reply $([ "$ans_back" = "$ans_single" ] && echo same || echo differs)"
+            fi
+        else
+            fail "auto cached no decision to set the pick in\
+ ($(ls "$TMP/pcache/placement" 2>/dev/null | wc -l) entries)"
+        fi ;;
+    *) echo "  (the paged auto checks skipped: --placement single does not page: $cap_single)" ;;
+esac
 # auto with a GPU slower than the CPU (2026-11-17): llvmpipe, Vulkan's
 # software device, is far slower than davros's CPU path on any host, so
 # auto serves on the CPU alone; with --gpu-layers all the model stays on

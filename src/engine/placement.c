@@ -344,6 +344,13 @@ int placement_pick_prompts(PlacementChoice *c, const PlacementPrompt *pr, double
     return c->pick;
 }
 
+int placement_drop_data(PlacementChoice *c) {
+    if (c->pick != PLACEMENT_DATA) return c->pick;
+    c->pick = c->cpu.won ? PLACEMENT_CPU : PLACEMENT_GPU;
+    c->data.won = 0;
+    return c->pick;
+}
+
 double placement_mix_tps(int slots, PlacementCost gpu, PlacementCost cpu, int *cpu_rows) {
     double best = 0;
     int best_m = 0;

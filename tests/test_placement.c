@@ -739,6 +739,21 @@ static void test_pick_prompts(void) {
     TEST_ASSERT_EQ(placement_pick_prompts(&c, &even, PLACEMENT_DATA_MARGIN), PLACEMENT_GPU,
                    "not data: unchanged");
     TEST_ASSERT(c.prompt.a == d.prompt.a, "and not compared");
+    /* Row 3-147: data chosen, but this start cannot build it (auto's GPU part pages its KV
+     * and the fixed table data's routes need does not hold the context): the device data
+     * was compared with, the measurements kept. */
+    c = d;
+    TEST_ASSERT_EQ(placement_drop_data(&c), PLACEMENT_GPU, "data dropped: the GPU alone");
+    TEST_ASSERT(c.pick == PLACEMENT_GPU && !c.data.won && c.data.gain == d.data.gain &&
+                c.tps[PLACEMENT_DATA] == d.tps[PLACEMENT_DATA], "the comparison's numbers stay");
+    c = d;
+    c.cpu.won = 1;
+    TEST_ASSERT_EQ(placement_drop_data(&c), PLACEMENT_CPU,
+                   "data dropped where the CPU beat the GPU: the CPU alone");
+    c = d;
+    c.pick = PLACEMENT_GPU;
+    TEST_ASSERT(placement_drop_data(&c) == PLACEMENT_GPU && c.data.won == d.data.won,
+                "not data: unchanged");
 }
 
 /* Rewrites the cache line at path with its field i (0-based, by spaces)

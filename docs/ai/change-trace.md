@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: the default placement pages a whole-GPU model's KV (wip/w9-place3, row 3-147)
+
+- What: build_parts() no longer turns paging off for auto with a model that fits the GPU and
+  `--parallel` above 1. The GPU part is made paged, as `--placement single` makes it, and
+  plan_fit() probes that part (probe_prompt_step() now drives a paged part: one sequence in
+  blocks 0 to 3). The GPU alone keeps the part. Data, whose routes keep each slot's whole
+  context, frees it and makes it again with the fixed table (serve_data(), gpu_part_as()); a
+  start whose cached decision is data reads the pick first (fit_cached_pick()) and makes the
+  fixed part at once. When the fixed table cannot hold the context the start asks, data is not
+  a choice for that start (placement_drop_data(): the better device alone, the measured
+  comparisons kept), and whenever the GPU alone serves after all the part is made paged. The
+  "[GPU] KV in blocks" line is printed once the serving parts stand, from the GPU part's own
+  block count, so it says what serves (an auto start that ends on the CPU alone or in data
+  mode prints none).
+- Why: `--placement auto` is the default, so the default start missed row 3-13: on an A10G,
+  Qwen3-4B Q8_0 with `--parallel 16` held 16 x 7424 positions (reserve admission) where
+  `--placement single` held 122672 in blocks for requests of up to 27 thousand tokens.
+- The placement cache's tag stays "davros-placement 4": the probe's GPU step times on the paged
+  part equal the fixed part's (A10G: 10.7 / 19.0 ms at 1 and 16 rows on CUDA, 11.0 / 18.4 ms on
+  Vulkan, master and branch), so an entry written before the change means the same.
+- Bits: no kernel or routing change. The part auto serves on is the one `--placement single`
+  makes; the e2e compares its reply with that start's.
+- Affected: src/cli/device_setup.c, src/engine/placement.c, include/engine/placement.h,
+  tests/test_placement.c, tests/e2e_gpu_split.sh, docs/design/gpu-paged-kv.md.
+
 ### 2026-12-25: a Vulkan part's KV in several buffers past the device's largest (wip/w9-vkbuf, row 5-283)
 
 - What: vk.c reads two buffer limits at open: maxBufferSize (VK_KHR_maintenance4 where listed),
