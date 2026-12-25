@@ -17,6 +17,7 @@
 #include "transformer/qwen4_qsa.h"
 #include "transformer/nemotron_h.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -26,6 +27,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 /* cuBLAS takes projections of at least this many rows by default: from 8
  * rows its tensor-core GEMM over F16 weights beats the GEMV (L4 sweep,
@@ -6469,12 +6473,101 @@ static int st_probe(CuModel *m) {
  * (st_copy), so its cost stops growing with the model's experts. The
  * probe's crossovers with that copy: Qwen3-30B-A3B (128 experts, top 8)
  * and Qwen4-35B-A3B (256, top 8) 256 rows on an RTX 3070 Ti Laptop beside
- * an i7-12800H, 128 on an RTX PRO 4000 Blackwell beside a Xeon. The rule
- * depends on the model and the device's kind only, as the bits must. */
+ * an i7-12800H, 128 on an RTX PRO 4000 Blackwell beside a Xeon. The count
+ * depends on the model and the device only (its kind here, its host link
+ * in cu_stream_rows_link), never on a timing, so a host keeps its bits. */
 #define CU_STREAM_ROWS_CAP 256
 int cu_stream_rows_fixed(int ne, int top_k, int mxfp4, int integrated) {
     const int r = dv_stream_rows_fixed(ne, top_k, mxfp4, integrated);
     return r > CU_STREAM_ROWS_CAP ? CU_STREAM_ROWS_CAP : r;
+}
+
+/* Row 5-278: a device on a PCIe 5.0 x16 link (or wider) streams from
+ * CU_STREAM_ROWS_FAST rows. There the streamed side is bound by the host's
+ * fill and the copy, both near their fixed cost from 64 rows, and the CPU's
+ * expert time per row is the same as on other hosts, so the crossover
+ * halves: 128 rows on the RTX PRO 4000 Blackwell for Qwen3-30B-A3B and
+ * Qwen4-35B-A3B, against 256 on the RTX 3070 Ti Laptop (PCIe 4.0 x8 as
+ * built) and on the A10G (4.0 x16) for Qwen3.6-35B-A3B. */
+#define CU_STREAM_ROWS_FAST 128
+#define CU_LINK_FAST_GTS 32   /* PCIe 5.0: 32 GT/s a lane */
+#define CU_LINK_FAST_WIDTH 16
+
+int cu_stream_rows_link(int fixed, int gts, int width) {
+    if (gts >= CU_LINK_FAST_GTS && width >= CU_LINK_FAST_WIDTH && fixed > CU_STREAM_ROWS_FAST)
+        return CU_STREAM_ROWS_FAST;
+    return fixed;
+}
+
+/* The GT/s a lane and the lanes of one PCIe function's widest link, from
+ * its sysfs directory ("32.0 GT/s PCIe", "16"); 0 when unreadable
+ * ("Unknown" on a virtual function or an emulated bridge, 255 lanes). */
+static void link_of(const char *dir, int *gts, int *width) {
+    char path[600], buf[64];
+    *gts = *width = 0;
+    snprintf(path, sizeof(path), "%s/max_link_speed", dir);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fgets(buf, sizeof(buf), f)) *gts = atoi(buf);
+        fclose(f);
+    }
+    snprintf(path, sizeof(path), "%s/max_link_width", dir);
+    f = fopen(path, "r");
+    if (f) {
+        if (fgets(buf, sizeof(buf), f)) *width = atoi(buf);
+        fclose(f);
+    }
+    if (*width <= 0 || *width > 32) *gts = *width = 0;
+}
+
+/* The device's host link: the narrowest and slowest of its own PCIe link
+ * and every bridge's above it (a x16 card in a x8 slot runs at x8), read
+ * from Linux's sysfs (/sys/bus/pci/devices/<bus id>, resolved to the path
+ * through its bridges). 0 in *gts and *width when any of them is
+ * unreadable, or off Linux.
+ * shortcut: Linux sysfs only; Windows reads 0 and keeps the fixed count:
+ * read NVML (nvmlDeviceGetMaxPcieLinkGeneration and Width, by LoadLibrary
+ * of nvml.dll) when a Windows host with a PCIe 5.0 GPU can measure it. */
+void cu_dev_link(const CuDev *d, int *gts, int *width) {
+    *gts = *width = 0;
+#if defined(__linux__)
+    char id[32], link[96], rel[400], dir[512];
+    if (!d || cudaDeviceGetPCIBusId(id, (int)sizeof(id), d->index) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    for (char *c = id; *c; c++) *c = (char)tolower((unsigned char)*c);
+    /* The entry links to the function's place in the device tree,
+     * "../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0", which lists
+     * the bridges above it in order. */
+    snprintf(link, sizeof(link), "/sys/bus/pci/devices/%s", id);
+    const ssize_t n = readlink(link, rel, sizeof(rel) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(rel) - 1) return;
+    rel[n] = '\0';
+    const char *tree = strstr(rel, "devices/");
+    if (!tree) return;
+    snprintf(dir, sizeof(dir), "/sys/%s", tree);
+    int g = 1 << 30, w = 1 << 30, levels = 0;
+    for (;;) {
+        const char *base = strrchr(dir, '/');
+        /* A PCI function's directory is named domain:bus:dev.fn; the chain
+         * ends at the host bridge (pci0000:00). */
+        if (!base || strncmp(base + 1, "pci", 3) == 0 || !strchr(base + 1, ':')) break;
+        int lg, lw;
+        link_of(dir, &lg, &lw);
+        if (!lg) return;
+        if (lg < g) g = lg;
+        if (lw < w) w = lw;
+        levels++;
+        *strrchr(dir, '/') = '\0';
+    }
+    if (levels) {
+        *gts = g;
+        *width = w;
+    }
+#else
+    (void)d;
+#endif
 }
 
 /* Streaming for a part whose host asked for it (st_wanted): the host
@@ -6511,9 +6604,15 @@ static int st_setup(CuModel *m, const MoEConfig *mc) {
     const int asked = *m->host->stream_rows;
     const int i0 = st_next(m, 0);
     const int mx = i0 >= 0 && m->st_lay[i0].t13 == CU_WT_MXFP4;
-    m->st_rows = asked == DV_STREAM_FIXED ? cu_stream_rows_fixed(m->ne, m->top_k, mx,
-                                                                cu_dev_integrated(m->dev))
-                 : asked < 0 ? st_probe(m) : asked;
+    int gts = 0, width = 0;
+    if (asked == DV_STREAM_FIXED) {
+        cu_dev_link(m->dev, &gts, &width);
+        m->st_rows = cu_stream_rows_link(cu_stream_rows_fixed(m->ne, m->top_k, mx,
+                                                              cu_dev_integrated(m->dev)),
+                                         gts, width);
+    } else {
+        m->st_rows = asked < 0 ? st_probe(m) : asked;
+    }
     return m->st_rows;
 }
 

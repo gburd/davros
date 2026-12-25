@@ -242,6 +242,11 @@ int placement_split_rows(int stream_from, int slots) {
     return r < slots ? slots : r;
 }
 
+int placement_split_basis(int streams_from, int user_set, int model_rows) {
+    if (streams_from <= 0) return 0;
+    return user_set ? streams_from : model_rows;
+}
+
 int placement_more_rounds(const PlacementCmp *c) {
     return c->a >= 0 && fabs(c->gain - c->need) < PLACEMENT_MORE_MADS * c->spread + PLACEMENT_MORE_SLACK;
 }

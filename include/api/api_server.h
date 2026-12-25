@@ -225,6 +225,11 @@ typedef struct {
     HostFfn          moe_split;
     int              moe_split_n;    /* layers whose experts run on the CPU */
     size_t           moe_cache_bytes; /* the GPU's hot-expert cache (--moe-cache-mib); 0: none */
+    /* The count the split's default tokens a pass came from
+     * (placement_split_basis): the model's by the shared rule, not the part's
+     * stream count (moe_split.stream_rows), which a host link can lower
+     * (row 5-278). 0: no split, or --max-batched-tokens given. */
+    int              moe_pass_basis;
     /* What the cache is, for /v1/config's moe_cache: NULL when none was
      * asked; "exact" (the host's bits, row 5-245), "[KNOWN] row 5-250: ..."
      * (Vulkan's, whose bits depend on history), or "refused (...)" (asked,

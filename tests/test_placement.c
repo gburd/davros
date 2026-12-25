@@ -6,6 +6,7 @@
 #include "cli/device_setup.h"
 #include "engine/placement.h"
 #include "engine/placement_cache.h"
+#include "backend/backend.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -988,6 +989,35 @@ static void test_moe_cpu_layers(void) {
     TEST_ASSERT_EQ(placement_split_rows(64, 16), 256, "crossover 64: at least 256");
     TEST_ASSERT_EQ(placement_split_rows(0, 16), 256, "no streaming: 256");
     TEST_ASSERT_EQ(placement_split_rows(0, 600), 600, "more slots than rows: a row each");
+    /* Row 5-278: the default pass follows the model's count, not the one a
+     * part streams from. Each of today's cases, by the model's count (the
+     * shared rule) and what master gave its pass (placement_split_rows of
+     * the part's count, which was the model's): the pass is master's, and
+     * it stays so whichever count the part streams from (CUDA lowers it to
+     * 128 on a PCIe 5.0 x16 link). A count DAVROS_MOE_STREAM_ROWS set still
+     * sets the pass, and a part that does not stream keeps 256. */
+    static const struct { const char *what; int model, master; } pc[] = {
+        { "GPT-OSS-20B, 32 MXFP4 experts top 4", 64, 256 },
+        { "DeepSeek-V2-Lite, 64 experts top 6", 170, 340 },
+        { "Qwen3-30B-A3B, 128 experts top 8 (CUDA's 256 cap)", 256, 512 },
+        { "Qwen3.6-35B-A3B, 256 experts top 8 (Vulkan's 512)", 512, 512 },
+    };
+    TEST_ASSERT_EQ(dv_stream_rows_fixed(32, 4, 1, 0), 64, "GPT-OSS-20B's count");
+    TEST_ASSERT_EQ(dv_stream_rows_fixed(64, 6, 0, 0), 170, "DeepSeek-V2-Lite's count");
+    for (size_t k = 0; k < sizeof(pc) / sizeof(pc[0]); k++) {
+        TEST_ASSERT_EQ(placement_split_rows(pc[k].model, 4), pc[k].master, pc[k].what);
+        const int streams[] = { pc[k].model, 256, 128, 64, 8 };
+        for (size_t j = 0; j < sizeof(streams) / sizeof(streams[0]); j++)
+            TEST_ASSERT_EQ(
+                placement_split_rows(placement_split_basis(streams[j], 0, pc[k].model), 4),
+                pc[k].master, "the default pass does not move with the stream count");
+    }
+    TEST_ASSERT_EQ(placement_split_rows(placement_split_basis(0, 0, 256), 4), 256,
+                   "a split that does not stream: 256 rows a pass, as master");
+    TEST_ASSERT_EQ(placement_split_rows(placement_split_basis(96, 1, 256), 4),
+                   placement_split_rows(96, 4), "DAVROS_MOE_STREAM_ROWS=96 sets the pass");
+    TEST_ASSERT_EQ(placement_split_rows(placement_split_basis(0, 1, 256), 4), 256,
+                   "DAVROS_MOE_STREAM_ROWS=0: no streaming, 256 rows a pass, as master");
 }
 
 /* Several devices (5.6): arnold-like numbers, per layer of SmolLM2-1.7B

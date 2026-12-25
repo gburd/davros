@@ -125,3 +125,19 @@ run on the GPU while the CPU runs the others, and the host adds every pick in pi
   order, so results depend on which experts are cached (`[KNOWN] row 5-250`).
 - `/v1/config` `features.placement`: `moe_cache_mib` (the size) and `moe_cache` (`"exact"`, the
   Vulkan `[KNOWN]` text, `"refused (why)"`, or null when none was asked).
+
+## Streamed prompt steps and the pass (rows 5-262, 5-269, 5-278)
+
+- A step of at least the stream row count runs every layer on the GPU: each CPU layer's router
+  first, then only the experts its rows pick are copied in. Below the count the CPU runs the
+  routed experts. So the count is a placement switch: steps past it take the GPU's expert bits,
+  steps below it the CPU's.
+- The count depends on the device only, read once at load, never on a timing:
+  `dv_stream_rows_fixed` (16 x experts / top_k, 8 for MXFP4), capped at 256 on CUDA, and 128 on
+  CUDA when the GPU's host link is PCIe 5.0 x16 or wider (`cu_dev_link`: the slowest and
+  narrowest of the GPU's link and every bridge's above it, from Linux's sysfs; unknown keeps the
+  count). `DAVROS_MOE_STREAM_ROWS` sets it for tuning (`probe` measures it).
+- The split's default tokens a pass is twice the model's count by the shared rule, within 256 to
+  512 (`placement_split_rows` of `placement_split_basis`), so a lower count on a fast link does
+  not shrink the pass. `/v1/config` `features.placement` shows `moe_stream_rows` (the part's
+  count) and `moe_pass_basis` (the pass's).

@@ -2798,12 +2798,15 @@ static void moe_streamed(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         probed += h.calls - c0;
         cu_model_free(f);
     }
-    const int want_rows = cu_stream_rows_fixed(mc->num_experts, mc->num_experts_per_tok,
-                                               M->weights.expert_w13_quant_per_layer[0] ==
-                                                   GGUF_TYPE_MXFP4,
-                                               cu_dev_integrated(d));
-    printf("  MoE split's fixed stream rows: %d and %d (cu_stream_rows_fixed %d), %llu host "
-           "FFN runs at create\n", got[0], got[1], want_rows, probed);
+    int gts = 0, width = 0;
+    cu_dev_link(d, &gts, &width);
+    const int want_rows = cu_stream_rows_link(
+        cu_stream_rows_fixed(mc->num_experts, mc->num_experts_per_tok,
+                             M->weights.expert_w13_quant_per_layer[0] == GGUF_TYPE_MXFP4,
+                             cu_dev_integrated(d)),
+        gts, width);
+    printf("  MoE split's fixed stream rows: %d and %d (host link %d GT/s x%d: %d), %llu host "
+           "FFN runs at create\n", got[0], got[1], gts, width, want_rows, probed);
     TEST_ASSERT(got[0] == want_rows && got[1] == want_rows && probed == 0,
                 "the split streams from the device's fixed count, start after start, unmeasured");
     host_ffn_free(&h);
@@ -4539,6 +4542,15 @@ int main(void) {
                     cu_stream_rows_fixed(256, 8, 0, 0) == 256 &&
                     cu_stream_rows_fixed(256, 8, 0, 1) == 0,
                 "the MoE split's fixed stream rows: the shared rule's, at most 256");
+    /* Row 5-278: PCIe 5.0 x16 (32 GT/s a lane) streams from 128 rows; 4.0
+     * x16, 5.0 x8 and an unknown link keep the fixed count, and a count
+     * already under 128 stays. */
+    TEST_ASSERT(cu_stream_rows_link(256, 32, 16) == 128 &&
+                    cu_stream_rows_link(256, 16, 16) == 256 &&
+                    cu_stream_rows_link(256, 32, 8) == 256 &&
+                    cu_stream_rows_link(256, 0, 0) == 256 &&
+                    cu_stream_rows_link(64, 32, 16) == 64 && cu_stream_rows_link(0, 32, 16) == 0,
+                "the MoE split's stream rows by host link: 128 on PCIe 5.0 x16");
     if (!model_fork("DAVROS_TEST_MLA_MODEL", "MLA", "tools/mktiny_mla.py", &g_mla_child))
         (void)model_fork("DAVROS_TEST_LFM2_MODEL", "LFM2", "tools/mktiny_lfm2.py", &g_lfm2_child);
     const char *path = getenv("DAVROS_TEST_MODEL");

@@ -353,6 +353,14 @@ double placement_moe_split_own(double fell, double held, double kv, double count
 #define PLACEMENT_SPLIT_ROWS_MAX 512
 int placement_split_rows(int stream_from, int slots);
 
+/* The row count placement_split_rows takes: the pass budget's basis, not
+ * the count the part streams from. streams_from is the part's count (0: it
+ * does not stream, which gives 0); user_set, when DAVROS_MOE_STREAM_ROWS set
+ * it, gives it back; otherwise model_rows, the model's count by the shared
+ * rule (dv_stream_rows_fixed). A backend may stream from fewer rows than
+ * that (CUDA on a PCIe 5.0 x16 link, row 5-278) without changing the pass. */
+int placement_split_basis(int streams_from, int user_set, int model_rows);
+
 /* Probe rounds auto takes at a cold start (device_setup's plan_fit). */
 #define PLACEMENT_PROBE_ROUNDS 3
 

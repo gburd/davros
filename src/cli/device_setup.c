@@ -2301,7 +2301,17 @@ static void moe_groups_save(const HostFfn *h, uint64_t key) {
  * (placement_split_rows), with a line saying so. streamed: --expert-stream,
  * under which prompt steps never stream. */
 static void moe_split_rows(ApiContext *ctx, const DeviceSetupOptions *o, int streamed) {
-    const int rows = placement_split_rows(ctx->moe_split.stream_rows, o->slots);
+    const HostFfn *h = &ctx->moe_split;
+    int l = 0;
+    while (l < h->cfg->n_layers && !h->layers[l]) l++;
+    const int mx = l < h->cfg->n_layers && h->w->expert_w13_quant_per_layer &&
+                   h->w->expert_w13_quant_per_layer[l] == GGUF_TYPE_MXFP4;
+    const int model_rows = dv_stream_rows_fixed(h->mc->num_experts, h->mc->num_experts_per_tok,
+                                                mx, 0);
+    const int basis = placement_split_basis(h->stream_rows, h->stream_asked != DV_STREAM_FIXED,
+                                            model_rows);
+    const int rows = placement_split_rows(basis, o->slots);
+    ctx->moe_pass_basis = basis;
     ctx->server_config.parallel_batch = rows;
     if (ctx->moe_split.stream_rows > 0)
         printf("[moe-split] steps of up to %d rows (prompt steps stream from %d rows; "

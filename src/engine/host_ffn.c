@@ -225,6 +225,7 @@ static int init_layers(HostFfn *h, const Config *cfg, const TransformerWeights *
     /* --expert-stream: a streamed prompt step would copy every expert of
      * a layer from the mapping, past the RAM cache the host reads. */
     h->stream_rows = moe_stream_cache(w) ? 0 : stream_rows_env();
+    h->stream_asked = h->stream_rows;
     h->ffn.stream_rows = &h->stream_rows;
     h->groups_rows = -1;
     h->ffn.groups_rows = &h->groups_rows;

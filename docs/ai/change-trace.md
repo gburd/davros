@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: the CUDA MoE split's stream count keyed by the GPU's host link (wip/w9-splitdec, row 5-278)
+
+- What: cu_dev_link reads the device's PCIe link (cudaDeviceGetPCIBusId, then the sysfs device
+  tree: max_link_speed and max_link_width of the function and each bridge above it, the minimum
+  of each); cu_stream_rows_link gives 128 rows on PCIe 5.0 x16 or wider, else the fixed count
+  (cu_stream_rows_fixed, at most 256). st_setup takes it for DV_STREAM_FIXED. The host's default
+  tokens a pass no longer follows the part's count: placement_split_basis gives
+  placement_split_rows the model's count by the shared rule (dv_stream_rows_fixed), or the
+  user's (DAVROS_MOE_STREAM_ROWS, HostFfn.stream_asked), or 0 when the part does not stream.
+  /v1/config's features.placement shows both: moe_stream_rows and moe_pass_basis.
+- Why: the streamed side of a host layer is near its fixed cost from 64 rows (thor: the fill and
+  copy, about 21-23 ms a layer), and the CPU's expert time per row is the same on every host
+  measured, so the crossover follows the link: thor (RTX PRO 4000, gen 5 x16) 128 rows for
+  Qwen3-30B-A3B and Qwen4-35B-A3B, floki's laptop RTX 3070 Ti and the A10G (gen 4) 256.
+- Caveats: the count sets which prompt steps run their experts on the GPU (the all-device
+  part's bits) and which on the CPU (the host's), so on a PCIe 5.0 x16 host steps of 128-255 rows
+  change from the CPU's results to the GPU's; any host still gives one configuration the same
+  results start after start (no timing decides it). Linux only: elsewhere, and for a virtual
+  GPU whose sysfs link reads "Unknown", the count stays the fixed one (NVML on Windows is the
+  shortcut's upgrade). The pass basis keeps every model's default pass where it was.
+- Affected: src/cuda/cu_model.c, include/cuda/cu_model.h, cu_compat.h, src/engine/placement.c,
+  include/engine/placement.h, host_ffn.h, host_ffn.c, src/cli/device_setup.c,
+  include/api/api_server.h, src/api/api_info.c, tests (test_cu_model's no-device checks and
+  part 20, test_placement, test_api_info, e2e_moe_split.sh).
+
 ### 2026-12-25: the --isolate-engine server reads encoder and reranker heads, not weights (wip/w9-iso4, row 2-44)
 
 - What: the lite load (model_load_set_lite()) now covers encoders and rerankers: after the

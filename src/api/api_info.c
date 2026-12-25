@@ -593,6 +593,15 @@ static char *config_json_here(const ApiContext *ctx) {
     /* The MoE split (--cpu-moe, --n-cpu-moe, auto): the layers whose routed
      * experts run on the CPU beside the GPU part; 0 without it. */
     jb_raw(&jb, ","); jb_key(&jb, "moe_cpu_layers"); jb_int(&jb, ctx ? ctx->moe_split_n : 0);
+    /* The rows from which its prompt steps stream the experts to the GPU
+     * (0: never; the device's rule, which reads the GPU's host link: row
+     * 5-278), and the count its default tokens a pass came from (the
+     * model's, so a fast link does not shrink the pass; 0 when
+     * --max-batched-tokens set it). The two differ on purpose. */
+    const int split = ctx && ctx->moe_split_n > 0;
+    jb_raw(&jb, ","); jb_key(&jb, "moe_stream_rows");
+    jb_int(&jb, split && ctx->moe_split.stream_rows > 0 ? ctx->moe_split.stream_rows : 0);
+    jb_raw(&jb, ","); jb_key(&jb, "moe_pass_basis"); jb_int(&jb, split ? ctx->moe_pass_basis : 0);
     /* Its cache of hot experts on the GPU (--moe-cache-mib), in MiB; 0: none. */
     jb_raw(&jb, ","); jb_key(&jb, "moe_cache_mib");
     jb_int(&jb, ctx ? (int)(ctx->moe_cache_bytes >> 20) : 0);

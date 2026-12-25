@@ -52,6 +52,7 @@ typedef struct {
      * count) unless DAVROS_MOE_STREAM_ROWS says otherwise (0: never, N, or
      * -1 measure); the device part writes what it uses. */
     int                       stream_rows;
+    int                       stream_asked;   /* stream_rows as init set it, before the part */
     /* ffn.groups_rows points here: -1 (the device measures) unless the
      * caller set a cached decision; the device writes what it uses. */
     int                       groups_rows;

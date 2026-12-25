@@ -132,6 +132,15 @@ unsigned long long cu_model_sx_picks(const CuModel *m);
  * (integrated) or not: dv_stream_rows_fixed, at most 256 (a streamed step
  * copies only the experts its rows pick). */
 int cu_stream_rows_fixed(int ne, int top_k, int mxfp4, int integrated);
+/* Row 5-278: the stream row count a part takes by default, from fixed
+ * (cu_stream_rows_fixed) and the device's host link (cu_dev_link: GT/s a
+ * lane and lanes, 0 when unknown): 128 on PCIe 5.0 x16 or wider, else
+ * fixed. */
+int cu_stream_rows_link(int fixed, int gts, int width);
+/* The device's PCIe link to the host, the slowest and narrowest of its own
+ * and the bridges' above it: GT/s a lane and lanes, both 0 when unknown
+ * (not Linux, a virtual device, an unreadable link). */
+void cu_dev_link(const CuDev *d, int *gts, int *width);
 /* Tests: arena bytes no piece took (0 when the count that sized it is
  * exact). */
 size_t cu_model_arena_unused(const CuModel *m);

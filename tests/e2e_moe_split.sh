@@ -150,6 +150,14 @@ PY
     esac
 }
 
+split_rows() {   # -> "moe_stream_rows moe_pass_basis slots"
+    curl -s "http://127.0.0.1:$PORT/v1/config" |
+        python3 -c 'import json,sys
+f = json.load(sys.stdin)["features"]
+p = f["placement"]
+print(p["moe_stream_rows"], p["moe_pass_basis"], f["parallel"]["slots"])'
+}
+
 placement() {   # -> "moe_cpu_layers gpu_layers"
     curl -s "http://127.0.0.1:$PORT/v1/config" |
         python3 -c 'import json,sys
@@ -177,6 +185,7 @@ if start_server --device "$DEV" --cpu-moe --metrics; then
     got=$(ask)
     pl=$(placement)
     pb=$(batch)
+    sr=$(split_rows)
     cpu_busy=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/metrics" |
         sed -n 's/^davros_device_busy_seconds_total{device="cpu0"} //p')
     [ -z "$ref" ] || lp_probe "$TMP/got_lp.json"
@@ -192,6 +201,18 @@ if start_server --device "$DEV" --cpu-moe --metrics; then
         fail "/metrics: cpu0 busy '${cpu_busy}' after a --cpu-moe request"
     fi
     rows=$(sed -n 's/^\[moe-split\] steps of up to \([0-9]*\) rows.*/\1/p' "$TMP/server.log")
+    # Row 5-278: the pass comes from the basis, which may differ from the stream rows (a PCIe
+    # 5.0 x16 GPU streams from 128 rows; the pass keeps the model's count).
+    read -r s_rows s_basis s_slots <<< "$sr"
+    want_pb=$(python3 -c "b = $s_basis; r = 2 * b if b > 0 else 256
+print(max(max(256, min(512, r)), $s_slots))")
+    log_sr=$(grep -m1 '^\[moe-split\] steps of up to' "$TMP/server.log" |
+        sed -n 's/.*prompt steps stream from \([0-9]*\) rows.*/\1/p')
+    if [ "$want_pb" = "$pb" ] && [ "${log_sr:-0}" = "$s_rows" ]; then
+        pass "/v1/config: moe_stream_rows $s_rows (as logged), basis $s_basis gives the pass $pb"
+    else
+        fail "/v1/config moe_stream_rows, moe_pass_basis, slots '$sr'; log '$log_sr'; pass '$pb'"
+    fi
     if [ -n "$rows" ] && [ "$rows" = "$pb" ] && [ "$rows" -ge 256 ] && [ "$rows" -le 512 ]; then
         pass "--cpu-moe without --parallel-batch: steps of $rows rows (/v1/config $pb)"
     else
