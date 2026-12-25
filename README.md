@@ -103,7 +103,7 @@ Tested end to end:
 | Phi-2, StarCoder2, Granite 3.x, OLMo 2, SmolLM3, Command R7B, Falcon-7B | GGUF (llama.cpp's converter); CPU; Granite 3.x and SmolLM3 also CUDA and Vulkan |
 | OLMoE, Granite 3.x MoE, Phi-3.5-MoE, Qwen1.5-MoE, Qwen2-57B-A14B | GGUF; CPU |
 | Mamba-2, Granite-4.0-H, Falcon-H1, Jamba Reasoning 3B | GGUF; CPU, one request at a time |
-| LFM2 | GGUF; CPU |
+| LFM2, LFM2.5 (dense) | GGUF; CPU; CUDA and Vulkan, whole on one GPU (no CPU/GPU layer split, row 5-310) |
 | RWKV-6, RWKV-7 (RWKV's own tokenizer) | GGUF; CPU, one request at a time |
 | Qwen3.5-MoE (Qwen3.5-35B-A3B), Qwen3.6-35B-A3B, Qwen3-Next (80B-A3B) | Q2_K, Q4_K_M (unsloth UD) GGUF; CPU; Qwen3.5/3.6-MoE also CUDA and Vulkan (whole on one GPU or as the MoE split) |
 | Qwen4-35B-A3B (Qwen3.8-Flash-Next: same arch, not run) | Q4_K_M GGUF; CPU; CUDA and Vulkan, whole on one GPU or as the MoE split (`--cpu-moe`, `--n-cpu-moe N`: 5.3 GB of an 8 GB card at a 4096-token context); context set by `--ctx-size` and the memory sizer |
