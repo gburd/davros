@@ -48,6 +48,19 @@ const char *dflash_check(const Config *dc, const TransformerWeights *dw, const C
     return NULL;
 }
 
+void dflash_context_copy(RunState *dst, const RunState *src, int n, const Config *cfg) {
+    /* inject_layer's layout: [layer][kv head][max_seq_len][head_dim]. */
+    const size_t hd = (size_t)src->qwen3moe_head_dim, rows = (size_t)n * hd;
+    for (int l = 0; l < cfg->n_layers; l++)
+        for (int h = 0; h < cfg->n_kv_heads; h++) {
+            const size_t at = (size_t)h * (size_t)src->max_seq_len * hd;
+            memcpy(dst->qwen3moe_key_cache[l] + at, src->qwen3moe_key_cache[l] + at,
+                   rows * sizeof(float));
+            memcpy(dst->qwen3moe_value_cache[l] + at, src->qwen3moe_value_cache[l] + at,
+                   rows * sizeof(float));
+        }
+}
+
 /* Layer l's K and V rows of n context rows (ctx [n][dim]) into each row's
  * cache at its position: K normed per head and rotated, V as projected. */
 static void inject_layer(const float *ctx, float *kb, float *vb, const int *pos_arr,

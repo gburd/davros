@@ -46,6 +46,11 @@ TernaryError dflash_inject(const float *taps, int tdim, const int *pos_arr,
                            const Config *cfg, const TransformerWeights *w, const MoEConfig *mc,
                            ThreadPool *tp);
 
+/* Copies the context rows of positions [0, n) of draft state src into dst
+ * (another state of the same draft config and max_seq_len): what
+ * dflash_inject wrote there, so dst drafts after them as src would. */
+void dflash_context_copy(RunState *dst, const RunState *src, int n, const Config *cfg);
+
 /* One block pass for each of n_blocks sessions: block b is the token
  * anchor[b] at position pos0[b] of states[b] and B - 1 mask tokens after
  * it, B the file's block size. drafts[b * (B - 1) + j] gets the argmax

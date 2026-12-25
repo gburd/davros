@@ -1629,6 +1629,60 @@ static void kvio_drain_idle(BatchCore *bc, int gi, int d) {
         atomic_store(&bc->holder[p], -1);
     }
 }
+
+/* The kinds of hidden-state draft (BatchCore.mtp): an MTP layer, or a
+ * DFlash block draft (transformer/dflash.h). */
+enum { MTP_NONE, MTP_QWEN4, MTP_NEXTN, MTP_DFLASH };
+
+static void ctx_flush(BatchCore *bc);
+
+/* A DFlash draft on the CPU, at the start of slot sl's job: the draft's
+ * context rows of the positions the job does not compute (a prefix-cache
+ * hit, or a preempted job's known rows), when sl's own draft context does
+ * not hold them. Another slot's may: the job's previous turn ran there (a
+ * finished job keeps its slot's draft context until the slot's next job),
+ * or a running job shares the prefix (the block-cache hit came from its
+ * blocks). An idle slot's draft state is swapped with sl's, so its
+ * context moves with no copy; a running slot's rows are copied. Without
+ * them df_process sees a job whose first row is past its context and
+ * drafts nothing for the whole job. */
+static void df_take_context(BatchCore *bc, Slot *sl) {
+    int nk;
+    const int *known = gen_session_known_tokens(&sl->job->g, &nk);
+    const int need = sl->job->g.step;
+    if (need <= 0 || need > nk || need > sl->ds->max_seq_len || sl->job->g.gp->spec_tokens <= 0)
+        return;
+    if (prefix_cache_match(&sl->dpc, known, need) == need) return;
+    /* The rows another slot's job queued (ctx_n) are not in its state yet. */
+    ctx_flush(bc);
+    Slot *from = NULL;
+    for (int i = 0; i < bc->opt.n_slots; i++) {
+        Slot *o = &bc->slots[i];
+        if (o == sl || prefix_cache_match(&o->dpc, known, need) != need) continue;
+        if (!o->job) {
+            from = o;
+            break;
+        }
+        if (!from) from = o;
+    }
+    if (!from) return;
+    if (!from->job) {
+        RunState *ds = sl->ds;
+        PrefixCache pc = sl->dpc;
+        sl->ds = from->ds;
+        sl->dpc = from->dpc;
+        from->ds = ds;
+        from->dpc = pc;
+        from->mtp_n = -1;   /* it counted the rows of the state it gave away */
+    } else {
+        run_state_kv_reserve(sl->ds, bc->opt.draft_cfg, need);
+        dflash_context_copy(sl->ds, from->ds, need, bc->opt.draft_cfg);
+        memcpy(sl->dpc.tokens, known, (size_t)need * sizeof(int));
+        sl->dpc.n = need;
+    }
+    sl->mtp_n = need;
+}
+
 static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     Slot *sl = &bc->slots[idx];
     sl->s->current_pos = 0;       /* every request is a fresh conversation */
@@ -1646,6 +1700,7 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     }
     sl->job = job;
     sl->admit_seq = ++bc->seq;
+    if (bc->mtp == MTP_DFLASH && !bc->opt.draft_on_part) df_take_context(bc, sl);
     /* Data mode: the slot's route. Pipeline: the group with fewer jobs. A
      * group plans its rows at its own boundary, so a job that joins a
      * group mid-step waits for the next. */
@@ -1844,10 +1899,6 @@ static struct {
     double end, consume, consume_cpu, boundary, plan, begin;
     long   steps, sampled;
 } g_st;
-
-/* The kinds of hidden-state draft (BatchCore.mtp): an MTP layer, or a
- * DFlash block draft (transformer/dflash.h). */
-enum { MTP_NONE, MTP_QWEN4, MTP_NEXTN, MTP_DFLASH };
 
 /* One session's rows of a step: gr->order[o]'s rows from row r, its wanted
  * rows' logits from the out-th packed row. */
@@ -2294,9 +2345,10 @@ static int df_context_holds(const Slot *sl, int pos) {
 /* After a step with a DFlash draft: the draft's KV gets the context rows of
  * every row each session kept (its prompt rows, its decode row and the
  * drafts it accepted), from the step's taps (df_taps). A session whose
- * context does not reach its first row (rows a prefix-cache hit took from
- * another slot's blocks, or a preempted job) starts over only at position
- * 0: until then it drafts nothing (mtp_n -1). A session whose request
+ * context does not reach its first row (on the CPU, no slot's draft
+ * context held the prefix a cache hit or a preempted job skipped; see
+ * df_take_context()) starts over only at position 0: until then it
+ * drafts nothing (mtp_n -1). A session whose request
  * never drafts (spec_tokens 0) gets no context rows: it never asks for a
  * block, and the context pass of a draft on the part runs on the device
  * between the target's steps. */

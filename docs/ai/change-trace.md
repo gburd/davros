@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: a CPU DFlash draft keeps drafting after a prefix-cache hit (wip/w9-small7, row 3-142)
+
+- What: batch_core.c's df_take_context(), at the start of each job with a CPU DFlash draft: when
+  the slot's draft context (Slot.dpc) does not hold the positions the job does not compute, the
+  draft state of the slot whose context does moves over (an idle slot's: its state is swapped with
+  this one's) or its rows are copied (a running slot's: dflash_context_copy()). Without it
+  df_process saw a job whose first row was past its context and drafted nothing for the job.
+- Why: the server's CPU core is paged, so its prompt cache is the block cache, and a hit's blocks
+  may be another slot's: two conversations served in turns land on each other's slots (a finished
+  job's slot keeps no prefix record, so the next job takes the first idle slot), and a request
+  sharing a running one's prefix hits that job's blocks. A returning turn on its own slot already
+  drafted (the slot keeps its draft context until its next job).
+- Not covered: a prefix whose draft context no slot holds (computed by a request that did not
+  draft, or a slot since reused), disk-store hits, and the device draft (row 3-134). The fix for
+  all of them is the draft's KV in the target's KV blocks, as row 3-141 does for the device
+  draft. MTP drafts (mtp_process) have no context check at all.
+- Check: test_gguf_loader_checks dfc_cache_hits (a 2-slot paged CPU core, the DFlash fixture):
+  turn 2 on its own slot, on the other conversation's slot, and beside its running turn 1 each
+  starts past the hit, drafts, and writes the text it writes without drafts. With
+  df_take_context() off the last two draft nothing; with the swap or the copy skipped, its case.
+  test_dflash_draft_matches_reference: copied rows give their source's logits.
+- Affected: src/engine/batch_core.c, src/transformer/dflash.c, include/transformer/dflash.h,
+  tests/test_gguf_loader_checks.c, CHANGELOG.md.
+
 ### 2026-12-25: the release check compares the released binary with a native build (wip/w9-small7, row 4-59)
 
 - What: tools/release/check-pkg.sh's new `dist` format (ubuntu:22.04, the image the glibc tarball

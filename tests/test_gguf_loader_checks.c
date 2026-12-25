@@ -1762,6 +1762,21 @@ static void test_dflash_draft_matches_reference(void) {
                             NULL, &lg[0][0], one) == TN_OK;
         TEST_ASSERT(ok && memcmp(one, drafts + (DFB - 1), sizeof(one)) == 0,
                     "a sequence alone drafts what it drafts beside another");
+        /* Row 3-142: sequence 1's context rows copied into the state that
+         * held sequence 0's give its block sequence 1's logits, which that
+         * state's own rows do not. */
+        static float l1[(DFB - 1) * DFV], l0[(DFB - 1) * DFV];
+        memcpy(l1, &lg[0][0], sizeof(l1));
+        RunState *cst = &s[0];
+        ok = ok && dflash_propose(&anchor[1], &pos0[1], &want[1], &cst, 1, &sbb, &L.cfg, &bw,
+                                  &L.mc, NULL, &lg[0][0], one) == TN_OK;
+        memcpy(l0, &lg[0][0], sizeof(l0));
+        dflash_context_copy(cst, &s[1], NP, &L.cfg);
+        ok = ok && dflash_propose(&anchor[1], &pos0[1], &want[1], &cst, 1, &sbb, &L.cfg, &bw,
+                                  &L.mc, NULL, &lg[0][0], one) == TN_OK;
+        TEST_ASSERT(ok && memcmp(l0, l1, sizeof(l1)) != 0 &&
+                        memcmp(&lg[0][0], l1, sizeof(l1)) == 0,
+                    "copied context rows give the logits of the rows they were copied from");
     }
     for (int b = 0; b < NB; b++) run_state_free_model(&s[b], &L.cfg, &L.mc);
     spec_batch_scratch_free(&sb);
@@ -1999,6 +2014,119 @@ static void dfc_check_slow(BatchCore *bc) {
                                         "depth 0 (a step's time holds its block pass)");
 }
 
+/* Row 3-142: a DFlash draft on a CPU core without parts, paged as the
+ * server's is, for a job a prefix-cache hit starts past its first rows.
+ * A conversation's turn 1 is DFH_P prompt tokens, its turn 2 the same and
+ * DFH_X more; conversations differ from their first token on. */
+enum { DFH_P = 12, DFH_X = 4, DFH_T = 16 };
+typedef struct {
+    BatchCoreJob     job;
+    GenerationParams gp;
+    GenerationStats  st;
+    atomic_int       ab;
+    int              ids[DFH_P + DFH_X], pieces, done;
+    char             text[DFCT * 4];
+} DfhJob;
+
+static void dfh_init(DfhJob *j, int conv, int turn, int max_tokens, int spec) {
+    free(j->job.out);
+    memset(j, 0, sizeof(*j));
+    const int n = DFH_P + (turn > 1 ? DFH_X : 0);
+    for (int p = 0; p < n; p++) j->ids[p] = 1 + (conv + 3 * p + (p >= DFH_P)) % (DFV - 1);
+    gen_params_default(&j->gp);
+    j->gp.prompt_ids = j->ids;
+    j->gp.n_prompt_ids = n;
+    j->gp.max_tokens = max_tokens;
+    j->gp.ignore_eos = true;
+    j->gp.sampler.temperature = 0.0f;
+    j->gp.spec_tokens = spec;
+    j->gp.stats = &j->st;
+    j->job.prompt = "";
+    j->job.gp = &j->gp;
+    j->job.abort = &j->ab;
+    j->job.use_cache = 1;
+}
+
+/* One iteration of bc: the pieces of the n jobs js, and which finished. */
+static void dfh_iter(BatchCore *bc, DfhJob *const *js, int n) {
+    batch_core_iterate(bc);
+    for (int i = 0; i < n; i++) {
+        BatchCoreJob *b = &js[i]->job;
+        for (size_t p = 0; p < b->out_len; p += strlen(b->out + p) + 1, js[i]->pieces++)
+            dfc_piece(b->out + p, js[i]->text);
+        b->out_len = b->out_pieces = 0;
+    }
+    for (BatchCoreJob *d; (d = batch_core_take_done(bc)) != NULL;)
+        for (int i = 0; i < n; i++) js[i]->done |= d == &js[i]->job;
+}
+
+/* Case 0: two conversations' turn 1 side by side, on slots 0 and 1, then
+ * conversation 0's turn 2 alone, on its own slot, whose draft context its
+ * turn 1 left. Case 1: conversation 1's turn 2 instead, which takes the
+ * first idle slot, conversation 0's. Case 2: a turn 2 that starts while its
+ * turn 1 (8 tokens) runs, from that job's blocks. Each turn 2 is the first
+ * job its core runs alone, so the spec policy tries every depth on its
+ * first steps: it must start past the hit, draft, and write the text it
+ * writes without drafts. (Which drafts the toy model keeps is chance: the
+ * copied rows are checked in test_dflash_draft_matches_reference.) */
+static void dfc_cache_hits(LoadedModel *M, LoadedModel *Dm, Tokenizer *tok, ThreadPool *tp) {
+    static const char *const what[3] = { "its own slot", "the other conversation's slot",
+                                         "beside its running turn 1" };
+    static DfhJob a1, b1, t2, plain;
+    for (int c = 0; c < 3; c++) {
+        PrefixCache pc;
+        prefix_cache_init(&pc, M->state->max_seq_len);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = 2; o.max_batch_rows = 16; o.groups = 1; o.kv_block_size = 4;
+        o.spec_tokens = DFB - 1;
+        o.draft_cfg = &Dm->config; o.draft_w = &Dm->weights; o.draft_mc = &Dm->moe_config;
+        BatchCore *bc = batch_core_create(&M->config, &M->weights, M->state, &pc, NULL,
+                                          &M->moe_config, tok, tp, &o);
+        TEST_ASSERT(bc != NULL, "a paged CPU batch core with a DFlash draft");
+        if (!bc) { prefix_cache_free(&pc); continue; }
+        DfhJob *js[3] = { &a1, &b1, &t2 };
+        dfh_init(&a1, 0, 1, c < 2 ? DFH_T : 8, DFB - 1);
+        dfh_init(&b1, 1, 1, DFH_T, DFB - 1);
+        dfh_init(&t2, c == 1, 2, DFH_T, DFB - 1);
+        batch_core_add(bc, &a1.job);
+        if (c < 2) {
+            batch_core_add(bc, &b1.job);
+            for (int it = 0; !(a1.done && b1.done) && it < 10000; it++) dfh_iter(bc, js, 2);
+        } else {
+            b1.done = 1;
+            for (int it = 0; a1.pieces == 0 && it < 10000; it++) dfh_iter(bc, js, 1);
+            batch_core_add(bc, &t2.job);
+            for (int it = 0; t2.pieces == 0 && it < 10000; it++) dfh_iter(bc, js, 3);
+            TEST_ASSERT(!a1.done, "turn 1 still runs when turn 2 starts");
+            for (int it = 0; !a1.done && it < 10000; it++) dfh_iter(bc, js, 3);
+        }
+        const long long p0 = batch_core_spec_proposed(bc), a0 = batch_core_spec_accepted(bc);
+        if (c < 2) batch_core_add(bc, &t2.job);
+        for (int it = 0; !t2.done && it < 10000; it++) dfh_iter(bc, js, 3);
+        const long long prop = batch_core_spec_proposed(bc) - p0;
+        const long long acc = batch_core_spec_accepted(bc) - a0;
+        dfh_init(&plain, c == 1, 2, DFH_T, 0);
+        plain.job.use_cache = 0;
+        DfhJob *pj[1] = { &plain };
+        batch_core_add(bc, &plain.job);
+        for (int it = 0; !plain.done && it < 10000; it++) dfh_iter(bc, pj, 1);
+        printf("    DFlash after a cache hit, on %s: %d cached, %lld drafts, %lld kept\n", what[c],
+               t2.st.cached_tokens, prop, acc);
+        TEST_ASSERT(a1.done && b1.done && t2.done && plain.done, "every request finishes");
+        TEST_ASSERT(t2.st.cached_tokens >= DFH_P - 4, "turn 2 starts past a prefix-cache hit");
+        TEST_ASSERT(prop > 0 && acc <= prop, "turn 2 drafts after the hit");
+        TEST_ASSERT(strcmp(t2.text, plain.text) == 0, "turn 2 writes its text without drafts");
+        batch_core_destroy(bc);
+        prefix_cache_free(&pc);
+    }
+    DfhJob *all[4] = { &a1, &b1, &t2, &plain };
+    for (int i = 0; i < 4; i++) {
+        free(all[i]->job.out);
+        all[i]->job.out = NULL;
+    }
+}
+
 static void dflash_beside_a_part(int slow) {
     /* The target: build_llama's shape at DFT wide, 3 layers (the draft taps
      * layers 1 and 2), an F32 file loaded as a server loads it. */
@@ -2219,6 +2347,7 @@ static void dflash_beside_a_part(int slow) {
         batch_core_destroy(bc);
         prefix_cache_free(&pc);
     }
+    if (loaded && !slow) dfc_cache_hits(&M, &Dm, &tok, tp);
     if (part) cpu->part_free(part);
     if (dev) cpu->close(dev);
     cpu_backend_set_pool(NULL);
