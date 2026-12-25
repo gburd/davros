@@ -208,6 +208,14 @@ static int moe_tiles(int E, int ne) {
  * took 12x that (302 ms at 1e9, 2026-12-10), so the bound keeps a margin for it. */
 #define MOE_MM_DISPATCH_FMAS 5e8
 
+/* The same for matmul_q8 on a device whose integer dots are emulated (vk_idot_emulated, so
+ * only with DAVROS_VK_IDOT=1: the tests on llvmpipe and on a UHD 630), counting its tiles'
+ * padded multiply-adds. On a UHD 630 SmolLM2-135M's head (49152 x 576) at 24 rows, one
+ * dispatch of 768 64-row tiles, took 0.47-0.63 s on a loaded host (2026-12-25), and i915
+ * reset the context in about 1 of 3 runs (row 5-312): the emulated dots run about 2e9 a
+ * second there, so ~0.1 s a dispatch. */
+#define Q8MM_EMU_DISPATCH_FMAS 2e8
+
 /* The multiply-adds of one submit on a device whose memory is the host's (an integrated GPU,
  * llvmpipe), at most (but one cut unit: a layer's attention half, its FFN half, or one
  * classifier pass): record_step submits and waits before a unit that would pass it. i915
@@ -561,6 +569,7 @@ struct VkModel {
     int kq_probed[2];                     /* Q4_K's, Q5_K's: layer * 7 + projection timed, or -1 */
     uint32_t kq_epi;                      /* matmul_kq_cm's EPI: vk_kq_epi() */
     uint32_t q8mm_bm, q8mm_bn;            /* its tile: weight rows x input rows */
+    int      q8mm_split;                  /* matmul_q8 on emulated dots: dispatches split (mm) */
     VkPipe *p_attn_rows;                  /* NULL for head widths other than 64 and 128 */
     VkPipe *p_attn_s, *p_attn_gqa_s;      /* kind 1 layers' attn and attn_gqa (Gemma 4); or NULL */
     VkPipe *p_scale;                      /* scale.comp */
@@ -2755,6 +2764,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                 m->p_matmul_q8 = vk_pipe_new(vk, VKS_MATMUL_Q8, VKS_MATMUL_Q8_LEN, 48, q8mm, 4);
                 vk_pipe_set_name(m->p_matmul_q8, "matmul_q8");
                 if (!m->p_matmul_q8) FAIL("could not create the integer-dot pipelines");
+                m->q8mm_split = vk_idot_emulated(vk);
                 if (!getenv("DAVROS_VK_MV_Q8_ROWS") && m->mv_rows_q8 > MVQ_ROWS_Q8MM)
                     m->mv_rows_q8 = MVQ_ROWS_Q8MM;
             }
@@ -4018,7 +4028,17 @@ static void mm(VkModel *m, VkBuf *w, int wt, VkBuf *x, VkBuf *out, int n, int d,
         if (wt == WT_Q6K && m->p_matmul_kq_cm[2] && gx * gy >= KQ_WIDE_WGS)
             pp = m->p_matmul_kq_cm[2];
         p.x = vk_buf_addr(m->xq);
-        vk_dispatch(m->vk, pp, &p, gx, gy, 1);
+        /* matmul_q8 on emulated integer dots: its weight-row tiles over dispatches of at
+         * most Q8MM_EMU_DISPATCH_FMAS (p.pad: the first tile). */
+        uint32_t step = gx;
+        if (pp == m->p_matmul_q8 && m->q8mm_split) {
+            const double per = (double)m->q8mm_bm * m->q8mm_bn * gy * (double)n;
+            step = per >= Q8MM_EMU_DISPATCH_FMAS ? 1u : (uint32_t)(Q8MM_EMU_DISPATCH_FMAS / per);
+        }
+        for (uint32_t x0 = 0; x0 < gx; x0 += step) {
+            p.pad = x0;
+            vk_dispatch(m->vk, pp, &p, gx - x0 < step ? gx - x0 : step, gy, 1);
+        }
         break;
     }
     case MM_VEC:

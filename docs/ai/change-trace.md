@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: matmul_q8 on emulated integer dots splits its dispatches (wip/w9-small7, row 5-312)
+
+- What: on a device whose integer dots are emulated (vk_idot_emulated(): on only by
+  DAVROS_VK_IDOT=1, so the tests on llvmpipe and on a UHD 630), mm's matmul_q8 runs its
+  weight-row tiles over dispatches of at most Q8MM_EMU_DISPATCH_FMAS (2e8) padded multiply-adds,
+  each from tile `wt0` (matmul_q8.comp's push constant, the spare word). Each output's sum stays
+  in one workgroup in the same order, so the bits do not change (test_vk_ops: one tile a dispatch
+  has the unsplit bits).
+- Why: test_vk_model part 7b's forced matmul_q8 24-row step on a UHD 630 failed in about 1 run
+  in 3 (vk_model_forward non-zero, KL NaN): the head's dispatch (49152 x 576, 768 tiles) ran
+  0.47-0.63 s on a loaded arnold, and i915 resets a context that does not yield within
+  rcs0's preempt_timeout_ms (640) once another context wants the engine (dmesg: "Resetting rcs0
+  for preemption time out", then GPU HANG ecode 9:1:8ed17ff2). A timeout, not a shader fault: the
+  matvec_q8 path's longest dispatch in the same step is 44-55 ms. After the split the longest
+  matmul_q8 dispatch is 109 ms.
+- Affected: src/gpu/shaders/matmul_q8.comp, src/gpu/vk.c, include/gpu/vk.h, src/gpu/vk_model.c,
+  tests/test_vk_ops.c.
+
 ### 2026-12-25: a CPU DFlash draft keeps drafting after a prefix-cache hit (wip/w9-small7, row 3-142)
 
 - What: batch_core.c's df_take_context(), at the start of each job with a CPU DFlash draft: when

@@ -65,6 +65,9 @@ int    vk_has_coopmat_s8(const VkCtx *c);
  * driver reports 4x8-bit signed dots as accelerated (DAVROS_VK_IDOT=1: also
  * where they are not; =0: off). */
 int    vk_has_idot(const VkCtx *c);
+/* 1 when vk_has_idot is 1 only by DAVROS_VK_IDOT=1: the driver emulates
+ * the dots (llvmpipe, i915 on a UHD 630), several times slower. */
+int    vk_idot_emulated(const VkCtx *c);
 /* Why vk_has_coopmat, vk_has_coopmat_s8 or vk_has_idot (which: VK_WHY_*)
  * is 0: "device" (the device or driver lacks it) or the environment
  * variable that turned it off; NULL when it is 1. */

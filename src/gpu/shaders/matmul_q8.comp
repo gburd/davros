@@ -22,7 +22,9 @@
 // Weights as vk_model.c uploads Q8_0: [d][n] int8 quants, then [d][n / 32]
 // f16 scales. Activations at p.x as quant_q8.comp writes them: [rows][n]
 // int8, then [rows][n / 32] f32 scales. n % 32 == 0. Dispatch:
-// (ceil(d / BM), ceil(rows / BN)).
+// (ceil(d / BM), ceil(rows / BN)), or that grid's weight-row tiles over
+// several dispatches, each from tile wt0 (vk_model.c's mm on a slow device):
+// a tile's outputs do not depend on the dispatch that runs it.
 #extension GL_EXT_spirv_intrinsics : require
 #include "common.glsl"
 layout(local_size_x_id = 0) in;               // LOCAL = 256 (the thread layout below)
@@ -39,6 +41,7 @@ layout(push_constant, scalar) uniform P {
     uint64_t w, x, out_;
     uint n, d, rows, wtype;
     uint accumulate;
+    uint wt0;           // the dispatch's first weight-row tile (0: the whole grid)
 } p;
 
 const uint TI = BM / 16u, TC = BN / 16u;   // weight rows and input rows per thread
@@ -60,7 +63,7 @@ int dot32(uvec4 a0, uvec4 a1, uvec4 b0, uvec4 b1) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x, tx = lid % 16u, ty = lid / 16u;
-    uint j0 = gl_WorkGroupID.x * BM, r0 = gl_WorkGroupID.y * BN;
+    uint j0 = (p.wt0 + gl_WorkGroupID.x) * BM, r0 = gl_WorkGroupID.y * BN;
     uint nb = p.n / 32u;
     uint64_t wsc = p.w + uint64_t(p.d) * p.n, xsc = p.x + uint64_t(p.rows) * p.n;
     precise float acc[TC][TI];

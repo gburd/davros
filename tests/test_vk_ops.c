@@ -979,6 +979,8 @@ static void test_head_copy(VkCtx *vk, VkPipe *pv, uint32_t rpw) {
  * returns 1 + the count of codes further off). Returns relative L2 error. The
  * data comes from seed: the first rows of x, and w, are the same for any
  * row count. keep (rows x d floats, may be NULL) gets the output. */
+static int g_q8_split;   /* run_q8_wt: weight-row tiles a dispatch, 0: one dispatch */
+
 static double run_q8_wt(VkCtx *vk, VkPipe *pq, VkPipe *pv, int wt, uint32_t per_wg, uint32_t bn,
                         int n, int d, int rows, int acc, uint32_t seed, float *keep) {
     rng = seed;
@@ -1009,8 +1011,15 @@ static double run_q8_wt(VkCtx *vk, VkPipe *pq, VkPipe *pv, int wt, uint32_t per_
     vk_begin(vk);
     vk_dispatch(vk, pq, &pqc, ((uint32_t)(rows * n / 32) + 255) / 256, 1, 1);
     vk_barrier(vk);
-    vk_dispatch(vk, pv, &p, ((uint32_t)d + per_wg - 1) / per_wg,
-                bn ? ((uint32_t)rows + bn - 1) / bn : 1, 1);
+    /* g_q8_split > 0: the grid's weight-row tiles over dispatches of that
+     * many (p.pad: the first tile), as vk_model.c's mm on emulated dots. */
+    const uint32_t gx = ((uint32_t)d + per_wg - 1) / per_wg;
+    const uint32_t gy = bn ? ((uint32_t)rows + bn - 1) / bn : 1;
+    const uint32_t step = g_q8_split > 0 ? (uint32_t)g_q8_split : gx;
+    for (uint32_t x0 = 0; x0 < gx; x0 += step) {
+        p.pad = x0;
+        vk_dispatch(vk, pv, &p, gx - x0 < step ? gx - x0 : step, gy, 1);
+    }
     vk_submit_wait(vk);
     vk_download(vk, bo, 0, o, (size_t)rows * d * 4);
     if (keep) memcpy(keep, o, (size_t)rows * d * 4);
@@ -1201,6 +1210,12 @@ static void test_matmul_q8(VkCtx *vk, VkPipe *pq) {
     run_q8(vk, pq, pm, 64, 64, n, d, 200, 0, 5151u, o200);
     TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0,
                 "matmul_q8: a 70-row step gives the 200-row step's bits");
+    /* Row 5-312: the 200-row step's 3 weight-row tiles one dispatch at a time. */
+    g_q8_split = 1;
+    run_q8(vk, pq, pm, 64, 64, n, d, 70, 0, 5151u, o70);
+    g_q8_split = 0;
+    TEST_ASSERT(memcmp(o70, o200, (size_t)70 * d * 4) == 0,
+                "matmul_q8: a step split into one dispatch a weight-row tile has its bits");
     free(o70); free(o200);
     vk_pipe_free(vk, pm);
 }

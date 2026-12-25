@@ -127,6 +127,7 @@ struct VkCtx {
     int              coopmat;       /* 16x16x16 f16 x f16 -> f32 subgroup matrices, subgroups of 32 */
     int              coopmat_s8;    /* also 16x16x32 s8 x s8 -> s32 (matmul_q8_cm.comp) */
     int              idot;          /* 4x8-bit packed integer dot products (matvec_q8.comp) */
+    int              idot_emulated; /* idot on, though the driver does not accelerate them */
     /* Why coopmat, coopmat_s8 and idot are off (vk_kernel_why); NULL: on. */
     const char      *cm_why, *cm8_why, *idot_why;
     int              q5k_env;       /* DAVROS_VK_Q5K at vk_open: 1 native, 0 q8, -1 unset */
@@ -468,8 +469,9 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
         VkPhysicalDeviceProperties2 pp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pid, { 0 } };
         vkGetPhysicalDeviceProperties2(c->phys, &pp);
         const char *ie = getenv("DAVROS_VK_IDOT");
-        c->idot = ie && ie[0] == '0' ? 0 : ie && ie[0] == '1' ? 1
-                : pid.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
+        const int fast = pid.integerDotProduct4x8BitPackedSignedAccelerated == VK_TRUE;
+        c->idot = ie && ie[0] == '0' ? 0 : ie && ie[0] == '1' ? 1 : fast;
+        c->idot_emulated = c->idot && !fast;
         if (!c->idot) c->idot_why = ie && ie[0] == '0' ? "DAVROS_VK_IDOT" : "device";
     } else {
         c->idot_why = "device";
@@ -708,6 +710,7 @@ uint32_t vk_subgroup_size(const VkCtx *c) { return c ? c->subgroup : 0; }
 int vk_has_coopmat(const VkCtx *c) { return c && c->coopmat; }
 int vk_has_coopmat_s8(const VkCtx *c) { return c && c->coopmat_s8; }
 int vk_has_idot(const VkCtx *c) { return c && c->idot; }
+int vk_idot_emulated(const VkCtx *c) { return c && c->idot_emulated; }
 const char *vk_kernel_why(const VkCtx *c, int which) {
     if (!c) return "device";
     return which == VK_WHY_COOPMAT ? c->cm_why : which == VK_WHY_COOPMAT_S8 ? c->cm8_why
