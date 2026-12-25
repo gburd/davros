@@ -81,6 +81,17 @@ void   vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max);
 size_t vk_device_local_bytes(const VkCtx *c);
 /* maxComputeSharedMemorySize: bytes of shared memory a workgroup may use. */
 uint32_t vk_shared_bytes(const VkCtx *c);
+/* The largest buffer a part on c plans on (its KV splits past it): the smaller of the
+ * advisory maxMemoryAllocationSize and the hard maxBufferSize, and in *why that limit's name.
+ * NB: vk_buf_new still asks the driver for a buffer between the two (lavapipe makes them). */
+size_t vk_max_buffer(const VkCtx *c, const char **why);
+/* The hard limit: vk_buf_new returns NULL past it without asking the driver (maxBufferSize;
+ * SIZE_MAX without VK_KHR_maintenance4), and in *why its name. */
+size_t vk_max_buffer_hard(const VkCtx *c, const char **why);
+/* The largest buffer vk_buf_new could not make on c since the last call, refused past
+ * vk_max_buffer_hard (*hard 1) or failed by the driver past vk_max_buffer (*hard 0), or 0;
+ * clears it. A failure below vk_max_buffer is not counted: free memory is then the reason. */
+size_t vk_buf_too_big(VkCtx *c, int *hard);
 
 /* Lists devices on stderr-style lines into buf: "i: name (type)". */
 int    vk_list_devices(char *buf, size_t cap);
@@ -104,16 +115,18 @@ void  *vk_buf_map(VkBuf *b);               /* host_visible buffers only */
 int vk_upload(VkCtx *c, VkBuf *dst, size_t dst_off, const void *src, size_t bytes);
 int vk_download(VkCtx *c, const VkBuf *src, size_t src_off, void *dst, size_t bytes);
 
-/* A run of bytes of a device buffer: [off, off + bytes). */
+/* A run of bytes of a device buffer: [off, off + bytes) of buf, or of
+ * vk_runs_io's buf when buf is NULL. */
 typedef struct {
     size_t off, bytes;
+    VkBuf *buf;
 } VkRun;
 
-/* Moves runs[0 .. n) of buf from or to host, where they lie packed in run
- * order (run i at the sum of the earlier runs' bytes): down (up 0) into
- * host, or up from it. Blocking, through the staging buffer, one submit
- * per staging buffer's worth of runs however many there are. Returns 0 or
- * -1. */
+/* Moves runs[0 .. n) of buf (or each run's own buffer) from or to host,
+ * where they lie packed in run order (run i at the sum of the earlier
+ * runs' bytes): down (up 0) into host, or up from it. Blocking, through the
+ * staging buffer, one submit per staging buffer's worth of runs however
+ * many there are. Returns 0 or -1. */
 int vk_runs_io(VkCtx *c, VkBuf *buf, const VkRun *runs, size_t n, void *host, int up);
 
 /* A compute pipeline from SPIR-V words; push_bytes is the push-constant size

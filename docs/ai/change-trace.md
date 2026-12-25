@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: a Vulkan part's KV in several buffers past the device's largest (wip/w9-vkbuf, row 5-283)
+
+- What: vk.c reads two buffer limits at open: maxBufferSize (VK_KHR_maintenance4 where listed),
+  a hard limit (vk_max_buffer_hard), and the smaller of it and maxMemoryAllocationSize, the
+  limit a part plans on (vk_max_buffer). vk_buf_new refuses a buffer past the hard limit
+  without asking the driver; between the two it asks, as before. A buffer it could not make
+  past either limit is remembered (vk_buf_too_big), so vk_model_create_split's failure names
+  the limit. vk_model_create_split splits the KV (K, V, and the 8-bit scales) into kv_nb
+  buffers of 2^kv_shift blocks (kv_split, kv_alloc) where one would pass vk_max_buffer; the KV
+  shaders (kv_store, attn, attn_gqa, attn_rows, attn_sel, attn_mla) take a KV_SPLIT
+  specialization constant and, when it is set, find a block's buffer in a table of addresses
+  (common.glsl kv_buf, kv_local). The constant is passed only when the KV splits, so a part
+  whose KV fits one buffer builds exactly its old pipelines. kv_block_copy, kv_read and
+  kv_write (VkRun.buf) cross buffers. DAVROS_VK_MAX_BUFFER and DAVROS_VK_MAX_BUFFER_HARD (bytes)
+  lower the two limits for tests.
+- Why: one K and one V buffer for all slots passed the device's largest buffer at a model's
+  default context with --parallel 2+ (Qwen3-0.9B: 2.35 GB a slot at 40960). llvmpipe (2 GiB
+  allocations) refused it and the server exited "out of device memory" with memory free; the
+  UHD 630's ANV made a 9.4 GB buffer past its 4 GiB maxBufferSize (invalid usage). The two
+  limits differ in kind: past maxBufferSize a buffer is invalid usage, past
+  maxMemoryAllocationSize an allocation "may" fail (lavapipe makes them up to 4 GiB), so only
+  the first refuses; the KV splits at the smaller since a split costs nothing.
+  maxStorageBufferRange does not apply: the shaders reach buffers by device address.
+- Affected: src/gpu/vk.c, include/gpu/vk.h, src/gpu/vk_model.c, include/gpu/vk_model.h,
+  src/gpu/shaders/{common.glsl,kv_store,attn,attn_gqa,attn_rows,attn_sel,attn_mla}.comp,
+  tests/test_vk_model.c (part 23b), tests/test_vk_ops.c (test_buf_limit).
+
 ### 2026-12-25: matmul_q8 on emulated integer dots splits its dispatches (wip/w9-small7, row 5-312)
 
 - What: on a device whose integer dots are emulated (vk_idot_emulated(): on only by

@@ -17,6 +17,7 @@ layout(constant_id = 2) const uint HD = 64;
 // Gemma 2's attention soft-cap (2026-12-21): a score s becomes CAP tanh(s / CAP) after the scale,
 // qwen3moe_attention.c's order; CAP 0 (the default) leaves scores as they are.
 layout(constant_id = 3) const float CAP = 0.0;
+layout(constant_id = 4) const uint KV_SPLIT = 0u;   // the KV's buffers (common.glsl kv_buf)
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, tbl, out_;   // tbl: the step's block tables (common.glsl)
     // window: a sliding layer's, the last `window` positions (0 = all), in the head
@@ -87,14 +88,20 @@ void main() {
             // The block's rows are one sequence's: row r0's table serves them all. A position
             // past the tile reads the tile's first instead (its table entry is valid).
             uint tk = t < nt ? t0 + t : t0;
-            uint64_t kbase = kv_head_base(kv_block(p.tbl, r0, tk), p.pos_elems, p.kv_ofs, kvh, HD);
-            Ks[e] = t < nt ? kv_k4(p.kc + kbase * esz, p.kcs + kbase / 16u, d,
+            uint kblk = kv_block(p.tbl, r0, tk);
+            uint64_t kbase = kv_head_base(kv_local(kblk, KV_SPLIT), p.pos_elems, p.kv_ofs, kvh,
+                                          HD);
+            uint64_t ksb = KVT == KV_Q8 ? kv_buf(p.kcs, kblk, KV_SPLIT) + kbase / 16u : 0ul;
+            Ks[e] = t < nt ? kv_k4(kv_buf(p.kc, kblk, KV_SPLIT) + kbase * esz, ksb, d,
                                    tk % KV_BS, KV_BS, KVT)
                            : vec4(0.0);
             uint t2 = e / H4, d2 = e % H4;
             uint tv = t2 < nt ? t0 + t2 : t0;
-            uint64_t vbase = kv_head_base(kv_block(p.tbl, r0, tv), p.pos_elems, p.kv_ofs, kvh, HD);
-            Vs[e] = t2 < nt ? kv_v4(p.vc + vbase * esz, p.vcs + vbase / 16u, d2,
+            uint vblk = kv_block(p.tbl, r0, tv);
+            uint64_t vbase = kv_head_base(kv_local(vblk, KV_SPLIT), p.pos_elems, p.kv_ofs, kvh,
+                                          HD);
+            uint64_t vsb = KVT == KV_Q8 ? kv_buf(p.vcs, vblk, KV_SPLIT) + vbase / 16u : 0ul;
+            Vs[e] = t2 < nt ? kv_v4(kv_buf(p.vc, vblk, KV_SPLIT) + vbase * esz, vsb, d2,
                                     tv % KV_BS, H4, KVT)
                             : vec4(0.0);
         }

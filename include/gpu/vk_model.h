@@ -162,6 +162,9 @@ void vk_model_free(VkModel *m);
 void vk_model_set_tables(VkModel *m, const int *const *table);
 /* The blocks a model made with kv_blocks > 0 holds; 0 for the fixed table. */
 int vk_model_kv_blocks(const VkModel *m);
+/* The buffers each of the model's KV arrays takes: 1, or more where one would pass the
+ * device's largest buffer (vk_max_buffer); 0 for NULL. */
+int vk_model_kv_buffers(const VkModel *m);
 /* Copies block src's rows into block dst of a paged model (DvBackendOps kv_block_copy,
  * the first n positions of which a copy-on-write reads), blocking. 0 or -1. */
 int vk_model_kv_block_copy(VkModel *m, int src, int dst, int n);

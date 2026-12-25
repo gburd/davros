@@ -81,6 +81,21 @@ uint64_t kv_head_base(uint blk, uint pos_elems, uint kv_ofs, uint h, uint hd) {
     return (uint64_t(blk) * pos_elems + kv_ofs + h * hd) * KV_BS;
 }
 
+// A KV array in several buffers (vk_model.c kv_split; the KV shaders' KV_SPLIT spec constant,
+// passed as split): split 0, the array is one buffer and a is its address; split s > 0, it is
+// buffers of 2^(s - 1) blocks each and a is the address of their addresses, in block order.
+// Block blk is then block kv_local(blk) of buffer kv_buf(a, blk): kv_head_base takes the
+// local block, and the offset it gives is from kv_buf's address.
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer U64Buf { uint64_t v[]; };
+uint kv_local(uint blk, uint split) {
+    if (split == 0u) return blk;
+    return blk & ((1u << (split - 1u)) - 1u);
+}
+uint64_t kv_buf(uint64_t a, uint blk, uint split) {
+    if (split == 0u) return a;
+    return U64Buf(a).v[blk >> (split - 1u)];
+}
+
 // Workgroup-wide sum / max of v (every invocation gets the result). One
 // partial per subgroup goes to shared memory; every invocation then adds
 // all partials (gl_NumSubgroups <= 64: a 256-wide group with subgroups of 4

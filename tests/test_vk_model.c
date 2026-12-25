@@ -2710,6 +2710,236 @@ static void part23_paged(VkCtx *vk, LoadedModel *M) {
     free(out[1]);
 }
 
+/* A context on the test's device opened with the advisory and hard buffer limits lowered
+ * (DAVROS_VK_MAX_BUFFER and DAVROS_VK_MAX_BUFFER_HARD, read at vk_open; a NULL leaves one
+ * as the device's), or NULL. */
+static VkCtx *open_limited(const char *adv, const char *hard, char *err, size_t err_cap) {
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    if (adv) setenv("DAVROS_VK_MAX_BUFFER", adv, 1);
+    if (hard) setenv("DAVROS_VK_MAX_BUFFER_HARD", hard, 1);
+    VkCtx *c = vk_open(dv ? atoi(dv) : -1, err, err_cap);
+    unsetenv("DAVROS_VK_MAX_BUFFER");
+    unsetenv("DAVROS_VK_MAX_BUFFER_HARD");
+    return c;
+}
+
+/* Part 23b (row 5-283): the KV in several buffers, one model made on a context whose
+ * advisory limit (DAVROS_VK_MAX_BUFFER) holds 4 KV blocks, so its 16 blocks lie in 4
+ * buffers and part 23's tables cross them in every step. Against a model
+ * whose KV is one buffer, on part 23's steps: the same logits bit for bit with each
+ * attention kernel and with 8-bit KV, a copy-on-write from a block of one buffer into a
+ * block of another read back as the source, and kv_read of a slot whose blocks span the
+ * buffers equal to the one-buffer model's. Then a limit below one block refuses the part,
+ * naming the limit; a buffer past the hard limit (DAVROS_VK_MAX_BUFFER_HARD) refuses it,
+ * naming that; and a buffer past only the advisory limit is made, as the driver allows. */
+static void part23b_kv_split(LoadedModel *M) {
+    static const int T0[8] = { 9, 2, 14, 5, 11, 0, 7, 3 }, T1[8] = { 4, 12, 1, 15, 6, 10, 13, 8 };
+    const int *const tbl1[2] = { T0, T1 };
+    const char *dv = getenv("DAVROS_VK_DEVICE");
+    const int V = M->config.vocab_size, R = 48;
+    char err[256] = "";
+    VkCtx *vk = vk_open(dv ? atoi(dv) : -1, err, sizeof(err));
+    if (!vk) { printf("  (no Vulkan device: %s) KV split skipped\n", err); return; }
+    /* The caller's DAVROS_VK_KV=f32 would override each kind asked for here (kv_kind). */
+    unsetenv("DAVROS_VK_KV");
+    static const int kinds[2] = { VK_KV_DEFAULT, VK_KV_Q8 };
+    for (int ki = 0; ki < 2; ki++) {
+        const int kvt = kinds[ki];
+        /* A K block's bytes: half a position's K and V, for DV_KV_BLOCK positions (the
+         * 8-bit cache's scales are in their own, smaller buffers). */
+        const size_t blk = vk_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0,
+                                                     M->config.n_layers, kvt) / 2 * DV_KV_BLOCK;
+        char lim[32];
+        snprintf(lim, sizeof(lim), "%zu", 4 * blk + blk / 2);
+        VkCtx *vl = open_limited(lim, NULL, err, sizeof(err));
+        TEST_ASSERT(vl != NULL, "KV split: a context with the advisory limit lowered");
+        for (int kind = VK_ATTN_HEAD; vl && kind <= VK_ATTN_GQA; kind++) {
+            VkModel *g[2];
+            g[0] = vk_model_create_split(vk, &M->config, &M->weights, &M->moe_config, 0,
+                                         M->config.n_layers, 2, 128, R, kvt, kind, 16, NULL,
+                                         err, sizeof(err));
+            g[1] = vk_model_create_split(vl, &M->config, &M->weights, &M->moe_config, 0,
+                                         M->config.n_layers, 2, 128, R, kvt, kind, 16, NULL,
+                                         err, sizeof(err));
+            if (!g[0] || !g[1]) {
+                printf("  (KV split, kv %d, attention %d: %s) skipped\n", kvt, kind, err);
+                vk_model_free(g[0]);
+                vk_model_free(g[1]);
+                continue;
+            }
+            TEST_ASSERT(vk_model_kv_buffers(g[0]) == 1 && vk_model_kv_buffers(g[1]) == 4,
+                        "KV split: 16 blocks at 4 a buffer take 4 buffers, unlimited 1");
+            float *out[2] = { (float *)malloc((size_t)2 * V * sizeof(float)),
+                              (float *)malloc((size_t)2 * V * sizeof(float)) };
+            int same = 1, ok = out[0] && out[1];
+            for (int s = 0; s < 9 && ok; s++) {
+                int tk[48], ps[48], sl[48], n = 0;
+                unsigned char wt[48];
+                const int *tb[48];
+                if (s == 0) {
+                    for (int i = 0; i < 40; i++, n++) { tk[n] = 100 + i; ps[n] = i; sl[n] = 0; }
+                    tk[n] = 7; ps[n] = 0; sl[n] = 1; n++;
+                } else {
+                    tk[0] = 200 + s; ps[0] = 39 + s; sl[0] = 0;
+                    tk[1] = 300 + s; ps[1] = s; sl[1] = 1; n = 2;
+                }
+                for (int i = 0; i < n; i++) {
+                    wt[i] = (unsigned char)(s > 0 || i >= 39);
+                    tb[i] = tbl1[sl[i]];
+                }
+                for (int k = 0; k < 2 && ok; k++) {
+                    vk_model_set_tables(g[k], tb);
+                    ok = vk_model_forward(g[k], tk, ps, sl, wt, n, out[k]) == 0;
+                }
+                if (ok) same &= memcmp(out[0], out[1], (size_t)2 * V * sizeof(float)) == 0;
+            }
+            TEST_ASSERT(ok, "KV split: both models ran");
+            printf("  KV in %d buffers, kv %s, attention %s: %s\n", vk_model_kv_buffers(g[1]),
+                   kvt == VK_KV_Q8 ? "8-bit" : "f16", kind ? "gqa" : "head",
+                   same ? "same bits" : "differ");
+            TEST_ASSERT(same, "KV split: logits bit-identical to the KV in one buffer");
+            /* Part 23's copy-on-write with the copy in another buffer: positions 32-35 of
+             * block T0[2] (14, buffer 3) into block T1[0] (4, buffer 1), then a row at 36
+             * reads them through the table { T0[0], T0[1], T1[0] }. */
+            const int cw[3] = { T0[0], T0[1], T1[0] };
+            const int *tbc[1] = { cw };
+            int tk36 = 136, ps36 = 36, s0 = 0;
+            unsigned char w1 = 1;
+            for (int k = 0; k < 2 && ok; k++) {
+                ok = vk_model_kv_block_copy(g[k], T0[2], T1[0], 4) == 0;
+                vk_model_set_tables(g[k], tbc);
+                ok = ok && vk_model_forward(g[k], &tk36, &ps36, &s0, &w1, 1, out[k]) == 0;
+            }
+            TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
+                        "KV split: a block copied across buffers reads as the one-buffer copy");
+            free(out[0]);
+            free(out[1]);
+            vk_model_free(g[0]);
+            vk_model_free(g[1]);
+        }
+        {
+            /* kv_read and kv_write (vk_runs_io's runs over several buffers): a fixed-table
+             * model of 2 slots x 128 positions has the same 16 blocks, slot 1's 40-position
+             * prompt in blocks 8-10 (buffer 2). Its read must equal the one-buffer model's;
+             * written into slot 0 (buffers 0 and 1) it must read back the same. */
+            VkModel *f[2];
+            for (int k = 0; k < 2; k++) {
+                f[k] = vk_model_create_split(k ? vl : vk, &M->config, &M->weights,
+                                             &M->moe_config, 0,
+                                             M->config.n_layers, 2, 128, R, kvt, VK_ATTN_HEAD,
+                                             0, NULL, err, sizeof(err));
+            }
+            int type = 0;
+            size_t bpp = 0;
+            int ok = f[0] && f[1] && vk_model_kv_buffers(f[1]) == 4 &&
+                     vk_model_kv_info(f[0], &type, &bpp) == 0;
+            unsigned char *rd[3] = { NULL, NULL, NULL };
+            float *lo = (float *)malloc((size_t)V * sizeof(float));
+            for (int i = 0; ok && i < 3; i++)
+                ok = (rd[i] = (unsigned char *)malloc(40 * bpp)) != NULL;
+            int tk[40], ps[40], sl[40];
+            unsigned char wt[40];
+            for (int i = 0; i < 40; i++) {
+                tk[i] = 100 + i; ps[i] = i; sl[i] = 1; wt[i] = (unsigned char)(i == 39);
+            }
+            for (int k = 0; ok && k < 2; k++)
+                ok = lo && vk_model_forward(f[k], tk, ps, sl, wt, 40, lo) == 0 &&
+                     vk_model_kv_read(f[k], 1, 0, 40, rd[k]) == 0;
+            ok = ok && vk_model_kv_write(f[1], 0, 0, 40, rd[1]) == 0 &&
+                 vk_model_kv_read(f[1], 0, 0, 40, rd[2]) == 0;
+            TEST_ASSERT(ok && memcmp(rd[0], rd[1], 40 * bpp) == 0 &&
+                            memcmp(rd[1], rd[2], 40 * bpp) == 0,
+                        "KV split: kv_read and kv_write over 4 buffers as over one");
+            for (int i = 0; i < 3; i++) free(rd[i]);
+            free(lo);
+            vk_model_free(f[0]);
+            vk_model_free(f[1]);
+        }
+        if (vl) vk_close(vl);
+        /* Below one block: nothing fits, and the refusal names the limit. */
+        snprintf(lim, sizeof(lim), "%zu", blk / 2);
+        VkCtx *vn = open_limited(lim, NULL, err, sizeof(err));
+        err[0] = '\0';
+        VkModel *gn = vn ? vk_model_create_split(vn, &M->config, &M->weights, &M->moe_config, 0,
+                                                 M->config.n_layers, 2, 128, R, kvt,
+                                                 VK_ATTN_HEAD, 16, NULL, err, sizeof(err))
+                         : NULL;
+        printf("  KV block past the limit: %s\n", gn ? "made" : err);
+        TEST_ASSERT(vn && !gn && strstr(err, "DAVROS_VK_MAX_BUFFER") != NULL,
+                    "KV split: a block past the largest buffer refuses the part, naming it");
+        vk_model_free(gn);
+        if (vn) vk_close(vn);
+    }
+    /* A buffer that is not KV (the logits readback, rows x vocab floats) between the two limits:
+     * the part is made, as the driver allows, and gives the unlimited part's logits bit for bit;
+     * past the hard limit the part is refused, naming it. Limits set just under and over that
+     * buffer, on a part of enough rows that the readback is the largest buffer it and its
+     * context make: past the context's 64 MiB staging buffer (vk_open fails under it) and, on
+     * a model whose classifier or experts are larger, skipped. */
+    {
+        const int Rb = (int)((((size_t)160 << 20) + (size_t)V * 4 - 1) / ((size_t)V * 4));
+        const size_t rb = (size_t)Rb * (size_t)V * 4;
+        const size_t wcls = (size_t)M->config.dim * (size_t)V * 4;   /* at most F32 */
+        if (wcls >= rb || M->moe_config.num_experts > 0) {
+            printf("  (a classifier of %.0f MB or routed experts: other buffers may pass the "
+                   "readback's limit) advisory-limit check skipped\n", (double)wcls / 1e6);
+            setenv("DAVROS_VK_KV", "f32", 1);
+            vk_close(vk);
+            return;
+        }
+        char adv[32], hard[32];
+        snprintf(adv, sizeof(adv), "%zu", rb - 4096);
+        snprintf(hard, sizeof(hard), "%zu", rb + 4096);
+        VkCtx *va = open_limited(adv, hard, err, sizeof(err));
+        if (!va) printf("  (a context with the limits lowered: %s)\n", err);
+        VkModel *g[2] = { NULL, NULL };
+        g[0] = vk_model_create_split(vk, &M->config, &M->weights, &M->moe_config, 0,
+                                     M->config.n_layers, 1, 128, Rb, VK_KV_DEFAULT, VK_ATTN_HEAD,
+                                     0, NULL, err, sizeof(err));
+        err[0] = '\0';
+        g[1] = va ? vk_model_create_split(va, &M->config, &M->weights, &M->moe_config, 0,
+                                          M->config.n_layers, 1, 128, Rb, VK_KV_DEFAULT,
+                                          VK_ATTN_HEAD, 0, NULL, err, sizeof(err))
+                  : NULL;
+        printf("  a %zu-byte logits readback past the advisory limit, under the hard one: %s\n", rb,
+               g[1] ? "made" : err);
+        TEST_ASSERT(g[0] && g[1], "a buffer past only the advisory limit is asked for and made");
+        float *out[2] = { (float *)malloc((size_t)V * sizeof(float)),
+                          (float *)malloc((size_t)V * sizeof(float)) };
+        int ok = g[0] && g[1] && out[0] && out[1];
+        int tk[8], ps[8], sl[8];
+        unsigned char wt[8];
+        for (int i = 0; i < 8; i++) { tk[i] = 100 + i; ps[i] = i; sl[i] = 0; wt[i] = i == 7; }
+        for (int k = 0; ok && k < 2; k++)
+            ok = vk_model_forward(g[k], tk, ps, sl, wt, 8, out[k]) == 0;
+        TEST_ASSERT(ok && memcmp(out[0], out[1], (size_t)V * sizeof(float)) == 0,
+                    "that part's logits are the unlimited part's, bit for bit");
+        free(out[0]);
+        free(out[1]);
+        vk_model_free(g[0]);
+        vk_model_free(g[1]);
+        if (va) vk_close(va);
+        snprintf(hard, sizeof(hard), "%zu", rb - 4096);
+        VkCtx *vh = open_limited(NULL, hard, err, sizeof(err));
+        if (!vh) printf("  (a context with the hard limit lowered: %s)\n", err);
+        err[0] = '\0';
+        VkModel *gh = vh ? vk_model_create_split(vh, &M->config, &M->weights, &M->moe_config, 0,
+                                                 M->config.n_layers, 1, 128, Rb, VK_KV_DEFAULT,
+                                                 VK_ATTN_HEAD, 0, NULL, err, sizeof(err))
+                         : NULL;
+        printf("  the same readback past the hard limit: %s\n", gh ? "made" : err);
+        char gib[32];
+        snprintf(gib, sizeof(gib), "%.2f GiB", (double)rb / 1073741824.0);
+        TEST_ASSERT(vh && !gh && strstr(err, "DAVROS_VK_MAX_BUFFER_HARD") != NULL &&
+                        strstr(err, "largest buffer") != NULL && strstr(err, gib) != NULL,
+                    "a buffer past the hard limit refuses the part, naming the limit and size");
+        vk_model_free(gh);
+        if (vh) vk_close(vh);
+    }
+    setenv("DAVROS_VK_KV", "f32", 1);
+    vk_close(vk);
+}
+
 /* Part 18 (2026-12-10, row 5-205): a prompt step of R rows (every row wanting logits, two
  * slots) run in one submit, then with a submit budget of one multiply-add, so record_step
  * cuts it at every layer half and classifier pass (vk_model_set_submit_budget), twice: every
@@ -4133,6 +4363,7 @@ int main(void) {
         part12b_wide_drafts(&M, 1);
         part16_gqa_ctx(vk, &M);
         part23_paged(vk, &M);
+        part23b_kv_split(&M);
         part18_submit_cuts(vk, &M);
         part20_recurrent_slots(vk, &M, tp);
         part21_draft_undo(vk, &M);

@@ -1392,6 +1392,35 @@ static void test_spec_consts(VkCtx *vk) {
     vk_pipe_free(vk, over);
 }
 
+/* The device's buffer limits (row 5-283): vk_max_buffer, the smaller of the advisory
+ * maxMemoryAllocationSize and the hard maxBufferSize, at most the hard one; vk_buf_new
+ * refuses one byte past the hard limit without asking the driver, remembering the size as a
+ * hard refusal for the caller's message (vk_buf_too_big, which clears it). A buffer within
+ * the limits is made as before. A device without a known hard limit (SIZE_MAX) skips the
+ * refusal: asking for SIZE_MAX bytes would only test the driver. */
+static void test_buf_limit(VkCtx *vk) {
+    const char *why = NULL, *hwhy = NULL;
+    const size_t lim = vk_max_buffer(vk, &why), hard = vk_max_buffer_hard(vk, &hwhy);
+    printf("  largest buffer: %.2f GiB planned (%s), %.2f GiB hard (%s)\n",
+           (double)lim / 1073741824.0, why, (double)hard / 1073741824.0, hwhy);
+    TEST_ASSERT(lim >= ((size_t)1 << 30) && lim <= hard && why && strstr(why, "max") == why,
+                "vk_max_buffer: at least the 1 GiB every device offers, at most the hard limit");
+    int h = 0;
+    (void)vk_buf_too_big(vk, NULL);
+    if (hard < SIZE_MAX) {
+        VkBuf *big = vk_buf_new(vk, hard + 1, 0);
+        TEST_ASSERT(big == NULL && vk_buf_too_big(vk, &h) == hard + 1 && h == 1 &&
+                        vk_buf_too_big(vk, NULL) == 0,
+                    "vk_buf_new refuses a buffer past the hard limit, and vk_buf_too_big names "
+                    "it once");
+        vk_buf_free(vk, big);
+    }
+    VkBuf *small = vk_buf_new(vk, 4096, 0);
+    TEST_ASSERT(small != NULL && vk_buf_too_big(vk, NULL) == 0,
+                "a buffer within the limits is made and records no refusal");
+    vk_buf_free(vk, small);
+}
+
 static void test_matmul_q8_cm(VkCtx *vk, VkPipe *pq) {
     static const uint32_t shapes[2][6] = { { 256, 8, 1, 1, 4, 2 }, { 256, 2, 4, 2, 2, 1 } };
     for (int i = 0; i < 2; i++) test_matmul_q8_cm_shape(vk, pq, shapes[i]);
@@ -2106,6 +2135,7 @@ int main(void) {
     run_big_x = 0.0f;
     test_matmul_y0(vk, pm);
     test_spec_consts(vk);
+    test_buf_limit(vk);
     uint32_t sg_lo, sg_hi;
     vk_subgroup_range(vk, &sg_lo, &sg_hi);
     if (vk_has_idot(vk) && sg_lo > 0) {

@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,6 +132,18 @@ struct VkCtx {
     /* Why coopmat, coopmat_s8 and idot are off (vk_kernel_why); NULL: on. */
     const char      *cm_why, *cm8_why, *idot_why;
     int              q5k_env;       /* DAVROS_VK_Q5K at vk_open: 1 native, 0 q8, -1 unset */
+    /* The device's buffer limits (buf_limit). max_hard: maxBufferSize, past
+     * which buf_new makes no buffer (a larger one is invalid usage); SIZE_MAX
+     * without VK_KHR_maintenance4. max_buf: the largest buffer a part plans
+     * on (vk_max_buffer, the KV's split), max_hard or the advisory
+     * maxMemoryAllocationSize when smaller; buf_new still asks the driver for
+     * a buffer between the two. Their _why name them for messages. */
+    size_t           max_buf, max_hard;
+    char             max_buf_why[96], max_hard_why[64];
+    /* The largest buffer refused past max_hard, or failed past max_buf, since
+     * vk_buf_too_big last read it; too_big_hard says which. */
+    size_t           too_big;
+    int              too_big_hard;
     int              rte16;         /* pipelines ask for round-to-nearest-even f16 (spirv_rte16) */
     /* VK_EXT_subgroup_size_control with full compute subgroups (and
      * subgroup shuffles): the range a pipeline can require (vk_pipe_new_sg);
@@ -319,6 +332,54 @@ int vk_runtime_pm_risk(const char *sysfs_root, unsigned domain, unsigned bus, un
 #endif
 }
 
+/* The device's buffer limits (VkCtx.max_hard, max_buf). maxBufferSize, where
+ * VK_KHR_maintenance4 is listed (its struct is core only from 1.3, and the instance asks for
+ * 1.2), is a hard limit: a larger vkCreateBuffer is invalid usage, and ANV makes one (a 9.4 GB
+ * KV on a UHD 630 whose limit is 4 GiB). maxMemoryAllocationSize (core since 1.1) is advisory:
+ * past it vkAllocateMemory "may" fail, and lavapipe allocates up to its 4 GiB maxBufferSize
+ * past its 2 GiB. Without maintenance4 no hard limit is known, said on stderr once a process.
+ * DAVROS_VK_MAX_BUFFER=bytes lowers the advisory limit and DAVROS_VK_MAX_BUFFER_HARD=bytes
+ * the hard one, so tests reach either path on any device. Note that maxStorageBufferRange is
+ * not a limit here: it bounds a descriptor's range, and every shader reaches its buffers by
+ * device address. */
+static void buf_limit(VkCtx *c) {
+    static atomic_int warned;
+    const int m4 = has_device_ext(c->phys, VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
+    VkPhysicalDeviceMaintenance4Properties p4;
+    memset(&p4, 0, sizeof(p4));
+    p4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+    VkPhysicalDeviceMaintenance3Properties p3;
+    memset(&p3, 0, sizeof(p3));
+    p3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+    p3.pNext = m4 ? &p4 : NULL;
+    VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p3, { 0 } };
+    vkGetPhysicalDeviceProperties2(c->phys, &p2);
+    c->max_hard = m4 && p4.maxBufferSize > 0 ? (size_t)p4.maxBufferSize : SIZE_MAX;
+    snprintf(c->max_hard_why, sizeof(c->max_hard_why), "maxBufferSize");
+    const char *eh = getenv("DAVROS_VK_MAX_BUFFER_HARD");
+    const unsigned long long hard = eh ? strtoull(eh, NULL, 10) : 0;
+    if (hard > 0 && hard < c->max_hard) {
+        c->max_hard = (size_t)hard;
+        snprintf(c->max_hard_why, sizeof(c->max_hard_why), "DAVROS_VK_MAX_BUFFER_HARD");
+    }
+    c->max_buf = p3.maxMemoryAllocationSize ? (size_t)p3.maxMemoryAllocationSize : SIZE_MAX;
+    snprintf(c->max_buf_why, sizeof(c->max_buf_why), "maxMemoryAllocationSize");
+    const char *ea = getenv("DAVROS_VK_MAX_BUFFER");
+    const unsigned long long adv = ea ? strtoull(ea, NULL, 10) : 0;
+    if (adv > 0 && adv < c->max_buf) {
+        c->max_buf = (size_t)adv;
+        snprintf(c->max_buf_why, sizeof(c->max_buf_why), "DAVROS_VK_MAX_BUFFER");
+    }
+    if (c->max_hard < c->max_buf) {
+        c->max_buf = c->max_hard;
+        snprintf(c->max_buf_why, sizeof(c->max_buf_why), "%s", c->max_hard_why);
+    }
+    if (!m4 && atomic_exchange(&warned, 1) == 0)
+        fprintf(stderr, "[vulkan] %s: no VK_KHR_maintenance4, so no hard buffer limit is known; "
+                "a part's KV splits past maxMemoryAllocationSize (%.2f GiB)\n",
+                c->props.deviceName, (double)c->max_buf / (double)(1u << 30));
+}
+
 /* The warning vk_runtime_pm_risk describes, on stderr, for the device
  * just opened, once a process (--fit auto opens the device twice).
  * VK_EXT_pci_bus_info finds the device in sysfs. */
@@ -363,6 +424,7 @@ VkCtx *vk_open(int index, char *err, size_t err_cap) {
     VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sg, { 0 } };
     vkGetPhysicalDeviceProperties2(c->phys, &p2);
     c->subgroup = sg.subgroupSize ? sg.subgroupSize : 32;
+    buf_limit(c);
     for (uint32_t i = 0; i < c->mem.memoryHeapCount; i++)
         if (c->mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) c->local_bytes += c->mem.memoryHeaps[i].size;
 
@@ -722,6 +784,30 @@ void vk_subgroup_range(const VkCtx *c, uint32_t *min, uint32_t *max) {
 }
 size_t vk_device_local_bytes(const VkCtx *c) { return c ? c->local_bytes : 0; }
 uint32_t vk_shared_bytes(const VkCtx *c) { return c ? c->props.limits.maxComputeSharedMemorySize : 0; }
+size_t vk_max_buffer(const VkCtx *c, const char **why) {
+    if (why) *why = c ? c->max_buf_why : "";
+    return c ? c->max_buf : 0;
+}
+size_t vk_max_buffer_hard(const VkCtx *c, const char **why) {
+    if (why) *why = c ? c->max_hard_why : "";
+    return c ? c->max_hard : 0;
+}
+size_t vk_buf_too_big(VkCtx *c, int *hard) {
+    if (hard) *hard = c ? c->too_big_hard : 0;
+    if (!c) return 0;
+    const size_t b = c->too_big;
+    c->too_big = 0;
+    c->too_big_hard = 0;
+    return b;
+}
+
+/* buf_new's record of a buffer it could not make: refused past max_hard, or failed past
+ * max_buf (the advisory limit is then the likely reason). */
+static void note_too_big(VkCtx *c, size_t bytes, int hard) {
+    if (bytes <= c->too_big) return;
+    c->too_big = bytes;
+    c->too_big_hard = hard;
+}
 
 static VkBuf *buf_new(VkCtx *c, size_t bytes, int host_visible, int shared);
 
@@ -736,6 +822,12 @@ VkBuf *vk_buf_new_xfer(VkCtx *c, size_t bytes, int host_visible) {
 /* shared: both queue families use the buffer (concurrent sharing). */
 static VkBuf *buf_new(VkCtx *c, size_t bytes, int host_visible, int shared) {
     if (!c || bytes == 0) return NULL;
+    /* Past the hard limit the driver is not asked (invalid usage); between the advisory
+     * limit and it, as below it, the driver decides. */
+    if (bytes > c->max_hard) {
+        note_too_big(c, bytes, 1);
+        return NULL;
+    }
     VkBuf *b = (VkBuf *)calloc(1, sizeof(*b));
     if (!b) return NULL;
     b->size = bytes;
@@ -745,7 +837,11 @@ static VkBuf *buf_new(VkCtx *c, size_t bytes, int host_visible, int shared) {
         VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
         shared ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE, shared ? 2u : 0u,
         shared ? fams : NULL };
-    if (vkCreateBuffer(c->dev, &bci, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
+    if (vkCreateBuffer(c->dev, &bci, NULL, &b->buf) != VK_SUCCESS) {
+        if (bytes > c->max_buf) note_too_big(c, bytes, 0);
+        free(b);
+        return NULL;
+    }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(c->dev, b->buf, &req);
     VkMemoryPropertyFlags want = host_visible
@@ -772,6 +868,7 @@ static VkBuf *buf_new(VkCtx *c, size_t bytes, int host_visible, int shared) {
                                      VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl, req.size, (uint32_t)mt };
     if (vkAllocateMemory(c->dev, &mai, NULL, &b->mem) != VK_SUCCESS) {
+        if (bytes > c->max_buf) note_too_big(c, bytes, 0);
         vkDestroyBuffer(c->dev, b->buf, NULL); free(b); return NULL;
     }
     vkBindBufferMemory(c->dev, b->buf, b->mem, 0);
@@ -1252,11 +1349,20 @@ int vk_runs_io(VkCtx *c, VkBuf *buf, const VkRun *runs, size_t n, void *host, in
     VkBufferCopy rg[RUNS_REGIONS];
     size_t i = 0, part = 0;   /* the next run, and the bytes of it already moved */
     while (i < n) {
-        /* Step 1: one staging buffer's worth, recorded as copy regions. */
+        /* Step 1: one staging buffer's worth, recorded as copy regions, a copy command for
+         * each stretch of runs in one buffer. */
         if (vk_begin(c) != 0) return -1;
         size_t fill = 0;
         uint32_t nr = 0;
+        VkBuf *cb = runs[i].buf ? runs[i].buf : buf;   /* the regions' buffer */
         while (i < n && fill < STAGING_BYTES) {
+            VkBuf *rb = runs[i].buf ? runs[i].buf : buf;
+            if (rb != cb && nr) {
+                vkCmdCopyBuffer(c->cur, up ? c->staging->buf : cb->buf,
+                                up ? cb->buf : c->staging->buf, nr, rg);
+                nr = 0;
+            }
+            cb = rb;
             size_t len = runs[i].bytes - part;
             if (len > STAGING_BYTES - fill) len = STAGING_BYTES - fill;
             const size_t dev = runs[i].off + part;
@@ -1270,13 +1376,13 @@ int vk_runs_io(VkCtx *c, VkBuf *buf, const VkRun *runs, size_t n, void *host, in
                 part = 0;
             }
             if (++nr == RUNS_REGIONS) {
-                vkCmdCopyBuffer(c->cur, up ? c->staging->buf : buf->buf,
-                                up ? buf->buf : c->staging->buf, nr, rg);
+                vkCmdCopyBuffer(c->cur, up ? c->staging->buf : cb->buf,
+                                up ? cb->buf : c->staging->buf, nr, rg);
                 nr = 0;
             }
         }
-        if (nr) vkCmdCopyBuffer(c->cur, up ? c->staging->buf : buf->buf,
-                                up ? buf->buf : c->staging->buf, nr, rg);
+        if (nr) vkCmdCopyBuffer(c->cur, up ? c->staging->buf : cb->buf,
+                                up ? cb->buf : c->staging->buf, nr, rg);
         /* Step 2: the host side, before the submit (up) or after it. */
         if (up) memcpy(c->staging->map, h, fill);
         if (vk_submit_wait(c) != 0) return -1;

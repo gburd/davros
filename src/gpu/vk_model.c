@@ -548,6 +548,14 @@ struct VkModel {
     int tcls;
     VkBuf *kc, *vc;                       /* [slot][layer][kv_head]: V [pos][hd], K [hd / 4][pos][4] */
     VkBuf *kcs, *vcs;                     /* VK_KV_Q8: their scales, one f16 per 32 elements */
+    /* The KV in kv_nb buffers of kv_spb blocks each where one would pass the device's
+     * largest buffer (vk_max_buffer; kv_split): block b is block b % kv_spb of buffer
+     * b / kv_spb. kc .. vcs above are buffer 0, kv_more[a][i - 1] buffer i of array a (K, V,
+     * K scales, V scales), and kv_tab holds every buffer's address, [4][kv_nb], for the
+     * shaders (common.glsl kv_buf). kv_nb 1: one buffer, no table, today's pipelines. */
+    int kv_nb, kv_spb, kv_shift;
+    VkBuf **kv_more[4];
+    VkBuf *kv_tab;
     int kvt;                              /* their elements: VK_KV_F32, VK_KV_F16 or VK_KV_Q8 */
     VkBuf *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits;   /* scratch [max_rows x ...] */
     VkBuf *logits_host;                   /* host-visible copy target for logits (last part) */
@@ -2189,6 +2197,11 @@ void vk_model_free(VkModel *m) {
                     m->mlat,
                     m->mqr, m->mpick };
     for (size_t i = 0; i < sizeof(bs) / sizeof(*bs); i++) vk_buf_free(c, bs[i]);
+    for (int a = 0; a < 4; a++) {
+        for (int i = 0; m->kv_more[a] && i < m->kv_nb - 1; i++) vk_buf_free(c, m->kv_more[a][i]);
+        free(m->kv_more[a]);
+    }
+    vk_buf_free(c, m->kv_tab);
     vk_pipe_free(c, m->p_attn_mla);
     vk_pipe_free(c, m->p_mla_row);
     for (int j = 0; m->mix_down && j <= 2 * m->n_layers; j++) {
@@ -2235,7 +2248,7 @@ void vk_model_free(VkModel *m) {
     free(m);
 }
 
-#define FAIL(msg) do { if (err && err_cap) snprintf(err, err_cap, "%s", msg); vk_model_free(m); return NULL; } while (0)
+#define FAIL(msg) do { fail_msg(vk, err, err_cap, msg); vk_model_free(m); return NULL; } while (0)
 
 /* The KV cache's elements for a request of kind (VK_KV_DEFAULT: F16,
  * 2026-11-15, since attention at 16 rows reads all of it every step and
@@ -2520,6 +2533,113 @@ static void kq_cs_probe(VkModel *m) {
             "takes %s\n", rows, p.n, p.d, best[0] * 1e-6, best[1] * 1e-6, aq ? "aq" : "own");
 }
 
+/* The bytes one KV block takes in the KV's code arrays (K, and V the same): every layer's
+ * heads for VK_KV_BS positions (m->pos_elems and m->kvt set). Its scales, when 8-bit, are
+ * a sixteenth of the codes' count in bytes. */
+static size_t kv_block_bytes(const VkModel *m) {
+    const size_t es = m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1;
+    return (size_t)m->pos_elems * VK_KV_BS * es;
+}
+
+/* vk_model_create_split's failure message: msg, and when a buffer could not be made past a
+ * limit (vk_buf_too_big), its size and that limit: refused past the hard one (maxBufferSize),
+ * or failed by the driver past the advisory one (maxMemoryAllocationSize, then the likely
+ * reason), since free memory is then not what failed. */
+static void fail_msg(VkCtx *vk, char *err, size_t err_cap, const char *msg) {
+    int hard = 0;
+    const size_t big = vk_buf_too_big(vk, &hard);
+    const char *why = NULL;
+    const size_t lim = hard ? vk_max_buffer_hard(vk, &why) : vk_max_buffer(vk, &why);
+    if (!err || !err_cap) return;
+    if (big && hard)
+        snprintf(err, err_cap, "%s: a buffer of %.2f GiB passes the device's largest buffer (%s, "
+                 "%.2f GiB)", msg, (double)big / 1073741824.0, why, (double)lim / 1073741824.0);
+    else if (big)
+        snprintf(err, err_cap, "%s: the driver could not make a buffer of %.2f GiB, past the "
+                 "largest allocation it promises (%s, %.2f GiB)", msg,
+                 (double)big / 1073741824.0, why, (double)lim / 1073741824.0);
+    else
+        snprintf(err, err_cap, "%s", msg);
+}
+
+/* How the KV's n_kv_blocks blocks lie in buffers (VkModel.kv_nb): one buffer when it fits
+ * vk_max_buffer, else buffers of the most blocks one holds, rounded down to a power of two
+ * so the shaders find a block's buffer by a shift. The buffers themselves are made after
+ * the pipelines (kv_alloc). 0, or -1 (*why and *lim the limit) when not even one block
+ * fits a buffer. The KV splits at the advisory limit (maxMemoryAllocationSize), though
+ * vk_buf_new would ask the driver for a larger buffer: a split gives the same bits and
+ * costs nothing, so the KV never depends on a driver's goodwill. Other buffers do not
+ * split, so they are asked for (and refused only past maxBufferSize). */
+static int kv_split(VkModel *m, VkCtx *vk, const char **why, size_t *lim_out) {
+    const size_t lim = vk_max_buffer(vk, why), blk = kv_block_bytes(m);
+    *lim_out = lim;
+    m->kv_nb = 1;
+    m->kv_spb = m->n_kv_blocks;
+    m->kv_shift = 0;
+    if (blk == 0 || (size_t)m->n_kv_blocks * blk <= lim) return 0;
+    if (blk > lim) return -1;
+    int shift = 0;
+    while (shift < 30 && ((size_t)2 << shift) * blk <= lim) shift++;
+    m->kv_shift = shift;
+    m->kv_spb = 1 << shift;
+    m->kv_nb = (m->n_kv_blocks + m->kv_spb - 1) / m->kv_spb;
+    return 0;
+}
+
+/* Buffer i of KV array a (0 K, 1 V, 2 K scales, 3 V scales; VkModel.kv_nb), or NULL. */
+static VkBuf *kv_buf_at(const VkModel *m, int a, int i) {
+    VkBuf *const first[4] = { m->kc, m->vc, m->kcs, m->vcs };
+    if (i == 0) return first[a];
+    return m->kv_more[a] ? m->kv_more[a][i - 1] : NULL;
+}
+
+/* What the KV shaders take for array a: the buffer's address when the KV is one buffer,
+ * else the address of its buffers' addresses (kv_tab's row a); 0 for an array the cache
+ * does not have (V with MLA, the scales unless 8-bit). */
+static uint64_t kv_arg(const VkModel *m, int a) {
+    if (!kv_buf_at(m, a, 0)) return 0;
+    if (m->kv_nb == 1) return vk_buf_addr(kv_buf_at(m, a, 0));
+    return vk_buf_addr(m->kv_tab) + (uint64_t)a * (uint64_t)m->kv_nb * 8u;
+}
+
+/* Makes the KV's buffers as kv_split laid them out: per array, kv_nb buffers of kv_spb
+ * blocks (the last holds the rest), and with several, kv_tab. 0, or -1 when a buffer
+ * could not be made. */
+static int kv_alloc(VkModel *m) {
+    const size_t blk = kv_block_bytes(m);
+    const int q8 = m->kvt == VK_KV_Q8, nb = m->kv_nb;
+    for (int a = 0; a < 4; a++) {
+        if ((a == 1 && m->mla) || (a >= 2 && !q8)) continue;   /* MLA's one row is K */
+        const size_t per = a < 2 ? blk : blk / 16;
+        VkBuf **dst[4] = { &m->kc, &m->vc, &m->kcs, &m->vcs };
+        if (nb > 1 && !(m->kv_more[a] = (VkBuf **)calloc((size_t)nb - 1, sizeof(VkBuf *))))
+            return -1;
+        for (int i = 0; i < nb; i++) {
+            const int n = i < nb - 1 ? m->kv_spb : m->n_kv_blocks - i * m->kv_spb;
+            VkBuf *b = scratch(m, (size_t)n * per);
+            if (!b) return -1;
+            if (i == 0) *dst[a] = b;
+            else m->kv_more[a][i - 1] = b;
+        }
+    }
+    if (nb == 1) return 0;
+    uint64_t *tab = (uint64_t *)calloc((size_t)4 * (size_t)nb, sizeof(uint64_t));
+    if (!tab) return -1;
+    for (int a = 0; a < 4; a++)
+        for (int i = 0; i < nb; i++)
+            tab[(size_t)a * (size_t)nb + (size_t)i] = kv_buf_at(m, a, i)
+                                                          ? vk_buf_addr(kv_buf_at(m, a, i)) : 0;
+    m->kv_tab = upload(m, tab, (size_t)4 * (size_t)nb * sizeof(uint64_t));
+    free(tab);
+    return m->kv_tab ? 0 : -1;
+}
+
+/* Buffer and byte offset of block blk's first byte in KV array a (kv_buf_at). */
+static VkBuf *kv_block_at(const VkModel *m, int a, int blk, size_t per, size_t *off) {
+    *off = (size_t)(blk % m->kv_spb) * per;
+    return kv_buf_at(m, a, blk / m->kv_spb);
+}
+
 VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWeights *w,
                                const MoEConfig *mc, int l0, int l1, int n_slots, int max_seq,
                                int max_rows, int kv, int attn, int kv_blocks,
@@ -2553,6 +2673,7 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     }
     VkModel *m = (VkModel *)calloc(1, sizeof(*m));
     if (!m) return NULL;
+    (void)vk_buf_too_big(vk, NULL);   /* fail_msg names this part's refusals only */
     m->vk = vk; m->cfg = cfg; m->w = w; m->host = host;
     m->n_slots = n_slots; m->max_seq = max_seq; m->max_rows = max_rows;
     m->max_blocks = (max_seq + VK_KV_BS - 1) / VK_KV_BS;
@@ -2805,26 +2926,45 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     if (kv == VK_KV_Q8 && m->kvt != VK_KV_Q8)
         fprintf(stderr, "[GPU] 8-bit KV needs a head width that is a multiple of 32 "
                 "(this model: %d): F16 KV\n", ps.q8_hd);
+    /* The KV's buffers (kv_split), before the pipelines: a split KV is the KV shaders'
+     * KV_SPLIT constant, the last of each one's constants and given only when it splits,
+     * so a part whose KV is one buffer makes exactly the pipelines it did before. */
+    {
+        const char *why = NULL;
+        size_t lim = 0;
+        if (kv_split(m, vk, &why, &lim) != 0) {
+            if (err && err_cap)
+                snprintf(err, err_cap, "one KV block of %zu bytes is larger than the device's "
+                         "largest buffer (%s, %zu bytes)", kv_block_bytes(m), why, lim);
+            vk_model_free(m);
+            return NULL;
+        }
+    }
+    const uint32_t kvs = m->kv_nb > 1 ? (uint32_t)m->kv_shift + 1u : 0u;
+    const uint32_t nkvs = kvs ? 1u : 0u;
     /* Gemma 2's attention soft-cap as the attention pipelines' CAP (its float's bits). */
     uint32_t cap = 0;
     memcpy(&cap, &cfg->attn_softcap, sizeof(cap));
-    const uint32_t kv_spec[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0, cap };
+    const uint32_t kv_spec[5] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0, cap, kvs };
+    /* kv_store has ids 0, 1 and 4 (KV_SPLIT); a constant id a shader lacks is ignored. */
     m->p_kv     = vk_pipe_new(vk, VKS_KV_STORE, VKS_KV_STORE_LEN, (uint32_t)sizeof(PKv), kv_spec,
-                              2);
-    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec, 4);
+                              kvs ? 5 : 2);
+    m->p_attn   = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), kv_spec,
+                              4 + nkvs);
     /* G as a spec constant sizes shared arrays: groups above 8 get no GQA
      * pipeline (vk_model_set_attention refuses them). */
     const uint32_t gqa_g = m->nq / nk0 <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / nk0) : 1u;
-    const uint32_t gqa_spec[5] = { LOCAL, gqa_g, (uint32_t)m->kvt, (uint32_t)hd0, cap };
+    const uint32_t gqa_spec[6] = { LOCAL, gqa_g, (uint32_t)m->kvt, (uint32_t)hd0, cap, kvs };
     m->p_attn_gqa = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn),
-                                gqa_spec, 5);
+                                gqa_spec, 5 + nkvs);
     if (hd1) {
-        const uint32_t spec_s[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd1, cap };
+        const uint32_t spec_s[5] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd1, cap, kvs };
         const uint32_t g1 = m->nq / nk1 <= ATTN_GQA_MAXG ? (uint32_t)(m->nq / nk1) : 1u;
-        const uint32_t gqa_s[5] = { LOCAL, g1, (uint32_t)m->kvt, (uint32_t)hd1, cap };
-        m->p_attn_s = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), spec_s, 4);
+        const uint32_t gqa_s[6] = { LOCAL, g1, (uint32_t)m->kvt, (uint32_t)hd1, cap, kvs };
+        m->p_attn_s = vk_pipe_new(vk, VKS_ATTN, VKS_ATTN_LEN, (uint32_t)sizeof(PAttn), spec_s,
+                                  4 + nkvs);
         m->p_attn_gqa_s = vk_pipe_new(vk, VKS_ATTN_GQA, VKS_ATTN_GQA_LEN, (uint32_t)sizeof(PAttn),
-                                      gqa_s, 5);
+                                      gqa_s, 5 + nkvs);
         vk_pipe_set_name(m->p_attn_s, "attn_s");
         vk_pipe_set_name(m->p_attn_gqa_s, "attn_gqa_s");
         if (!m->p_attn_s || !m->p_attn_gqa_s) FAIL("could not create the compute pipelines");
@@ -2836,9 +2976,9 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
                              : vk_dev_tune(vk_vendor_id(vk), vk_device_id(vk)).attn_rows_min;
     /* attn_rows takes one shape: a part with two has none (its prompt rows take attn). */
     if ((m->hd == 64 || m->hd == 128) && !ps.mixed) {
-        const uint32_t rows_spec[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd, cap };
+        const uint32_t rows_spec[5] = { LOCAL, (uint32_t)m->kvt, (uint32_t)m->hd, cap, kvs };
         m->p_attn_rows = vk_pipe_new(vk, VKS_ATTN_ROWS, VKS_ATTN_ROWS_LEN, (uint32_t)sizeof(PAttn),
-                                     rows_spec, 4);
+                                     rows_spec, 4 + nkvs);
         vk_pipe_set_name(m->p_attn_rows, "attn_rows");
         if (!m->p_attn_rows) FAIL("could not create the compute pipelines");
         /* Split-K partials for long prompt runs, when the context can reach the split; without
@@ -2896,14 +3036,14 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         vk_pipe_set_name(m->p_ple_gate, "ple_gate");
         vk_pipe_set_name(m->p_ple_conv, "ple_conv");
         if (m->qsa_layers > 0) {
-            const uint32_t sel_spec[4] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0,
-                                           QSA_SEL_MAX };
+            const uint32_t sel_spec[5] = { LOCAL, (uint32_t)m->kvt, (uint32_t)hd0,
+                                           QSA_SEL_MAX, kvs };
             m->p_qsa_store = vk_pipe_new(vk, VKS_QSA_STORE, VKS_QSA_STORE_LEN,
                                          (uint32_t)sizeof(PQsaStore), local, 1);
             m->p_qsa_pick = vk_pipe_new(vk, VKS_QSA_PICK, VKS_QSA_PICK_LEN,
                                         (uint32_t)sizeof(PQsaPick), local, 1);
             m->p_attn_sel = vk_pipe_new(vk, VKS_ATTN_SEL, VKS_ATTN_SEL_LEN,
-                                        (uint32_t)sizeof(PAttnSel), sel_spec, 4);
+                                        (uint32_t)sizeof(PAttnSel), sel_spec, 4 + nkvs);
             if (!m->p_qsa_store || !m->p_qsa_pick || !m->p_attn_sel)
                 FAIL("could not create the compute pipelines");
             vk_pipe_set_name(m->p_qsa_store, "qsa_store");
@@ -2943,9 +3083,9 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
     }
     if (m->mla) {
         /* The MLA layers' sorts and per-head stacks run on the MoE kernels (record_mla). */
-        const uint32_t mla_spec[2] = { LOCAL, (uint32_t)m->kvt };
+        const uint32_t mla_spec[3] = { LOCAL, (uint32_t)m->kvt, kvs };
         m->p_attn_mla = vk_pipe_new(vk, VKS_ATTN_MLA, VKS_ATTN_MLA_LEN, (uint32_t)sizeof(PAttnMla),
-                                    mla_spec, 2);
+                                    mla_spec, 2 + nkvs);
         m->p_mla_row = vk_pipe_new(vk, VKS_MLA_ROW, VKS_MLA_ROW_LEN, (uint32_t)sizeof(PMlaRow),
                                    local, 1);
         if (!m->moe_pipes) {
@@ -3281,15 +3421,15 @@ VkModel *vk_model_create_split(VkCtx *vk, const Config *cfg, const TransformerWe
         m->mla_corr[0] = start < 0.0f ? 0.0f : start > rdf - 1.0f ? rdf - 1.0f : start;
         m->mla_corr[1] = end < 0.0f ? 0.0f : end > rdf - 1.0f ? rdf - 1.0f : end;
     }
-    size_t kv_elems = (size_t)m->n_kv_blocks * (size_t)m->pos_elems * VK_KV_BS;
-    size_t kv_bytes = kv_elems * (m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1);
-    m->kc = scratch(m, kv_bytes);
     /* Absorbed MLA keeps one row a position, K and V at once: no V cache. */
-    m->vc = m->mla ? NULL : scratch(m, kv_bytes);
-    if (m->kvt == VK_KV_Q8) {
-        m->kcs = scratch(m, kv_elems / 16);
-        m->vcs = scratch(m, kv_elems / 16);
-        if (!m->kcs || !m->vcs) FAIL("out of device memory (KV cache or scratch)");
+    if (kv_alloc(m) != 0) FAIL("out of device memory (KV cache)");
+    if (m->kv_nb > 1) {
+        const char *why = NULL;
+        const double lim = (double)vk_max_buffer(vk, &why) / 1048576.0;
+        printf("[GPU] %s, layers %d-%d: KV in %d buffers of up to %d blocks (%.1f MiB each; the "
+               "device's largest buffer, %s, is %.1f MiB)\n", vk_device_name(vk), l0, l1 - 1,
+               m->kv_nb, m->kv_spb, (double)m->kv_spb * (double)kv_block_bytes(m) / 1048576.0,
+               why, lim);
     }
     size_t R = (size_t)max_rows;
     m->x = scratch(m, R * dim * 4); m->xb = scratch(m, R * dim * 4); m->q = scratch(m, R * (size_t)m->qd * 4);
@@ -4754,7 +4894,7 @@ static void record_mla(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
     /* Step 3: the cache row [c | k_pe] at each row's position. */
-    PKv pk = { vk_buf_addr(m->mla_in), vk_buf_addr(m->mla_in), vk_buf_addr(m->kc), 0,
+    PKv pk = { vk_buf_addr(m->mla_in), vk_buf_addr(m->mla_in), kv_arg(m, 0), 0,
                pos_addr, tbl_addr(m, slot_addr), (uint32_t)n, 1u, (uint32_t)kw,
                (uint32_t)m->max_seq, (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, 0, 0 };
     vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
@@ -4778,7 +4918,7 @@ static void record_mla(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     vk_dispatch(m->vk, m->p_mla_row, &pa_, (uint32_t)(n * nq), 1, 1);
     vk_barrier(m->vk);
     /* Step 5: the attention, a workgroup per (row, head), into each entry's latent sum. */
-    PAttnMla pa = { vk_buf_addr(m->mqa_s), vk_buf_addr(m->kc), pos_addr, tbl_addr(m, slot_addr),
+    PAttnMla pa = { vk_buf_addr(m->mqa_s), kv_arg(m, 0), pos_addr, tbl_addr(m, slot_addr),
                     vk_buf_addr(m->mlat), (uint32_t)n, (uint32_t)nq, (uint32_t)kw,
                     (uint32_t)lora, (uint32_t)m->max_seq, (uint32_t)y->kv_ofs,
                     (uint32_t)m->pos_elems, m->mla_scale };
@@ -4838,10 +4978,10 @@ static void record_qsa(VkModel *m, const Layer *y, int n, float scale, uint64_t 
                     (uint32_t)m->qsa_top, (uint32_t)m->max_seq, (uint32_t)m->qsa_stride };
     vk_dispatch(m->vk, m->p_qsa_pick, &pk, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
-    PAttnSel pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc),
+    PAttnSel pa = { vk_buf_addr(m->q), kv_arg(m, 0), kv_arg(m, 1),
                     tbl_addr(m, slot_addr),
                     vk_buf_addr(m->qsa_sel), vk_buf_addr(m->qsa_nsel), vk_buf_addr(m->att),
-                    kv_addr(m->kcs), kv_addr(m->vcs), (uint32_t)n, (uint32_t)m->nq,
+                    kv_arg(m, 2), kv_arg(m, 3), (uint32_t)n, (uint32_t)m->nq,
                     (uint32_t)y->nk, (uint32_t)m->max_seq, (uint32_t)y->kv_ofs,
                     (uint32_t)m->pos_elems, (uint32_t)m->qsa_stride, scale };
     vk_dispatch(m->vk, m->p_attn_sel, &pa, (uint32_t)n, (uint32_t)m->nq, 1);
@@ -5168,19 +5308,19 @@ static void record_attn(VkModel *m, const Layer *y, int l, int n, int split, int
         vk_barrier(m->vk);
     }
     if (own_kv) {
-        PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), vk_buf_addr(m->kc), vk_buf_addr(m->vc),
+        PKv pk = { vk_buf_addr(m->k), vk_buf_addr(m->v), kv_arg(m, 0), kv_arg(m, 1),
                    pos_addr, tbl_addr(m, slot_addr), (uint32_t)n, (uint32_t)nk, (uint32_t)hd,
                    (uint32_t)m->max_seq, (uint32_t)kv_ofs, (uint32_t)m->pos_elems,
-                   kv_addr(m->kcs), kv_addr(m->vcs) };
+                   kv_arg(m, 2), kv_arg(m, 3) };
         vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);
         vk_barrier(m->vk);
     }
-    PAttn pa = { vk_buf_addr(m->q), vk_buf_addr(m->kc), vk_buf_addr(m->vc), pos_addr,
+    PAttn pa = { vk_buf_addr(m->q), kv_arg(m, 0), kv_arg(m, 1), pos_addr,
                  tbl_addr(m, slot_addr),
                  vk_buf_addr(m->att), (uint32_t)n, (uint32_t)m->nq, (uint32_t)nk,
                  swa ? (uint32_t)cfg->swa_window : 0u,
                  (uint32_t)m->max_seq, (uint32_t)kv_ofs, (uint32_t)m->pos_elems, scale, 0, 0,
-                 vk_buf_addr(m->attn_part), 0, kv_addr(m->kcs), kv_addr(m->vcs),
+                 vk_buf_addr(m->attn_part), 0, kv_arg(m, 2), kv_arg(m, 3),
                  kv_addr(y->sinks) };
     VkPipe *p_attn = y->kind ? m->p_attn_s : m->p_attn;
     VkPipe *p_gqa = y->kind ? m->p_attn_gqa_s : m->p_attn_gqa;
@@ -6631,6 +6771,7 @@ void vk_model_set_tables(VkModel *m, const int *const *table) {
 }
 
 int vk_model_kv_blocks(const VkModel *m) { return m && m->paged ? m->n_kv_blocks : 0; }
+int vk_model_kv_buffers(const VkModel *m) { return m ? m->kv_nb : 0; }
 
 /* The whole block, one region a buffer (a block is pos_elems x VK_KV_BS contiguous
  * elements; K's [hd / 4][pos][4] would need a region per 4 dims for the first n
@@ -6640,16 +6781,16 @@ int vk_model_kv_block_copy(VkModel *m, int src, int dst, int n) {
     if (!m || !m->paged || m->pending_nw > 0 || src < 0 || dst < 0 || src >= m->n_kv_blocks ||
         dst >= m->n_kv_blocks || src == dst || n < 1 || n > VK_KV_BS)
         return -1;
-    const size_t elems = (size_t)m->pos_elems * VK_KV_BS;
-    const size_t es = m->kvt == VK_KV_F32 ? 4 : m->kvt == VK_KV_F16 ? 2 : 1;
-    VkBuf *const buf[4] = { m->kc, m->vc, m->kvt == VK_KV_Q8 ? m->kcs : NULL,
-                            m->kvt == VK_KV_Q8 ? m->vcs : NULL };
+    const size_t blk = kv_block_bytes(m);
     if (vk_begin(m->vk) != 0) return -1;
     for (int i = 0; i < 4; i++) {
-        if (!buf[i]) continue;   /* MLA's one row is K; F16 has no scales */
-        /* Codes es bytes an element; scales one f16 per 32 elements. */
-        const size_t bytes = i < 2 ? elems * es : elems / 16;
-        vk_copy(m->vk, buf[i], (size_t)src * bytes, buf[i], (size_t)dst * bytes, bytes);
+        if (!kv_buf_at(m, i, 0)) continue;   /* MLA's one row is K; F16 has no scales */
+        /* Codes es bytes an element; scales one f16 per 32 elements. The two blocks may
+         * be in different buffers (kv_split). */
+        const size_t bytes = i < 2 ? blk : blk / 16;
+        size_t so, doff;
+        VkBuf *sb = kv_block_at(m, i, src, bytes, &so), *db = kv_block_at(m, i, dst, bytes, &doff);
+        vk_copy(m->vk, sb, so, db, doff, bytes);
     }
     return vk_submit_wait(m->vk);
 }
@@ -7055,7 +7196,10 @@ static size_t kv_runs(const VkModel *m, int what, int sl, int p0, int p1, VkRun 
                 for (int a = p0; a < p1;) {
                     const int blk = sl * m->max_blocks + a / VK_KV_BS, q = a % VK_KV_BS;
                     const int b = p1 - a < VK_KV_BS - q ? p1 : a + (VK_KV_BS - q);
-                    const size_t n = (size_t)(b - a), base = head_base(m, blk, l, h);
+                    /* The block's buffer (kv_split) and its head's place there. */
+                    runs[c].buf = kv_buf_at(m, what, blk / m->kv_spb);
+                    const size_t n = (size_t)(b - a);
+                    const size_t base = head_base(m, blk % m->kv_spb, l, h);
                     /* In elements; the head's scales start at base / 16 bytes. */
                     if (what == 0) {
                         runs[c].off = (base + (g * bs + (size_t)q) * 4u) * es;
@@ -7120,7 +7264,7 @@ static int kv_io(VkModel *m, int slot, int p0, int p1, unsigned char *out,
     const size_t pieces = (size_t)((p1 - 1) / VK_KV_BS - p0 / VK_KV_BS + 1);
     VkRun *runs = (VkRun *)malloc(heads * (hd / 4 > 0 ? hd / 4 : 1) * pieces * sizeof(VkRun));
     int rc = kc && vc && runs && (!q8 || (ks && vs)) ? 0 : -1;
-    VkBuf *buf[4] = { m->kc, m->vc, m->kcs, m->vcs };
+    VkBuf *buf[4] = { m->kc, m->vc, m->kcs, m->vcs };   /* the runs name their own */
     void *host[4] = { kc, vc, ks, vs };
     /* Step 2: a read brings the runs down. */
     for (int w = 0; out && rc == 0 && w < (q8 ? 4 : 2); w++)

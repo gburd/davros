@@ -13,6 +13,7 @@
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint KVT = KV_F32;
+layout(constant_id = 2) const uint KV_SPLIT = 0u;   // the KV's buffers (common.glsl kv_buf)
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, pos, tbl, out_;   // tbl: the step's block tables (common.glsl)
     uint rows, nq, w, lora, max_seq, kv_ofs, pos_elems;
@@ -40,7 +41,8 @@ void main() {
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;
             uint b = kv_block(p.tbl, r, t0 + t);
-            uint64_t kb = p.kc + kv_head_base(b, p.pos_elems, p.kv_ofs, 0u, p.w) * esz;
+            uint64_t kb = kv_buf(p.kc, b, KV_SPLIT) +
+                          kv_head_base(kv_local(b, KV_SPLIT), p.pos_elems, p.kv_ofs, 0u, p.w) * esz;
             for (uint d = 0; d < w4; d++)
                 s += dot(qv[d], kv_k4(kb, kb, d, (t0 + t) % KV_BS, KV_BS, KVT));
             sc[t] = s * p.scale;
@@ -61,7 +63,9 @@ void main() {
         if (lid < l4)
             for (uint t = 0; t < nt; t++) {
                 uint b = kv_block(p.tbl, r, t0 + t);
-                uint64_t kb = p.kc + kv_head_base(b, p.pos_elems, p.kv_ofs, 0u, p.w) * esz;
+                uint64_t kb = kv_buf(p.kc, b, KV_SPLIT) +
+                              kv_head_base(kv_local(b, KV_SPLIT), p.pos_elems, p.kv_ofs, 0u, p.w) *
+                                  esz;
                 acc += sc[t] * kv_k4(kb, kb, lid, (t0 + t) % KV_BS, KV_BS, KVT);
             }
         barrier();

@@ -10,6 +10,7 @@ layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint KVT = KV_F32;
 layout(constant_id = 2) const uint HD = 64;
 layout(constant_id = 3) const uint SMAX = 2048;
+layout(constant_id = 4) const uint KV_SPLIT = 0u;   // the KV's buffers (common.glsl kv_buf)
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, tbl, sel, nsel, out_, kcs, vcs;   // tbl: the step's block tables
     uint rows, nq, nk, max_seq, kv_ofs, pos_elems, stride;
@@ -38,8 +39,10 @@ void main() {
     for (uint c = lid; c < ns; c += LOCAL) {
         uint cell = uint(SEL.v[so + c]);
         float s = 0.0;
-        uint64_t base = kv_head_base(kv_block(p.tbl, r, cell), p.pos_elems, p.kv_ofs, kvh, HD);
-        uint64_t kb = p.kc + base * esz, ksb = p.kcs + base / 16u;
+        uint blk = kv_block(p.tbl, r, cell);
+        uint64_t base = kv_head_base(kv_local(blk, KV_SPLIT), p.pos_elems, p.kv_ofs, kvh, HD);
+        uint64_t kb = kv_buf(p.kc, blk, KV_SPLIT) + base * esz;
+        uint64_t ksb = KVT == KV_Q8 ? kv_buf(p.kcs, blk, KV_SPLIT) + base / 16u : 0ul;
         [[unroll]] for (uint d = 0; d < h4; d++)
             s += dot(qv[d], kv_k4(kb, ksb, d, cell % KV_BS, KV_BS, KVT));
         s *= p.scale;
@@ -60,8 +63,12 @@ void main() {
     if (team < nteam)
         for (uint c = team; c < ns; c += nteam) {
             uint cell = uint(SEL.v[so + c]);
-            uint64_t base = kv_head_base(kv_block(p.tbl, r, cell), p.pos_elems, p.kv_ofs, kvh, HD);
-            acc += sc[c] * kv_v4(p.vc + base * esz, p.vcs + base / 16u, dl, cell % KV_BS, h4, KVT);
+            uint blk = kv_block(p.tbl, r, cell);
+            uint64_t base = kv_head_base(kv_local(blk, KV_SPLIT), p.pos_elems, p.kv_ofs, kvh,
+                                         HD);
+            uint64_t vsb = KVT == KV_Q8 ? kv_buf(p.vcs, blk, KV_SPLIT) + base / 16u : 0ul;
+            acc += sc[c] * kv_v4(kv_buf(p.vc, blk, KV_SPLIT) + base * esz, vsb, dl, cell % KV_BS,
+                                 h4, KVT);
         }
     part[lid] = acc;
     barrier();

@@ -17,6 +17,7 @@ layout(constant_id = 2) const uint HD = 64;
 // Gemma 2's attention soft-cap (2026-12-21): a score s becomes CAP tanh(s / CAP) after the scale,
 // qwen3moe_attention.c's order; CAP 0 (the default) leaves scores as they are.
 layout(constant_id = 3) const float CAP = 0.0;
+layout(constant_id = 4) const uint KV_SPLIT = 0u;   // the KV's buffers (common.glsl kv_buf)
 layout(push_constant, scalar) uniform P {
     uint64_t q, kc, vc, pos, tbl, out_;   // tbl: the step's block tables (common.glsl)
     // window: a sliding layer's, the last `window` positions (0 = all), in the head
@@ -62,9 +63,11 @@ void main() {
         uint nt = min(TILE, n_ctx - t0);
         for (uint t = lid; t < nt; t += LOCAL) {
             float s = 0.0;
-            uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems,
+            uint blk = kv_block(p.tbl, r, t0 + t);
+            uint64_t base = kv_head_base(kv_local(blk, KV_SPLIT), p.pos_elems,
                                          p.kv_ofs, kvh, HD);
-            uint64_t kb = p.kc + base * esz, ksb = p.kcs + base / 16u;
+            uint64_t kb = kv_buf(p.kc, blk, KV_SPLIT) + base * esz;
+            uint64_t ksb = KVT == KV_Q8 ? kv_buf(p.kcs, blk, KV_SPLIT) + base / 16u : 0ul;
             [[unroll]] for (uint d = 0; d < h4; d++)
                 s += dot(qv[d], kv_k4(kb, ksb, d, (t0 + t) % KV_BS, KV_BS, KVT));
             s *= p.scale;
@@ -85,9 +88,11 @@ void main() {
         m = mn;
         if (team < nteam)
             for (uint t = team; t < nt; t += nteam) {
-                uint64_t base = kv_head_base(kv_block(p.tbl, r, t0 + t), p.pos_elems,
+                uint blk = kv_block(p.tbl, r, t0 + t);
+                uint64_t base = kv_head_base(kv_local(blk, KV_SPLIT), p.pos_elems,
                                              p.kv_ofs, kvh, HD);
-                acc += sc[t] * kv_v4(p.vc + base * esz, p.vcs + base / 16u, dl,
+                uint64_t vsb = KVT == KV_Q8 ? kv_buf(p.vcs, blk, KV_SPLIT) + base / 16u : 0ul;
+                acc += sc[t] * kv_v4(kv_buf(p.vc, blk, KV_SPLIT) + base * esz, vsb, dl,
                                      (t0 + t) % KV_BS, h4, KVT);
             }
         barrier();

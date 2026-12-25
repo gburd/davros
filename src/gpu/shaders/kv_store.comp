@@ -14,6 +14,9 @@
 #include "common.glsl"
 layout(local_size_x_id = 0) in;
 layout(constant_id = 1) const uint KVT = KV_F32;
+// KV_SPLIT takes attn.comp's id: the part passes one constants array to both, and test_vk_ops
+// passes the head width at id 2, which kv_store does not use.
+layout(constant_id = 4) const uint KV_SPLIT = 0u;   // the KV's buffers (common.glsl kv_buf)
 layout(push_constant, scalar) uniform P {
     uint64_t k, v, kc, vc, pos, tbl;   // tbl: the step's block tables (common.glsl kv_block)
     uint rows, nk, hd, max_seq, kv_ofs, pos_elems;
@@ -48,16 +51,21 @@ void main() {
     F32Buf K = F32Buf(p.k), V = F32Buf(p.v);
     I32Buf POS = I32Buf(p.pos);
     uint t_seq = uint(POS.v[r]), pos = t_seq % KV_BS;
-    uint64_t base = kv_head_base(kv_block(p.tbl, r, t_seq), p.pos_elems, p.kv_ofs, 0u, 0u);
+    uint blk = kv_block(p.tbl, r, t_seq);
+    uint64_t base = kv_head_base(kv_local(blk, KV_SPLIT), p.pos_elems, p.kv_ofs, 0u, 0u);
     uint64_t esz = kv_esz(KVT);
+    // The row's block's buffers (common.glsl kv_buf); vc 0: MLA's one row, no V.
+    uint64_t kc = kv_buf(p.kc, blk, KV_SPLIT);
+    uint64_t vc = p.vc != 0ul ? kv_buf(p.vc, blk, KV_SPLIT) : 0ul;
     uint total = p.nk * p.hd;
     if (KVT == KV_Q8) {
         // Per head h, block b of 32 dims: K words at (h, 8b + g) x KV_BS +
         // pos, scale at (h, b) x KV_BS + pos; V words at (h, pos) x hd / 4 +
         // 8b + g, scale at (h, pos) x hd / 32 + b.
         uint nb = p.hd / 32u, h4 = p.hd / 4u;
-        U32Buf KC = U32Buf(p.kc + base), VC = U32Buf(p.vc + base);
-        F16Buf KS = F16Buf(p.kcs + base / 16u), VS = F16Buf(p.vcs + base / 16u);
+        U32Buf KC = U32Buf(kc + base), VC = U32Buf(vc + base);
+        F16Buf KS = F16Buf(kv_buf(p.kcs, blk, KV_SPLIT) + base / 16u);
+        F16Buf VS = F16Buf(kv_buf(p.vcs, blk, KV_SPLIT) + base / 16u);
         for (uint t = gl_LocalInvocationID.x; t < p.nk * nb; t += LOCAL) {
             uint h = t / nb, b = t % nb;
             uint w[8];
@@ -81,12 +89,12 @@ void main() {
             // stores an f16 subnormal (below 2^-14) as 0, as no denorm mode is
             // asked for; the logits do not show it (docs/reports/
             // vk-f16-kv-subnormals-2026-12-07.md), so none is.
-            F16Buf(p.kc + base * esz).v[ok] = float16_t(clamp(kv, -65504.0, 65504.0));
-            if (p.vc != 0ul)
-                F16Buf(p.vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
+            F16Buf(kc + base * esz).v[ok] = float16_t(clamp(kv, -65504.0, 65504.0));
+            if (vc != 0ul)
+                F16Buf(vc + base * esz).v[ov] = float16_t(clamp(vv, -65504.0, 65504.0));
         } else {
-            F32Buf(p.kc + base * esz).v[ok] = kv;
-            if (p.vc != 0ul) F32Buf(p.vc + base * esz).v[ov] = vv;
+            F32Buf(kc + base * esz).v[ok] = kv;
+            if (vc != 0ul) F32Buf(vc + base * esz).v[ov] = vv;
         }
     }
 }
