@@ -76,10 +76,12 @@ int engine_child_set_engine(int k, EngineShared *sh);
 
 /* The parent: engine_link_state() from any context (from a thread, a proc
  * on the app's loop makes it and the thread waits); and the same without
- * a wait for the answer. */
+ * a wait for the answer, after which (leave_k > 0) the served model's
+ * engine at that link index leaves the link (engine_link_set_engine()). */
 char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, size_t n,
                             int64_t timeout_ns);
-void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n);
+void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n,
+                           int leave_k);
 
 /* The engine process: makes a state call's change (EP_STATE_*, what may
  * carry EP_STATE_REPLAY) and answers it: "+" for done, else the reason;

@@ -849,7 +849,12 @@ Where the implementation departs from the sections above:
   mapped file, tokenizer, config, adapters' names and an `EngineShared` at a link index from 16
   up); the engine process loads the model whole and runs its engine at that index. The engine
   process keys a run-time load by name and index, so a swap's old model stays loaded there until
-  the server's registry frees its shell and sends the unload.
+  the server's registry unloads its shell. A shell joins or leaves the link as a want
+  (`EngineLink.served`) that each link incarnation applies at its start and before each
+  message, so a change made while no link runs (between an engine process's death and the
+  next) is not lost. An unloaded shell's `EngineShared` is the link's until the link drops it
+  and says so (`engine_link_ops_t.left`): the shell waits on the retired list until then, and
+  its index is given out again only after it, and after the engine process's unload.
 - **The parent's weights.** The server loads its models lite (`model_load_set_lite()`): it
   maps each file without reading it in, and keeps the header, `Config`, `MoEConfig`,
   tokenizer, template and the context the KV sizer gives; no tensor is read, repacked or

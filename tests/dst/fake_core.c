@@ -658,8 +658,9 @@ char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, siz
     (void)ctx; (void)what; (void)body; (void)n; (void)timeout_ns;
     return NULL;
 }
-void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n) {
-    (void)ctx; (void)what; (void)body; (void)n;
+void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n,
+                           int leave_k) {
+    (void)ctx; (void)what; (void)body; (void)n; (void)leave_k;
 }
 int engine_child_set_engine(int k, EngineShared *sh) { (void)k; (void)sh; return -1; }
 int api_engine_lora_call(ApiContext *ctx, int load, const char *name, const char *model,

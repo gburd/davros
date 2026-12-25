@@ -146,8 +146,15 @@ static void parent_done(void *ud, EngineJob *job, const EpDone *d, const void *o
     api_job_take_output(pl->ctx, job, out, out_len);
 }
 
+/* A served model's shell may go: its engine left the link. */
+static void parent_left(void *ud, EngineShared *sh) {
+    ParentLink *pl = (ParentLink *)ud;
+    served_model_engine_down(pl->ctx, sh, 1);
+}
+
 static const engine_link_ops_t PARENT_OPS = { parent_send, parent_start, parent_stop,
-                                              parent_refs, parent_done, &g_parent };
+                                              parent_refs, parent_done, parent_left,
+                                              &g_parent };
 
 const engine_link_ops_t *engine_child_link_ops(ApiContext *ctx) {
     g_parent.ctx = ctx;
@@ -452,21 +459,36 @@ char *api_engine_state_call(ApiContext *ctx, uint8_t what, const void *body, siz
 }
 
 /* A state call nobody waits for (an unload from the registry's reclaim,
- * any thread): a proc makes it and drops the answer. */
-typedef struct { ApiContext *ctx; uint8_t what; size_t n; unsigned char body[]; } StatePost;
+ * any thread): a proc makes it and drops the answer, then, with leave_k
+ * set, has that served model's engine leave the link. */
+typedef struct {
+    ApiContext   *ctx;
+    uint8_t       what;
+    int           leave_k;
+    size_t        n;
+    unsigned char body[];
+} StatePost;
 
 static void state_post_main(void *arg) {
     StatePost *sp = (StatePost *)arg;
     free(engine_link_state(&sp->ctx->elink, sp->what, sp->body, sp->n, 60LL * 1000 * 1000 * 1000));
+    if (sp->leave_k) engine_link_set_engine(&sp->ctx->elink, sp->leave_k, NULL);
     free(sp);
 }
 
-void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n) {
+void api_engine_state_post(ApiContext *ctx, uint8_t what, const void *body, size_t n,
+                           int leave_k) {
     StatePost *sp = (StatePost *)malloc(sizeof(*sp) + n);
-    if (!sp || !ctx->app) { free(sp); return; }
-    sp->ctx = ctx; sp->what = what; sp->n = n;
-    memcpy(sp->body, body, n);
-    if (xtc_proc_spawn(xtc_app_loop(ctx->app), state_post_main, sp, NULL, NULL) != XTC_OK) free(sp);
+    if (sp && ctx->app) {
+        sp->ctx = ctx; sp->what = what; sp->leave_k = leave_k; sp->n = n;
+        memcpy(sp->body, body, n);
+        if (xtc_proc_spawn(xtc_app_loop(ctx->app), state_post_main, sp, NULL, NULL) == XTC_OK)
+            return;
+    }
+    /* Not made: the call is lost, but the engine still leaves (its shell
+     * waits for that to be freed). */
+    free(sp);
+    if (leave_k) engine_link_set_engine(&ctx->elink, leave_k, NULL);
 }
 
 int api_engine_lora_call(ApiContext *ctx, int load, const char *name, const char *model,

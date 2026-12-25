@@ -59,9 +59,6 @@ typedef struct {
 #define LINK_TEXT_NONE 0x0C
 #define LINK_TEXT_REQ 0x0E
 #define LINK_TEXT_ANS 0x0F
-/* A served model's engine joining or leaving the link (engine_link_set_engine). */
-#define LINK_SET_ENGINE 0x0D
-typedef struct { uint8_t kind; uint8_t pad[3]; int32_t k; EngineShared *sh; } LinkSetEngine;
 typedef struct {
     uint8_t kind, what;
     uint8_t pad[6];
@@ -392,28 +389,38 @@ static int eng_index(const EngineLink *l, const EngineShared *sh) {
  * name it by index in their frames; one held while no child serves waits
  * for the next child like any other. A slot left empty stays in n_eng; the
  * loops below skip it. */
-static void set_engine(EngineLink *l, const LinkSetEngine *m) {
-    if (m->k < EP_FIRST_SERVED || m->k >= EP_MAX_ENGINES) return;
-    if (m->sh) {
-        m->sh->link = l;
-        m->sh->link_index = m->k;
-        m->sh->reg = l->reg;
-        xtc_atomic_pid_store(&m->sh->pid, xtc_self());
-        if (l->reg && xtc_reg_put(l->reg, engine_name(m->sh), xtc_self(), NULL,
+static void set_engine(EngineLink *l, int k, EngineShared *sh) {
+    EngineShared *old = k < l->n_eng ? l->eng[k] : NULL;
+    if (sh) {
+        sh->link = l;
+        sh->link_index = k;
+        sh->reg = l->reg;
+        xtc_atomic_pid_store(&sh->pid, xtc_self());
+        if (l->reg && xtc_reg_put(l->reg, engine_name(sh), xtc_self(), NULL,
                                   XTC_REG_MONITOR) != XTC_OK)
-            DLOG_ERROR("[engine-link] cannot register {}", engine_name(m->sh));
-    } else if (l->eng[m->k] && l->reg) {
-        (void)xtc_reg_del(l->reg, engine_name(l->eng[m->k]), xtc_self());
+            DLOG_ERROR("[engine-link] cannot register {}", engine_name(sh));
+    } else if (old && l->reg) {
+        (void)xtc_reg_del(l->reg, engine_name(old), xtc_self());
     }
-    while (l->n_eng <= m->k) l->eng[l->n_eng++] = NULL;
-    l->eng[m->k] = m->sh;
+    while (l->n_eng <= k) l->eng[l->n_eng++] = NULL;
+    l->eng[k] = sh;
     while (l->n_eng > 0 && !l->eng[l->n_eng - 1]) l->n_eng--;
+    if (old && old != sh && l->ops->left) l->ops->left(l->ops->ud, old);
 }
 
-int engine_link_set_engine(EngineLink *l, int k, EngineShared *sh) {
-    if (!l->n_eng) return -1;
-    LinkSetEngine m = { LINK_SET_ENGINE, { 0 }, k, sh };
-    xtc_pid_t link = xtc_atomic_pid_load(&l->eng[0]->pid);
+/* Makes the served models' slots what the server asked (EngineLink.served):
+ * at each incarnation's start, so a change made while no link ran is not
+ * lost, and before each message, so a request admitted after its model's
+ * load finds the slot taken. */
+static void link_sync(EngineLink *l) {
+    for (int k = EP_FIRST_SERVED; k < EP_MAX_ENGINES; k++) {
+        EngineShared *want = (EngineShared *)atomic_load(&l->served[k]);
+        if (want != (k < l->n_eng ? l->eng[k] : NULL)) set_engine(l, k, want);
+    }
+}
+
+void engine_link_set_engine(EngineLink *l, int k, EngineShared *sh) {
+    if (k < EP_FIRST_SERVED || k >= EP_MAX_ENGINES || !l->eng[0]) return;
     /* What engine_admit() and engine_lookup() read, before the request
      * that follows the load can admit: the link is the engine. The jobs
      * wait in sh's inbox until the link takes the slot (it drains every
@@ -421,18 +428,13 @@ int engine_link_set_engine(EngineLink *l, int k, EngineShared *sh) {
     if (sh) {
         sh->link = l;
         sh->link_index = k;
-        xtc_atomic_pid_store(&sh->pid, link);
+        xtc_atomic_pid_store(&sh->pid, xtc_atomic_pid_load(&l->eng[0]->pid));
     }
-    /* Any thread (a load runs on the blocking pool): a full mailbox is
-     * retried for a second, as engine_admit() waits for room. */
-    for (int i = 0; i < 1000; i++) {
-        int rc = xtc_send(link, &m, sizeof(m));
-        if (rc == XTC_OK) return 0;
-        if (rc != XTC_E_AGAIN) return -1;
-        struct timespec ts = { 0, 1000 * 1000 };
-        nanosleep(&ts, NULL);
-    }
-    return -1;
+    atomic_store(&l->served[k], (uintptr_t)sh);
+    /* A wake-up only: lost (no link runs, or its mailbox is full), the
+     * change waits for the next message or the next incarnation. */
+    uint8_t wake = ENGINE_ADMIT;
+    (void)xtc_send(engine_lookup(l->eng[0]), &wake, 1);
 }
 
 static EngineJob *find_job(EngineLinkState *s, uint64_t id) {
@@ -1262,10 +1264,6 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
         }
         return 0;
     }
-    if (sz == sizeof(LinkSetEngine) && ((const uint8_t *)msg)[0] == LINK_SET_ENGINE) {
-        set_engine(l, (const LinkSetEngine *)msg);
-        return 0;
-    }
     if (sz >= sizeof(LinkTextReq) && ((const uint8_t *)msg)[0] == LINK_TEXT_REQ) {
         on_call(s, (const unsigned char *)msg, sz);
         return 0;
@@ -1315,6 +1313,7 @@ void engine_link_main(void *arg) {
     xtc_pid_t prev = s->incarnation++ ? s->self_pid : XTC_PID_NONE;
     s->self_pid = xtc_self();
     register_names(l, prev);
+    link_sync(l);
     s->out.n = 0;   /* records for a dead child */
     s->hello = 0;
     s->sender = XTC_PID_NONE;
@@ -1343,6 +1342,7 @@ void engine_link_main(void *arg) {
     }
     int ended = 0;
     while (!ended) {
+        link_sync(l);
         drain_inboxes(l);
         if (s->shutdown && !s->child_live && !s->jobs) break;
         int64_t d = expire_held(l), timeout = -1;

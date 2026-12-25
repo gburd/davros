@@ -1007,11 +1007,7 @@ static void *served_shell_load(ApiContext *ctx, const char *path, const ModelLoa
         src_model_close(dsrc);
     }
     m->bytes = *bytes = child_bytes > 0 ? (size_t)child_bytes : cost;
-    if (!startup && engine_link_set_engine(&ctx->elink, k, sh) != 0) {
-        snprintf(why, why_cap, "the engine link is not running");
-        served_free(m);
-        return NULL;
-    }
+    if (!startup) engine_link_set_engine(&ctx->elink, k, sh);
     return m;
 }
 
@@ -1132,6 +1128,7 @@ int served_models_link(ApiContext *ctx, EngineLink *l) {
         if (m->link_k >= EP_FIRST_SERVED && m->link_k < EP_MAX_ENGINES) {
             while (l->n_eng <= m->link_k) l->eng[l->n_eng++] = NULL;
             l->eng[m->link_k] = &m->sh;
+            atomic_store(&l->served[m->link_k], (uintptr_t)&m->sh);
             m->sh.link = l;
             m->sh.link_index = m->link_k;
             m->sh.reg = l->reg;   /* engine_wait_restart() follows a restart by name */
@@ -1165,23 +1162,28 @@ static void engine_stop(ServedModel *m) {
 static int served_model_unload(void *ud, void *model) {
     ApiContext *ctx = (ApiContext *)ud;
     ServedModel *m = (ServedModel *)model;
-    /* --isolate-engine's shell: its engine leaves the link and the engine
-     * process unloads the model; nothing here runs on the shell any more
-     * (the registry's grace period has passed). */
+    /* --isolate-engine's shell: the engine process unloads the model, and
+     * then its engine leaves the link (in that order, so the index is not
+     * given to another load before the engine process has unloaded this
+     * one); the link holds the shell until it has left, and its left()
+     * marks it down for served_models_collect (the registry's grace period
+     * has passed, so no request runs on it). With no app (the server's
+     * start or end) no link runs. */
     if (m->link_k && !engine_child_is()) {
-        (void)engine_link_set_engine(&ctx->elink, m->link_k, NULL);
+        if (!ctx->app) {
+            link_k_give(ctx, m->link_k);
+            served_free(m);
+            return MODEL_UNLOAD_DONE;
+        }
+        pthread_mutex_lock(&ctx->models_mu);
+        m->next = ctx->models_retired;
+        ctx->models_retired = m;
+        pthread_mutex_unlock(&ctx->models_mu);
         char body[MODEL_NAME_MAX + 16];
         size_t n = (size_t)snprintf(body, sizeof(body), "%s", m->name) + 1;
         n += (size_t)snprintf(body + n, sizeof(body) - n, "%d", m->link_k) + 1;
-        api_engine_state_post(ctx, EP_STATE_MODEL_UNLOAD, body, n);
-        link_k_give(ctx, m->link_k);
-        served_free(m);
-#ifdef __GLIBC__
-        /* The shell's repacked rows go back to the host, as in
-         * served_models_collect(). */
-        (void)malloc_trim(0);
-#endif
-        return MODEL_UNLOAD_DONE;
+        api_engine_state_post(ctx, EP_STATE_MODEL_UNLOAD, body, n, m->link_k);
+        return MODEL_UNLOAD_DEFERRED;
     }
     if (atomic_load(&m->started) != 1 || !m->sh.reg || !ctx->app) {
         devices_set_loop(m, NULL);
@@ -1240,13 +1242,16 @@ int served_models_collect(void *ud) {
             done = m;
             continue;
         }
-        engine_stop(m);   /* again: a restart or a full mailbox may have lost the first */
+        /* Again: a restart or a full mailbox may have lost the first. A
+         * shell has no engine of its own: its name is the link's. */
+        if (!m->link_k || engine_child_is()) engine_stop(m);
     }
     pthread_mutex_unlock(&ctx->models_mu);
     const int freed = done != NULL;
     while (done) {
         ServedModel *nx = done->next_done;
         size_t b = done->bytes;
+        const int shell_k = engine_child_is() ? 0 : done->link_k;
         /* Tests (DAVROS_TEST_RETIRE_MS): a retired model's device memory
          * comes back that much later, as a slow driver teardown would. */
         XTC_INJECTION_POINT("davros.models.retire");
@@ -1263,6 +1268,7 @@ int served_models_collect(void *ud) {
          * and a CPU load's repacks see the RAM free (5-164). */
         retired_remove(ctx, done);
         free(done);
+        link_k_give(ctx, shell_k);   /* a shell's index: its engine has left the link */
         model_registry_unloaded(&ctx->models, b);
         done = nx;
     }

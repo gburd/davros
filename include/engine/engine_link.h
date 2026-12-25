@@ -192,6 +192,10 @@ typedef struct engine_link_ops {
      * follow the EpDone, as engine_child_ops_t.output wrote them); NULL:
      * engine_link's default, which copies the EpDone's. */
     void (*done)(void *ud, EngineJob *job, const EpDone *d, const void *out, size_t out_len);
+    /* A served model's engine left the link (engine_link_set_engine()
+     * with NULL): the link holds no pointer to sh any more, so the server
+     * may free it. Must not park. */
+    void (*left)(void *ud, EngineShared *sh);
     void  *ud;
 } engine_link_ops_t;
 
@@ -203,6 +207,12 @@ typedef struct EngineLink {
     const engine_link_ops_t  *ops;
     xtc_reg_t                *reg;              /* names each engine (the app's) */
     struct EngineLinkState   *state;            /* allocated by the first incarnation */
+    /* The served models' engines the server wants at each index from
+     * EP_FIRST_SERVED up (EngineShared *, 0: none), as opposed to eng[],
+     * the ones the link serves now: each incarnation makes eng[] match at
+     * its start and before each message it handles, so a change made
+     * while no link runs is not lost. */
+    atomic_uintptr_t          served[EP_MAX_ENGINES];
     /* Published: */
     atomic_int                child_up;         /* the current child said hello */
     atomic_int                child_deaths;
@@ -280,10 +290,12 @@ void engine_link_main(void *arg);
 void engine_link_fini(EngineLink *l);
 
 /* A served model's engine joins the link at index k (>= EP_FIRST_SERVED),
- * so request procs admit to sh as to any engine, or leaves it (sh NULL),
- * after which jobs for it are refused. Any thread: the link proc makes the
- * change on its next message. 0, or -1 when no link runs. */
-int engine_link_set_engine(EngineLink *l, int k, EngineShared *sh);
+ * so request procs admit to sh as to any engine, or leaves it (sh NULL).
+ * Any thread: the link makes the change before the next message it
+ * handles, or at its next start when none runs; after a leave it calls
+ * ops->left() with the engine that left, and until then the server must
+ * keep that EngineShared, and index k, for it. */
+void engine_link_set_engine(EngineLink *l, int k, EngineShared *sh);
 
 /* ── The child's side ─────────────────────────────────────────────────── */
 

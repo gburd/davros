@@ -354,6 +354,26 @@ static void test_deferred_unload(void) {
     r.ops.unload = fake_unload;
     model_registry_fini(&r);
     TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
+
+    /* A load refused after its load callback (its real cost, 60, is past
+     * the budget; there is no estimate) whose unload defers (a shell the
+     * engine link still holds): its bytes stay counted, as pending, until
+     * the loader's model_registry_unloaded. */
+    TEST_ASSERT(model_registry_init(&r, &ops, 50) == MODEL_REG_OK, "init again");
+    r.ops.ud = &r;
+    g_deferred_pending = 0;
+    TEST_ASSERT(model_registry_load(&r, "d", "m:60", NULL, 0, why, sizeof(why)) ==
+                    MODEL_REG_E_BUDGET, "refused after its load");
+    TEST_ASSERT(atomic_load(&r.used_bytes) == 60 && atomic_load(&r.pending_bytes) == 60,
+                "a refused load's deferred unload keeps its bytes counted");
+    g_deferred_pending = 0;
+    (void)fake_unload(NULL, g_deferred_model);
+    model_registry_unloaded(&r, 60);
+    TEST_ASSERT(atomic_load(&r.used_bytes) == 0 && atomic_load(&r.pending_bytes) == 0,
+                "and they go back with the loader's unloaded");
+    r.ops.unload = fake_unload;
+    model_registry_fini(&r);
+    TEST_ASSERT(atomic_load(&g_live) == 0, "all unloaded");
 }
 
 /* model_registry_room: the budget less the pinned models and the one a

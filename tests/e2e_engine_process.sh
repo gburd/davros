@@ -21,6 +21,8 @@
 #     and the next hello;
 #   - an adapter unload asked in that gap is done at once, a load is a
 #     retryable 503 at once, and both load after the hello;
+#   - a served model unloaded while no engine link runs is freed only once
+#     the next link has dropped it (no use-after-free), and loads again;
 #   - /ready is 503 while the engine process is silent (SIGSTOP) and 200
 #     again when it sends (SIGCONT);
 #   - a config file's model-side setting is the start-time value in a
@@ -335,6 +337,56 @@ if want loragap && [ -n "$SERVER_PID" ]; then
         && pass "loragap: after the hello the load succeeds and the unloaded adapter loads again" \
         || fail "loragap: after the hello load beta $l2, alpha $l3 $(head -c 80 "$TMP/l3.json")"
     stop_server loragap
+fi
+
+# A served model unloaded while no engine link runs (between an engine
+# process's death and the next, held open 3 s by DAVROS_TEST_RESTART_MS):
+# the unload answers 200, the next link never touches the freed shell (an
+# ASan build aborts on the use-after-free), the next engine process serves
+# without it, and it loads again afterwards.
+if want modelgap; then
+    mkdir -p "$TMP/mdir"
+    ln -s "$(realpath "$MODEL")" "$TMP/mdir/second.gguf"
+    start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_RESTART_MS=3000 -- \
+        --models-dir "$TMP/mdir" || fail "modelgap: server did not start"
+fi
+if want modelgap && [ -n "$SERVER_PID" ]; then
+    mload() {  # mload <out>: loads "second"; the status
+        curl -s -m 120 -o "$1.json" -w '%{http_code}' -X POST \
+            "http://127.0.0.1:$PORT/v1/models/load" -d '{"name":"second","path":"second.gguf"}'
+    }
+    listed() {  # 1 when /v1/models lists "second"
+        curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" | python3 -c 'import json,sys
+print(sum(m["id"] == "second" for m in json.load(sys.stdin)["data"]))'
+    }
+    # Under --models-dir a request names its model; the primary's is its id.
+    pid=$(curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+    l0=$(mload "$TMP/ml0")
+    chat 'What is the capital of France?' 16 "$TMP/m0" ',"model":"second"'
+    chat 'Hello @@davros-crash-engine@@' 8 "$TMP/mr" ",\"model\":\"$pid\""
+    u=$(curl -s -m 60 -o /dev/null -w '%{http_code}' -X POST \
+        "http://127.0.0.1:$PORT/v1/models/unload" -d '{"name":"second"}')
+    rd=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
+    [ "$l0" = 200 ] && [ "$(cat "$TMP/m0.code")" = 200 ] && [ "$u" = 200 ] && [ "$rd" = 503 ] \
+        && pass "modelgap: a served model unloads (200) while no engine link runs" \
+        || fail "modelgap: load $l0, request $(cat "$TMP/m0.code"), unload in the gap $u,\
+ /ready $rd"
+    wait_ready || fail "modelgap: /ready not 200 within 30 s"
+    chat 'What is the capital of France?' 16 "$TMP/m1" ",\"model\":\"$pid\""
+    n1=$(listed)
+    l1=$(mload "$TMP/ml1")
+    chat 'What is the capital of France?' 16 "$TMP/m2" ',"model":"second"'
+    asan=$(grep -c 'AddressSanitizer' "$TMP/server.log")
+    kill -0 "$SERVER_PID" 2>/dev/null && [ "$asan" = 0 ] &&
+        [ "$(cat "$TMP/m1.code")" = 200 ] && grep -q Paris "$TMP/m1.json" && [ "$n1" = 0 ] &&
+        [ "$l1" = 200 ] && [ "$(cat "$TMP/m2.code")" = 200 ] && grep -q Paris "$TMP/m2.json" \
+        && pass "modelgap: the next engine process serves without it, and it loads again" \
+        || fail "modelgap: ASan lines $asan, primary $(cat "$TMP/m1.code"), listed $n1, reload\
+ $l1, request $(cat "$TMP/m2.code") $(grep -m1 -o 'ERROR: AddressSanitizer: [a-z-]*' \
+            "$TMP/server.log")"
+    grep -a -A8 'ERROR: AddressSanitizer' "$TMP/server.log" | cut -c1-160 | head -10
+    if kill -0 "$SERVER_PID" 2>/dev/null; then stop_server modelgap; else SERVER_PID=; fi
 fi
 
 # The engine process gets the server's arguments as prepared at start: the

@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: an --isolate-engine served model's shell outlives the link's pointer to it (wip/w9-iso4, row 2-42)
+
+- What: engine_link_set_engine() no longer sends a message: it stores the wanted engine in
+  EngineLink.served[k] and wakes the link, and each link incarnation makes its table match
+  (link_sync()) at its start, after register_names(), and before each message. After a leave
+  the link calls the new engine_link_ops_t.left(), which marks the server's shell down;
+  served_model_unload() parks the shell on models_retired and served_models_collect() frees
+  it and gives its link index back only then. The unload post makes the engine process's
+  unload call first and the leave after it, so the index is not reused before the engine
+  process unloaded the model. model_registry's unload_unpublished() honours
+  MODEL_UNLOAD_DEFERRED (a shell refused after its load has joined the link).
+- Why: the unload sent LINK_SET_ENGINE with xtc_send, ignored the result and freed the shell;
+  between a link's death and the next (every engine process death, 100 ms to 5 s) the send
+  failed or landed in a dead mailbox, and the next link's register_names() wrote the freed
+  EngineShared (ASan heap-use-after-free, reproduced on master with the new
+  DAVROS_TEST_RESTART_MS); with a link running, the free still raced its read of the shell's
+  name. A load's join lost in the gap left its requests unadmitted.
+- Tests: e2e_engine_process 'modelgap' (fails on master under ASan: the use-after-free in
+  register_names, the server dies); test_model_registry (a refused load whose unload defers).
+- Areas: src/engine/engine_link.c, include/engine/engine_link.h, src/api/served_model.c,
+  src/api/engine_child.c, src/engine/model_registry.c, src/api/http_server.c (test hook).
+
 ### 2026-12-25: tensor_parallel's decode argmax allows a near tie (wip/w9-gpuvk6, row 1-55)
 
 - What: test_cu_model's tensor_parallel decode loop takes a TP argmax that differs from the one

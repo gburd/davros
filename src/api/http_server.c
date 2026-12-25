@@ -5784,9 +5784,13 @@ static int app_prepare(ApiContext *ctx) {
     kids[KID_ENGINE].mailbox_cap = 65536;
     if (parent) {
         /* A child's restarts: 100 ms doubling to 5 s apart (the root's
-         * budget, 5 a minute, then gives up and the server exits 70). */
-        kids[KID_ENGINE].restart_delay_ns = 100LL * 1000 * 1000;
-        kids[KID_ENGINE].restart_delay_max_ns = 5LL * 1000 * 1000 * 1000;
+         * budget, 5 a minute, then gives up and the server exits 70).
+         * DAVROS_TEST_RESTART_MS=N: N ms each, for tests that act while
+         * no link runs. */
+        const char *gap = getenv("DAVROS_TEST_RESTART_MS");
+        const int64_t gap_ns = gap && atoi(gap) > 0 ? (int64_t)atoi(gap) * 1000000LL : 0;
+        kids[KID_ENGINE].restart_delay_ns = gap_ns ? gap_ns : 100LL * 1000 * 1000;
+        kids[KID_ENGINE].restart_delay_max_ns = gap_ns ? gap_ns : 5LL * 1000 * 1000 * 1000;
     }
     kids[1].name = kids[1].reg_name = "listener";
     kids[1].fn = listener_main;

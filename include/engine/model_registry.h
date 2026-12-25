@@ -76,9 +76,8 @@ typedef struct {
      * it is gone, MODEL_UNLOAD_DEFERRED when the loader frees it later
      * and then calls model_registry_unloaded with its cost (the bytes stay
      * counted until then). Called from model_registry_reclaim (or fini),
-     * after every reader has left. NB: a model the registry never
-     * published (a load refused after its load callback) must be freed at
-     * once (MODEL_UNLOAD_DONE): nothing was started for it. */
+     * after every reader has left, and for a model the registry never
+     * published (a load refused after its load callback). */
     int   (*unload)(void *ud, void *model);
     /* Optional: the cost load would report, before loading (e.g. the files'
      * sizes), so the budget is checked before the work. 0: unknown. */

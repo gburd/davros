@@ -60,11 +60,11 @@ void model_registry_unloaded(ModelRegistry *r, size_t bytes) {
     atomic_fetch_add(&r->unloads, 1);
 }
 
-/* A model load made that was never published (no request saw it, its
- * engine never started): the loader frees it at once. */
+/* A model load made that was never published (no request saw it): the
+ * loader frees it now, or later (MODEL_UNLOAD_DEFERRED) when something
+ * other than requests holds it. */
 static void unload_unpublished(ModelRegistry *r, ModelEntry *e) {
-    (void)r->ops.unload(r->ops.ud, e->model);
-    atomic_fetch_sub(&r->used_bytes, (long long)e->bytes);
+    unload_model(r, e->model, e->bytes);
     free(e);
 }
 
