@@ -23,6 +23,8 @@
 #     retryable 503 at once, and both load after the hello;
 #   - a served model unloaded while no engine link runs is freed only once
 #     the next link has dropped it (no use-after-free), and loads again;
+#   - the server's contexts (request caps, /v1/models, /v1/config) are the
+#     ones the engine process sized;
 #   - /ready is 503 while the engine process is silent (SIGSTOP) and 200
 #     again when it sends (SIGCONT);
 #   - a config file's model-side setting is the start-time value in a
@@ -387,6 +389,43 @@ print(sum(m["id"] == "second" for m in json.load(sys.stdin)["data"]))'
             "$TMP/server.log")"
     grep -a -A8 'ERROR: AddressSanitizer' "$TMP/server.log" | cut -c1-160 | head -10
     if kill -0 "$SERVER_PID" 2>/dev/null; then stop_server modelgap; else SERVER_PID=; fi
+fi
+
+# The engine process's contexts are the server's: with DAVROS_TEST_ENGINE_CTX
+# the engine process alone runs with --ctx-size 512 (as when it has less
+# RAM free than the server, or a flag the server cannot see), and the
+# server's view follows its hello: /v1/models' context_length for the
+# primary and a --serve-model model, /v1/config's max_tokens limit, and a
+# prompt of 600 token ids refused as too long (400) by the server itself.
+if want childctx; then
+    mkdir -p "$TMP/cdir"
+    ln -s "$(realpath "$MODEL")" "$TMP/cdir/second.gguf"
+    start_server DAVROS_TEST_ENGINE_CTX=512 -- --ctx-size 2048 \
+        --serve-model "second=$TMP/cdir/second.gguf" || fail "childctx: server did not start"
+fi
+if want childctx && [ -n "$SERVER_PID" ]; then
+    lens=$(curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" | python3 -c 'import json,sys
+print(" ".join(str(m.get("context_length")) for m in json.load(sys.stdin)["data"]))')
+    lim=$(curl -s -m 5 "http://127.0.0.1:$PORT/v1/config" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["limits"]["max_tokens"]["max"])')
+    pid=$(curl -s -m 5 "http://127.0.0.1:$PORT/v1/models" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+    # 600 token ids: inside the server's 2048, past the engine process's 512.
+    ids=$(python3 -c 'print(",".join(["42"] * 600))')
+    long=$(curl -s -m 60 -o "$TMP/cl.json" -w '%{http_code}' -X POST \
+        "http://127.0.0.1:$PORT/v1/completions" -H "Content-Type: application/json" \
+        -d "{\"model\":\"$pid\",\"prompt\":[$ids],\"max_tokens\":2}")
+    param=$(python3 -c 'import json,sys
+print(json.load(open(sys.argv[1]))["error"].get("param"))' "$TMP/cl.json" 2>/dev/null)
+    [ "$lens" = "512 512" ] && [ "$lim" = 512 ] && [ "$long" = 400 ] && [ "$param" = prompt ] \
+        && pass "childctx: the server takes the engine process's contexts (512)" \
+        || fail "childctx: context_length '$lens', max_tokens limit $lim, 600-token prompt\
+ $long param $param (want 512 512, 512, 400 prompt)"
+    chat 'What is the capital of France?' 16 "$TMP/c2" ",\"model\":\"$pid\""
+    [ "$(cat "$TMP/c2.code")" = 200 ] && grep -q Paris "$TMP/c2.json" \
+        && pass "childctx: a request is answered (Paris)" \
+        || fail "childctx: request $(cat "$TMP/c2.code") $(head -c 120 "$TMP/c2.json")"
+    stop_server childctx
 fi
 
 # The engine process gets the server's arguments as prepared at start: the

@@ -324,13 +324,22 @@ static void child_entry(void *arg) {
     uint32_t count;
     memcpy(&count, arg, sizeof(count));
     char *args = (char *)arg + sizeof(count);
-    cp->argv = (char **)calloc((size_t)count + 1, sizeof(char *));
+    cp->argv = (char **)calloc((size_t)count + 3, sizeof(char *));
     if (!cp->argv) _exit(2);
     for (uint32_t i = 0; i < count; i++) {
         cp->argv[i] = args;
         args += strlen(args) + 1;
     }
     cp->argc = (int)count;
+    /* DAVROS_TEST_ENGINE_CTX=N: the engine process alone runs with
+     * --ctx-size N (the last one given wins), so its contexts differ from
+     * the server's (tests/e2e_engine_process.sh). */
+    static char ctx_flag[] = "--ctx-size";
+    char *ctx_test = getenv("DAVROS_TEST_ENGINE_CTX");
+    if (ctx_test && atoi(ctx_test) > 0) {
+        cp->argv[cp->argc++] = ctx_flag;
+        cp->argv[cp->argc++] = ctx_test;
+    }
     if (xtc_notify_create(NULL, &cp->ready) != XTC_OK) _exit(2);
     pthread_t th;
     if (davros_rt_thread_create(&th, child_main_thread, cp) != 0) _exit(2);

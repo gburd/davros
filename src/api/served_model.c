@@ -1138,6 +1138,25 @@ int served_models_link(ApiContext *ctx, EngineLink *l) {
     return 0;
 }
 
+void served_models_take_ctx(ApiContext *ctx, const int32_t *seq_len) {
+    if (!ctx->models_on) return;
+    ModelInfo info[32];
+    int n = model_registry_list(&ctx->models, info, 32);
+    for (int i = 0; i < n; i++) {
+        ModelEntry *e = model_registry_acquire(&ctx->models, info[i].name);
+        if (!e) continue;
+        ServedModel *m = (ServedModel *)model_registry_model(e);
+        const int k = m->link_k, got = k >= EP_FIRST_SERVED && k < EP_MAX_ENGINES ? seq_len[k] : 0;
+        if (got > 0 && got != m->lm.config.seq_len) {
+            DLOG_INFO("[models] {}: the engine process gave it a context of {} tokens (the "
+                      "server sized {})", m->name, got, m->lm.config.seq_len);
+            m->lm.config.seq_len = got;
+            if (m->lm.state) m->lm.state->max_seq_len = got;
+        }
+        model_registry_release(e);
+    }
+}
+
 /*
  * Unload callback: no request holds the model any more (the registry's
  * grace period has passed). A model whose engine never started, or whose

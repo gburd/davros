@@ -116,6 +116,9 @@ const char *served_model_path(const ModelEntry *e);
  * when not loaded). */
 int served_model_link_k(const ModelEntry *e);
 int served_models_link(ApiContext *ctx, struct EngineLink *l);
+/* The server's --serve-model shells take the contexts the engine process
+ * gave their models (EpHello.seq_len, by link index), as the primary does. */
+void served_models_take_ctx(ApiContext *ctx, const int32_t *seq_len);
 int served_model_child_load(ApiContext *ctx, const char *name, int k, const char *path,
                             const ModelLoadSpec *spec, long long *bytes, int *got_ctx,
                             int *trained, char *why, size_t why_cap);

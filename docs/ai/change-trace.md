@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: the --isolate-engine server takes its contexts from the engine process (wip/w9-iso4, row 2-43)
+
+- What: EpHello gains seq_len[EP_MAX_ENGINES], each engine's context as the engine process
+  sized it (the primary at 0, the --serve-model models from 16). The listener, after the first
+  hello and before it accepts a request, writes it into the primary's Config and RunState
+  (elink_take_ctx()) and each --serve-model shell's (served_models_take_ctx()); run-time loads
+  already took the engine process's context from the load's answer.
+- Why: the server sized its context against its own free RAM, before the engine process
+  loaded anything; the two differ (less RAM free in the engine process, a placement only it
+  sees), and the request caps (max_tokens, the id-prompt check), /v1/models' context_length,
+  /v1/tokenize and the embeddings limit read the server's number.
+- Tests: e2e_engine_process 'childctx' with the new DAVROS_TEST_ENGINE_CTX (the engine process
+  alone appends --ctx-size N): context_length, the /v1/config max_tokens limit and a
+  600-token id prompt (400) follow the engine process's 512, not the server's 2048.
+- Areas: include/engine/engine_link.h, src/engine/engine_link.c, src/api/http_server.c,
+  src/api/served_model.c, src/api/engine_child.c (test hook).
+
 ### 2026-12-25: an --isolate-engine served model's shell outlives the link's pointer to it (wip/w9-iso4, row 2-42)
 
 - What: engine_link_set_engine() no longer sends a message: it stores the wanted engine in

@@ -5209,6 +5209,26 @@ static void close_one_idle(ApiContext *ctx) {
     if (!xtc_pid_is_none(pid)) (void)xtc_send(pid, &m, 1);
 }
 
+/* --isolate-engine: the contexts the engine process sized after its load
+ * (its first hello), in place of the ones this process sized against its
+ * own free RAM, so the request caps, /v1/models and /v1/config are the
+ * engine's. The listener's, before it accepts the first request. */
+static void elink_take_ctx(ApiContext *ctx) {
+    const int got = ctx->elink.hello.seq_len[0];
+    if (got > 0 && ctx->cfg && got != ctx->cfg->seq_len) {
+        DLOG_INFO("[API] the engine process sized a context of {} tokens (the server sized {})",
+                  got, ctx->cfg->seq_len);
+        /* ctx->cfg is main()'s Config, which only this process's setup
+         * writes; no request reads it yet. A --max-tokens-limit main() set
+         * to the old context (none given) follows it. */
+        if (ctx->server_config.max_tokens_limit == ctx->cfg->seq_len)
+            ctx->server_config.max_tokens_limit = got;
+        ((Config *)ctx->cfg)->seq_len = got;
+        if (ctx->run_state) ctx->run_state->max_seq_len = got;
+    }
+    served_models_take_ctx(ctx, ctx->elink.hello.seq_len);
+}
+
 /* Accepts connections and spawns one monitored request proc each. The
  * connection cap is libxtc's: the listen socket and every accepted socket
  * are charged to ctx->net_res (XTC_RES_FDS, xtc_res_attach_net), capped at
@@ -5253,6 +5273,7 @@ static void listener_main(void *arg) {
     if (isolated_parent(ctx)) {
         ctx->server_config.spec_ngram = ctx->elink.hello.spec_ngram;
         ctx->spec_draft = ctx->elink.hello.spec_draft;
+        elink_take_ctx(ctx);
     }
     for (;;) {
         /* Drain the mailbox: DOWNs of finished request procs (wake-ups only),

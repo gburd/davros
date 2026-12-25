@@ -857,7 +857,9 @@ Where the implementation departs from the sections above:
   its index is given out again only after it, and after the engine process's unload.
 - **The parent's weights.** The server loads its models lite (`model_load_set_lite()`): it
   maps each file without reading it in, and keeps the header, `Config`, `MoEConfig`,
-  tokenizer, template and the context the KV sizer gives; no tensor is read, repacked or
+  tokenizer, template and the context the KV sizer gives (until the engine process's hello
+  names the context it sized for each engine, `EpHello.seq_len`, which the server then takes:
+  the two size against different free RAM); no tensor is read, repacked or
   converted, and its `TransformerWeights` hold no pointer. The parts of the startup that read
   weights are the engine process's alone: the draft model and the `--prm` judge are not
   loaded in the server (it names them), `--expert-stream`'s cache is not attached, and

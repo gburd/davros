@@ -108,6 +108,9 @@ typedef struct {
     int32_t  spec_ngram;      /* --spec as the child resolved it (auto: by its parts) */
     int32_t  spec_draft;      /* ApiContext.spec_draft: the batch core drafts with a draft model */
     int32_t  pool_rows;       /* engine 0 pools prompt-only rows beside generation (no parts) */
+    /* Each engine's context in tokens as the child sized it (0: none):
+     * the primary's at 0, the --serve-model models' from EP_FIRST_SERVED. */
+    int32_t  seq_len[EP_MAX_ENGINES];
     int64_t  kv_budget;
     char     spec_note[96];   /* batch_core_spec_note(), "" for none */
 } EpHello;

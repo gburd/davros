@@ -1830,7 +1830,10 @@ void engine_child_root(void *arg) {
     memset(&h, 0, sizeof(h));
     h.protocol = EP_PROTOCOL;
     h.n_engines = ch->n_eng;
-    for (int k = 0; k < ch->n_eng; k++) h.capacity[k] = ch->eng[k] ? ch->eng[k]->capacity : 0;
+    for (int k = 0; k < ch->n_eng; k++) {
+        h.capacity[k] = ch->eng[k] ? ch->eng[k]->capacity : 0;
+        h.seq_len[k] = ch->eng[k] && ch->eng[k]->cfg ? ch->eng[k]->cfg->seq_len : 0;
+    }
     if (engine_child_hello_fill) engine_child_hello_fill(&h);
     hello[0] = PL_HELLO;
     memcpy(hello + 1, &h, sizeof(h));
