@@ -131,6 +131,7 @@
  */
 #include "test_harness.h"
 #include "backend/backend.h"
+#include "backend/nt_copy.h"
 #include "backend/q4k_x8.h"
 #include "backend/to_q8_0.h"
 #include "cli/model_load.h"
@@ -4521,6 +4522,34 @@ static int model_fork(const char *env, const char *what, const char *tool, int *
 #endif
 }
 
+/* Row 5-280 (no device needed): dv_nt_copy, the streamed steps' staging
+ * fill, leaves the source's bytes at every destination alignment (its
+ * plain head and tail around the streaming-store lines), at sizes under
+ * DV_NT_COPY_MIN (memcpy), at it, and past it with a tail, and writes
+ * nothing past n, in each form this CPU has (AVX-512, AVX2, memcpy). */
+static void nt_copy_bytes(void) {
+    enum { CAP = (1 << 18) + 256 };
+    unsigned char *src = (unsigned char *)malloc(CAP), *dst = (unsigned char *)malloc(CAP + 64);
+    int ok = src && dst;
+    for (size_t k = 0; ok && k < CAP; k++) src[k] = (unsigned char)(k * 131u + (k >> 9));
+    const size_t sizes[] = { 0, 1, 63, 4096, DV_NT_COPY_MIN - 1, DV_NT_COPY_MIN,
+                             DV_NT_COPY_MIN + 1, DV_NT_COPY_MIN + 63, (size_t)1 << 18 };
+    for (int lv = dv_nt_level(); lv >= 0; lv--)
+        for (size_t z = 0; ok && z < sizeof(sizes) / sizeof(sizes[0]); z++)
+            for (int a = 0; ok && a < 64; a += a < 8 ? 1 : 7) {
+                const size_t n = sizes[z];
+                memset(dst, 0xA5, CAP + 64);
+                dv_nt_copy_at(lv, dst + a, src + (a * 3) % 64, n);
+                dv_nt_fence();
+                ok = memcmp(dst + a, src + (a * 3) % 64, n) == 0 && dst[a + n] == 0xA5 &&
+                     (a == 0 || dst[a - 1] == 0xA5);
+            }
+    printf("  the staging fill's copy here: %s\n", dv_nt_kind());
+    TEST_ASSERT(ok, "the staging fill's streaming-store copy: memcpy's bytes, nothing past n");
+    free(src);
+    free(dst);
+}
+
 #endif
 
 int main(void) {
@@ -4551,6 +4580,7 @@ int main(void) {
                     cu_stream_rows_link(256, 0, 0) == 256 &&
                     cu_stream_rows_link(64, 32, 16) == 64 && cu_stream_rows_link(0, 32, 16) == 0,
                 "the MoE split's stream rows by host link: 128 on PCIe 5.0 x16");
+    nt_copy_bytes();
     if (!model_fork("DAVROS_TEST_MLA_MODEL", "MLA", "tools/mktiny_mla.py", &g_mla_child))
         (void)model_fork("DAVROS_TEST_LFM2_MODEL", "LFM2", "tools/mktiny_lfm2.py", &g_lfm2_child);
     const char *path = getenv("DAVROS_TEST_MODEL");

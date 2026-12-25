@@ -3,6 +3,7 @@
  */
 #include "cuda/cu_model.h"
 
+#include "backend/nt_copy.h"
 #include "backend/q4k_x8.h"
 #include "backend/q8_0_r16.h"
 #include "backend/to_q8_0.h"
@@ -1979,7 +1980,7 @@ static const void *plain_host(const void *src, int t, int wt, int n, int d, unsi
         }
     }
     if (into) {   /* the caller's buffer: src itself when already in the layout */
-        if (!h) memcpy(into, src, bytes);
+        if (!h) dv_nt_copy(into, src, bytes);   /* the staging fill: st_fill_task fences */
         return into;
     }
     *hp = h;
@@ -6186,6 +6187,10 @@ static void st_fill_task(void *arg, int i0, int i1) {
             !plain_host(w->moe_w2[l][e], t2, y->t2, m->ehid, m->dim, &h, f->dst + y->e2 + o2))
             atomic_store(&f->bad, 1);
     }
+    /* Row 5-280: plain_host's copies into the staging buffer are streaming
+     * stores; they reach memory before the pool's join, so before the
+     * staging buffer's copy to the device is queued. */
+    dv_nt_fence();
 }
 
 /* Whether part layer i's streamed set takes some experts from the cache's
@@ -6601,6 +6606,7 @@ static int st_setup(CuModel *m, const MoEConfig *mc) {
                 (double)m->st_bytes / 1e6, 2.0 * (double)m->st_bytes / 1e6);
         return 0;
     }
+    printf("[moe-split] streamed prompt steps fill the staging buffer with %s\n", dv_nt_kind());
     const int asked = *m->host->stream_rows;
     const int i0 = st_next(m, 0);
     const int mx = i0 >= 0 && m->st_lay[i0].t13 == CU_WT_MXFP4;

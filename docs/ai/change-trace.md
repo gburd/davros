@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: the CUDA MoE split's staging fill with streaming stores (wip/w9-splitdec, row 5-280)
+
+- What: include/backend/nt_copy.h, dv_nt_copy: plain stores up to the destination's first 64-byte
+  line, 64-byte streaming stores (AVX-512F, else AVX2; chosen at run time by the CPU's flags and
+  TN_CPU_DISABLE, with target attributes, so a make dist module carries both), plain tail;
+  memcpy under 64 KiB, off x86-64 and under MSVC's ABI. dv_nt_fence. plain_host's copy into
+  the caller's buffer (only st_fill_task passes one) uses it; st_fill_task fences at its end,
+  before the pool's join, so the staging buffer is complete before its H2D is queued. A
+  [moe-split] line names the form at st_setup.
+- Why: a streamed layer was bound by its host fill (Qwen3.6-35B-A3B UD on thor: 491 MB a layer,
+  14.2 ms on 16 threads, the GPU waiting ~4.7 ms a layer in nsys). The fill was already
+  parallel and overlapped (double-buffered); it was write-bound (fillbench: memcpy stops at
+  ~34 GB/s from 8 threads while reads reach 104), as memcpy of 0.56-0.69 MiB matrices reads
+  each destination line first. Streaming stores: 10.2 ms alone, 12.6 with an H2D beside it.
+- Caveats: same bytes (test_cu_model nt_copy_bytes over every alignment and form); the
+  registration of the mapping (cudaHostRegister, read-only) and filling only the routed
+  experts were measured and dropped (no read-only registration on thor or the A10G; 98% of
+  experts picked at 128+ rows).
+- Affected: include/backend/nt_copy.h, src/cuda/cu_model.c, tests/test_cu_model.c.
+
 ### 2026-12-25: the CUDA MoE split's stream count keyed by the GPU's host link (wip/w9-splitdec, row 5-278)
 
 - What: cu_dev_link reads the device's PCIe link (cudaDeviceGetPCIBusId, then the sysfs device
