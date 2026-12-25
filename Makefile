@@ -48,6 +48,18 @@ ifneq ($(filter SunOS,$(UNAME_S))$(CC_MUSL),)
 else
     SAN = -fsanitize=address -fsanitize=undefined
 endif
+# FreeBSD's ports gcc: its libasan stops a process that runs with ASLR on
+# ("This sanitizer is not compatible with enabled ASLR and binaries compiled
+# with PIE", PIE or not); clang's ASan binaries run with it. So with gcc there
+# `debug` and `test` run their builds under proccontrol(1), which libxtc's
+# configure (it runs what it compiles) and the test binaries inherit. A debug
+# ./davros started by hand needs the same prefix.
+SAN_RUN :=
+ifeq ($(UNAME_S),FreeBSD)
+ifneq ($(CC_IS_CLANG),1)
+    SAN_RUN := proccontrol -m aslr -s disable
+endif
+endif
 # -MMD -MP: emit build/**.d header-dependency files (included at the bottom)
 # so editing a header rebuilds every object that includes it. 2026-10-18:
 # without this, adding a field to a struct embedded elsewhere (GenerationParams
@@ -477,7 +489,7 @@ release:
 
 debug:
 	$(call ensure_variant,debug)
-	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" LDFLAGS="$(LDFLAGS) $(SAN)" all
+	$(SAN_RUN) $(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" LDFLAGS="$(LDFLAGS) $(SAN)" all
 
 # Portable, statically-libstdc++/libgcc-linked x86-64 binary for distribution.
 # Forces the VNNI per-file flags ON (the build host may lack VNNI) and compiles
@@ -1020,7 +1032,7 @@ test-packed: build/tests/test_packed_weights
 # release -> test -> debug sequence still rebuilds only once.
 test: check-contract check-dist-isa check-pkg-versions
 	$(call ensure_variant,debug)
-	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
+	$(SAN_RUN) $(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) $(SAN)" run-tests
 
 # Each test binary runs under timeout(1) for TEST_TIMEOUT seconds (0: no limit), so one that

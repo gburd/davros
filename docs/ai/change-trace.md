@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: FreeBSD's ports gcc runs the sanitizer builds with ASLR off (wip/w9-small8, row 4-53)
+
+- What: Makefile: on FreeBSD with a compiler that is not clang, `debug` and `test` run their
+  sub-make under `proccontrol -m aslr -s disable` (SAN_RUN; empty everywhere else), which
+  libxtc's configure and the test binaries inherit.
+- Why: gcc's libasan stops a process that runs with FreeBSD's ASLR ("This sanitizer is not
+  compatible with enabled ASLR and binaries compiled with PIE"), PIE or not: -no-pie does not
+  help, `elfctl -e +noaslr` on the binary or proccontrol does (nuc, gcc14 14.2.0). So `gmake
+  test CC=gcc14` stopped in libxtc's configure ("cannot run C compiled programs"). clang 19's
+  ASan binaries run with ASLR on, and clang's commands do not change.
+- Still open, libxtc's (report 65): with the wrapper the build reaches the links, which stop at
+  backtrace_symbols_fd. libxtc's configure tests only backtrace(), which a sanitizer link
+  resolves from the sanitizer runtime, and then calls backtrace_symbols_fd(), which only
+  libexecinfo has; clang's driver adds that library to a sanitizer link, gcc's does not. With
+  LDL=-lexecinfo on the make line (a diagnostic), gcc14 builds at 0 warnings and 173 of the 174
+  test binaries pass; test_moe fails (its test reads an uninitialized MoEConfig: a proposed row).
+- Tests: nuc: with SAN_RUN= on the make line the configure error is back; without it configure
+  runs and libxtc.a builds. clang: `gmake -n test` names no proccontrol; release, test (all 174
+  binaries) and debug pass at 0 warnings.
+- Affected: Makefile.
+
 ### 2026-12-26: sliding-window layers' GPU KV held to the window (wip/w9-swaring2, row 5-274)
 
 - What: DV_ABI_SWA_BLOCKS (DvPartSpec.kv_blocks_swa, DvStep.table_swa, the kv_blocks_swa and
