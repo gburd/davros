@@ -1331,7 +1331,14 @@ and a placement planner decides which device runs which layers and which rows.
    tokens a pass on both): decode 0.937x / 0.876x / 0.796x llama.cpp's time a token at 1/4/16
    requests, where master was 1.010x / 0.956x / 0.896x. The earlier 1.13x-1.30x compared 512
    tokens a pass with llama.cpp's 2048. Open: the split's default tokens a pass for decode-heavy
-   load, the router on the GPU (it changes bits).)
+   load (5-321), the router on the GPU (it changes bits).)
+   (**2026-12-25**, rows 5-278, 5-280: the CUDA split's stream row count follows the GPU's host link
+   (Linux sysfs, the slowest and narrowest of the card and every bridge above it; PCIe 5.0 x16 gives
+   128 rows, an unknown link 256), and its staging fill uses streaming stores, chosen at run time
+   (one layer 14.1 to 10.3 ms, level with the GPU's side). thor, Qwen3.6-35B-A3B UD: TTFT 0.80x and
+   0.62x at 164 and 216 tokens (the count), 0.91x and 0.84x at 750 and 1900 tokens (the fill); KL
+   against llama.cpp's CPU base unresolved apart (6.75e-3 against 6.58e-3). The count is a bit
+   switch, in 3.18's list.)
    (**2026-12-25**, row 5-308: the same file runs whole on an NVIDIA A10G through Vulkan (coopmat,
    22.51 GB on the device): greedy equal to the CPU's on 3 chat prompts; KL 40 x 512 chat-wrapped
    against llama.cpp v1.1.1's CPU base 6.30e-3, llama.cpp's own Vulkan 6.20e-3, the paired
@@ -1889,7 +1896,7 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | Question | Decision |
 |---|---|
 | 5.4's MoE split done-when (row 5-126) | Throughput at least the best of the CPU alone, the GPU alone and the in-turn split, and the planner moves experts to the GPU when VRAM allows. Not "both devices above 80% busy": the host's routed-expert work is about 2.4 times the GPU's on the measured hosts, so the CPU bounds any overlap. |
-| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. On Vulkan a prompt step's matmul kernels follow the step's row count, so a prompt-cache hit that shortens a prompt step can change its bits (row 5-290, 2026-12-23; batch-invariant Vulkan prompt rows are row 5-296). On CUDA a decode step's routed experts follow the step's entries per expert (the 8-bit GEMV through 4 on average, cu_moe_gemm past it; row 5-302, 2026-12-25), and F16 weights, BF16 ones included, take cuBLAS from 9 rows (CU_GEMV_F16_ROWS), so a step past either switch can change its rows' bits; same_kernel_rows reports both. On the CPU, GPT-OSS's MXFP4 experts take block-exact AMX units on the AMX tier (row 5-298, 2026-12-25), so an AMX host's bits differ from a host without AMX, or `DAVROS_AMX=0`, for MXFP4 models. |
+| 3.18's batch invariance (row 3-29) | The CPU path is invariant for every weight type, and a GPU within one kernel choice. CPU and GPU text equal in data mode is not promised: it would need every GPU kernel to match the CPU's rounding. On Vulkan a prompt step's matmul kernels follow the step's row count, so a prompt-cache hit that shortens a prompt step can change its bits (row 5-290, 2026-12-23; batch-invariant Vulkan prompt rows are row 5-296). On CUDA a decode step's routed experts follow the step's entries per expert (the 8-bit GEMV through 4 on average, cu_moe_gemm past it; row 5-302, 2026-12-25), and F16 weights, BF16 ones included, take cuBLAS from 9 rows (CU_GEMV_F16_ROWS), so a step past either switch can change its rows' bits; same_kernel_rows reports both. On the CPU, GPT-OSS's MXFP4 experts take block-exact AMX units on the AMX tier (row 5-298, 2026-12-25), so an AMX host's bits differ from a host without AMX, or `DAVROS_AMX=0`, for MXFP4 models. The CUDA MoE split streams a step's routed experts to the GPU from a row count keyed by the GPU's host link (row 5-278; 256 on an unknown link): steps past it take the GPU's expert bits, below it the CPU's. |
 | 3.9's multi-socket measurement (row 3-19) | One run on a 2-socket EC2 metal host, `--engines 2` one engine per node against `--engines 1`, in a report; done whatever the result, the default changed only on a measured gain. |
 | CI on Codeberg (row 4-01, Stage 4.0) | Not planned for Stages 1-5. Every merge is gated by the EC2 and LAN matrix instead. |
 | Jina encoders and rerankers (rows 3-35, 5-88) | Not planned (v2 is CC-BY-NC and the converter refuses v1). NeoBERT and EuroBERT stay in 5.13. |
