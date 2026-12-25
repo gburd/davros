@@ -56,7 +56,8 @@
 # and once on the CPU, and the two must agree within those tolerances
 # (embeddings 1e-4, rerank scores 1e-3, systemone log probabilities 1e-3).
 # E2E_SERVER_ARGS: extra flags for every server ("--isolate-engine": the
-# same checks with the encoder in the engine process).
+# same checks with the encoder in the engine process, and each server holds
+# a small part of the engine process's memory: the heads, not the weights).
 # Usage: tests/e2e_encoders.sh
 set -u
 BIN="./davros"
@@ -109,6 +110,25 @@ start() {
 stop() { kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=; }
 have() { [ -n "${1:-}" ] && [ -f "$1" ]; }
 
+# lite <label>: under --isolate-engine (E2E_SERVER_ARGS), the running
+# server read its model's header and heads only, not its weights: it says
+# so, and holds less than a quarter of the engine process's anonymous
+# memory. Nothing to check in process, or on Windows (no /proc).
+lite() {
+    case " ${E2E_SERVER_ARGS:-} " in *" --isolate-engine "*) ;; *) return 0;; esac
+    [ -r "/proc/$SERVER_PID/status" ] || return 0
+    local kid sa ka
+    kid=$(pgrep -P "$SERVER_PID" | head -1)
+    sa=$(awk '/^RssAnon/{print $2}' "/proc/$SERVER_PID/status")
+    ka=$(awk '/^RssAnon/{print $2}' "/proc/$kid/status" 2>/dev/null)
+    if [ -n "$sa" ] && [ -n "$ka" ] && [ $((sa * 4)) -lt "$ka" ] &&
+        grep -q 'the header only: the engine process loads the weights' "$TMP/server.log"; then
+        pass "$1: the server holds $sa kB of anonymous memory, the engine process $ka kB"
+    else
+        fail "$1: not lite (server anonymous ${sa:-?} kB, engine process ${ka:-?} kB)"
+    fi
+}
+
 # emb_limit <model> <label>, with <model>'s server running at the default
 # flags: /v1/embeddings over --encoder-max-tokens answers 400 naming it;
 # with no budget, a request past half of --step-timeout stops with 503 and
@@ -152,6 +172,7 @@ else
     $BIN --model "$DAVROS_MODERNBERT_EMBED" --embed "$(cat $REF/embed_inputs.txt)" --no-update-check \
         2>/dev/null | grep -E '^-?[0-9]' > "$TMP/cli.txt"
     start "$DAVROS_MODERNBERT_EMBED" || fail "embedding server starts"
+    lite "embedding server"
     "$PY" - "$PORT" "$REF" "$TMP/srv.json" <<'PY' > "$TMP/tok.txt"
 import json, sys, urllib.request
 port, ref, out = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -192,6 +213,7 @@ if ! have "${DAVROS_MODERNBERT_RERANK:-}"; then
     echo "  (DAVROS_MODERNBERT_RERANK not set: rerank checks skipped)"
 else
     start "$DAVROS_MODERNBERT_RERANK" --metrics --queue-size 32 || fail "rerank server starts"
+    lite "rerank server"
     r=$("$PY" - "$PORT" "$REF" <<'PY'
 import json, sys, urllib.request
 port, ref = sys.argv[1], sys.argv[2]
@@ -330,6 +352,7 @@ if ! have "${DAVROS_QWEN3_RERANK:-}"; then
     echo "  (DAVROS_QWEN3_RERANK not set: Qwen3-Reranker checks skipped)"
 else
     CPU_ONLY=1 start "$DAVROS_QWEN3_RERANK" || fail "Qwen3-Reranker server starts"
+    lite "Qwen3-Reranker server"
     r=$("$PY" - "$PORT" "$REF" <<'PY'
 import json, sys, urllib.request
 port, ref = sys.argv[1], sys.argv[2]
@@ -396,6 +419,7 @@ if ! have "${DAVROS_DECISION_MODEL:-}"; then
     echo "  (DAVROS_DECISION_MODEL not set: systemone checks skipped)"
 else
     start "$DAVROS_DECISION_MODEL" || fail "decision server starts"
+    lite "decision server"
     r=$("$PY" - "$PORT" "$REF" <<'PY'
 import json, math, sys, urllib.request
 port, ref = sys.argv[1], sys.argv[2]

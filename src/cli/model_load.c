@@ -24,20 +24,27 @@ static int g_lite;
 
 void model_load_set_lite(int on) { g_lite = on ? 1 : 0; }
 
-/* Whether this load is a lite one: header, Config and MoEConfig, no weights.
- * Encoders and rerankers stay whole, since the server's request paths read
- * their heads (rerank.c, systemone.c, embeddings.c). */
-static int lite_load(const Config *cfg) {
-    return g_lite && !cfg->is_encoder && cfg->pooling != ENC_POOL_RANK;
+/* Frees what a lite load holds but its RunState (the heads, the header,
+ * the mapping); returns e. */
+static TernaryError lite_release(LoadedModel *out, TernaryError e) {
+    weights_free_pointers(&out->weights);
+    gguf_header_free(&out->gguf_hdr);
+    src_model_close(out->src);
+    out->src = NULL;
+    return e;
 }
 
 /* The rest of a lite load: the context, sized as a whole load sizes it
  * (the KV sizer, or ctx_fn), and a RunState that holds only the sizes
  * (max_seq_len and kv_type, which the server reports) and allocates
  * nothing. The weights stay unread in the file's mapping: no tensor is
- * looked at, repacked or converted, and the struct holds no pointer. */
+ * looked at, repacked or converted, and the struct holds no pointer to
+ * one; an encoder's or a reranker's heads are read from the header
+ * (weights_heads_from_gguf()). */
 static TernaryError lite_finish(LoadedModel *out, bool is_primary, int max_seq_len_hint,
                                 LoadCtxFn ctx_fn, void *ctx_ud) {
+    TernaryError e = weights_heads_from_gguf(&out->weights, &out->config, &out->gguf_hdr);
+    if (e != TN_OK) return lite_release(out, e);
     if (is_primary) {
         KVStrategyResult kv_res = select_kv_strategy(&out->config, tn_get_free_ram(),
                                                      &out->moe_config);
@@ -45,21 +52,11 @@ static TernaryError lite_finish(LoadedModel *out, bool is_primary, int max_seq_l
         kv_strategy_print(&kv_res, out->config.seq_len);
     } else {
         if (ctx_fn) max_seq_len_hint = ctx_fn(out, ctx_ud);
-        if (ctx_fn && max_seq_len_hint <= 0) {
-            gguf_header_free(&out->gguf_hdr);
-            src_model_close(out->src);
-            out->src = NULL;
-            return TN_ERR_OOM;
-        }
+        if (ctx_fn && max_seq_len_hint <= 0) return lite_release(out, TN_ERR_OOM);
         out->config.seq_len = max_seq_len_hint > 0 ? max_seq_len_hint : 1;
     }
     out->state = (RunState *)calloc(1, sizeof(RunState));
-    if (!out->state) {
-        gguf_header_free(&out->gguf_hdr);
-        src_model_close(out->src);
-        out->src = NULL;
-        return TN_ERR_OOM;
-    }
+    if (!out->state) return lite_release(out, TN_ERR_OOM);
     out->state->max_seq_len = out->config.seq_len;
     out->state->kv_type = kv_strategy_kv_type();
     out->lite = 1;
@@ -139,8 +136,7 @@ static TernaryError load_model(LoadedModel *out, const char *model_path, bool is
             moe_config_print(&out->moe_config);
     }
 
-    if (lite_load(&out->config)) return lite_finish(out, is_primary, max_seq_len_hint, ctx_fn,
-                                                    ctx_ud);
+    if (g_lite) return lite_finish(out, is_primary, max_seq_len_hint, ctx_fn, ctx_ud);
     if (weights_alloc_pointers(&out->weights, &out->config) != TN_OK) {
         fprintf(stderr, "Failed to allocate weight pointers.\n");
         gguf_header_free(&out->gguf_hdr);
@@ -432,9 +428,7 @@ void loaded_model_free(LoadedModel *m) {
     if (m->lite) {
         free(m->state);
         m->state = NULL;
-        gguf_header_free(&m->gguf_hdr);
-        src_model_close(m->src);
-        m->src = NULL;
+        (void)lite_release(m, TN_OK);
         return;
     }
     if (m->moe_config.has_mla) mla_run_state_free(m->state, m->config.n_layers);

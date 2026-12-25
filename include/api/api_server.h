@@ -409,9 +409,10 @@ void api_job_refs(ApiContext *ctx, const EngineJob *job, struct JobSpecRefs *ref
 EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec,
                              struct JobSpecRead *rd);
 /* The outputs a finished job hands back besides its EpDone (an encoder
- * job's result, a pooled row's state: a malloc'd *out, NULL for none), in
- * the engine process; and the server's read of them into its job. */
-void api_job_output(const EngineJob *job, void **out, size_t *len);
+ * job's result, a pooled row's state, a causal reranker's row's scores: a
+ * malloc'd *out, NULL for none), in the engine process; and the server's
+ * read of them into its job. */
+void api_job_output(const ApiContext *ctx, const EngineJob *job, void **out, size_t *len);
 void api_job_take_output(ApiContext *ctx, EngineJob *job, const void *out, size_t len);
 
 /* Signal the server to stop accepting new connections and

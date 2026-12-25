@@ -209,7 +209,8 @@ typedef struct {
      * writes each prompt row's final-norm hidden state it needs to
      * pool_out (cfg->dim floats): their sum over the rows (pool_mode
      * ENC_POOL_MEAN; the caller divides), the first row (ENC_POOL_CLS) or
-     * the last (ENC_POOL_LAST). Borrowed. */
+     * the last (ENC_POOL_LAST, and ENC_POOL_RANK: a causal reranker's
+     * pair, whose rank head the caller applies). Borrowed. */
     float     *pool_out;
     int        pool_mode;
 

@@ -45,6 +45,15 @@ int gguf_nextn_view(GGUFHeader *hdr);
 TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
                                 const GGUFHeader *hdr, GGUFWeightStore **store);
 
+/* The heads a server's request paths read of an encoder or a reranker
+ * (the rank head's outputs and template, the decision head's cut, token
+ * ids, template and temperatures), from the header alone: w->enc with its
+ * shape and no layers or tables, or a causal reranker's w->rank without
+ * cls.output's rows. A decoder that is no reranker gets nothing. For a
+ * lite load (model_load_set_lite()); weights_free_pointers() frees them. */
+TernaryError weights_heads_from_gguf(TransformerWeights *w, const Config *cfg,
+                                     const GGUFHeader *hdr);
+
 /* Number of tensors the last successful weights_from_gguf() call did not
  * use (they are also listed on stderr as a warning). */
 int weights_gguf_last_unused_count(void);

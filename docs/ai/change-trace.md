@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-25: the --isolate-engine server reads encoder and reranker heads, not weights (wip/w9-iso4, row 2-44)
+
+- What: the lite load (model_load_set_lite()) now covers encoders and rerankers: after the
+  header, weights_heads_from_gguf() builds only what the server's request paths read, from the
+  header (enc_shape(), enc_rank_meta(), enc_decision_meta(), decoder_rank_meta(), split out of
+  the full loaders, which call them). A causal reranker's rows beside generation
+  (api_rerank_rows) now pool with ENC_POOL_RANK; the engine process applies the rank head to
+  the row (api_job_output(), which takes the ctx) and sends n_out scores, which
+  api_rerank_rows_done() reads instead of running embed_rank_finish() in the server.
+  rr_decoder() in the isolated server checks for the head, not its weight.
+- Why: the server held a whole second copy of every encoder and reranker (166 MB of anonymous
+  memory for gte-reranker-modernbert Q8_0, 216 MB for typed-decisions Q8_0 on a c7i.4xlarge);
+  now 15 MB each. The engine process's memory is unchanged and the answers are the same.
+- Left out: a native ternary .bin model is mapped unread but its RunState is still allocated in
+  the server (calloc'd, so its KV pages stay untouched); no native model exists to test it.
+- Tests: e2e_encoders gains lite() checks after each server start under --isolate-engine
+  (anonymous memory below a quarter of the engine process's, and the header-only line); they
+  fail with master's rule (encoders and rerankers whole). e2e_rows_beside_gen's isolated causal
+  rerank keeps the in-process scores.
+- Areas: src/cli/model_load.c, src/core/gguf_loader.c, include/core/gguf_loader.h,
+  src/api/rerank.c, src/api/http_server.c, src/api/engine_child.c, include/api/api_server.h,
+  include/transformer/gen_params.h, tests/e2e_encoders.sh.
+
 ### 2026-12-25: the --isolate-engine server takes its contexts from the engine process (wip/w9-iso4, row 2-43)
 
 - What: EpHello gains seq_len[EP_MAX_ENGINES], each engine's context as the engine process

@@ -716,7 +716,8 @@ in the one engine process: an engine's own fault restarts that engine, and a cra
 restarts all of them together, within the one restart budget. On a floki RTX 3070 Ti it serves at
 the in-process server's tokens a second (within 1-3% at 1, 4 and 16 requests, the MoE split
 included). The server itself reads only each model's header (its tokenizer, template and
-settings), not its weights, except for encoders and rerankers, which it loads whole.
+settings, and an encoder's or a reranker's heads), not its weights, and takes each model's
+context from the engine process, so its request limits are the engine's.
 `GET /v1/config` is the engine process's, with `isolate_engine`: `on`, `restarts` (engine
 processes restarted since start) and `device_down`; `/metrics` adds the engine process's
 families.

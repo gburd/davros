@@ -202,7 +202,7 @@ static void child_job_free(void *ud, EngineJob *job) {
 
 static void child_output(void *ud, const EngineJob *job, void **out, size_t *len) {
     (void)ud;
-    api_job_output(job, out, len);
+    api_job_output(g_child.ctx, job, out, len);
 }
 
 /* What the parent's server reads of the engines and cannot ask the child

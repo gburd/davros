@@ -6,6 +6,7 @@
 #include "api/rerank.h"
 #include "api/api_info.h"
 #include "api/embeddings.h"
+#include "api/engine_child.h"
 #include "api/job_wire.h"
 #include "api/json_value.h"
 #include "api/json_write.h"
@@ -42,8 +43,12 @@ struct RerankJob {
     float       *hidden;           /* [n][dim] their last rows' hidden states */
 };
 
-/* A causal reranker (Qwen3-Reranker): a decoder with a rank head. */
+/* A causal reranker (Qwen3-Reranker): a decoder with a rank head. The
+ * --isolate-engine server holds the head without its weight (a lite
+ * load): the engine process runs it. */
 static int rr_decoder(const ApiContext *ctx) {
+    if (ctx && ctx->server_config.isolate_engine && !engine_child_is())
+        return ctx->cfg && !ctx->cfg->is_encoder && ctx->weights && ctx->weights->rank;
     return ctx && embed_rank_decoder_supported(ctx->cfg, ctx->weights, ctx->moe_cfg);
 }
 
@@ -320,7 +325,7 @@ EngineJob **api_rerank_rows(const ApiContext *ctx, RerankJob *rj, int *n) {
         j->gp.n_prompt_ids = rj->d[i].n_ids;
         j->gp.max_tokens = 0;
         j->gp.pool_out = rj->hidden + (size_t)i * dim;
-        j->gp.pool_mode = ENC_POOL_LAST;
+        j->gp.pool_mode = ENC_POOL_RANK;   /* the last row; its rank head follows */
         j->prompt_tokens = rj->d[i].n_ids;
         j->stats.prompt_tokens = rj->d[i].n_ids;
         list[i] = j;
@@ -331,6 +336,9 @@ EngineJob **api_rerank_rows(const ApiContext *ctx, RerankJob *rj, int *n) {
 
 void api_rerank_rows_done(const ApiContext *ctx, RerankJob *rj) {
     const int n_out = ctx->weights->rank->n_out;
+    /* --isolate-engine: the engine process applied the rank head, and each
+     * row's buffer holds its scores (api_job_output()). */
+    const int scored = ctx->server_config.isolate_engine && !engine_child_is();
     float *o = (float *)malloc((size_t)n_out * sizeof(float));
     rj->err = o ? TN_OK : TN_ERR_OOM;
     for (int i = 0; i < rj->n && rj->err == TN_OK; i++) {
@@ -338,7 +346,9 @@ void api_rerank_rows_done(const ApiContext *ctx, RerankJob *rj) {
             rj->err = TN_ERR_INVALID_ARGS;
             break;
         }
-        embed_rank_finish(ctx->weights, rj->hidden + (size_t)i * ctx->cfg->dim, o, ctx->tp);
+        const float *x = rj->hidden + (size_t)i * ctx->cfg->dim;
+        if (scored) memcpy(o, x, (size_t)n_out * sizeof(float));
+        else embed_rank_finish(ctx->weights, x, o, ctx->tp);
         rj->d[i].score = o[0];
     }
     free(o);

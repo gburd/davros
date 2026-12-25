@@ -123,6 +123,7 @@
 #include "api/engine_child.h"
 #include "engine/job_spec.h"
 #include "api/job_wire.h"
+#include "transformer/embed.h"
 #include "engine/batch_core.h"
 #include "transformer/gen_session.h"
 #include "engine/spec_policy.h"
@@ -1949,14 +1950,30 @@ EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec, Jo
 /* The engine process: a finished job's outputs besides its EpDone (an
  * encoder job's result, a row's pooled state), for the server's
  * api_job_take_output(); none for a chat job. */
-void api_job_output(const EngineJob *job, void **out, size_t *len) {
+void api_job_output(const ApiContext *ctx, const EngineJob *job, void **out, size_t *len) {
     JobWire w;
     memset(&w, 0, sizeof(w));
     if (api_embeddings_is_job(job)) api_embeddings_wire_out(job, &w);
     else if (api_rerank_is_job(job)) api_rerank_wire_out(job, &w);
     else if (api_systemone_is_job(job)) api_systemone_wire_out(job, &w);
-    else if (job->gp.pool_out)   /* a RowJob: the only engine-process job with one */
-        job_wire_floats(&w, job->gp.pool_out, ((const RowJob *)(const void *)job)->dim);
+    else if (job->gp.pool_out) {   /* a RowJob: the only engine-process job with one */
+        const RowJob *rj = (const RowJob *)(const void *)job;
+        /* A causal reranker's pair: its scores, so the server reads no
+         * weight (api_rerank_rows_done). */
+        if (job->gp.pool_mode == ENC_POOL_RANK && ctx->weights->rank) {
+            const int n_out = ctx->weights->rank->n_out;
+            float *o = (float *)malloc((size_t)n_out * sizeof(float));
+            if (o) {
+                embed_rank_finish(ctx->weights, rj->pool, o, ctx->tp);
+                job_wire_floats(&w, o, n_out);
+            } else {
+                w.oom = 1;
+            }
+            free(o);
+        } else {
+            job_wire_floats(&w, job->gp.pool_out, rj->dim);
+        }
+    }
     if (w.oom) { free(w.p); w.p = NULL; w.n = 0; }
     *out = w.p;
     *len = w.n;
@@ -1971,6 +1988,8 @@ void api_job_take_output(ApiContext *ctx, EngineJob *job, const void *out, size_
     if (api_embeddings_is_job(job)) rc = api_embeddings_take_out(job, &r);
     else if (api_rerank_is_job(job)) rc = api_rerank_take_out(job, &r);
     else if (api_systemone_is_job(job)) rc = api_systemone_take_out(job, &r);
+    else if (job->gp.pool_out && job->gp.pool_mode == ENC_POOL_RANK && ctx->weights->rank)
+        job_wire_get_floats(&r, job->gp.pool_out, ctx->weights->rank->n_out);   /* its scores */
     else if (job->gp.pool_out) job_wire_get_floats(&r, job->gp.pool_out, ctx->cfg->dim);
     if (rc != 0 || r.bad) job->stats.finish_reason = GEN_FINISH_ERROR;
 }

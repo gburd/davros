@@ -864,9 +864,14 @@ Where the implementation departs from the sections above:
   weights are the engine process's alone: the draft model and the `--prm` judge are not
   loaded in the server (it names them), `--expert-stream`'s cache is not attached, and
   `--remote-layers` workers are connected by the engine process only (a worker serves one
-  coordinator). Encoders and rerankers still load whole in the server, because its request
-  paths read their heads (the rerank template and the batched rerank's last GEMV, the System
-  One decision head), as do native ternary `.bin` models. On a c7i.4xlarge the server of
-  SmolLM2-1.7B Q8_0 holds 15 MB of anonymous memory instead of 2.08 GB and is ready to start
-  the engine process 62 ms after its start instead of 13 s; a run-time load of it takes 12.2 s
-  instead of 25.7 s.
+  coordinator). An encoder or a reranker keeps, besides, the heads its request paths read,
+  from the header alone (`weights_heads_from_gguf()`): the rank head's outputs and template,
+  the System One decision head's cut, token ids, template and temperatures; a causal
+  reranker's rows beside generation have their last GEMV (the rank head) applied in the
+  engine process, which sends their scores (`pool_mode` `ENC_POOL_RANK`). A native ternary
+  `.bin` model is mapped unread, but the server still allocates its `RunState`. On a
+  c7i.4xlarge the server of SmolLM2-1.7B Q8_0 holds 15 MB of anonymous memory instead of
+  2.08 GB and is ready to start the engine process 62 ms after its start instead of 13 s; a
+  run-time load of it takes 12.2 s instead of 25.7 s. The server of gte-reranker-modernbert
+  Q8_0 holds 15 MB instead of 166 MB, and of the typed-decisions Q8_0 decision model 15 MB
+  instead of 216 MB.
