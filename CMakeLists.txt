@@ -226,6 +226,20 @@ endif()
 # ---------------------------------------------------------------------------
 # Compiler flags
 # ---------------------------------------------------------------------------
+# quant/kquant.c rounds like llama.cpp's quantizers, and the trellis code
+# matches LookAtMyQuant bit for bit and gives a row the same bits at any
+# batch size, as the IQ and K-quant prompt units (matmul_iq23.c,
+# matmul_kq.c) must too: no FMA contraction (clang contracts within an
+# expression in C99 mode too). So must the routed experts' row dots and
+# activation (matmul_q6k.c, moe_experts.c): the MoE split's GPU expert
+# cache reproduces their bits (row 5-245); q6k_amx.c reproduces
+# matmul_q6k.c's row dot, so it goes with it. Applied per
+# source below, after the dist build's per-file ISA options, for every
+# compiler that contracts by default (gcc, clang and clang-cl).
+set(DAVROS_NO_FMA_CONTRACT_SRCS src/quant/kquant.c src/math/matmul_trellis.c src/quant/rht.c
+    src/quant/trellis_enc.c src/quant/trellis_ldlq.c src/quant/trellis.c
+    src/quant/trellis_hessian.c src/math/matmul_iq23.c src/math/matmul_kq.c
+    src/math/matmul_q6k.c src/math/q6k_amx.c src/transformer/moe_experts.c)
 if(MSVC)
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /O2 /DNDEBUG")
     set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} /Od /Zi")
@@ -255,19 +269,6 @@ else()
     else()
         set(CMAKE_C_FLAGS_RELEASE "-O3 -march=native -DNDEBUG -D_FORTIFY_SOURCE=2")
     endif()
-    # quant/kquant.c rounds like llama.cpp's quantizers, and the trellis code
-    # matches LookAtMyQuant bit for bit and gives a row the same bits at any
-    # batch size, as the IQ and K-quant prompt units (matmul_iq23.c,
-    # matmul_kq.c) must too: no FMA contraction (clang contracts within an
-    # expression in C99 mode too). So must the routed experts' row dots and
-    # activation (matmul_q6k.c, moe_experts.c): the MoE split's GPU expert
-    # cache reproduces their bits (row 5-245); q6k_amx.c reproduces
-    # matmul_q6k.c's row dot, so it goes with it. Applied per
-    # target below, so the dist build's per-file ISA options are kept.
-    set(DAVROS_NO_FMA_CONTRACT_SRCS src/quant/kquant.c src/math/matmul_trellis.c src/quant/rht.c
-        src/quant/trellis_enc.c src/quant/trellis_ldlq.c src/quant/trellis.c
-        src/quant/trellis_hessian.c src/math/matmul_iq23.c src/math/matmul_kq.c
-        src/math/matmul_q6k.c src/math/q6k_amx.c src/transformer/moe_experts.c)
     set(CMAKE_C_FLAGS_DEBUG "-g -O0 -fsanitize=address -fsanitize=undefined")
     set(CMAKE_EXE_LINKER_FLAGS_DEBUG "-fsanitize=address -fsanitize=undefined")
     if(ENABLE_AVX2)
@@ -1022,10 +1023,15 @@ elseif(DAVROS_DIST AND NOT MSVC)
         COMPILE_DEFINITIONS "TN_FORCE_DISPATCH_ALL")
     target_link_options(davros PRIVATE -static-libstdc++ -static-libgcc)
 endif()
+# After the dist block's set_source_files_properties, which would replace
+# COMPILE_OPTIONS: append, so both the ISA flags and this one apply. CMake
+# sets MSVC for clang-cl too, which contracts as clang does; cl.exe makes
+# no contractions under /fp:precise.
 if(NOT MSVC)
-    # After the dist block's set_source_files_properties, which would replace
-    # COMPILE_OPTIONS: append, so both the ISA flags and this one apply.
     set_property(SOURCE ${DAVROS_NO_FMA_CONTRACT_SRCS} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_property(SOURCE ${DAVROS_NO_FMA_CONTRACT_SRCS} APPEND PROPERTY COMPILE_OPTIONS
+                 /clang:-ffp-contract=off)
 endif()
 # The start-up ISA check runs before main on any x86-64 CPU (core/isa_check.h).
 # The -mno-* flags undo what ENABLE_AVX2's global -mavx2 implies, which a

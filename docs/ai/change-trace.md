@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-24. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-24: clang-cl builds the bit-exact sources without FMA contraction (wip/w9-splitdec)
+
+- What: CMakeLists.txt gives DAVROS_NO_FMA_CONTRACT_SRCS /clang:-ffp-contract=off under clang-cl
+  (CMake sets MSVC for it, so the old if(NOT MSVC) skipped it); the set() moves above the
+  compiler branches so that both read it.
+- Why: clang-cl contracted them at its default: clang-cl /O2 /arch:AVX2 on master emitted 5 FMA
+  instructions in matmul_kq.c (two in tn_dot_q5k_row_q8k), 17 in matmul_q6k.c, 22 in
+  moe_experts.c and 27 in rht.c beyond its one intrinsic; with the flag, none. The Makefile and the
+  other CMake compilers never contracted them (cl.exe makes no contractions under /fp:precise).
+- Caveats: master's tests passed on clang-cl anyway (their bit checks compare two paths built
+  alike); row 5-305's test_q5k_row_dot_bits, which holds the Q5_K row dot to a reference with
+  one rounding a step, is the first to see it.
+- Affected: CMakeLists.txt.
+
 ### 2026-12-24: rmsnorm.comp and rms_q8.comp products are precise (wip/w9-npu5, row 5-201)
 
 - What: the normed value x * sc * w is `precise` in rmsnorm.comp, rms_q8.comp and mla_row.comp.
