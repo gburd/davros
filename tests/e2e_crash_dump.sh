@@ -12,7 +12,10 @@
 # a GPU step's wait runs: libxtc 2026.12.03 opens the fault signals there
 # (report 34), so those faults reach the crash handler too. Checks, for
 # each:
-#   - the process ends by the signal (exit status 134 / 139), not a hang;
+#   - the process ends by the signal (exit status 134 / 139), not a hang
+#     (Windows ends an abort with its fast-fail status 0xC0000409, which
+#     Git Bash reports as 127, and an access violation with 0xC0000005,
+#     which it reports as 139);
 #   - stderr has libxtc's dump: the "xtc fatal signal N" banner, a thread
 #     backtrace, and the loop and proc listing.
 # Then abort, segv and pool-segv again with --isolate-engine: the engine
@@ -32,11 +35,14 @@ n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }
 fail() { echo "  [FAIL] $1"; n_fail=$((n_fail + 1)); }
 SERVER_PID=
+WIN=
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WIN=1;; esac
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
 crash_case() {  # crash_case <fault> <signal number> [<server flag>...]
-    local fault=$1 sig=$2 st
+    local fault=$1 sig=$2 st want=$((128 + $2))
+    [ -n "$WIN" ] && [ "$sig" = 6 ] && want=127
     shift 2
     DAVROS_TEST_FAULT=$fault $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --no-update-check \
         "$@" > "$TMP/server.log" 2>&1 &
@@ -46,17 +52,19 @@ crash_case() {  # crash_case <fault> <signal number> [<server flag>...]
         sleep 0.5
     done
     grep -q 'test fault armed' "$TMP/server.log" || { fail "$fault: server did not arm the test fault"; cat "$TMP/server.log"; exit 1; }
-    if grep -q 'crash handler unavailable\|fault guard is off' "$TMP/server.log"; then
+    if grep -q 'fault guard is off' "$TMP/server.log"; then
         echo "  (skipped: the fault guard and crash handler are off in this build, e.g. under ASan)"
         exit 0
     fi
+    grep -q 'crash handler unavailable' "$TMP/server.log" &&
+        fail "$fault: libxtc's crash handler did not install"
     curl -s -o /dev/null -m 30 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H "Content-Type: application/json" \
         -d '{"messages":[{"role":"user","content":"Hello @@davros-crash-engine@@"}],"max_tokens":8,"temperature":0}'
     for _ in $(seq 1 100); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.1; done
     wait "$SERVER_PID"; st=$?
     SERVER_PID=
-    if [ "$st" = $((128 + sig)) ]; then pass "$fault: the process ended by signal $sig (status $st)"
-    else fail "$fault: exit status $st, want $((128 + sig))"; fi
+    if [ "$st" = "$want" ]; then pass "$fault: the process ended by signal $sig (status $st)"
+    else fail "$fault: exit status $st, want $want"; fi
     if grep -q "\*\*\* xtc fatal signal $sig \*\*\*" "$TMP/server.log"; then pass "$fault: libxtc crash banner"
     else fail "$fault: no 'xtc fatal signal $sig' banner"; fi
     if grep -q 'thread backtrace' "$TMP/server.log"; then pass "$fault: thread backtrace"
@@ -108,10 +116,9 @@ iso_case() {  # iso_case <fault> <signal number> [<server flag>...]
     wait "$SERVER_PID" 2>/dev/null
     SERVER_PID=
 }
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) ;;
-    *) iso_case abort 6; iso_case segv 11; iso_case pool-segv 11 --threads 4 ;;
-esac
+iso_case abort 6
+iso_case segv 11
+iso_case pool-segv 11 --threads 4
 echo
 echo "=== $n_pass passed, $n_fail failed ==="
 [ "$n_fail" = 0 ]

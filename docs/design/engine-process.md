@@ -593,10 +593,13 @@ and reports the child's pid, restarts and state.
 **Windows** runs it too since libxtc v2026.12.21 fixed report 50 (a Windows parent received a
 live child's `xtc_xproc_parent_send` only at the child's exit; row 2-17). The child is the same
 `davros.exe` started again by `xtc_xproc_spawn_entry`, and `xtc_xproc_destroy` ends it with
-TerminateProcess. libxtc has no crash handler on Windows (`xtc_crash_handler_install` is
-`XTC_E_NOSYS`), so an engine process that crashes there leaves no dump in the log. (Until row
-2-50 an access violation there could also end it before its `EP_STARTED` reached the server,
-so the next process was given the job too; section 3 says what stops that.)
+TerminateProcess. libxtc's crash handler works there since v2026.12.25 (report 64; before, it
+was `XTC_E_NOSYS`), so an engine process that crashes on Windows leaves the same banner,
+backtrace and loop and proc listing in the server's log. Its DOWN has kind EXIT with Windows'
+status (0xC0000409 for an abort, 0xC0000005 for an access violation), not kind SIGNAL; the
+link only logs the kind, so nothing else differs. (Until row 2-50 an access violation there
+could also end it before its `EP_STARTED` reached the server, so the next process was given
+the job too; section 3 says what stops that.)
 
 **Removed** in the last commit (section 9), once the new transport passes everything the old
 one did:

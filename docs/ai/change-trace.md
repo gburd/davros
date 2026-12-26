@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: a crash on Windows must leave libxtc's dump (wip/w9-xtc1225-s3, row 2-37)
+
+- What: tests only. e2e_crash_dump.sh expects Windows' statuses (an abort is 0xC0000409, which
+  Git Bash reports as 127; an access violation 0xC0000005, reported as 139), runs its three
+  --isolate-engine cases on Windows, and fails on "crash handler unavailable" where it skipped
+  the whole script. e2e_engine_process.sh loses the same skip.
+- Why: libxtc v2026.12.25's xtc_crash_handler_install works on Windows (report 64; it was
+  XTC_E_NOSYS). guard_main() and the engine process's entry already call it on every platform,
+  so no source changes; the checks were off.
+- Shown: Windows Server 2022, MSVC and clang-cl: e2e_crash_dump 23/0 (was 16/1 with three
+  cases skipped). With the install call removed: 7 passed, 16 failed.
+- Found: without the handler, a segv in the engine process on Windows was run again by the
+  next engine process (restarts 2, "died twice"), although row 2-50 writes EP_STARTED before
+  the step: one run, cause not verified (likely the dead process's unread bytes are lost with
+  its socket). On Windows row 2-50 holds for the deaths the handler takes. Proposed row.
+- Affected: tests/e2e_crash_dump.sh, tests/e2e_engine_process.sh,
+  docs/design/engine-process.md (section 8, Windows), CHANGELOG.md.
+
 ### 2026-12-26: /ready is 503 from an engine process's crash, not from its reaping (wip/w9-xtc1225-s3, row 2-41 follow-up)
 
 - What: the server's link asks libxtc for the engine process's end notice

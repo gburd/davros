@@ -209,9 +209,7 @@ one_fault() {  # one_fault <name> <marker> <env> [extra flags]
     rd=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
     [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" \
         || fail "$f: health $h ready $rd"
-    if [ "$f" != hang ] && grep -q 'crash handler unavailable' "$TMP/server.log"; then
-        echo "  ($f: crash dump not checked: libxtc has no crash handler on this platform)"
-    elif [ "$f" != hang ]; then
+    if [ "$f" != hang ]; then
         grep -q '\*\*\* xtc fatal signal' "$TMP/server.log" &&
             grep -q 'thread backtrace' "$TMP/server.log" \
             && pass "$f: the engine process left libxtc's crash dump in the server's log" \
