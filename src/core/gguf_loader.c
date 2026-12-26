@@ -302,8 +302,8 @@ void weights_free_gguf(GGUFWeightStore *s) {
  * loader records each eligible projection (r16_defer) and repacks a layer
  * range only once it knows the CPU runs it (weights_gguf_r16_realize: at
  * the end of the load, or after device_setup under --device) and only when
- * both hold: the mapping was read in at open and fits (mapped_file_hints_
- * wanted() 0, so not --expert-stream's lazy mapping nor a model larger than
+ * both hold: the mapping was read in at open and fits (mapped_file_
+ * resident(), so not --expert-stream's lazy mapping nor a model larger than
  * the room), and the range's 16-row copies fit in R16_ROOM_SHARE of the
  * memory the process may still take, counting reclaimable file pages as
  * free (tn_get_free_ram; DAVROS_TEST_FREE_RAM stands in for it in tests).
@@ -323,7 +323,7 @@ void weights_gguf_set_r16_defer(int on) { g_r16_defer = on ? 1 : 0; }
 
 #define R16_ROOM_SHARE 0.8
 
-static int r16_wanted(void) { return tn_q8_0_r16_wanted() && !mapped_file_hints_wanted(); }
+static int r16_wanted(void) { return tn_q8_0_r16_wanted() && mapped_file_resident(); }
 
 /* The memory the process may still take; -1 unknown. */
 static long long r16_room(void) {
@@ -650,7 +650,7 @@ static double r16_freed(const GGUFWeightStore *s, int l0, int l1) {
 int weights_gguf_r16_realize(GGUFWeightStore *s, int l0, int l1) {
     /* The expert slabs first (where the x8 kernels run: they were recorded
      * only there); each repack under the KV rule of ex8_kv_ok. */
-    if (s && s->n_ex8 && !mapped_file_hints_wanted()) (void)ex8_realize(s, l0, l1, r16_room());
+    if (s && s->n_ex8 && mapped_file_resident()) (void)ex8_realize(s, l0, l1, r16_room());
     if (!s || !r16_wanted()) return 0;
     double need = 0.0;
     for (size_t i = 0; i < s->n_r16; i++) {
@@ -6945,8 +6945,8 @@ TernaryError weights_from_gguf(TransformerWeights *w, const Config *cfg,
      * holds the mapped file's pages and the model is meant to stay
      * resident on the CPU: not on a deferred (--device) load, whose GPU
      * layers' pages no token reads, nor once the mapping pages
-     * (mapped_file_hints_wanted: --expert-stream, a model past the room). */
-    if (!g_r16_defer && kv_strategy_counts_mapped() && !mapped_file_hints_wanted()) {
+     * (mapped_file_resident: --expert-stream, a model past the room). */
+    if (!g_r16_defer && kv_strategy_counts_mapped() && mapped_file_resident()) {
         g_released = (size_t *)calloc(hdr->n_tensors ? hdr->n_tensors : 1, sizeof(size_t));
         if (!g_released) {
             free(used);

@@ -107,25 +107,70 @@ static int in_child(void (*fn)(void)) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
-/* A mapping read in whole at open that fits in 90% of the free memory turns
- * the per-expert read-ahead hints off; a second one that takes the open
- * mappings past 90% turns them on, for good. */
+/* A mapping read in whole at open that fits in 90% of the free memory is
+ * resident and turns the per-expert read-ahead hints off; a second one that
+ * takes the open mappings past 90% ends both, for good. */
 static void hints_fit_child(void) {
     const char *a = tn_test_tmp("tn_test_hints_a.bin"), *b = tn_test_tmp("tn_test_hints_b.bin");
     TEST_ASSERT(write_file(a, 256) == 0 && write_file(b, 4096) == 0, "hints: files written");
     TEST_ASSERT(mapped_file_hints_wanted(), "hints: on before any mapping");
+    TEST_ASSERT(!mapped_file_resident(), "hints: nothing is resident before any mapping");
     setenv("DAVROS_TEST_FREE_RAM", "4096", 1);
     MappedFile ma, mb;
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "hints: first file mapped");
-#if defined(__linux__)
-    TEST_ASSERT(!mapped_file_hints_wanted(), "hints: off once a populated mapping fits");
-#else
-    TEST_ASSERT(mapped_file_hints_wanted(), "hints: on where nothing reads a mapping in at open");
-#endif
+    TEST_ASSERT(!mapped_file_hints_wanted(), "hints: off once a mapping read in at open fits");
+    TEST_ASSERT(mapped_file_resident(), "hints: a mapping read in at open that fits is resident");
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "hints: second file mapped");
     TEST_ASSERT(mapped_file_hints_wanted(), "hints: on once the mappings pass 90% of the room");
+    TEST_ASSERT(!mapped_file_resident(), "hints: and the mappings are no longer resident");
     mapped_file_close(&mb);
     TEST_ASSERT(mapped_file_hints_wanted(), "hints: still on after the large one is closed");
+    TEST_ASSERT(!mapped_file_resident(), "hints: still not resident after it is closed");
+    mapped_file_close(&ma);
+    remove(a);
+    remove(b);
+}
+
+/* The page faults that reading a byte of each page of [p, p + n) takes. Not
+ * instrumented: ASan's first look at a new mapping's shadow faults too. */
+__attribute__((no_sanitize_address))
+static long touch_faults(const void *p, size_t n) {
+    volatile const unsigned char *c = (const unsigned char *)p;
+    unsigned sum = 0;
+    struct rusage r0, r1;
+    getrusage(RUSAGE_SELF, &r0);
+    for (size_t i = 0; i < n; i += 4096) sum += c[i];
+    getrusage(RUSAGE_SELF, &r1);
+    (void)sum;
+    return (r1.ru_minflt - r0.ru_minflt) + (r1.ru_majflt - r0.ru_majflt);
+}
+
+/* "Read in at open" is what the open did, not what a flag says: a mapping
+ * mapped_file_resident() answers for has every page in the page table when
+ * the open returns (Linux: MAP_POPULATE; elsewhere the open reads a byte of
+ * each page), so reading it takes no fault. A lazy one (populate off,
+ * MADV_RANDOM: no fault-ahead) takes one a page. */
+static void populated_child(void) {
+    const char *a = tn_test_tmp("tn_test_hints_g.bin"), *b = tn_test_tmp("tn_test_hints_h.bin");
+    const size_t n = 4 << 20;
+    TEST_ASSERT(write_file(a, n) == 0 && write_file(b, n) == 0, "populated: files written");
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    MappedFile ma, mb;
+    TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "populated: mapped");
+    TEST_ASSERT(mapped_file_resident(), "populated: a mapping that fits is resident");
+    const long in = touch_faults(ma.data, ma.size);
+    mapped_file_set_populate(0);
+    TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "populated: a second file, populate off");
+    mapped_file_set_populate(1);
+    const long lazy = touch_faults(mb.data, mb.size);
+    printf("  reading %zu pages: %ld faults after a populated open, %ld after a lazy one\n",
+           n / 4096, in, lazy);
+    if (lazy < 16)
+        printf("  (skipped: a lazy mapping reads %s in %ld faults; the count shows nothing)\n",
+               b, lazy);
+    else
+        TEST_ASSERT(in < 16, "populated: every page was read in when the open returned");
+    mapped_file_close(&mb);
     mapped_file_close(&ma);
     remove(a);
     remove(b);
@@ -201,7 +246,8 @@ static void hints_fault_child(void) {
 }
 
 /* A mapping that was not read in at open (populate off: a streamed model)
- * keeps the hints on, however small, and so do later populated ones. */
+ * is not resident and keeps the hints on, however small, and so do later
+ * populated ones. */
 static void hints_lazy_child(void) {
     const char *a = tn_test_tmp("tn_test_hints_e.bin"), *b = tn_test_tmp("tn_test_hints_f.bin");
     TEST_ASSERT(write_file(a, 256) == 0 && write_file(b, 256) == 0, "lazy: files written");
@@ -211,9 +257,11 @@ static void hints_lazy_child(void) {
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "lazy: mapped with populate off");
     TEST_ASSERT(mapped_file_hints_wanted(),
                 "lazy: a mapping not read in at open keeps the hints on");
+    TEST_ASSERT(!mapped_file_resident(), "lazy: a mapping not read in at open is not resident");
     mapped_file_set_populate(1);
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "lazy: a populated one after it");
     TEST_ASSERT(mapped_file_hints_wanted(), "lazy: the hints stay on");
+    TEST_ASSERT(!mapped_file_resident(), "lazy: and nothing is resident again");
     mapped_file_close(&mb);
     mapped_file_close(&ma);
     remove(a);
@@ -283,10 +331,44 @@ static void rand_read_child(void) {
 
 static void test_mmap_hints(void) {
     TEST_ASSERT(in_child(hints_fit_child) == 0, "hints follow whether the mappings fit");
+    TEST_ASSERT(in_child(populated_child) == 0, "a resident mapping was read in at open");
     TEST_ASSERT(in_child(hints_lazy_child) == 0,
                 "a mapping opened with populate off keeps them on");
     TEST_ASSERT(in_child(hints_fault_child) == 0, "hints come back on after major faults");
     TEST_ASSERT(in_child(rand_read_child) == 0, "only a lazy mapping is MADV_RANDOM");
+}
+#endif
+
+#if TN_WIN32
+/* Windows has no fork: the cases of test_mmap_hints that fit one process, in
+ * the order the state allows. The hints stay on throughout (nothing there
+ * could turn them back on). */
+static void test_mmap_resident_win(void) {
+    const char *a = tn_test_tmp("tn_test_res_a.bin"), *b = tn_test_tmp("tn_test_res_b.bin");
+    FILE *f = fopen(a, "wb"), *g = fopen(b, "wb");
+    for (int i = 0; f && g && i < 3 * 4096; i++) {
+        fputc(i & 0xff, f);
+        fputc(i & 0xff, g);
+    }
+    if (f) fclose(f);
+    if (g) fclose(g);
+    TEST_ASSERT(!mapped_file_resident() && mapped_file_hints_wanted(),
+                "win: nothing resident, hints on before any mapping");
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    MappedFile ma, mb;
+    TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "win: first file mapped");
+    TEST_ASSERT(mapped_file_resident(), "win: a mapping read in at open that fits is resident");
+    TEST_ASSERT(mapped_file_hints_wanted(), "win: the hints stay on");
+    mapped_file_set_populate(0);
+    TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "win: mapped with populate off");
+    mapped_file_set_populate(1);
+    TEST_ASSERT(!mapped_file_resident(), "win: a mapping not read in at open is not resident");
+    mapped_file_close(&mb);
+    TEST_ASSERT(!mapped_file_resident(), "win: still not resident after it is closed");
+    mapped_file_close(&ma);
+    unsetenv("DAVROS_TEST_FREE_RAM");
+    remove(a);
+    remove(b);
 }
 #endif
 
@@ -322,6 +404,9 @@ static void test_mmap_make_resident(void) {
 int main(void) {
 #if TN_POSIX
     RUN_TEST(test_mmap_hints);   /* first: its children start from a process that mapped nothing */
+#endif
+#if TN_WIN32
+    RUN_TEST(test_mmap_resident_win);   /* first, for the same reason */
 #endif
     RUN_TEST(test_mmap_make_resident);
     RUN_TEST(test_mmap_roundtrip);

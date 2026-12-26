@@ -4813,7 +4813,7 @@ static int q8_0_fixture_logits(int r16, float *out, int *wq_type) {
 
 /* Maps a 4 KiB scratch file, read in at open, with DAVROS_TEST_FREE_RAM
  * standing in for the memory left: the room the repack's fit test
- * (mapped_file_hints_wanted, gguf_loader.c r16_fits) measures. The mapping
+ * (mapped_file_resident, gguf_loader.c r16_fits) measures. The mapping
  * stays open for the process, as a model file would. */
 static void map_with_room(const char *room) {
     const char *path = tn_test_tmp("tn_test_r16_room.bin");
@@ -4847,6 +4847,7 @@ static int r16_in_child(void (*fn)(void)) {
  * rows' logits bit for bit. */
 static void r16_fits_child(void) {
     map_with_room("1073741824");
+    TEST_ASSERT(mapped_file_resident(), "R16: a file read in at open that fits is resident");
     float rows[V], r16[V];
     int t_rows = -1, t_r16 = -1;
     TEST_ASSERT(q8_0_fixture_logits(0, rows, &t_rows) == 0 && t_rows == WEIGHT_TYPE_Q8_0,
@@ -4862,6 +4863,7 @@ static void r16_fits_child(void) {
  * the projections stay GGUF rows. */
 static void r16_tight_child(void) {
     map_with_room("1024");
+    TEST_ASSERT(!mapped_file_resident(), "R16: a file larger than the room is not resident");
     float out[V];
     int t = -1;
     TEST_ASSERT(q8_0_fixture_logits(1, out, &t) == 0 && t == WEIGHT_TYPE_Q8_0,
@@ -4963,10 +4965,11 @@ static void r16_defer_child(void) {
 }
 #endif
 
-/* On an AVX-512 VNNI host the loader keeps Q8_0 projections in the 16-row
- * form where the model fits in memory; each case in a child process. */
+/* Where the loader wants the 16-row form (tn_q8_0_r16_wanted: an AVX-512
+ * VNNI host) it keeps Q8_0 projections in it where the model is resident
+ * and fits; each case in a child process. */
 static void test_q8_0_projections_r16(void) {
-    if (!tn_q8_0_r16_ok()) {
+    if (!tn_q8_0_r16_wanted()) {
         printf("  (no AVX-512 VNNI R16 kernels here) skipped\n");
         return;
     }
@@ -4980,6 +4983,117 @@ static void test_q8_0_projections_r16(void) {
     TEST_ASSERT(r16_in_child(r16_defer_child) == 0, "deferred R16 (child)");
     D = 8;
 #endif
+}
+
+/* Re-encodes a stacked expert tensor ([columns, rows, experts]) as Q4_K. */
+static void to_q4_k_exps(GGUFHeader *h, const char *name) {
+    GGUFTensor *t = find_mut(h, name);
+    const int64_t rows = (int64_t)(t->dims[1] * t->dims[2]), cols = (int64_t)t->dims[0];
+    const size_t b = kq_row_size(GGUF_TYPE_Q4_K, cols) * (size_t)rows;
+    uint8_t *q = (uint8_t *)malloc(b);
+    g_bufs[g_nbufs++] = q;
+    kq_quantize_rows(GGUF_TYPE_Q4_K, (const float *)t->data, q, rows, cols, NULL);
+    t->type = GGUF_TYPE_Q4_K;
+    t->data = q;
+    t->size_bytes = b;
+}
+
+/* Row 4-69: the repacked forms follow what the open did, on every platform.
+ * Two fixture files, a dense one with Q8_0 projections and a Mixtral-shaped
+ * one with Q4_K experts, load through load_gguf_model. */
+static const char *g_rp_q8, *g_rp_moe;
+
+/* Loads both; *q8 the type attn_q got, *ex the routed experts'. 0, or -1
+ * when one did not load. */
+static int rp_load(int *q8, int *ex) {
+    static LoadedModel M;
+    int rc = 0;
+    memset(&M, 0, sizeof(M));
+    if (load_gguf_model(&M, g_rp_q8, false, 8, NULL, false) == TN_OK) {
+        *q8 = M.weights.wq_type[0];
+        loaded_model_free(&M);
+    } else {
+        rc = -1;
+    }
+    memset(&M, 0, sizeof(M));
+    if (load_gguf_model(&M, g_rp_moe, false, 8, NULL, false) == TN_OK) {
+        *ex = M.weights.expert_w13_quant_per_layer[0];
+        loaded_model_free(&M);
+    } else {
+        rc = -1;
+    }
+    return rc;
+}
+
+/* The loader's own rules (gguf_loader.c r16_wanted, ex8_defer_layer and
+ * weights_gguf_r16_realize): the CPU has the form's kernels and the mapped
+ * files are resident. */
+static int rp_r16(void) { return tn_q8_0_r16_wanted() && mapped_file_resident(); }
+static int rp_x8(void) {
+    return tn_q4k_x8_has_simd() && moe_fused_enabled() && mapped_file_resident();
+}
+
+/* Files that fit, read in at open: resident, and each takes the form the
+ * CPU has kernels for. */
+static void rp_read_in(void) {
+    int q8 = -1, ex = -1;
+    TEST_ASSERT(rp_load(&q8, &ex) == 0, "read in: both fixtures load");
+    TEST_ASSERT(mapped_file_resident(), "read in: files that fit are resident after the open");
+    TEST_ASSERT(q8 == (rp_r16() ? WEIGHT_TYPE_Q8_0_R16 : WEIGHT_TYPE_Q8_0),
+                "read in: Q8_0 projections take the 16-row form where the CPU has it");
+    TEST_ASSERT(ex == (rp_x8() ? TN_MOE_TYPE_Q4K_X8 : GGUF_TYPE_Q4_K),
+                "read in: Q4_K experts take the x8 form where the CPU has it");
+}
+
+/* The same files mapped with populate off (as --expert-stream maps): not
+ * resident, GGUF rows. */
+static void rp_lazy(void) {
+    int q8 = -1, ex = -1;
+    mapped_file_set_populate(0);
+    TEST_ASSERT(rp_load(&q8, &ex) == 0, "not read in: both fixtures load");
+    mapped_file_set_populate(1);
+    TEST_ASSERT(!mapped_file_resident(), "not read in: the files are not resident");
+    TEST_ASSERT(q8 == (rp_r16() ? WEIGHT_TYPE_Q8_0_R16 : WEIGHT_TYPE_Q8_0),
+                "not read in: Q8_0 projections stay GGUF rows");
+    TEST_ASSERT(ex == (rp_x8() ? TN_MOE_TYPE_Q4K_X8 : GGUF_TYPE_Q4_K),
+                "not read in: Q4_K experts stay GGUF rows");
+}
+
+static void test_repack_follows_read_in(void) {
+    static const char *const proj[] = { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                         "blk.0.attn_v.weight", "blk.0.attn_output.weight",
+                                         "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" };
+    D = 32;
+    GGUFHeader *h = build_llama("llama", 0);
+    for (int i = 0; i < 6; i++) to_q8_0(h, proj[i]);
+    g_rp_q8 = tn_test_tmp("repack_q8_0.gguf");
+    TEST_ASSERT(write_header(h, g_rp_q8) == 0, "repack: Q8_0 fixture written");
+    free_bufs();
+    free(h);
+    D = 256;
+    h = build_moe_arch("llama", 4, 2);
+    to_q4_k_exps(h, "blk.0.ffn_gate_exps.weight");
+    to_q4_k_exps(h, "blk.0.ffn_up_exps.weight");
+    g_rp_moe = tn_test_tmp("repack_q4_k_moe.gguf");
+    TEST_ASSERT(write_header(h, g_rp_moe) == 0, "repack: Q4_K MoE fixture written");
+    free_bufs();
+    free(h);
+    D = 8;
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    setenv("DAVROS_TEST_RECLAIM", "0", 1);
+#if TN_POSIX
+    TEST_ASSERT(r16_in_child(rp_read_in) == 0,
+                "files read in at open take the repacked forms (child)");
+    TEST_ASSERT(r16_in_child(rp_lazy) == 0, "files not read in keep GGUF rows (child)");
+#else
+    /* No fork: one process, in the only order the state allows. */
+    rp_read_in();
+    rp_lazy();
+#endif
+    unsetenv("DAVROS_TEST_FREE_RAM");
+    unsetenv("DAVROS_TEST_RECLAIM");
+    remove(g_rp_q8);
+    remove(g_rp_moe);
 }
 
 /* Re-encode an F32 tensor as BF16 (truncated, as the reference reads it:
@@ -10615,6 +10729,7 @@ int main(void) {
     /* First: its cases fork children that must open the process's first
      * mapping (the fit state is measured once), and later tests map files
      * through load_gguf_model(). */
+    RUN_TEST(test_repack_follows_read_in);
     RUN_TEST(test_q8_0_projections_r16);
 #if defined(__linux__)
     RUN_TEST(test_q4k_x8_releases_file_pages);

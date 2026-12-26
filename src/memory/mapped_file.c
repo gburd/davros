@@ -13,9 +13,9 @@
 #include <stdint.h>
 #include <xtc.h>
 
-/* mapped_file_hints_wanted: no mapping opened yet (hints on), every mapping
- * read in whole at open and all of them fit (off), or one might page from
- * disk (on, for good). */
+/* The state mapped_file_resident and mapped_file_hints_wanted read: no
+ * mapping opened yet, every mapping read in whole at open and all of them
+ * fit (resident), or one might page from disk (for good). */
 enum { HINTS_NO_MAPPING, HINTS_RESIDENT, HINTS_PAGING };
 static atomic_int g_hints = HINTS_NO_MAPPING;
 #if TN_POSIX
@@ -109,7 +109,6 @@ long long mapped_file_offset(const void *p) {
     return off;
 }
 
-#if TN_POSIX
 /* The memory the process could take now; -1 when the platform cannot say.
  * DAVROS_TEST_FREE_RAM (bytes) stands in for it in tests. */
 static long long mem_avail(void) {
@@ -125,15 +124,20 @@ static void hints_before_mapping(void) {
     if (atomic_load(&g_room) == -2)
         (void)atomic_compare_exchange_strong(&g_room, &unset, mem_avail());
 }
-#endif
 
-/* After a mapping of `bytes` was made: hints go off when it was read in
- * whole (populated) and the open mappings fit in 90% of the room; anything
- * else turns them on for good. */
-static void hints_note_mapping(size_t bytes, int populated) {
+/* Counts a mapping of `bytes` that was just made; whether the open mappings
+ * now fit in 90% of the room. */
+static int hints_fits(size_t bytes) {
     long long total = atomic_fetch_add(&g_mapped, (long long)bytes) + (long long)bytes;
     long long room = atomic_load(&g_room);
-    if (!populated || room < 0 || (double)total > 0.9 * (double)room) {
+    return room >= 0 && (double)total <= 0.9 * (double)room;
+}
+
+/* After a mapping was made: the state stays resident when the mapping was
+ * read in whole (populated) and the open mappings fit; anything else makes
+ * it paging for good. */
+static void hints_note_mapping(int fits, int populated) {
+    if (!populated || !fits) {
         atomic_store(&g_hints, HINTS_PAGING);
         return;
     }
@@ -141,14 +145,37 @@ static void hints_note_mapping(size_t bytes, int populated) {
     (void)atomic_compare_exchange_strong(&g_hints, &expected, HINTS_RESIDENT);
 }
 
+#if !defined(__linux__)
+/* Reads one byte of each page of [data, data + n): the OS reads the file in
+ * and enters every page in the page table, which is what Linux's
+ * MAP_POPULATE does inside mmap. For the platforms without it, where the
+ * WILLNEED advice (PrefetchVirtualMemory on Windows) is only advice. */
+static void read_in(const void *data, size_t n, size_t pg) {
+    volatile const unsigned char *p = (const unsigned char *)data;
+    unsigned sum = 0;
+    for (size_t i = 0; i < n; i += pg) sum += p[i];
+    (void)sum;
+}
+#endif
+
 /* mapped_file_set_populate: 1 (the default) reads the whole file in at
  * open; 0 leaves it to the first touch (--expert-stream). */
 static int g_populate = 1;
 
 void mapped_file_set_populate(int on) { g_populate = on ? 1 : 0; }
 
+int mapped_file_resident(void) {
+    return atomic_load_explicit(&g_hints, memory_order_relaxed) == HINTS_RESIDENT;
+}
+
 int mapped_file_hints_wanted(void) {
-    return atomic_load_explicit(&g_hints, memory_order_relaxed) != HINTS_RESIDENT;
+#if TN_WIN32
+    /* mapped_file_fault_check is POSIX's: here nothing would turn the hints
+     * back on once memory taken after the load evicts the model. */
+    return 1;
+#else
+    return !mapped_file_resident();
+#endif
 }
 
 #if TN_POSIX
@@ -245,7 +272,19 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
     madvise(data, file_size, MADV_HUGEPAGE);
 #endif
 
-    hints_note_mapping(file_size, g_populate && MAP_POPULATE != 0);
+    /* Without MAP_POPULATE (FreeBSD, illumos, macOS) nothing has read the
+     * file yet: read it in here when it fits. One that does not fit stays
+     * lazy, as its first pages would be evicted before the last is read. */
+    const int fits = hints_fits(file_size);
+    int populated = g_populate && MAP_POPULATE != 0;
+#if !defined(__linux__)
+    if (g_populate && !populated && fits) {
+        const long pg = sysconf(_SC_PAGESIZE);
+        read_in(data, file_size, pg > 0 ? (size_t)pg : 4096);
+        populated = 1;
+    }
+#endif
+    hints_note_mapping(fits, populated);
 #if defined(__linux__)
     maps_set(data, file_size, fd);
 #endif
@@ -297,6 +336,8 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
         return TN_ERR_FILE_STAT;
     }
 
+    hints_before_mapping();
+
     HANDLE hMapping = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
     if (!hMapping) {
         CloseHandle(hFile);
@@ -310,7 +351,17 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
         return TN_ERR_MMAP_FAILED;
     }
 
-    hints_note_mapping((size_t)file_size.QuadPart, 0);   /* nothing reads it in at open */
+    /* Read a file that fits in at open, as the POSIX open does: one bulk
+     * read (PrefetchVirtualMemory, Windows 8+), then each page into the
+     * working set. */
+    const int fits = hints_fits((size_t)file_size.QuadPart);
+    const int populated = g_populate && fits;
+    if (populated) {
+        WIN32_MEMORY_RANGE_ENTRY r = { data, (SIZE_T)file_size.QuadPart };
+        (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+        read_in(data, (size_t)file_size.QuadPart, 4096);
+    }
+    hints_note_mapping(fits, populated);
     mf->data   = data;
     mf->size   = (size_t)file_size.QuadPart;
     mf->handle = hFile;  /* store native HANDLE without truncation (QA-BUG-003) */

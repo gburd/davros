@@ -58,14 +58,23 @@ long long mapped_file_offset(const void *p);
 void mapped_file_willneed(const void *p, size_t n);
 
 /**
- * Whether mapped_file_willneed asks the OS for anything. No once every
- * mapping opened so far was read in whole at open (Linux MAP_POPULATE) and
- * was at most 90% of the memory the process could still take then
- * (xtc_mem_avail; DAVROS_TEST_FREE_RAM, in bytes, stands in for it).
- * Yes before any mapping, on systems without MAP_POPULATE, and from the
- * first mapping that failed either test, or the first
- * mapped_file_fault_check that saw pages read from disk, on: that answer
- * holds for the rest of the process. Any thread.
+ * Whether the mapped files are in memory and fit there: 1 once every
+ * mapping opened so far was read in whole at open (mapped_file_set_populate)
+ * and the open mappings were at most 90% of the memory the process could
+ * take at the first open (xtc_mem_avail; DAVROS_TEST_FREE_RAM, in bytes,
+ * stands in for it). 0 before any mapping, and from the first mapping that
+ * failed either test, or the first mapped_file_fault_check that saw pages
+ * read from disk, on: that answer holds for the rest of the process. The
+ * loader asks this before it turns file pages into copies of its own (the
+ * Q8_0 16-row form, the Q4_K x8 experts). Any thread.
+ */
+int mapped_file_resident(void);
+
+/**
+ * Whether mapped_file_willneed asks the OS for anything: the opposite of
+ * mapped_file_resident(), except on Windows, where it is always yes
+ * (mapped_file_fault_check does nothing there, so the hints could not
+ * come back once the model's pages are evicted). Any thread.
  */
 int mapped_file_hints_wanted(void);
 
@@ -96,7 +105,9 @@ int mapped_file_make_resident(const void *p, size_t n);
 
 /**
  * Whether later mapped_file_open calls read the whole file in at open
- * (MAP_POPULATE and WILLNEED; the default) or leave each page to its first
+ * (the default: Linux by MAP_POPULATE whatever the file's size; FreeBSD,
+ * illumos, macOS and Windows by reading a byte of each page of a file that
+ * fits in 90% of the room) or leave each page to its first
  * touch. A mapping opened with it off keeps mapped_file_willneed asking for
  * the rest of the process. --expert-stream turns it off around the streamed
  * model's load and back on after it: that model's routed experts are read
