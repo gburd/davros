@@ -654,8 +654,17 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    MXFP4 experts run on block-exact AMX units where AMX is available: pp512 3.28x at 48 threads
    (349 to 1148 tok/s), one-request decode 1.36x at 1 thread to 1.005x at 48; the bits change on
    the AMX tier only (3.18), with KL against llama.cpp's CPU and an RTX PRO 6000 base unresolved
-   either way, and `DAVROS_AMX=0` gives the previous bits. Open: an x8 MXFP4 form for CPUs without
-   AMX (5-320).)
+   either way, and `DAVROS_AMX=0` gives the previous bits.)
+   (**2026-12-26**, row 5-320: the block-exact MXFP4 units run on every x86 CPU with AVX2 and FMA,
+   as AVX-512 VNNI and AVX2 forms that read the weights in place. GPT-OSS-20B pp512 is 2.3 to 3.0
+   times master's and 1.9 to 2.7 times llama.cpp v1.1.1's on a Xeon 8488C without AMX, a Xeon
+   8375C, an EPYC 9R14 and an EPYC 7R13; one-request decode is 1.16x and 1.23x on the two Xeons
+   at 16 threads and level on the EPYCs. Each form equals the scalar block-exact reference, so
+   AVX-512 VNNI CPUs give the AMX CPUs' logits and `DAVROS_AMX=0` no longer changes them (3.18);
+   CPUs that ran the row dot change output once, with KL against llama.cpp's CPU unresolved at
+   40 and 160 chunks. Open: decode on Zen 4 is 0.95x llama.cpp, as before the change (5-327);
+   Qwen3-Coder Q4_K pp512 reads 0.8% lower, which neither the A/A nor four shuffled links
+   resolve (5-328).)
 3. a. Paged KV pool: fixed-size blocks, per-sequence block table, on-demand growth, attention
    kernels reading through the table (dense, GQA, MLA, int8/int4 KV). Greedy text identical to
    contiguous KV. (L)
@@ -983,6 +992,15 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     there. arnold llvmpipe, a 40-token prompt with 1 to 12 rows left uncached: SmolLM2-1.7B whole
     1.7e-4 to 7.8e-4 in logprobs (text equal), the Qwen3-0.9B-A0.6B split 0.05 to 0.12 with its
     greedy text flipping at some tails. Batch-invariant prompt rows on Vulkan are row 5-296.)
+    (**2026-12-26**, rows 5-324, 5-320: two kernel choices that changed bits on the CPU are gone.
+    On x86 a load keeps Q4_K weights repacked when it has room, and as GGUF rows when it has
+    not, under `--expert-stream`, and for a Q4_K output head; the two kernel families rounded
+    differently, so one command gave two greedy texts by free memory. TinyMixtral Q4_K_M on a
+    Xeon 8488C: the streamed reply parted from the mapped one, and e2e_expert_stream failed 5 of
+    21 checks. The row dots now take the repacked kernels' float steps, so the form changes
+    speed and never a result (23 of 23); a run that keeps rows gives the reply a run with room
+    gave before. And GPT-OSS's MXFP4 experts give one set of bits on every AVX-512 VNNI CPU, with
+    or without AMX (3.2).)
 19. **TLS** with `xtc_tls`, when the owner puts it in scope (decision 2026-11-08). (S)
     (**done 2026-11-22**: `--tls-cert`/`--tls-key`, TLS 1.2 and 1.3, SSE over TLS, the handshake
     on the request fiber under `--client-timeout`; about 0.57 ms per handshake on floki, no c16
@@ -1038,6 +1056,11 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     longer nullable items keep llama.cpp's form, which costs less for them. XGrammar-style
     precompiled masks are not planned: a state's first visit stalls a batch by about 20 ms at most
     on a 150k vocabulary, 0.07% of mask calls, and cold time to first token grows 15 ms.)
+    (**2026-12-26**, row 1-104: the matcher found a rule's alternatives by scanning the rule, so
+    a step cost the alternatives' length: a 130-byte grammar (a 100-character literal repeated
+    `{2000}*`, then a reference to its rule) held a 48-token request for 2.7 s on a Xeon 8488C,
+    0.17 s now. The grammar keeps each rule's alternatives as a list. No limit was added:
+    llama.cpp accepts the same grammar. Found by the GBNF fuzz target, as a 174-byte input.)
 24. **Audio endpoints:** `/v1/audio/transcriptions` on Whisper (5.9, B22), then speech output if
     a model family is added. (M, after B22)
 25. **An external KV-cache router interface:** KV block events (3.17 open) and a prefix-hash
@@ -1195,6 +1218,11 @@ ternary batches (F16 4-row steps 67 against 183 tok/s) and the temperature pass.
 baseline, AVX2 and AVX-512 copies chosen at run time; `make check-dist-isa`, part of `make test`,
 fails for any such file without a rule; and the release check runs the released binary beside a
 native build on each model given (same greedy text, at least 0.9x the decode rate).)
+(**2026-12-26**, row 4-65: packages build from a commit past its tag, so a release can be
+rehearsed before the tag exists. A commit `<n>` past v0.2.0 is `0.2.0+<n>.g<hash>` for deb and
+rpm, `0.2.0_git<n>` for apk and `0.2.0.r<n>.g<hash>` for Arch, each sorting above its tag and
+below the next. Before, the rpm, apk and Arch builds refused such a version. A tag's package
+names are unchanged, and `make check-pkg-versions`, part of `make test`, holds the forms.)
 
 ### Stage 5: Devices, placement and models (models §4–§5)
 
