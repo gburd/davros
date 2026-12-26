@@ -17,6 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 /* ── In-memory GGUF writer (v3, metadata only) ─────────────────────────── */
 
@@ -589,16 +595,36 @@ static void check_caps(Tokenizer *t, const char *s, const char *what) {
     TEST_ASSERT(n > 0 && bad == 0, what);
 }
 
-/* The least CPU seconds of n encodes of len bytes of s with room for cap
- * tokens (a host's load only adds time); *k gets the result of the last. */
+/* The CPU the calling thread has used, in a unit that only compares within
+ * a run: seconds where clock() counts CPU time; on Windows, where the C
+ * runtime's clock() is wall time since the process started (a wait for a
+ * CPU beside other tests would count as encoding), the thread's cycles. */
+#if defined(_WIN32)
+#define CPU_UNIT "thread cycles"
+#else
+#define CPU_UNIT "seconds"
+#endif
+static double thread_cpu(void) {
+#if defined(_WIN32)
+    ULONG64 cycles = 0;
+    (void)QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return (double)cycles;
+#else
+    return (double)clock() / CLOCKS_PER_SEC;
+#endif
+}
+
+/* The least CPU (thread_cpu()'s unit) of n encodes of len bytes of s with
+ * room for cap tokens (a host's load only adds time); *k gets the result of
+ * the last. */
 static double encode_cpu_min(Tokenizer *t, const char *s, size_t len, int *ids, int cap, int n,
                              int *k) {
     double best = 0.0;
     for (int i = 0; i < n; i++) {
-        clock_t c0 = clock();
+        double c0 = thread_cpu();
         *k = tokenizer_encode(t, s, len, ids, cap);
-        double sec = (double)(clock() - c0) / CLOCKS_PER_SEC;
-        if (i == 0 || sec < best) best = sec;
+        double used = thread_cpu() - c0;
+        if (i == 0 || used < best) best = used;
     }
     return best;
 }
@@ -629,8 +655,8 @@ static void check_fails_early(Tokenizer *t, const char *unit, const char *what) 
     int k = 0, kr = 0;
     double sec = encode_cpu_min(t, s, len, ids, 16, 2, &k);
     double ref = encode_cpu_min(t, s, part, all, (int)part + 16, 2, &kr);
-    printf("    %s: 4 MiB, cap 16 -> %d in %.3f s CPU; 512 KiB that fit: %d tokens in %.3f s\n",
-           what, k, sec, kr, ref);
+    printf("    %s: 4 MiB, cap 16 -> %d at %.3g CPU; 512 KiB that fit: %d tokens at %.3g (%s)\n",
+           what, k, sec, kr, ref, CPU_UNIT);
     TEST_ASSERT(k == -1 && kr > 0 && sec < ref, what);
     free(all);
     free(s);

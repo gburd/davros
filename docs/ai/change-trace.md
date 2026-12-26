@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_tokenizer_types times its encodes with the thread's CPU on Windows (wip/w9-small8, row 1-96)
+
+- What: tests/test_tokenizer_types.c: encode_cpu_min() reads thread_cpu(): the calling thread's
+  cycles on Windows (QueryThreadCycleTime), clock() elsewhere. The printed figures say which.
+- Why: check_fails_early ("a text that cannot fit fails at once") compares two timings and calls
+  them CPU time. The MSVC runtime's clock() is wall time since the process started (probe: +1012
+  ms across Sleep(1000), while the thread used 24264 cycles), so a wait for a CPU beside other
+  tests counted as encoding: the byte-level BPE refusal read 0.030 s against 0.027 s for the
+  eighth once in 30 MSVC runs of ctest -j 4 on a Windows Server 2022 c7i (0.015 against 0.026 s
+  in the others), the failure wini showed once.
+- Tests: the same 30 + 30 runs with this change: 0 failures; the BPE ratio stays within 0.60 to
+  0.68 under ctest (clock(): 0.58 to 1.11). Linux: 98/98, gcc and clang ASan.
+- Limits: a 1-in-30 failure is not shown gone by 30 clean runs; wini's own rerun is owed (the
+  host was down). Beside 48 spinning threads the ratio is 0.82 to 0.94 with either clock (bound
+  1.0): the BPE check's margin on Windows is thin (a proposed row).
+- Affected: tests/test_tokenizer_types.c.
+
 ### 2026-12-26: test_server_procs' device job and DONE wait go by the clock (wip/w9-small8, row 1-100)
 
 - What: tests/test_server_procs.c: the "stubborn" fake device ignores the cancel for 2.5 s by
