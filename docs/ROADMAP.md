@@ -535,6 +535,23 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     (**2026-12-23**,
     row 2-17: `--isolate-engine` runs on Windows, MSVC and clang-cl, on libxtc v2026.12.21's
     report-50 fix; e2e_engine_process 47/47 and e2e_engine_restart 16/16 on wini.)
+    (**2026-12-26**, rows 1-97, 2-47, 2-48: three defects of the isolated server. `/metrics`
+    read the engine process's last timed snapshot, up to a second old once the engines were
+    idle: on a c7i it was behind after every request (30 of 30 fresh servers); the engine
+    process now sends a snapshot ahead of its page (0 of 30). A lost GPU ends the engine
+    process (exit 70) and a new one opens the device, with queued requests kept; since the
+    engine moved into the child it had answered 503 for good. `--kv-disk-dir` works under
+    `--isolate-engine`, on the CPU and on a device: it never did, since the server decided each
+    job's store from state only the engine process has. The engine process decides it now,
+    `GET /v1/prompt_cache` is its page, and a SIGINT or SIGTERM sent to the server's whole
+    process group is left to the server's drain, so the shutdown checkpoints are written.
+    e2e_gpu_step_fail 21 passed and e2e_kv_disk 49 passed where master fails 2 and 1 checks:
+    on Ubuntu's llvmpipe for the merged commits, and before their rebase on the UHD 630 and
+    on an A10G with CUDA and Vulkan. Note that
+    `kill -TERM` sent to the engine process alone no longer ends it: the server's own signal
+    or SIGKILL does. Not run: Windows beyond the build and unit tests, FreeBSD and illumos.
+    Open, row 2-51: a sanitizer build no longer sees what the isolated server leaves
+    allocated at exit, so row 2-45's fix waits for a test that does not rely on it.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
