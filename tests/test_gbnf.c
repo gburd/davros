@@ -239,6 +239,59 @@ static void test_runtime_limits(void) {
     gbnf_free(g);
 }
 
+/* CPU seconds of a 200-step constrained walk (a mask, then one byte fed, as
+ * a session does) of root ::= "<100 characters>"{reps}* . root "a": the
+ * least of three runs. -1 when the grammar does not compile or a limit
+ * fails the walk. */
+static double long_alternative_walk(Tokenizer *t, int reps) {
+    char text[256];
+    int o = snprintf(text, sizeof(text), "root ::= \"a");
+    for (int i = 0; i < 99; i++) text[o++] = 'o';
+    snprintf(text + o, sizeof(text) - (size_t)o, "\"{%d}* . root \"a\"", reps);
+    GbnfGrammar *g = gbnf_compile(text, NULL, 0);
+    if (!g) return -1.0;
+    double best = -1.0;
+    for (int run = 0; run < 3; run++) {
+        GbnfState *st = gbnf_state_new(g, NULL, 0);
+        unsigned char allowed[94];
+        int rc = st ? 0 : -1;
+        const clock_t t0 = clock();
+        for (int i = 0; i < 200 && rc == 0; i++)
+            rc = gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) != 0
+                     ? -1 : gbnf_state_accept(st, "b", 1);
+        const double s = (double)(clock() - t0) / CLOCKS_PER_SEC;
+        gbnf_state_free(st);
+        if (rc != 0) { best = -1.0; break; }
+        if (best < 0.0 || s < best) best = s;
+    }
+    gbnf_free(g);
+    return best;
+}
+
+/* A step's cost does not grow with the length of a rule's alternatives (row
+ * 1-104): the repeat below is one alternative of 200 thousand elements,
+ * which every expansion of its rule used to scan to its end (a 174-byte
+ * grammar of this shape held a 47-token walk for 0.6 s, a libFuzzer slow
+ * unit, kept as tests/fuzz/corpus/gbnf/crash-slow-long-alternative). The
+ * same walk with 20 repeats is the measure: equal work per step, so the
+ * times are equal up to noise; before, the long one took 100 times as long. */
+static void test_long_alternative_cost(void) {
+    char ascii[94][2];
+    const char *pieces[94];
+    for (int i = 0; i < 94; i++) {
+        ascii[i][0] = (char)('!' + i);
+        ascii[i][1] = '\0';
+        pieces[i] = ascii[i];
+    }
+    Tokenizer *t = make_tokenizer(pieces, 94, -1);
+    const double small = long_alternative_walk(t, 20), big = long_alternative_walk(t, 2000);
+    printf("    200 steps: %.4f s with 20 repeats, %.4f s with 2000\n", small, big);
+    TEST_ASSERT(small >= 0.0 && big >= 0.0, "the long-alternative grammars compile and walk");
+    TEST_ASSERT(big <= 10.0 * small + 0.1,
+                "a step costs the same whatever the length of a rule's alternatives");
+    free_tokenizer(t);
+}
+
 /* One budget across states: a state that would pass it fails naming it,
  * and every byte comes back when the states are freed. */
 static void test_memory_budget(void) {
@@ -589,6 +642,7 @@ int main(void) {
     RUN_TEST(test_match);
     RUN_TEST(test_runtime_limits);
     RUN_TEST(test_work_limit);
+    RUN_TEST(test_long_alternative_cost);
     RUN_TEST(test_memory_budget);
     RUN_TEST(test_gbnf_mask);
     RUN_TEST(test_gbnf_mask_bounded);

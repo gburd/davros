@@ -316,15 +316,13 @@ static int advance(GbnfState *st, uint32_t stack) {
         int32_t base = (int32_t)st->nodes[cur].parent;
         if (!is_end_of_seq(pos + 1)) base = push_node(st, (uint32_t)base, (uint32_t)(pos + 1 - E));
         if (base < 0) return ST_FAIL;
-        for (const GbElem *sub = &E[st->g->rule_start[pos->value]];;) {
-            int32_t ns = is_end_of_seq(sub) ? base : push_node(st, (uint32_t)base, (uint32_t)(sub - E));
+        const uint32_t *alts = st->g->alts;
+        for (uint32_t a = st->g->alt_start[pos->value]; a < st->g->alt_start[pos->value + 1]; a++) {
+            int32_t ns = is_end_of_seq(&E[alts[a]]) ? base : push_node(st, (uint32_t)base, alts[a]);
             if (ns < 0) return ST_FAIL;
             if (!grow((void **)&st->todo, &st->cap_todo, n_todo + 1, sizeof(uint32_t), 64))
                 return set_fail(st, oom_why(st));
             st->todo[n_todo++] = (uint32_t)ns;
-            while (!is_end_of_seq(sub)) sub++;
-            if (sub->type != GB_ALT) break;
-            sub++;
         }
     }
     return 0;
@@ -701,12 +699,9 @@ GbnfState *gbnf_state_new(const GbnfGrammar *g, char *err, size_t err_size) {
     const GbElem *E = g->elems;
     step_begin(st);
     int rc = 0;
-    for (const GbElem *pos = &E[g->rule_start[g->root]]; rc == 0;) {
-        int32_t s = is_end_of_seq(pos) ? 0 : push_node(st, 0, (uint32_t)(pos - E));
+    for (uint32_t a = g->alt_start[g->root]; rc == 0 && a < g->alt_start[g->root + 1]; a++) {
+        int32_t s = is_end_of_seq(&E[g->alts[a]]) ? 0 : push_node(st, 0, g->alts[a]);
         rc = s < 0 ? ST_FAIL : advance(st, (uint32_t)s);
-        while (!is_end_of_seq(pos)) pos++;
-        if (pos->type != GB_ALT) break;
-        pos++;
     }
     st->cur = rc < 0 ? ST_FAIL : intern_out(st);
     if (st->cur < 0) {

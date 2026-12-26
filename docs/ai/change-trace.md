@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: a grammar step no longer scans a rule's alternatives (wip/w9-estream, row 1-104)
+
+- What: GbnfGrammar holds each rule's alternatives as a list (alt_start, alts: the index of
+  each alternative's first element), written by flatten(). advance() and gbnf_state_new()
+  walk that list where they stepped through the rule's elements to find each GB_ALT.
+- Why: an expansion of a rule reference cost the length of the rule's alternatives, and
+  GBNF_MAX_WORK counts expansions, not that scan. `root ::= "<100 characters>"{2000}* . root
+  "a"` is one alternative of 200 thousand elements: a 47-token walk of it took 0.6 s on a
+  Xeon 8488C (release flags; 6.8 s under ASan, 11 s under libFuzzer, where the rc dry run
+  found it as a slow unit). The compile was never the cost (10 ms for that text). A request's
+  `grammar` reaches this code.
+- No new limit: llama.cpp v1.1.1 has the same MAX_REPETITION_THRESHOLD (2000) and the same
+  product check, so it accepts this grammar, and with the scan gone the walk takes 8 ms.
+- Bits: none. The same stacks in the same order; every grammar test and the fuzz corpora give
+  the same results.
+- Tests: test_gbnf's test_long_alternative_cost (200 steps cost the same with 20 repeats and
+  with 2000; master's scan planted back: 0.107 s against 9.63 s under ASan) and the fuzz
+  reproducer tests/fuzz/corpus/gbnf/crash-slow-long-alternative.
+- Affected: include/sampling/gbnf.h, src/sampling/gbnf_parse.c, src/sampling/gbnf.c,
+  tests/test_gbnf.c, tests/fuzz/corpus/gbnf/.
+
 ### 2026-12-26: Q4_K rows give the x8 form's bits (wip/w9-estream, row 5-324)
 
 - What: the four x86 Q4_K row dots of math/matmul_q4k.c (dot_q4k_row_q8k, its VNNI form, and

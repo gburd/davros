@@ -860,6 +860,21 @@ static GbnfGrammar *flatten(Parser *P, uint32_t root) {
     g->n_elems = n;
     g->n_rules = P->n_rules;
     g->root = root;
+    /* Each rule's alternatives: the first element, then the one after
+     * each GB_ALT. */
+    uint32_t n_alts = P->n_rules;
+    for (uint32_t i = 0; i < n; i++) n_alts += g->elems[i].type == GB_ALT;
+    g->alt_start = (uint32_t *)malloc(((size_t)P->n_rules + 1) * sizeof(uint32_t));
+    g->alts = (uint32_t *)malloc((n_alts ? n_alts : 1) * sizeof(uint32_t));
+    if (!g->alt_start || !g->alts) { gbnf_free(g); return NULL; }
+    uint32_t a = 0;
+    for (uint32_t r = 0; r < P->n_rules; r++) {
+        g->alt_start[r] = a;
+        g->alts[a++] = g->rule_start[r];
+        for (uint32_t k = 0; k < P->rules[r].n; k++)
+            if (P->rules[r].e[k].type == GB_ALT) g->alts[a++] = g->rule_start[r] + k + 1;
+    }
+    g->alt_start[P->n_rules] = a;
     if (!P->has_rep) return g;
     g->rep_index = (uint32_t *)malloc(P->n_rules * sizeof(uint32_t));
     g->elem_rule = (uint32_t *)malloc((n ? n : 1) * sizeof(uint32_t));
@@ -913,6 +928,8 @@ void gbnf_free(GbnfGrammar *g) {
     if (!g) return;
     free(g->elems);
     free(g->rule_start);
+    free(g->alt_start);
+    free(g->alts);
     free(g->rep_index);
     free(g->elem_rule);
     free(g);

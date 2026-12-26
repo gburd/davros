@@ -81,6 +81,13 @@ typedef struct GbnfGrammar {
     uint32_t *rule_start;  /* rule id -> index of its first element */
     uint32_t  n_rules;
     uint32_t  root;        /* id of the rule named "root" */
+    /* Rule r's alternatives are alts[alt_start[r] .. alt_start[r + 1]), each
+     * the index of the alternative's first element (its GB_ALT or GB_END
+     * when it is empty). The matcher expands a rule reference from this
+     * list, so an expansion costs the rule's number of alternatives, not
+     * their length. */
+    uint32_t *alt_start;   /* [n_rules + 1] */
+    uint32_t *alts;
     /* Bounded repetitions (S{m,n}, n - m >= 2) expand into a chain of rules
      * r_i ::= S r_(i-1) | (empty), with consecutive ids and the same
      * elements. rep_index[r] is i for r_i (i >= 1, room for i more S after
