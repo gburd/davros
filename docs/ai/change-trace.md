@@ -4,6 +4,53 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: Q4_K rows give the x8 form's bits (wip/w9-estream, row 5-324)
+
+- What: the four x86 Q4_K row dots of math/matmul_q4k.c (dot_q4k_row_q8k, its VNNI form, and
+  the two multi-vector forms) take a block's float steps from one helper, q4k_block_acc(): the
+  block's int32 sum and its mins' sum are each converted once and accumulated with one fused
+  multiply-add against d_w * d_a and dmin_w * d_a, and the row's dot is the difference of the
+  two accumulators. Those are the steps of the x8 form's kernels (gemv8_q4k_x8_q8k and the
+  GEMM, AVX-512 VNNI and AMX units that match it), so a GGUF row has the bits of its x8
+  repack. Before, the row dots kept eight float lanes of partial sums and added them at the
+  end of the row.
+- Why: the loader repacks Q4_K experts and projections into the x8 form only when the mapping
+  is resident and the copies fit (ex8_realize(), x8_realize()); a load without the room, and
+  every `--expert-stream` load, keeps GGUF rows. The two kernel families rounded differently,
+  so `--expert-stream` changed a greedy reply (e2e_expert_stream 16/5 in the rc dry run), and
+  so did one mapped command on a host with less free memory. It showed on every AVX2 host,
+  not only AVX-512 ones: on arnold (AVX2 only) the replies part at word 40 of a 128-token
+  reply, past where the old 32-token check looked. `--simd` does not select these kernels.
+- Which side moved: the rows. Only they can: an x8 kernel forms a block's whole int32 sum per
+  row and never the eight lane partials the old row arithmetic needs, while a row dot can add
+  its lanes exactly and then take the x8 steps. And the x8 form is what a load with room
+  already ran for experts and dense projections, so those results stay.
+- Bits: x8 paths unchanged (per-row KL files of master and the branch are equal byte for
+  byte). Rows paths change to the x8 results: `--expert-stream`, loads that keep rows for
+  lack of room, DAVROS_MOE_FUSED=0, Gemma 4's fused gate_up slabs, a projection whose row
+  count is not a multiple of 8, and a Q4_K LM head (classifier_keep_raw() keeps it as rows
+  on every load, so a file with a Q4_K head moves on every x86 run; llama.cpp's Q4_K_M
+  writes the head as Q6_K, so that means `--pure` files). KL against llama.cpp v1.1.1 CPU
+  logits (-dev none), 40 chunks of 512 chat-wrapped tokens: rows kept, SmolLM2-1.7B Q4_K_M
+  0.010559 -> 0.010668 (paired bootstrap +1.1e-4, 95% [-9.0e-5, +3.1e-4]) and
+  TinyMixtral-4x248M Q4_K_M 0.006530 -> 0.005511 ([-2.4e-3, -3.0e-5]), both now equal to
+  their x8 runs exactly; a pure Q4_K SmolLM2-1.7B with room 0.011515 -> 0.011515 (-1.9e-9,
+  [-1.5e-8, +1.2e-8], greedy text equal on 3 prompts of 160 tokens).
+- Other architectures: tn_q4k_x8_has_simd() is 0 off x86, so the loader never repacks
+  there, and the rows' dots already equal the portable x8 form bit for bit (aarch64 under
+  qemu-aarch64 and riscv64 on a Ky X1 with the RVV dot: 0 of 108800 values differ at each
+  block count). Nothing changes there.
+- Speed (Xeon 8488C, 16 threads pinned, bench_pp, A/A then 3 ABBA blocks): the multi dots
+  reduce four vectors' block sums together (q4k_block_acc4()), which also frees registers:
+  pp512 on rows +29% (VNNI dots, TinyMixtral experts), +17% (AVX2 dots), +27% (SmolLM2-1.7B
+  dense rows); tg64 on dense rows -0.4% (80.7 -> 80.4, A/A 0.1%); x8 runs unchanged.
+- Tests: test_q4k_x8_matmul (the row kernel gives the x8 kernel's bits), test_moe_experts (x8
+  experts == GGUF-rows experts in bits at 1 and 64 rows; the VNNI dot == the AVX2 dot in
+  bits), e2e_expert_stream (a 128-token reply past end-of-sequence: mapped, rows for lack of
+  room, streamed). Master's float steps planted back into each dot alone fail them.
+- Affected: src/math/matmul_q4k.c, include/transformer/moe_experts.h,
+  tests/test_q4k_x8_matmul.c, tests/test_moe_experts.c, tests/e2e_expert_stream.sh.
+
 ### 2026-12-26: an MLA model's split KV no longer hands kv_store a table at address 0 (wip/w9-mlasplit, row 5-325)
 
 - What: kv_arg() (src/gpu/vk_model.c) gives every KV array its row of kv_tab once the KV is in

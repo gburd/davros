@@ -4,7 +4,8 @@
  *  1. q8_0_act integer row dots (Q5_0 / Q5_1 / Q8_0 x Q8_0 activations):
  *     AVX2 path == VNNI path == scalar integer reference (exact integers,
  *     float accumulation within 1e-5 relative).
- *  2. Q4_K row dot: VNNI kernel == AVX2 kernel (same integer partial sums).
+ *  2. Q4_K row dot: VNNI kernel == AVX2 kernel (bits: the same integer sums
+ *     and the same float steps, those of the x8 form's kernels).
  *  3. moe_experts_forward (fused two-dispatch MoE) vs the legacy per-expert
  *     path it replaced in moe_ffn.c (Q4_K gate/up batch, F32-activation
  *     Q5_0 down batch, weighted saxpy, + a Q4_K shared expert): relative L2
@@ -175,7 +176,7 @@ static void test_q4k_vnni_matches_avx2(void) {
         tn_quantize_q8k(a, x, nb);
         float d0 = tn_dot_q4k_row_q8k(row, a, nb, 0);
         float d1 = tn_dot_q4k_row_q8k(row, a, nb, 1);
-        TEST_ASSERT(fabsf(d0 - d1) <= 1e-5f * (1.0f + fabsf(d0)), "Q4_K VNNI dot == AVX2 dot");
+        TEST_ASSERT(memcmp(&d0, &d1, sizeof d0) == 0, "Q4_K VNNI dot == AVX2 dot (bits)");
 #if TN_ARCH_RISCV
         /* The RVV dot reproduces the scalar kernel's integer sums and float
          * formula, so the two agree to the bit. */
@@ -1187,18 +1188,22 @@ static void x8_experts_case(int q6) {
     } else {
         TEST_ASSERT(ok, "x8 experts: a row alone == that row in 2-, 8- and 64-row steps (bits)");
     }
-    /* The 64 rows on the GGUF rows' kernels: close, not equal. */
-    memset(rows, 0, sizeof(rows));
-    TnMoERows rk = { &rows[0][0], &x[0][0], XD, XD, XR, ref, XE, &pick[0][0], &wgt[0][0], XP };
-    double num = 0.0, den = 0.0;
-    if (moe_experts_forward_rows(&rk, XD, 0, tp) == 0)
-        for (int k = 0; k < XR; k++)
-            for (int i = 0; i < XD; i++) {
-                num += (double)(out[k][i] - rows[k][i]) * (out[k][i] - rows[k][i]);
-                den += (double)rows[k][i] * rows[k][i];
-            }
-    printf("    x8 vs GGUF rows: rel L2 %.2e\n", den > 0 ? sqrt(num / den) : -1.0);
-    TEST_ASSERT(den > 0 && sqrt(num / den) < 1e-5, "x8 experts == GGUF-rows experts (rel L2 1e-5)");
+    /* The same experts as GGUF rows, on the row dots: the x8 form's bits,
+     * one row (the single dots) and 64 (the multi dots). Which form a load
+     * keeps (its room for the copies, --expert-stream) must not show. */
+    static const int ns_rows[] = { 1, XR };
+    int same = 1;
+    for (int c = 0; c < 2; c++) {
+        const int n = ns_rows[c];
+        memset(out, 0, sizeof(out));
+        memset(rows, 0, sizeof(rows));
+        TnMoERows rx = { &out[0][0], &x[0][0], XD, XD, n, ex, XE, &pick[0][0], &wgt[0][0], XP };
+        TnMoERows rk = { &rows[0][0], &x[0][0], XD, XD, n, ref, XE, &pick[0][0], &wgt[0][0], XP };
+        same &= moe_experts_forward_rows(&rx, XD, 0, tp) == 0 &&
+                moe_experts_forward_rows(&rk, XD, 0, tp) == 0 &&
+                memcmp(out, rows, sizeof(float) * (size_t)n * XD) == 0;
+    }
+    TEST_ASSERT(same, "x8 experts == GGUF-rows experts, 1 row and 64 (bits)");
     threadpool_destroy(tp);
     free(g); free(u); free(dn); free(dn6); free(g8); free(u8); free(d8);
 }

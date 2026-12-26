@@ -268,6 +268,89 @@ static inline __m256i q4k_scale_shuffle(int i) {
     return _mm256_loadu_si256((const __m256i *)k_shuf + i);
 }
 
+/* A block's float steps, those of the x8 form's kernels (gemv8_q4k_x8_q8k in
+ * matmul_q4k_x8.c): the block's int32 sum (sumi's lanes added up) and its
+ * mins' sum (prod_min's lanes) are each converted once, then
+ * acc[0] = fma(sum, d_w * d_a, acc[0]) and acc[2] = fma(mins, dmin_w * d_a,
+ * acc[2]); the row's dot is acc[0] - acc[2] (q4k_row_result). dw is
+ * q4k_block_scales(d_w, dmin_w).
+ * NB: this must stay the x8 kernels' arithmetic. A GGUF row then gives the
+ * bits its x8 repack gives, so which form a load keeps (the room for the
+ * copies, --expert-stream) changes speed and never a result;
+ * test_q4k_x8_matmul and test_moe_experts hold the two forms to each other. */
+static inline __m128 q4k_block_scales(float d_w, float dmin_w) {
+    return _mm_setr_ps(d_w, d_w, dmin_w, dmin_w);
+}
+
+static inline __m128 q4k_block_acc(__m128 acc, __m256i sumi, __m128i prod_min, __m128 dw,
+                                   float d_a) {
+    const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(sumi),
+                                     _mm256_extracti128_si256(sumi, 1));
+    const __m128i h = _mm_hadd_epi32(s4, prod_min);   /* sum's two halves, mins' two */
+    const __m128i t = _mm_add_epi32(h, _mm_shuffle_epi32(h, 0xB1));   /* sum x2, mins x2 */
+    return _mm_fmadd_ps(_mm_cvtepi32_ps(t), _mm_mul_ps(dw, _mm_set1_ps(d_a)), acc);
+}
+
+static inline float q4k_row_result(__m128 acc) {
+    return _mm_cvtss_f32(_mm_sub_ss(acc, _mm_movehl_ps(acc, acc)));
+}
+
+/* q4k_block_acc for four activation vectors of one row at once (the multi
+ * dots): lane t of s and m holds vector t's two accumulators. sm and pm are
+ * the four vectors' sumi and prod_min (zeros for a vector the call does not
+ * have), da their activation scales. The lanes' int32 sums are exact in any
+ * order, so the four are reduced together; a vector whose scale is 0 keeps
+ * its accumulators, as the single dot skips such a block. Per lane the
+ * float steps are q4k_block_acc's, so each result has the single dot's bits. */
+typedef struct { __m128 s, m; } Q4kAcc4;
+
+static inline Q4kAcc4 q4k_block_acc4(Q4kAcc4 acc, const __m256i sm[4], const __m128i pm[4],
+                                     __m128 da, float d_w, float dmin_w) {
+    const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(sm[0], sm[1]),
+                                        _mm256_hadd_epi32(sm[2], sm[3]));
+    const __m128i tot = _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+    const __m128i mt = _mm_hadd_epi32(_mm_hadd_epi32(pm[0], pm[1]), _mm_hadd_epi32(pm[2], pm[3]));
+    const __m128 on = _mm_cmpneq_ps(da, _mm_setzero_ps());
+    const __m128 s = _mm_fmadd_ps(_mm_cvtepi32_ps(tot), _mm_mul_ps(_mm_set1_ps(d_w), da), acc.s);
+    const __m128 m = _mm_fmadd_ps(_mm_cvtepi32_ps(mt), _mm_mul_ps(_mm_set1_ps(dmin_w), da), acc.m);
+    acc.s = _mm_blendv_ps(acc.s, s, on);
+    acc.m = _mm_blendv_ps(acc.m, m, on);
+    return acc;
+}
+
+/* Step 3 of the multi dots: block b's mins and float steps for the nt
+ * vectors of acts, four at a time, from their sumi. */
+#define Q4K_MULTI_STEP3(acc, sumi, mins, acts, b, nt, d_w, dmin_w)                              \
+    for (int g_ = 0; g_ < (nt); g_ += 4) {                                                      \
+        __m256i sm_[4];                                                                         \
+        __m128i pm_[4];                                                                         \
+        float da_[4];                                                                           \
+        for (int k_ = 0; k_ < 4; k_++) {                                                        \
+            sm_[k_] = _mm256_setzero_si256();                                                   \
+            pm_[k_] = _mm_setzero_si128();                                                      \
+            da_[k_] = 0.0f;                                                                     \
+            if (g_ + k_ >= (nt)) continue;                                                      \
+            const TnQ8KActBlock *act_ = (acts)[g_ + k_] + (b);                                  \
+            const __m256i q8sums_ = _mm256_loadu_si256((const __m256i *)act_->bsums);           \
+            const __m128i q8s_ = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums_),                \
+                                                _mm256_extracti128_si256(q8sums_, 1));          \
+            pm_[k_] = _mm_madd_epi16((mins), q8s_);                                             \
+            sm_[k_] = (sumi)[g_ + k_];                                                          \
+            da_[k_] = act_->d;                                                                  \
+        }                                                                                       \
+        (acc)[g_ / 4] = q4k_block_acc4((acc)[g_ / 4], sm_, pm_,                                 \
+                                       _mm_setr_ps(da_[0], da_[1], da_[2], da_[3]), (d_w),      \
+                                       (dmin_w));                                               \
+    }
+
+/* The multi dots' results: out[t] for t < nt from the accumulators. */
+#define Q4K_MULTI_RESULT(acc, nt, out)                                                          \
+    for (int g_ = 0; g_ < (nt); g_ += 4) {                                                      \
+        float r_[4];                                                                            \
+        _mm_storeu_ps(r_, _mm_sub_ps((acc)[g_ / 4].s, (acc)[g_ / 4].m));                        \
+        for (int k_ = 0; k_ < 4 && g_ + k_ < (nt); k_++) (out)[g_ + k_] = r_[k_];               \
+    }
+
 #endif
 
 /*
@@ -277,9 +360,8 @@ static inline __m256i q4k_scale_shuffle(int i) {
  *   - Scale decode: uint32 bit ops (no scalar loop, no q4k_decode_scales_raw)
  *   - Scale broadcast: q4k_scale_shuffle table + 1 shuffle_epi8 per sub-block
  *     (eliminates 8 × set1_epi16 + scalar→SIMD bypass penalty)
- *   - Min correction: accumulated into __m128 acc_m across ALL blocks
- *   - Main dot: accumulated into __m256 acc across ALL blocks → 1 hsum per row
- *     (vs old: 1 hsum per block = 8 hsums per row)
+ *   - Float steps: q4k_block_acc, once per block (the x8 kernels' steps, so
+ *     a row has the bits of its x8 repack)
  *
  * Integer overflow budget (same as before):
  *   maddubs: max int16 = 2 × 15 × 127 = 3810 < 32767  ✓
@@ -295,8 +377,7 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
     static const uint32_t kmask3 = 0x03030303;
     const __m256i mask4 = _mm256_set1_epi8(0x0F);
 
-    __m256 acc   = _mm256_setzero_ps();
-    __m128 acc_m = _mm_setzero_ps();
+    __m128 acc = _mm_setzero_ps();
 
     for (int b = 0; b < n_blocks; b++) {
         const uint8_t *blk = row_q4k + (size_t)b * Q4K_BYTES;
@@ -330,8 +411,8 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
         const __m256i mins_and_scales = _mm256_cvtepu8_epi16(
             _mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));
 
-        /* ── Min correction (once per block, into __m128 acc_m) ─────────────
-         * acc_m += (-d_a * dmin_w) × sum_j(mins[j] * (bsums[2j] + bsums[2j+1]))
+        /* ── Min correction (once per block) ────────────────────────────────
+         * prod_min's lanes sum to sum_j(mins[j] * (bsums[2j] + bsums[2j+1]))
          */
         const __m256i q8sums = _mm256_loadu_si256((const __m256i *)act->bsums);
         const __m128i q8s = _mm_hadd_epi16(
@@ -339,12 +420,10 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
             _mm256_extracti128_si256(q8sums, 1));
         const __m128i prod_min = _mm_madd_epi16(
             _mm256_extracti128_si256(mins_and_scales, 1), q8s);
-        acc_m = _mm_fmadd_ps(_mm_set1_ps(-d_a * dmin_w),
-                              _mm_cvtepi32_ps(prod_min), acc_m);
 
         /* ── Main dot product: 4 groups of 64 elements each ─────────────────
          * Scales broadcast via shuffle table — stays in SIMD, no register spill.
-         * Single __m256i sumi per block, accumulated into __m256 acc across blocks.
+         * Single __m256i sumi per block, into acc with the mins (q4k_block_acc).
          */
         const __m128i sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
         const __m256i scales = _mm256_set_m128i(sc128, sc128);
@@ -372,18 +451,9 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
             sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
         }
 
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d_a * d_w),
-                               _mm256_cvtepi32_ps(sumi), acc);
+        acc = q4k_block_acc(acc, sumi, prod_min, q4k_block_scales(d_w, dmin_w), d_a);
     }
-
-    /* Single hsum of 8 float lanes + min correction scalar */
-    __m128 lo = _mm256_castps256_ps128(acc);
-    __m128 hi = _mm256_extractf128_ps(acc, 1);
-    __m128 s  = _mm_add_ps(lo, hi);
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    float main_dot = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
-    acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
-    return main_dot + _mm_cvtss_f32(_mm_add_ss(acc_m, _mm_movehdup_ps(acc_m)));
+    return q4k_row_result(acc);
 
 #elif TN_HAS_NEON
     /* NEON (2026-11-20): the scalar path's integer sums, 16 products per
@@ -482,8 +552,9 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
  * only fuses the madd+add pair. YMM only: no AVX-512 frequency licence.
  * Measured on the Cascade Lake dev host, L2-resident rows: ~9.5 GB/s/core
  * vs ~7 for AVX2 (a 512-bit vpdpbusd+vpmulld variant reached ~9 but
- * regressed single-thread DRAM streaming). Integer partial sums are
- * bit-identical to the AVX2 path; only float accumulation order differs.
+ * regressed single-thread DRAM streaming). The block sums are the AVX2
+ * path's integers and the float steps are the same (q4k_block_acc), so the
+ * result has that kernel's bits.
  */
 #if TN_HAS_AVX2 && TN_HAS_AVX512VNNI && defined(__AVX512VL__)
 #  define Q4K_HAS_VNNI 1
@@ -493,8 +564,7 @@ static float dot_q4k_row_q8k_vnni(const uint8_t *row_q4k,
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
     const __m256i mask4 = _mm256_set1_epi8(0x0F);
-    __m256 acc   = _mm256_setzero_ps();
-    __m128 acc_m = _mm_setzero_ps();
+    __m128 acc = _mm_setzero_ps();
 
     for (int b = 0; b < n_blocks; b++) {
         const uint8_t *blk = row_q4k + (size_t)b * Q4K_BYTES;
@@ -521,7 +591,6 @@ static float dot_q4k_row_q8k_vnni(const uint8_t *row_q4k,
         const __m128i q8s = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums),
                                            _mm256_extracti128_si256(q8sums, 1));
         const __m128i prod_min = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
-        acc_m = _mm_fmadd_ps(_mm_set1_ps(-d_a * dmin_w), _mm_cvtepi32_ps(prod_min), acc_m);
 
         const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);
         const __m256i scales = _mm256_set_m128i(sc128, sc128);
@@ -539,13 +608,9 @@ static float dot_q4k_row_q8k_vnni(const uint8_t *row_q4k,
             sumi = _mm256_dpwssd_epi32(sumi, _mm256_shuffle_epi8(scales, q4k_scale_shuffle(2 * j)), p16l);
             sumi = _mm256_dpwssd_epi32(sumi, _mm256_shuffle_epi8(scales, q4k_scale_shuffle(2 * j + 1)), p16h);
         }
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d_a * d_w), _mm256_cvtepi32_ps(sumi), acc);
+        acc = q4k_block_acc(acc, sumi, prod_min, q4k_block_scales(d_w, dmin_w), d_a);
     }
-    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    const float main_dot = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
-    acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
-    return main_dot + _mm_cvtss_f32(_mm_add_ss(acc_m, _mm_movehdup_ps(acc_m)));
+    return q4k_row_result(acc);
 }
 #else
 #  define Q4K_HAS_VNNI 0
@@ -595,9 +660,10 @@ float tn_dot_q4k_row_q8k(const uint8_t *row_q4k, const TnQ8KActBlock *acts,
 
 /* One Q4_K row against nt <= Q4K_MULTI_T activation vectors. Per token this
  * is dot_q4k_row_q8k's arithmetic: the same integer partial sums per lane,
- * the same two float accumulators updated block by block in the same order
- * (a block whose activation scale is 0 is skipped for that token), and the
- * same final reduction. Only the weight-side work (scale decode, nibble
+ * the same float steps (q4k_block_acc4, four vectors at a time) block by
+ * block in the same order (a block whose activation scale is 0 is skipped
+ * for that token), and the same result. Only the weight-side work (scale
+ * decode, nibble
  * unpack, scale broadcasts) is shared across the tokens. */
 Q4K_MULTI_INLINE void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k,
                                              const TnQ8KActBlock *const *acts, const int nt,
@@ -606,9 +672,8 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k,
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
     const __m256i mask4 = _mm256_set1_epi8(0x0F);
-    __m256 acc[Q4K_MULTI_T];
-    __m128 acc_m[Q4K_MULTI_T];
-    for (int t = 0; t < nt; t++) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
+    Q4kAcc4 acc[Q4K_MULTI_T / 4];
+    for (int g = 0; g < Q4K_MULTI_T / 4; g++) acc[g].s = acc[g].m = _mm_setzero_ps();
 
     for (int b = 0; b < n_blocks; b++) {
         const uint8_t *blk = row_q4k + (size_t)b * Q4K_BYTES;
@@ -653,27 +718,11 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k,
             }
         }
 
-        /* Step 3: per token, the min correction and the scaled block sum. */
-        for (int t = 0; t < nt; t++) {
-            const TnQ8KActBlock *act = acts[t] + b;
-            const float d_a = act->d;
-            if (d_a == 0.0f) continue;
-            const __m256i q8sums = _mm256_loadu_si256((const __m256i *)act->bsums);
-            const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0),
-                                               _mm256_extracti128_si256(q8sums, 1));
-            const __m128i prod_min = _mm_madd_epi16(mins, q8s);
-            acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(-d_a * dmin_w), _mm_cvtepi32_ps(prod_min), acc_m[t]);
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d_a * d_w), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
-        }
+        /* Step 3: the min corrections and the scaled block sums. */
+        Q4K_MULTI_STEP3(acc, sumi, mins, acts, b, nt, d_w, dmin_w)
     }
 
-    for (int t = 0; t < nt; t++) {
-        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
-        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        const float main_dot = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
-        __m128 m = _mm_add_ps(acc_m[t], _mm_movehl_ps(acc_m[t], acc_m[t]));
-        out[t] = main_dot + _mm_cvtss_f32(_mm_add_ss(m, _mm_movehdup_ps(m)));
-    }
+    Q4K_MULTI_RESULT(acc, nt, out)
 }
 #endif
 
@@ -686,8 +735,9 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k,
  * one Q4_K row against nt <= Q4K_VNNI_MULTI_T activation vectors. Per
  * token the integer sums are dot_q4k_row_q8k_vnni's (vpdpwssd of the
  * broadcast scale and the maddubs pair sums), and the float steps are its
- * own, block by block in the same order, a block whose activation scale is
- * 0 skipped for that token; so each result keeps that kernel's bits. The
+ * own (q4k_block_acc4), block by block in the same order, a block whose
+ * activation scale is 0 skipped for that token; so each result keeps that
+ * kernel's bits. The
  * scale decode, the nibble unpack and the scale broadcasts run once per
  * block for all nt tokens. */
 Q4K_MULTI_INLINE void dot_q4k_row_q8k_vnni_multi(const uint8_t *row_q4k,
@@ -697,9 +747,8 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_vnni_multi(const uint8_t *row_q4k,
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
     const __m256i mask4 = _mm256_set1_epi8(0x0F);
-    __m256 acc[Q4K_VNNI_MULTI_T];
-    __m128 acc_m[Q4K_VNNI_MULTI_T];
-    for (int t = 0; t < nt; t++) { acc[t] = _mm256_setzero_ps(); acc_m[t] = _mm_setzero_ps(); }
+    Q4kAcc4 acc[Q4K_VNNI_MULTI_T / 4];
+    for (int g = 0; g < Q4K_VNNI_MULTI_T / 4; g++) acc[g].s = acc[g].m = _mm_setzero_ps();
 
     for (int b = 0; b < n_blocks; b++) {
         const uint8_t *blk = row_q4k + (size_t)b * Q4K_BYTES;
@@ -745,29 +794,11 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_vnni_multi(const uint8_t *row_q4k,
             }
         }
 
-        /* Step 3: per token, the min correction and the scaled block sum. */
-        for (int t = 0; t < nt; t++) {
-            const TnQ8KActBlock *act = acts[t] + b;
-            const float d_a = act->d;
-            if (d_a == 0.0f) continue;
-            const __m256i q8sums = _mm256_loadu_si256((const __m256i *)act->bsums);
-            const __m128i q8s = _mm_hadd_epi16(_mm256_castsi256_si128(q8sums),
-                                               _mm256_extracti128_si256(q8sums, 1));
-            const __m128i prod_min = _mm_madd_epi16(mins, q8s);
-            acc_m[t] = _mm_fmadd_ps(_mm_set1_ps(-d_a * dmin_w), _mm_cvtepi32_ps(prod_min),
-                                    acc_m[t]);
-            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d_a * d_w), _mm256_cvtepi32_ps(sumi[t]),
-                                     acc[t]);
-        }
+        /* Step 3: the min corrections and the scaled block sums. */
+        Q4K_MULTI_STEP3(acc, sumi, mins, acts, b, nt, d_w, dmin_w)
     }
 
-    for (int t = 0; t < nt; t++) {
-        __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
-        s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        const float main_dot = _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
-        __m128 m = _mm_add_ps(acc_m[t], _mm_movehl_ps(acc_m[t], acc_m[t]));
-        out[t] = main_dot + _mm_cvtss_f32(_mm_add_ss(m, _mm_movehdup_ps(m)));
-    }
+    Q4K_MULTI_RESULT(acc, nt, out)
 }
 #endif
 

@@ -240,6 +240,15 @@ static void run_random_case(int n_blocks, int d, unsigned seed) {
                  n_blocks, r, out[r], ref[r]);
         TEST_ASSERT(rel_err < 1e-3f, msg);
     }
+    /* Where the x8 kernels have their SIMD form (the only hosts the loader
+     * repacks on), the GGUF rows' kernel gives the x8 form's bits: the form
+     * a load keeps is a matter of speed, never of the result. */
+    if (tn_q4k_x8_has_simd()) {
+        char bmsg[160];
+        snprintf(bmsg, sizeof(bmsg),
+                 "random n_blocks=%d: the row kernel gives the x8 kernel's bits", n_blocks);
+        TEST_ASSERT(memcmp(out, ref, (size_t)d * sizeof(float)) == 0, bmsg);
+    }
     /* The dense dispatch quantizes x itself and gives the x8 kernel's bits,
      * past its stack buffer's 64 blocks too (Gemma 4 31B's ffn_down: 84). */
     memset(ref, 0, (size_t)d * sizeof(float));

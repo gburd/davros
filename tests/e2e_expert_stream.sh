@@ -44,9 +44,15 @@ trap cleanup EXIT
 [ -x "$BIN" ] || { echo "FAIL: $BIN not found (run 'make release' first)"; exit 1; }
 [ -f "$MODEL" ] || { echo "  (no model at $MODEL) skipped"; echo "0 passed, 0 failed"; exit 0; }
 
-ARGS=(--model "$MODEL" --prompt "The capital of France is" --max-tokens 32 --temperature 0
-      --threads 4 --no-update-check)
+BASE=(--model "$MODEL" --prompt "The capital of France is" --temperature 0 --threads 4
+      --no-update-check)
+ARGS=("${BASE[@]}" --max-tokens 32)
 text() { grep "capital of France" "$1" | head -1; }
+# 128 tokens past any end-of-sequence, the whole reply: a 32-token reply that
+# ends after 20 words does not show two kernels that part at word 40 (row
+# 5-324: the experts as GGUF rows against the loader's x8 form).
+LARGS=("${BASE[@]}" --max-tokens 128 --ignore-eos)
+long() { awk 'f || /capital of France/ { f = 1; print }' "$1"; }
 
 echo "=== 1. CLI: the same text through a small cache ==="
 "$BIN" "${ARGS[@]}" > "$TMP/ref.txt" 2> "$TMP/ref.err"
@@ -114,6 +120,23 @@ rc=$?
 rc=$?
 [ $rc -ne 0 ] && grep -q -- '--expert-hotlist needs --expert-stream' "$TMP/nost.txt" \
     && pass "hotlist: refused without --expert-stream" || fail "hotlist alone (rc $rc)"
+
+# The experts' form is a matter of speed: a mapped run repacks Q4_K experts
+# into the x8 form when it has room for the copies, and keeps GGUF rows when
+# it has not or under --expert-stream. One reply, whichever it ran.
+"$BIN" "${LARGS[@]}" > "$TMP/lref.txt" 2> /dev/null
+DAVROS_TEST_FREE_RAM=300000000 "$BIN" "${LARGS[@]}" > "$TMP/lrows.txt" 2> /dev/null
+"$BIN" "${LARGS[@]}" --expert-stream > "$TMP/lstr.txt" 2> /dev/null
+[ -n "$(long "$TMP/lref.txt")" ] && [ "$(long "$TMP/lref.txt")" = "$(long "$TMP/lstr.txt")" ] \
+    && pass "128 tokens: streamed, the mapped run's reply" || fail "128 tokens: streamed"
+if grep -q 'Q4_K experts: .* repacked' "$TMP/lref.txt"; then
+    ! grep -q 'Q4_K experts: .* repacked' "$TMP/lrows.txt" \
+        && [ "$(long "$TMP/lref.txt")" = "$(long "$TMP/lrows.txt")" ] \
+        && pass "128 tokens: GGUF rows for lack of room, the x8 run's reply" \
+        || fail "128 tokens: GGUF rows for lack of room"
+else
+    echo "  (no x8 expert repack on this host or model) rows-for-lack-of-room check skipped"
+fi
 
 echo "=== 2. server: the same text, 4 at once, /v1/config ==="
 serve() {
