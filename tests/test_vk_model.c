@@ -2725,13 +2725,16 @@ static VkCtx *open_limited(const char *adv, const char *hard, char *err, size_t 
 
 /* Part 23b (row 5-283): the KV in several buffers, one model made on a context whose
  * advisory limit (DAVROS_VK_MAX_BUFFER) holds 4 KV blocks, so its 16 blocks lie in 4
- * buffers and part 23's tables cross them in every step. Against a model
+ * buffers and part 23's tables cross them in every step; then one whose limit holds 1 block
+ * (16 buffers, the shaders' split constant 1: a buffer is then a block). Against a model
  * whose KV is one buffer, on part 23's steps: the same logits bit for bit with each
  * attention kernel and with 8-bit KV, a copy-on-write from a block of one buffer into a
  * block of another read back as the source, and kv_read of a slot whose blocks span the
- * buffers equal to the one-buffer model's. Then a limit below one block refuses the part,
- * naming the limit; a buffer past the hard limit (DAVROS_VK_MAX_BUFFER_HARD) refuses it,
- * naming that; and a buffer past only the advisory limit is made, as the driver allows. */
+ * buffers equal to the one-buffer model's (the host reads each block from its own buffer, so
+ * shaders that wrote it anywhere else fail here whatever the logits say). Then a limit below
+ * one block refuses the part, naming the limit; a buffer past the hard limit
+ * (DAVROS_VK_MAX_BUFFER_HARD) refuses it, naming that; and a buffer past only the advisory
+ * limit is made, as the driver allows. */
 static void part23b_kv_split(LoadedModel *M) {
     static const int T0[8] = { 9, 2, 14, 5, 11, 0, 7, 3 }, T1[8] = { 4, 12, 1, 15, 6, 10, 13, 8 };
     const int *const tbl1[2] = { T0, T1 };
@@ -2743,16 +2746,16 @@ static void part23b_kv_split(LoadedModel *M) {
     /* The caller's DAVROS_VK_KV=f32 would override each kind asked for here (kv_kind). */
     unsetenv("DAVROS_VK_KV");
     static const int kinds[2] = { VK_KV_DEFAULT, VK_KV_Q8 };
-    for (int ki = 0; ki < 2; ki++) {
-        const int kvt = kinds[ki];
+    for (int ki = 0; ki < 4; ki++) {
+        const int kvt = kinds[ki % 2], per = ki < 2 ? 4 : 1, nbuf = 16 / per;
         /* A K block's bytes: half a position's K and V (all of it with MLA, whose one row is
-         * K alone), for DV_KV_BLOCK positions (the
-         * 8-bit cache's scales are in their own, smaller buffers). */
+         * K alone), for DV_KV_BLOCK positions (the 8-bit cache's scales are in their own,
+         * smaller buffers). */
         const size_t blk = vk_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0,
                                                      M->config.n_layers, kvt) /
                            (M->moe_config.has_mla ? 1 : 2) * DV_KV_BLOCK;
         char lim[32];
-        snprintf(lim, sizeof(lim), "%zu", 4 * blk + blk / 2);
+        snprintf(lim, sizeof(lim), "%zu", (size_t)per * blk + blk / 2);
         VkCtx *vl = open_limited(lim, NULL, err, sizeof(err));
         TEST_ASSERT(vl != NULL, "KV split: a context with the advisory limit lowered");
         for (int kind = VK_ATTN_HEAD; vl && kind <= VK_ATTN_GQA; kind++) {
@@ -2769,8 +2772,9 @@ static void part23b_kv_split(LoadedModel *M) {
                 vk_model_free(g[1]);
                 continue;
             }
-            TEST_ASSERT(vk_model_kv_buffers(g[0]) == 1 && vk_model_kv_buffers(g[1]) == 4,
-                        "KV split: 16 blocks at 4 a buffer take 4 buffers, unlimited 1");
+            TEST_ASSERT(vk_model_kv_buffers(g[0]) == 1 && vk_model_kv_buffers(g[1]) == nbuf,
+                        per == 4 ? "KV split: 16 blocks at 4 a buffer take 4 buffers, unlimited 1"
+                                 : "KV split: 16 blocks at 1 a buffer take 16 buffers");
             float *out[2] = { (float *)malloc((size_t)2 * V * sizeof(float)),
                               (float *)malloc((size_t)2 * V * sizeof(float)) };
             int same = 1, ok = out[0] && out[1];
@@ -2801,7 +2805,8 @@ static void part23b_kv_split(LoadedModel *M) {
                    same ? "same bits" : "differ");
             TEST_ASSERT(same, "KV split: logits bit-identical to the KV in one buffer");
             /* Part 23's copy-on-write with the copy in another buffer: positions 32-35 of
-             * block T0[2] (14, buffer 3) into block T1[0] (4, buffer 1), then a row at 36
+             * block T0[2] (14: buffer 3, or 14 at one block a buffer) into block T1[0] (4:
+             * buffer 1, or 4), then a row at 36
              * reads them through the table { T0[0], T0[1], T1[0] }. */
             const int cw[3] = { T0[0], T0[1], T1[0] };
             const int *tbc[1] = { cw };
@@ -2823,9 +2828,10 @@ static void part23b_kv_split(LoadedModel *M) {
             !M->moe_config.sconv_layers) {
             /* kv_read and kv_write (vk_runs_io's runs over several buffers): a fixed-table
              * model of 2 slots x 128 positions has the same 16 blocks, slot 1's 40-position
-             * prompt in blocks 8-10 (buffer 2). Its read must equal the one-buffer model's;
-             * written into slot 0 (buffers 0 and 1) it must read back the same. Not for a
-             * part that refuses the per-position export (part 19). */
+             * prompt in blocks 8-10 (buffer 2, or buffers 8-10 at one block a buffer). Its
+             * read must equal the one-buffer model's; written into slot 0 (buffers 0 and 1,
+             * or 0-2) it must read back the same. Not for a part that refuses the
+             * per-position export (part 19). */
             VkModel *f[2];
             for (int k = 0; k < 2; k++) {
                 f[k] = vk_model_create_split(k ? vl : vk, &M->config, &M->weights,
@@ -2835,7 +2841,7 @@ static void part23b_kv_split(LoadedModel *M) {
             }
             int type = 0;
             size_t bpp = 0;
-            int ok = f[0] && f[1] && vk_model_kv_buffers(f[1]) == 4 &&
+            int ok = f[0] && f[1] && vk_model_kv_buffers(f[1]) == nbuf &&
                      vk_model_kv_info(f[0], &type, &bpp) == 0;
             unsigned char *rd[3] = { NULL, NULL, NULL };
             float *lo = (float *)malloc((size_t)V * sizeof(float));
@@ -2853,13 +2859,14 @@ static void part23b_kv_split(LoadedModel *M) {
                  vk_model_kv_read(f[1], 0, 0, 40, rd[2]) == 0;
             TEST_ASSERT(ok && memcmp(rd[0], rd[1], 40 * bpp) == 0 &&
                             memcmp(rd[1], rd[2], 40 * bpp) == 0,
-                        "KV split: kv_read and kv_write over 4 buffers as over one");
+                        "KV split: kv_read and kv_write over the buffers as over one");
             for (int i = 0; i < 3; i++) free(rd[i]);
             free(lo);
             vk_model_free(f[0]);
             vk_model_free(f[1]);
         }
         if (vl) vk_close(vl);
+        if (per != 4) continue;   /* the refusal once a kind */
         /* Below one block: nothing fits, and the refusal names the limit. */
         snprintf(lim, sizeof(lim), "%zu", blk / 2);
         VkCtx *vn = open_limited(lim, NULL, err, sizeof(err));
