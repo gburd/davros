@@ -34,15 +34,9 @@
 #include "transformer/forward.h"
 #include "transformer/moe_stream.h"
 
-#include <xtc_aio.h>
 #include <xtc_fs.h>
 #include <xtc_inject.h>
 #include <xtc_inspect.h>
-#include <xtc_loop.h>
-#include <xtc_proc.h>
-
-#include <pthread.h>
-#include <stdatomic.h>
 
 #include <fcntl.h>
 #if TN_POSIX
@@ -57,67 +51,6 @@
  * macro, which clang -std=c99 -Wpedantic reports as a C11 extension; the
  * plain function is what this file means (as in isolate.c). */
 #undef strstr
-
-/* libxtc report 45: on Windows, xtc_aio_preadn parks for good when IOCP
- * finishes its reads inline (a cached ReadFile posts no completion), and
- * every expert read hangs with it. preadn_parks() reads a just-written file
- * that way from a fiber on a loop of its own and gives it 5 s: 1 when the
- * read did not finish (the bug is there), 0 when it did. The loop thread of
- * a hung read is left behind, parked. */
-typedef struct {
-    const char *path;
-    xtc_loop_t *loop;
-    atomic_int  done;
-} PreadnProbe;
-
-static void preadn_probe_fiber(void *arg) {
-    PreadnProbe *p = (PreadnProbe *)arg;
-    static uint8_t buf[2][4096];
-    int fd = -1;
-    if (xtc_fs_open(p->path, XTC_FS_READ, &fd) == XTC_OK) {
-        xtc_aio_req_t r[2] = { XTC_AIO_REQ_INIT, XTC_AIO_REQ_INIT };
-        for (int i = 0; i < 2; i++) {
-            r[i].fd = fd;
-            r[i].buf = buf[i];
-            r[i].len = (uint32_t)sizeof(buf[i]);
-            r[i].off = (int64_t)i * (int64_t)sizeof(buf[i]);
-        }
-        (void)xtc_aio_preadn(r, 2);
-        (void)xtc_fs_close(fd);
-    }
-    atomic_store(&p->done, 1);
-}
-
-static void *preadn_probe_loop(void *arg) {
-    PreadnProbe *p = (PreadnProbe *)arg;
-    (void)xtc_loop_run(p->loop);
-    return NULL;
-}
-
-static int preadn_parks(void) {
-    static PreadnProbe p;   /* static: a hung probe's thread keeps using it */
-    static uint8_t data[8192];
-    p.path = tn_test_tmp("expert_cache_preadn_probe.bin");
-    FILE *f = fopen(p.path, "wb");
-    if (!f || fwrite(data, 1, sizeof(data), f) != sizeof(data)) {
-        if (f) fclose(f);
-        return 0;   /* no probe: run the test, which reports what fails */
-    }
-    fclose(f);
-    xtc_proc_opts_t po = XTC_PROC_OPTS_INIT;
-    xtc_pid_t pid;
-    pthread_t th;
-    if (xtc_loop_create(&p.loop) != XTC_OK ||
-        xtc_proc_spawn(p.loop, preadn_probe_fiber, &p, &po, &pid) != XTC_OK ||
-        pthread_create(&th, NULL, preadn_probe_loop, &p) != 0)
-        return 0;
-    for (int i = 0; i < 500 && !atomic_load(&p.done); i++) (void)xtc_thrd_sleep_ns(10000000);
-    if (!atomic_load(&p.done)) return 1;
-    (void)pthread_join(th, NULL);
-    xtc_loop_destroy(p.loop);
-    remove(p.path);
-    return 0;
-}
 
 /* ── the cache alone ───────────────────────────────────────────────────── */
 
@@ -187,6 +120,8 @@ static int xtc_direct_open_works(const char *path) {
 #if defined(O_DIRECT)
     const int fl = fcntl(fd, F_GETFL);
     const int on = fl >= 0 && (fl & O_DIRECT) != 0;
+#elif defined(_WIN32)
+    const int on = 0;   /* libxtc's open is buffered there */
 #else
     const int on = 1;
 #endif
@@ -783,6 +718,13 @@ static void test_model(void) {
         expert_cache_stats(moe_stream_cache(&m.weights), &st);
         if (fail) TEST_ASSERT(st.fallbacks > 0 && st.hits == 0, "failed reads fall back");
         else TEST_ASSERT(st.misses > (uint64_t)M_LAYERS && st.evictions > 0, "it streamed");
+        /* A read that never finishes (as on Windows before libxtc fixed
+         * report 45) holds its caller for the whole wait. Not "none from the
+         * mapping": the prompt's rows can pin more experts than the slots
+         * hold, and how many slots the budget buys follows the file
+         * system's direct-I/O alignment. */
+        if (!fail)
+            TEST_ASSERT(st.wait_ns < EXPERT_CACHE_WAIT_NS, "every expert read finished");
         moe_stream_detach(&m.weights);
         if (fail) (void)xtc_inject_detach("davros.expert_cache.fail_read");
     }
@@ -847,11 +789,6 @@ static void test_split_model(void) {
 
 int main(void) {
     tn_simd_init();
-    if (preadn_parks()) {
-        printf("  [KNOWN] libxtc report 45: xtc_aio_preadn parks for good when its reads complete "
-               "inline (Windows IOCP), so every expert read hangs: skipped\n");
-        TEST_SUMMARY();
-    }
     RUN_TEST(test_cache);
     RUN_TEST(test_model);
     RUN_TEST(test_split_model);

@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: --expert-stream on Windows reads its experts, buffered (wip/w9-xtc1225-s3, row 4-52)
+
+- What: moe_stream_attach no longer warns on Windows that the expert reads hang, and
+  test_expert_cache drops its report-45 probe and skip (w9-win5's 45-wip.patch).
+  expert_cache_fd_direct() answers 0 on Windows, so the start-up line and
+  runtime.expert_stream.direct say buffered, and open_files()'s "buffered reads" line has
+  Windows wording. The test's streamed model cases assert that the callers waited less than
+  EXPERT_CACHE_WAIT_NS in all.
+- Why: libxtc fixed report 45 in v2026.12.21 and reports 60 and 61 in v2026.12.25. It still
+  ignores XTC_FS_DIRECT on Windows (the open is buffered), and davros trusted the open there.
+  The patch's "no expert from the mapping" assertion depended on the direct-I/O alignment
+  (libxtc's answer to report 61: top-k + 1 slots do not hold a batched prefill's experts).
+- Shown: Windows, MSVC and clang-cl: test_expert_cache passes, e2e_expert_stream 19/0 on
+  TinyMixtral; with fd_direct trusting the open, "direct only when the fd is direct" fails.
+  Linux: 133/133; with the reads held, "every expert read finished" fails.
+- Affected: src/memory/expert_cache.c, include/memory/expert_cache.h,
+  src/transformer/moe_stream.c, tests/test_expert_cache.c, CHANGELOG.md.
+
 ### 2026-12-26: a crash on Windows must leave libxtc's dump (wip/w9-xtc1225-s3, row 2-37)
 
 - What: tests only. e2e_crash_dump.sh expects Windows' statuses (an abort is 0xC0000409, which

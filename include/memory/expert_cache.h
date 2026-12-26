@@ -15,8 +15,9 @@
  * matrix, into the slot. The files are opened for direct
  * I/O so the reads bypass the page cache, which takes effect only where
  * the fds report it (expert_cache_fd_direct); where the file system
- * refuses direct I/O (tmpfs) every read goes through the page cache and
- * leaves a second copy of the expert there.
+ * refuses direct I/O (tmpfs), and on Windows, where libxtc's open is
+ * buffered, every read goes through the page cache and leaves a second
+ * copy of the expert there.
  *
  * Reads run on libxtc: a private loop on one thread ("expert-io") runs one
  * fiber per expert being read, each parked in one xtc_aio_preadn for its

@@ -305,10 +305,14 @@ int expert_cache_fd_direct(int fd) {
 #if defined(O_DIRECT)
     const int fl = fcntl(fd, F_GETFL);
     return fl >= 0 && (fl & O_DIRECT) != 0;
+#elif defined(_WIN32)
+    /* libxtc ignores XTC_FS_DIRECT on Windows: its open is buffered. */
+    (void)fd;
+    return 0;
 #else
-    /* shortcut: macOS (F_NOCACHE), Windows (FILE_FLAG_NO_BUFFERING) and
-     * illumos (directio) cannot report an fd's mode back, so the open is
-     * trusted there; check it when libxtc can say. */
+    /* shortcut: macOS (F_NOCACHE) and illumos (directio) cannot report an
+     * fd's mode back, so the open is trusted there; check it when libxtc
+     * can say. */
     (void)fd;
     return 1;
 #endif
@@ -359,8 +363,13 @@ static int open_files(ExpertCache *c) {
     c->direct = all_direct;
     c->align = all_direct ? align : 1;
     if (c->opts.direct && !all_direct && !atomic_exchange(&g_said_buffered, 1))
+#if defined(_WIN32)
+        fprintf(stderr, "[expert-stream] buffered reads: libxtc opens no file for direct I/O on "
+                        "Windows, so each expert read also stays in the page cache\n");
+#else
         fprintf(stderr, "[expert-stream] buffered reads (libxtc report 30): the file was "
                         "opened for direct I/O, but the fd reads through the page cache\n");
+#endif
     return 0;
 }
 
