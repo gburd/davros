@@ -115,8 +115,9 @@ static void count_dir_sync(const char *name, void *user) {
     atomic_fetch_add(&g_dir_syncs, 1);
 }
 
-/* davros.config.save: the next save takes g_slow_ms. */
+/* davros.config.save: the next save takes g_slow_ms, until g_slow_until. */
 static atomic_int g_slow_ms;
+static atomic_llong g_slow_until;
 static void slow_save(const char *name, void *user) {
     (void)name;
     (void)user;
@@ -124,7 +125,18 @@ static void slow_save(const char *name, void *user) {
     /* The save runs on the server's proc: park it (the loop keeps running
      * the other procs) for the whole time, a kill notwithstanding. */
     int64_t until = xtc_clock_mono() + (int64_t)ms * 1000000LL;
+    if (ms > 0) atomic_store(&g_slow_until, until);
     while (ms > 0 && xtc_clock_mono() < until) (void)xtc_proc_sleep(until - xtc_clock_mono());
+}
+
+/* Waits (10 s at most, by the clock) until *flag differs from idle: the
+ * driver's steps wait for their events, not for a fixed time. A thread
+ * the test starts can take seconds to run on a busy host. */
+static int wait_flag(atomic_int *flag, int idle) {
+    const int64_t give_up = xtc_clock_mono() + 10LL * 1000000000LL;
+    while (atomic_load(flag) == idle && xtc_clock_mono() < give_up)
+        (void)xtc_proc_sleep(5LL * 1000000LL);
+    return atomic_load(flag) != idle;
 }
 
 static void save_key(void *arg) {   /* body as arg; counts like saver */
@@ -189,10 +201,12 @@ static void driver(void *arg) {
     atomic_store(&g_ok, 0);
     pthread_t rt;
     pthread_create(&rt, NULL, reader, NULL);
+    (void)wait_flag(&g_reads, 0);   /* the reader is reading before the saves start */
     int w0 = 0, w1 = 1;
     (void)xtc_proc_spawn(loop, long_saver, &w0, NULL, &p);
     (void)xtc_proc_spawn(loop, long_saver, &w1, NULL, &p);
     wait_done(2);
+    (void)wait_flag(&g_long_seen, 0);   /* and has read what they wrote */
     atomic_store(&g_stop_reader, 1);
     pthread_join(rt, NULL);
     TEST_ASSERT_EQ(atomic_load(&g_ok), 40, "40 saves of one key from two procs succeed");
@@ -223,16 +237,21 @@ static void driver(void *arg) {
     static char slow_body[] = "{\"key\":\"top_k\",\"value\":77}";
     static char next_body[] = "{\"key\":\"seed\",\"value\":4242}";
     (void)xtc_proc_spawn(loop, save_key, slow_body, NULL, &p);
-    (void)xtc_proc_sleep(300LL * 1000000LL);    /* the save is running */
+    TEST_ASSERT(wait_flag(&g_slow_ms, 3000), "the slow save is running");
     old = server_pid(XTC_PID_NONE, 0);
     int64_t t_kill = xtc_clock_mono();
     TEST_ASSERT(xtc_exit_pid(old, 9) == XTC_OK, "kill the config server mid-save");
-    xtc_pid_t next = server_pid(old, 6000LL * 1000000LL);
-    double waited = (double)(xtc_clock_mono() - t_kill) / 1e9;
-    printf("  a new server started %.2f s after the kill\n", waited);
-    TEST_ASSERT(!xtc_pid_is_none(next) && waited > 2.4, "no second server while the killed one's save runs");
+    /* The new server may not come before the slow save's own end, however
+     * long after the kill that is. */
+    xtc_pid_t next = server_pid(old, 20000LL * 1000000LL);
+    const int64_t t_next = xtc_clock_mono();
+    printf("  a new server started %.2f s after the kill, %.2f s after the slow save's end\n",
+           (double)(t_next - t_kill) / 1e9, (double)(t_next - atomic_load(&g_slow_until)) / 1e9);
+    TEST_ASSERT(!xtc_pid_is_none(next) && t_next >= atomic_load(&g_slow_until),
+                "no second server while the killed one's save runs");
     (void)xtc_proc_spawn(loop, save_key, next_body, NULL, &p);
     wait_done(2);
+    TEST_ASSERT_EQ(atomic_load(&g_ok), 2, "the slow save and the next one were both answered 200");
     davros_config_init(&c);
     (void)davros_config_load(&c, g_path, NULL);
     const DavrosCfgEntry *tk = davros_config_get(&c, "top-k"), *sd = davros_config_get(&c, "seed");
@@ -244,7 +263,7 @@ static void driver(void *arg) {
     atomic_store(&g_slow_ms, 1500);
     static char last_body[] = "{\"key\":\"min_p\",\"value\":0.05}";
     (void)xtc_proc_spawn(loop, save_key, last_body, NULL, &p);
-    (void)xtc_proc_sleep(200LL * 1000000LL);
+    TEST_ASSERT(wait_flag(&g_slow_ms, 1500), "the last save is running when the drain starts");
     atomic_store(&g_driver_done, 1);
 }
 

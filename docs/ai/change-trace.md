@@ -4,6 +4,38 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_config_writer waits for its reader and its slow save (wip/w9-small8, row 1-100)
+
+- What: tests/test_config_writer.c. The driver waits for the reader thread's first read before
+  it starts the two savers, and for a read of a long version before it stops the reader. The
+  kill "mid-save" waits until the slow save has entered its hook (it slept 300 ms); the new
+  server is awaited for 20 s (6 s) and "no second server while the killed one's save runs"
+  compares its arrival with the save's own end (it required 2.4 s after the kill). The last
+  save is awaited before the drain starts (a 200 ms sleep). One new check: both saves around
+  the kill were answered 200.
+- Why: row 1-100's second sighting. On a Windows Server 2022 c7i, `ctest -j 8 -I 20,45` (the
+  recipe of w9-xtc1225) failed "the reader read the file" and "the reader saw the long
+  versions" in 13 of 30 MSVC and 13 of 30 clang-cl runs on master, always with "0 reads". A
+  probe build showed why in 14 of 14 failing runs: the reader thread ran its first instruction
+  after the 40 saves had ended (0.14 to 2.95 s after pthread_create; the saves took 0.1 to
+  1.7 s), and in 24 runs no load failed. The test's premise, not the config writer.
+- The other shape seen once there ("no second server while the killed one's save runs" with
+  "no lost update", a new server "6.02 s after the kill") is one event, shown by a plant on
+  Linux: when the killed server's save ends later than the test's 6 s wait, the test sends its
+  next save to the old server, which answers the slow save, unwinds for the held kill and never
+  reads the queued one: config_writer_save() returns NULL, the route's 503. A refused save,
+  not a lost update. That shape did not occur in 84 runs of master on the builder, so what
+  delayed that one save is not observed.
+- Tests: the recipe, 30 runs per compiler: 0 of 60 (the new server came 0.01 to 0.20 s after
+  the slow save's end, never before it). c7i, gcc and clang ASan, 0 warnings: 25/25 in 5 runs
+  each. Plants, gcc: master's test with the reader 1.5 s late fails the two reader lines 3 of
+  3, this one passes 3 of 3; master's test with the slow save stalled 3.5 s fails the two
+  kill lines 2 of 2, this one passes 2 of 2; config_writer.c without its kill mask fails "no
+  second server" (the new server 2.99 s before the save's end), "both answered 200" and "both
+  landed"; a reader that never reads, a slow save never sent and a last save never sent each
+  fail their own wait.
+- Affected: tests/test_config_writer.c. No product change.
+
 ### 2026-12-26: test_kv_disk's full_drain_driver waits for its events (wip/w9-small8, row 1-108)
 
 - What: tests/test_kv_disk.c, full_drain_driver only. Its three fixed 50 ms sleeps ("it monitors
