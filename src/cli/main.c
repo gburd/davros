@@ -1922,6 +1922,13 @@ static int davros_main(int argc, char **argv) {
         }
         device_teardown(&api_ctx);   /* after the engine stopped */
         davros_rt_shutdown();
+#if TN_SANITIZED
+        /* A sanitizer build forgets the context here. It is static (for this
+         * function's frame), and LeakSanitizer takes what a static object
+         * still points to for live memory, so a member the teardown did not
+         * free would end the run unreported (row 2-51). */
+        memset(&api_ctx, 0, sizeof(api_ctx));
+#endif
     } else if (args.prompt) {
         OneShot os = { &args, &p, &w, s, &mc, &t, tp, draft_active ? &draft_model : NULL,
                        prm.loaded ? &prm : NULL, dist_active, { &args, &p, &w, s, &mc, &t, tp } };

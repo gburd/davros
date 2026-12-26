@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: a sanitizer build forgets the server's ApiContext before main returns (wip/w9-small8, row 2-51)
+
+- What: src/cli/main.c, the server branch of davros_main: under `#if TN_SANITIZED`, after
+  device_teardown() and davros_rt_shutdown(), memset(&api_ctx, 0, sizeof(api_ctx)). Nothing in
+  a release build.
+- Why: row 4-63 made that ApiContext static (for the function's frame). LeakSanitizer takes
+  whatever a static object still points to for live memory, so a member the teardown did not
+  free no longer fails a sanitizer run: row 2-45's leak (the engine link's tables under
+  --isolate-engine: 11 kB in 5 allocations after one request) exits 0 on master's ASan build.
+  With the context zeroed LeakSanitizer loses those roots and reports what was left, for every
+  member at once; an assertion on the link's tables would cover that one member only.
+- Still in the same blind spot, not changed here: the other objects 4-63 made static in
+  davros_main (dev_ctx for --prompt with --device, lm, draft_model, prm, gguf_hdr).
+- Tests (c7i, gcc ASan debug, 0 warnings; five exits of an --isolate-engine server): master
+  d40095463 with this edit alone: SIGTERM after a request exits 1 with 5 LeakSanitizer reports,
+  after an engine restart 1 with 7, at the restart budget 1 (not 70) with 7, a failed start 1
+  with 2; without --isolate-engine 0 with none. This commit's tree gives the same, and its ASan
+  e2e_engine_process has 0 of 15 "SIGTERM drains, exit 0" checks passing: the next commit (row
+  2-45) is the fix, and with it all five exits are clean and 15 of 15 pass.
+- Found with it, not fixed here (row 2-55, libxtc report 67): at the restart-budget give-up a
+  request parked in engine_wait_restart() is freed with the loop, its libxtc scopes are never
+  closed, and an ASan build then exits 1 instead of 70: 3 of 26 runs with this edit and 1 of 16
+  without it, so it does not depend on this change. Until 2-55 lands, e2e_engine_process's
+  "give-up: the server exits 70" can fail on a sanitizer build about one run in eight.
+- Affected: src/cli/main.c (sanitizer builds only).
+
 ### 2026-12-26: test_update_check holds its fetch open instead of timing the run (wip/w9-small8, row 1-111)
 
 - What: tests/test_update_check.c, test_cli_checker. The fake fetch stays in flight while the
