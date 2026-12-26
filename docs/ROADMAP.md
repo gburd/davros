@@ -728,6 +728,19 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    start (about 7,000 rows a pass at a 152k vocabulary) no longer begins there. Between the two
    limits the driver is asked, as before. Open: splitting or capping those other buffers
    (5-323); the Arc 140V has not run this change.)
+   (**2026-12-26**, row 5-274: a model with sliding-window layers (Gemma 2, 3 and 4, GPT-OSS,
+   Cohere2) that runs whole on one Vulkan or CUDA device can keep those layers' KV in blocks of
+   their own, given back behind each request's window (`DV_ABI_SWA_BLOCKS`), with the one-kind
+   part's bits. A server that does so takes no prefix-cache hit, since blocks behind a window
+   are gone, so by default it happens only for a context one kind cannot start: Gemma 4 31B
+   Q4_K_M at `--parallel 4` on an A10G was refused past 3,840 positions a request and starts.
+   `--sliding-kv capacity` takes the trade wherever two kinds hold more: at 4 x 2048 on that
+   card the requests share 5,984 positions against 3,856, and three long requests at once run
+   at 20.2 against 16.1 tok/s, while a chat's later turns wait 2.4 to 3.2 s for a first token
+   against 0.65 s. At the default the replies, cached tokens and time to first token equal
+   master's. The start line and `/v1/config` name the trade when it is taken. llama.cpp
+   v1.1.1 reuses prefixes on such models and does not start 4 x 8192 on that card. Open:
+   prefix reuse past the window with two kinds (5-331); the CPU's pool (5-284).)
 4. API: (**done 2026-11-16**: `logprobs`/`top_logprobs`, `n` > 1 with `--max-n`, `logit_bias`,
    `min_tokens`, `stop_token_ids`, `echo` and token-id prompts on `/v1/completions`; responses
    checked against the openai client's models, `tests/e2e_sampling_api.sh`). (**2026-11-17**:
