@@ -580,6 +580,15 @@ build/%.o: src/%.cpp
 # -mavx512vnni and -mavxvnni are additive — they do not change any other
 # code generation for other files in the project.
 
+# davros_main() also runs on a thread (--isolate-engine's engine process),
+# and a process started with a small stack limit must still run: its frame
+# stays small. A GGUFHeader, or a struct that holds one, by value there is
+# 1.5 MB; such objects are static in that file.
+MAIN_FRAME_MAX := 65536
+build/cli/main.o: src/cli/main.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Wframe-larger-than=$(MAIN_FRAME_MAX) -c -o $@ $<
+
 # _GNU_SOURCE is a superset of _POSIX_C_SOURCE so nothing is lost.
 build/memory/mapped_file.o: src/memory/mapped_file.c
 	@mkdir -p $(dir $@)

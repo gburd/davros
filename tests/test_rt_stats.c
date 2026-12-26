@@ -333,6 +333,31 @@ static int scan_trace(const xtc_trace_rec_t *r, void *user) {
     return 0;
 }
 
+/* A davros_rt_thread_create_stack() thread has the stack it asked for: this
+ * one asks for 24 MiB and uses 20, more than a default thread has (Linux
+ * gives the most, 8 MiB unless the stack limit was raised), so a create
+ * that drops the size faults here. Windows gives every thread the
+ * executable's reserve, whatever is asked. */
+#if !defined(_WIN32)
+#define STACK_ASK_BYTES  (24u * 1024u * 1024u)
+#define STACK_USE_BYTES  (20u * 1024u * 1024u)
+static void *stack_probe(void *arg) {
+    volatile char buf[STACK_USE_BYTES];
+    for (size_t i = 0; i < sizeof(buf); i += 4096) buf[i] = (char)i;
+    *(int *)arg = 1;
+    return NULL;
+}
+
+static void test_thread_stack_size(void) {
+    pthread_t th;
+    int used = 0;
+    int rc = davros_rt_thread_create_stack(&th, STACK_ASK_BYTES, stack_probe, &used);
+    TEST_ASSERT_EQ(rc, 0, "a thread with 24 MiB of stack starts");
+    if (rc == 0) (void)pthread_join(th, NULL);
+    TEST_ASSERT(used, "it used 20 MiB of its stack");
+}
+#endif
+
 static void test_device_thread_identity(void) {
     TEST_ASSERT_EQ(davros_rt_init(), 0, "init");
     (void)xtc_tail_reset();
@@ -500,6 +525,9 @@ int main(void) {
     RUN_TEST(test_pool_window);
     RUN_TEST(test_debug_runtime);
     RUN_TEST(test_tail_spill);
+#if !defined(_WIN32)
+    RUN_TEST(test_thread_stack_size);
+#endif
     RUN_TEST(test_device_thread_identity);
     RUN_TEST(test_stop_join_keeps_a_live_fiber);
     RUN_TEST(test_request_trace);

@@ -1045,7 +1045,11 @@ static int davros_main(int argc, char **argv) {
     memset(&w, 0, sizeof(w));   /* required before weights_alloc_pointers */
     MoEConfig mc;
     moe_config_init_dense(&mc); /* initialise to dense; overridden below for MoE models */
-    GGUFHeader gguf_hdr;
+    /* Static, as every object here that holds a GGUFHeader (1.5 MB of tensor
+     * and metadata slots): this function also runs on the engine process's
+     * thread, and its frame must stay small (the Makefile's
+     * -Wframe-larger-than on this file). */
+    static GGUFHeader gguf_hdr;
     memset(&gguf_hdr, 0, sizeof(gguf_hdr));
     GGUFWeightStore *gguf_store = NULL;
     MappedFile mf;
@@ -1066,7 +1070,7 @@ static int davros_main(int argc, char **argv) {
         mapped_file_set_populate(0);   /* nothing here reads a tensor */
     }
     if (is_gguf) {
-        LoadedModel lm;
+        static LoadedModel lm;
         /* --expert-stream: this model maps lazily (its routed experts are
          * read into the expert cache, never all at once through the
          * mapping). Every file opened later (served and draft models,
@@ -1439,7 +1443,7 @@ static int davros_main(int argc, char **argv) {
      * --draft-model is the only way this ever activates -- see cli/args.h.
      * Loaded once here so both call sites below (--prompt one-shot and the
      * REPL) can share it. */
-    DraftModel draft_model;
+    static DraftModel draft_model;
     bool draft_active = false;
     if (args.draft_model_path && lite_parent) {
         /* The engine process loads and runs the draft; /v1/config names it. */
@@ -1469,7 +1473,7 @@ static int davros_main(int argc, char **argv) {
 
     /* ── Phase 30: process reward model for --mcts (optional) ───────────── */
     mcts_options_defaults(&args.mcts);
-    PrmModel prm;
+    static PrmModel prm;
     memset(&prm, 0, sizeof(prm));
     if (args.prm_path && !lite_parent &&
         prm_load(&prm, args.prm_path, args.prm_format, args.prm_good, args.prm_bad,
@@ -1753,7 +1757,7 @@ static int davros_main(int argc, char **argv) {
         /* The libxtc runtime (design P0) started before the hardware probe;
          * the server runs without it when it failed (said above). */
         /* Phase 21: Start OpenAI-compatible API server */
-        ApiContext api_ctx;
+        static ApiContext api_ctx;
         api_context_init(&api_ctx, &p, &w, s, &mc, &t, tp);
         const MainModel mm = { &p, &w, &mc, tp, s, &loaded_cfg, simd_forced, src_kind, &gguf_hdr,
                                gguf_store, src, &mf, kv_weights_id };

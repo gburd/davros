@@ -46,6 +46,18 @@ void davros_rt_thread_sigmask(sigset_t *set);
  * creates it plainly. Returns 0 or an errno value, as pthread_create. */
 int davros_rt_thread_create(pthread_t *th, void *(*fn)(void *), void *arg);
 
+/* The stack of a thread that runs main() (the engine process's): what the
+ * main thread has by default on Linux, and what CMake's /STACK and the
+ * Makefile's musl -z stack-size ask for. */
+#define DAVROS_RT_MAIN_STACK_BYTES   (8u * 1024u * 1024u)
+
+/* Like davros_rt_thread_create(), but the thread gets stack_bytes of stack
+ * (0: the platform's default, which is smaller than Linux's on FreeBSD,
+ * illumos and macOS). NB: Windows ignores stack_bytes: there a thread
+ * takes the executable's reserve. */
+int davros_rt_thread_create_stack(pthread_t *th, size_t stack_bytes, void *(*fn)(void *),
+                                  void *arg);
+
 /* Opts the whole process, every thread it starts included, out of Windows
  * power throttling (EcoQoS).  Windows applies it to a process that is not in
  * the foreground (a server started from a service, a script or ssh), and on

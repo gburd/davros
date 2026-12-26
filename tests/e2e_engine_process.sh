@@ -35,6 +35,8 @@
 #   - an engine process that fails before its hello fails the start (exit 1);
 #   - requests past the channel's socket buffer and 1 MiB cap cross whole;
 #   - --spec auto follows the engine process's parts (no drafts on the CPU);
+#   - with a 1 MiB main-thread stack limit a prompt run answers, and the
+#     server and its engine process start and answer (no Windows: no ulimit);
 #   - the engine process frees the requests it served (its RSS stays flat).
 # Usage: tests/e2e_engine_process.sh <model.gguf>
 # E2E_DEVICE: the device (default cpu). E2E_SERVER_ARGS: extra server flags.
@@ -57,6 +59,7 @@ cleanup() {
 }
 trap cleanup EXIT
 ulimit -c 0   # each fault leaves a dead engine process; its core is not looked at
+STACK_SOFT=$(ulimit -S -s)   # the smallstack case lowers the soft limit, then restores it
 
 start_server() {  # start_server [env assignments...] -- [extra flags]
     local envs=()
@@ -90,6 +93,10 @@ chat() {  # chat <content> <max_tokens> <out-prefix> [extra json]
 # process's command line and memory come from PowerShell.
 WIN=
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) WIN=1;; esac
+# Linux's /proc text files (status, cmdline, environ): FreeBSD has none and
+# illumos's status is binary, so there ps answers what it can.
+LINUX=
+[ "$(uname -s)" = Linux ] && LINUX=1
 win_alive() {  # win_alive <winpid>: davros.exe runs at that Windows pid
     tasklist //NH //FI "PID eq $1" 2>/dev/null | grep -qi davros
 }
@@ -99,7 +106,8 @@ win_ps() {  # win_ps <winpid> <property expression>
 }
 
 engine_kids() {  # the server's engine processes still running
-    if [ -z "$WIN" ]; then pgrep -P "$1" 2>/dev/null | wc -l; return; fi
+    # tr: wc pads its count with blanks on FreeBSD and illumos
+    if [ -z "$WIN" ]; then pgrep -P "$1" 2>/dev/null | wc -l | tr -d ' '; return; fi
     local n=0 p
     for p in $(sed -n 's/.*engine process started (pid \([0-9]*\)).*/\1/p' "$TMP/server.log"); do
         win_alive "$p" && n=$((n + 1))
@@ -113,7 +121,8 @@ engine_kid() {  # the server's running engine process (an OS pid)
 }
 
 kid_rss_kb() {  # kid_rss_kb <pid>: its resident set (Windows: working set) in kB
-    if [ -z "$WIN" ]; then awk '/VmRSS/{print $2}' "/proc/$1/status"; return; fi
+    if [ -n "$LINUX" ]; then awk '/VmRSS/{print $2}' "/proc/$1/status"; return; fi
+    if [ -z "$WIN" ]; then ps -o rss= -p "$1" | tr -d ' '; return; fi
     win_ps "$1" '[int64]($p.WorkingSetSize / 1024)'
 }
 
@@ -168,7 +177,8 @@ one_fault() {  # one_fault <name> <marker> <env> [extra flags]
     # child at once); then the log shows the same job armed in both children.
     local twice=; [ "$f" != hang ] && [ "$(restarts)" = 2 ] &&
         [ "$(grep -c 'test fault armed by job ' "$TMP/server.log")" = 2 ] &&
-        [ "$(sed -n 's/.*test fault armed by job //p' "$TMP/server.log" | sort -u | wc -l)" = 1 ] &&
+        [ "$(sed -n 's/.*test fault armed by job //p' "$TMP/server.log" | sort -u | wc -l |
+             tr -d ' ')" = 1 ] &&
         twice=1
     if [ -n "$twice" ] && [ "$(cat "$TMP/a.code")" = 503 ] &&
        grep -q 'died twice while this request was queued' "$TMP/a.json"; then
@@ -446,10 +456,13 @@ if want argv && [ -n "$SERVER_PID" ]; then
     kid=$(engine_kid)
     # Windows shows no other process's environment; the engine process gets
     # the server's unchanged there (CreateProcessW with no environment block).
+    # FreeBSD and illumos: the command line from ps, the environment not read.
     if [ -n "$WIN" ]; then
         cmd=$(win_ps "$kid" '$p.CommandLine'); envv=
-    else
+    elif [ -n "$LINUX" ]; then
         cmd=$(tr '\0' ' ' < "/proc/$kid/cmdline"); envv=$(tr '\0' '\n' < "/proc/$kid/environ")
+    else
+        cmd=$(ps -o args= -p "$kid"); envv=
     fi
     if [ -n "$kid" ] && [ -n "$cmd" ] && ! grep -q "$KEY" <<< "$cmd" &&
        ! grep -q "$KEY" <<< "$envv"; then
@@ -559,6 +572,37 @@ if want bigframe && [ -n "$SERVER_PID" ]; then
     stop_server bigframe
 fi
 
+# A small stack limit (a container's, a systemd LimitSTACK): main() and the
+# engine process's main() thread keep no model header on their stacks, and
+# the engine process's thread asks for the stack it needs, so a prompt run
+# (with a draft model: its load keeps none there either) and the server with
+# its engine process work at 1 MiB (the server inherits the limit; its
+# engine process's main thread is not bound by it).
+if want smallstack && [ -n "$WIN" ]; then
+    echo "  (smallstack: skipped: no stack limit to set from Git Bash on Windows)"
+fi
+if want smallstack && [ -z "$WIN" ]; then
+    out=$( (ulimit -s 1024 && "$BIN" --model "$MODEL" --draft-model "$MODEL" \
+            --prompt "What is the capital of France?" --max-tokens 16 --temperature 0 \
+            --threads 2 --no-update-check 2> "$TMP/ss.err")
+           echo "rc=$?")
+    [[ "$out" == *Paris*rc=0 ]] \
+        && pass "smallstack: a prompt run with a draft model answers with a 1 MiB stack limit" \
+        || fail "smallstack: prompt run: ${out: -60} $(tail -1 "$TMP/ss.err")"
+    ss_ok=1
+    ulimit -S -s 1024 && start_server -- || ss_ok=
+    ulimit -S -s "$STACK_SOFT"
+    [ -n "$ss_ok" ] || fail "smallstack: server did not start with a 1 MiB stack limit"
+fi
+if want smallstack && [ -z "$WIN" ] && [ -n "$SERVER_PID" ]; then
+    chat 'What is the capital of France?' 16 "$TMP/ss"
+    r=$(restarts)
+    [ "$(cat "$TMP/ss.code")" = 200 ] && grep -q Paris "$TMP/ss.json" && [ "$r" = 0 ] \
+        && pass "smallstack: the server and its engine process answer (Paris), no restart" \
+        || fail "smallstack: code '$(cat "$TMP/ss.code")', restarts '$r'"
+    stop_server smallstack
+fi
+
 # The server reads the model's header only: no weight is read, repacked or
 # copied there, so its anonymous memory is a small share of the engine
 # process's, which holds the model (each a model's worth on master).
@@ -566,8 +610,8 @@ want lite && { start_server -- || fail "lite: server did not start"; }
 if want lite && [ -n "$SERVER_PID" ]; then
     kid=$(engine_kid)
     anon() { awk '/^RssAnon/{print $2}' "/proc/$1/status" 2>/dev/null; }
-    if [ -n "$WIN" ]; then
-        echo "  (lite: skipped: no /proc on Windows to split anonymous from file memory)"
+    if [ -z "$LINUX" ]; then
+        echo "  (lite: skipped: only Linux's /proc splits anonymous from file memory)"
     else
         sa=$(anon "$SERVER_PID") ka=$(anon "$kid")
         [ -n "$sa" ] && [ -n "$ka" ] && [ $((sa * 4)) -lt "$ka" ] &&

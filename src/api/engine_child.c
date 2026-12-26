@@ -342,7 +342,8 @@ static void child_entry(void *arg) {
     }
     if (xtc_notify_create(NULL, &cp->ready) != XTC_OK) _exit(2);
     pthread_t th;
-    if (davros_rt_thread_create(&th, child_main_thread, cp) != 0) _exit(2);
+    if (davros_rt_thread_create_stack(&th, DAVROS_RT_MAIN_STACK_BYTES, child_main_thread, cp) != 0)
+        _exit(2);
     while (atomic_load(&cp->up) == 0) (void)xtc_notify_wait(cp->ready, 100LL * 1000 * 1000);
     if (atomic_load(&cp->up) < 0) {
         const int code = atomic_load(&cp->exit_code);

@@ -26,7 +26,9 @@ void davros_rt_power_throttling_off(void) {
 /* Windows has no per-thread signal mask: console control events arrive on
  * a thread of their own, and faults are structured exceptions on the
  * faulting thread, so a plain create keeps the same contract. */
-int davros_rt_thread_create(pthread_t *th, void *(*fn)(void *), void *arg) {
+int davros_rt_thread_create_stack(pthread_t *th, size_t stack_bytes, void *(*fn)(void *),
+                                  void *arg) {
+    (void)stack_bytes;
     return pthread_create(th, NULL, fn, arg);
 }
 #else
@@ -36,12 +38,24 @@ void davros_rt_thread_sigmask(sigset_t *set) {
     for (size_t i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) sigdelset(set, keep[i]);
 }
 
-int davros_rt_thread_create(pthread_t *th, void *(*fn)(void *), void *arg) {
-    sigset_t mask, old;
-    davros_rt_thread_sigmask(&mask);
-    pthread_sigmask(SIG_SETMASK, &mask, &old);
-    int rc = pthread_create(th, NULL, fn, arg);
-    pthread_sigmask(SIG_SETMASK, &old, NULL);
+int davros_rt_thread_create_stack(pthread_t *th, size_t stack_bytes, void *(*fn)(void *),
+                                  void *arg) {
+    pthread_attr_t attr;
+    int rc = pthread_attr_init(&attr);
+    if (rc != 0) return rc;
+    if (stack_bytes) rc = pthread_attr_setstacksize(&attr, stack_bytes);
+    if (rc == 0) {
+        sigset_t mask, old;
+        davros_rt_thread_sigmask(&mask);
+        pthread_sigmask(SIG_SETMASK, &mask, &old);
+        rc = pthread_create(th, &attr, fn, arg);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+    }
+    pthread_attr_destroy(&attr);
     return rc;
 }
 #endif
+
+int davros_rt_thread_create(pthread_t *th, void *(*fn)(void *), void *arg) {
+    return davros_rt_thread_create_stack(th, 0, fn, arg);
+}

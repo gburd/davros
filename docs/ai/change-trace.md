@@ -4,6 +4,38 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: davros_main keeps no model header on the stack (wip/w9-xtc1225-stack, row 4-63)
+
+- What: davros_main()'s frame was 4,674,272 bytes (gcc release; 6.1 MB at -O0): it held a
+  GGUFHeader, a LoadedModel, a DraftModel and a PrmModel by value (each holds a GGUFHeader:
+  512 metadata and 4096 tensor slots, 1.52 MB) and the ApiContext (74 KiB). Those five are
+  static now (as dist_plan, cli_update, dev_ctx and repl_kv already were): 24,960 bytes with
+  gcc, 16,840 with clang. draft_model_load() and draft_model_free() kept a LoadedModel by
+  value too; it is on the heap. The Makefile compiles src/cli/main.c with
+  -Wframe-larger-than=65536. --isolate-engine's engine process runs davros_main() on a thread
+  made by davros_rt_thread_create_stack() with DAVROS_RT_MAIN_STACK_BYTES (8 MiB, the value of
+  CMake's /STACK and the musl -z stack-size).
+- Why: the engine process's thread had default attributes, so on FreeBSD and illumos (2 MB
+  thread stacks) it faulted at davros_main's first store and `--isolate-engine` never started;
+  on Linux any run needed over 4 MiB of main-thread stack (`davros --version` exited 139 under
+  `ulimit -s 4096`).
+- Tests: e2e_engine_process's "smallstack" case (a prompt run with --draft-model and an
+  --isolate-engine server, both under `ulimit -s 1024`), and test_rt_stats'
+  test_thread_stack_size. Planted on arnold: the five statics back on the stack: the guard
+  warns (each one alone too, gcc and clang) and smallstack fails 4 of 5; master's
+  draft_model.c: smallstack's prompt run fails; the stack size dropped in thread_mask.c:
+  test_thread_stack_size faults. NB: with the frame small, no test fails on Linux when the
+  engine process's thread goes back to default attributes; the explicit size covers what else
+  runs on it. e2e_engine_process itself now runs off Linux (wc's padded counts, /proc only on
+  Linux): 71 passed, 0 failed on FreeBSD 15.1 (0 of 50 before).
+- Not changed (frames of 1.5 MB that remain, each a GGUFHeader or a LoadedModel by value):
+  fit_cmd.c fit_measure_mode, plan_and_write and collect_imatrix; quantize_cmd.c
+  quantize_cmd_run; quant/fit.c fit_file_check; served_model.c served_shell_load (on libxtc's
+  blocking pool).
+- Affected: src/cli/main.c, src/speculative/draft_model.c, src/api/engine_child.c,
+  src/runtime/thread_mask.c, include/runtime/xtc_rt.h, Makefile, CMakeLists.txt (comment),
+  tests/e2e_engine_process.sh, tests/test_rt_stats.c, README.md, CHANGELOG.md.
+
 ### 2026-12-25: the default placement pages a whole-GPU model's KV (wip/w9-place3, row 3-147)
 
 - What: build_parts() no longer turns paging off for auto with a model that fits the GPU and

@@ -177,7 +177,7 @@ template; davros replaces it at load with the model card's.
   12 toolkit since CUDA 13 builds 7.5 and later), also a module
   (`davros-cuda.so`): the same models as Vulkan, cuBLAS for
   batched steps, and `--cpu-moe`
-- `--isolate-engine` (Linux, macOS, the BSDs) runs the whole engine in a child process that
+- `--isolate-engine` (Linux, FreeBSD, Windows) runs the whole engine in a child process that
   the server restarts after a driver crash, a hung step or a lost GPU, for every placement
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts

@@ -15,10 +15,11 @@ if(MSVC)
     add_compile_options($<$<AND:$<COMPILE_LANGUAGE:C>,$<C_COMPILER_ID:MSVC>>:/experimental:c11atomics>
                         $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE NOMINMAX)
-    # Linux gives a thread 8 MiB of stack, Windows 1 MiB, and main() keeps
-    # three GGUFHeader values (1.5 MB each: fixed metadata and tensor tables)
-    # on it. 8 MiB for every thread of every executable, as on Linux (threads
-    # created with stack size 0 take the image's reserve).
+    # Linux gives a thread 8 MiB of stack, Windows 1 MiB, and `davros fit`,
+    # `--quantize` and a served model's load each keep a GGUFHeader (1.5 MB:
+    # fixed metadata and tensor tables) on it. 8 MiB for every thread of
+    # every executable, as on Linux (threads created with stack size 0 take
+    # the image's reserve).
     add_link_options(/STACK:8388608)
 endif()
 set(CMAKE_CXX_STANDARD 17)
