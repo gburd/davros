@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: an engine process's crashing job is never run again (wip/w9-xtc1225-s2, row 2-50)
+
+- What: in --isolate-engine's engine process the engine proc waits, before it submits the
+  first device step after a job started, until the child's link proc has written that job's
+  EP_STARTED to the server: sync_started() in engine.c sends ENGINE_SYNC to the link and
+  receives its ENGINE_SYNCED (matched by a sequence number, bounded at 2 s), and
+  engine_child_link() answers after pl_send() returned. One round trip covers every job
+  started since the last step; in process (no link_child) nothing changes.
+- Why: the server marks a job started only when EP_STARTED arrives, and at a child's death
+  re-admits every job not started. The engine proc sent STARTED to the link proc and
+  submitted the step in the same turn, so a step that ended the process at once (a driver
+  crash; DAVROS_TEST_FAULT) could beat the write: the next engine process ran the crasher
+  again, and the request queued behind it was answered "died twice" with it. libxtc
+  v2026.12.25 ends a crashing child's channel before its dump (davros's report 63), which
+  removed the second or so the dump used to leave for that write: illumos then lost the race
+  in every run, as Windows often did before.
+- Tests: e2e_engine_process no longer accepts "died twice" for the abort and segv cases on
+  any platform, checks that the failing request reached one engine process, and gains
+  "lateflush": the abort case with every frame of the engine process written 300 ms late
+  (DAVROS_TEST_LINK_FLUSH_MS, an injection point in pl_send), which makes the race certain
+  everywhere. With the sync_started() call removed: lateflush fails 3 checks in 3 of 3 runs
+  on Linux; abort and segv fail on illumos.
+- Affected: src/engine/engine.c, src/engine/engine_link.c, include/engine/engine.h,
+  src/api/http_server.c (the test hook), tests/e2e_engine_process.sh,
+  docs/design/engine-process.md (sections 3 and 6), CHANGELOG.md.
+
 ### 2026-12-26: --isolate-engine keeps disk KV checkpoints (wip/w9-iso5, row 2-48)
 
 - What, three holes behind one failing check: (1) job_kv_use() decides `gp.kv_store` and
@@ -73,6 +99,7 @@
 - Affected: src/engine/engine_link.c, src/api/http_server.c, tests/e2e_engine_process.sh,
   docs/design/engine-process.md.
 - Not changed: /load, /ready and /v1/config still read the last timed snapshot (proposed row).
+
 
 ### 2026-12-26: davros_main keeps no model header on the stack (wip/w9-xtc1225-stack, row 4-63)
 

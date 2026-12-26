@@ -9,6 +9,7 @@
 #include "runtime/rt_stats.h"
 
 #include <xtc_app.h>
+#include <xtc_inject.h>
 #include <xtc_proc.h>
 #include <xtc_recovery.h>
 
@@ -1422,6 +1423,11 @@ typedef struct EngineChildState {
     Buf       in;         /* a chunked frame from the server, as far as it came */
     void     *cur_msg;    /* the frame the root handles; freed at fini if it died there */
     int       hello;      /* EP_HELLO sent */
+    /* The engines owed an ENGINE_SYNCED after the next frame is written
+     * (engine.c's sync_started). An engine asks once and waits, so one
+     * each; one past that goes unanswered and its engine's wait runs out. */
+    EngineSyncMsg sync[EP_MAX_ENGINES];
+    int       n_sync;
 } EngineChildState;
 
 static ChildJob *child_find(EngineChildState *s, uint64_t id) {
@@ -1668,6 +1674,10 @@ static int pl_handle(EngineChild *ch, const uint8_t *m, size_t sz) {
     EngineChildState *s = ch->state;
     uint8_t kind = sz ? m[0] : 0;
     if (kind == PL_BYE) return 1;
+    if (kind == ENGINE_SYNC && sz >= sizeof(EngineSyncMsg)) {
+        if (s->n_sync < EP_MAX_ENGINES) memcpy(&s->sync[s->n_sync++], m, sizeof(EngineSyncMsg));
+        return 0;
+    }
     if (kind == PL_HELLO && sz >= 1 + sizeof(EpHello)) {
         pl_rec(s, EP_HELLO, 0, 0, m + 1, sizeof(EpHello));
         s->hello = 1;
@@ -1757,6 +1767,7 @@ static int pl_handle(EngineChild *ch, const uint8_t *m, size_t sz) {
 static int pl_send(EngineChild *ch) {
     EngineChildState *s = ch->state;
     if (!s->out.n) return 0;
+    XTC_INJECTION_POINT("davros.link.child_flush");   /* tests: a frame written late */
     Buf b = s->sending;   /* swap: the old frame's buffer becomes the next out */
     s->sending = s->out;
     s->out = b;
@@ -1787,6 +1798,13 @@ void engine_child_link(void *arg) {
         } while (!bye && s->out.n < EP_FRAME_SOFT_MAX && xtc_recv(&m, &sz, 0) == XTC_OK);
         if (m) xtc_free(m);
         if (pl_send(ch) != 0) { (void)xtc_exit_self(2); return; }   /* the parent is gone */
+        /* Every record an asking engine sent before its ENGINE_SYNC is
+         * written: it may run the step that could end this process. */
+        for (int i = 0; i < s->n_sync; i++) {
+            s->sync[i].kind = ENGINE_SYNCED;
+            (void)xtc_send(s->sync[i].reply_to, &s->sync[i], sizeof(s->sync[i]));
+        }
+        s->n_sync = 0;
     }
 }
 

@@ -9,7 +9,9 @@
 #   - the marked request gets 503 with Retry-After and type engine_restarted;
 #   - a request queued behind it (both slots taken) is served (200, Paris);
 #   - the server keeps serving new requests, with the right answer;
-#   - /v1/config counts the engine process's restarts;
+#   - /v1/config counts one restart, and (abort, segv) no other engine
+#     process was given the marked request, also when the engine process
+#     writes its frames late (DAVROS_TEST_LINK_FLUSH_MS);
 #   - /health and /ready answer 200 afterwards;
 #   - the log has libxtc's crash dump from the engine process (abort, segv);
 #   - (abort) /metrics has each family once, with the engine process's
@@ -173,20 +175,11 @@ one_fault() {  # one_fault <name> <marker> <env> [extra flags]
     chat 'What is the capital of France?' 16 "$TMP/b" &
     local B=$!
     wait $A $F $B
-    # A child that dies before the server saw the marked job start leaves it
-    # unstarted: the next child is given it again and arms the fault from its
-    # messages too (engine-process.md section 3), and the job gets the
-    # "died twice" 503. Windows does that often (an access violation ends the
-    # child at once); then the log shows the same job armed in both children.
-    local twice=; [ "$f" != hang ] && [ "$(restarts)" = 2 ] &&
-        [ "$(grep -c 'test fault armed by job ' "$TMP/server.log")" = 2 ] &&
-        [ "$(sed -n 's/.*test fault armed by job //p' "$TMP/server.log" | sort -u | wc -l |
-             tr -d ' ')" = 1 ] &&
-        twice=1
-    if [ -n "$twice" ] && [ "$(cat "$TMP/a.code")" = 503 ] &&
-       grep -q 'died twice while this request was queued' "$TMP/a.json"; then
-        pass "$f: the request whose step failed got a 503 (two engine processes ran it)"
-    elif [ "$(cat "$TMP/a.code")" = 503 ] && grep -qi '^Retry-After:' "$TMP/a.hdr" &&
+    # The engine process writes a job's STARTED to the server before the
+    # job's first step can run (engine.c's sync_started), so the server knows
+    # the marked job had started when its step ends the process: it answers
+    # that job, and the next engine process is not given it again.
+    if [ "$(cat "$TMP/a.code")" = 503 ] && grep -qi '^Retry-After:' "$TMP/a.hdr" &&
        grep -q '"type":"engine_restarted","retryable":true' "$TMP/a.json"; then
         pass "$f: the request whose step failed got a retryable 503"
     else
@@ -201,8 +194,13 @@ one_fault() {  # one_fault <name> <marker> <env> [extra flags]
         && pass "$f: a new request is answered (Paris)" \
         || fail "$f: new request: $(cat "$TMP/c.code")"
     local r; r=$(restarts)
-    [ "$r" = $((twice ? 2 : 1)) ] && pass "$f: /v1/config counts each engine process restart ($r)" \
+    [ "$r" = 1 ] && pass "$f: /v1/config counts the engine process's one restart" \
         || fail "$f: restarts '$r'"
+    if [ "$f" != hang ]; then
+        r=$(grep -c 'test fault armed by job ' "$TMP/server.log")
+        [ "$r" = 1 ] && pass "$f: no other engine process was given the failing request" \
+            || fail "$f: the failing request reached $r engine processes"
+    fi
     local h rd
     h=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
     rd=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
@@ -240,6 +238,12 @@ want() { [ -z "${E2E_ONLY:-}" ] || [[ " $E2E_ONLY " == *" $1 "* ]]; }   # E2E_ON
 want abort && one_fault abort '@@davros-crash-engine@@' DAVROS_TEST_FAULT=abort
 want segv && one_fault segv '@@davros-crash-engine@@' DAVROS_TEST_FAULT=segv
 want hang && one_fault hang '@@davros-stall@@' DAVROS_TEST_STALL_MS=30000 --step-timeout 2
+# The same with every frame of the engine process written 300 ms late: the
+# step that ends the process would beat the marked job's STARTED to the
+# server if the engine did not wait for it, and the job would run again in
+# the next engine process.
+want lateflush && DAVROS_TEST_LINK_FLUSH_MS=300 \
+    one_fault lateflush '@@davros-crash-engine@@' DAVROS_TEST_FAULT=abort
 
 # /ready during a restart: 503 between the death and the next hello. The
 # hold keeps the gap long enough to see (the engine process sleeps before
@@ -362,8 +366,8 @@ if want loragap && [ -n "$SERVER_PID" ]; then
     mk_lora "$TMP/loras/a.lora.bin" $shape && cp "$TMP/loras/a.lora.bin" "$TMP/loras/b.lora.bin"
     l0=$(lora_post load '{"name":"alpha","path":"a.lora.bin"}' "$TMP/l0")
     chat 'Hello @@davros-crash-engine@@' 8 "$TMP/r"
-    # The marked request's 503 comes once the server saw the death (twice
-    # when the next engine process was given it again); the gap follows.
+    # The marked request's 503 comes once the server saw the death; the gap
+    # follows.
     u1=$(lora_post unload '{"name":"alpha"}' "$TMP/u1")
     l1=$(lora_post load '{"name":"beta","path":"b.lora.bin"}' "$TMP/l1")
     rd=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")

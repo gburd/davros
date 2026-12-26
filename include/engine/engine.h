@@ -62,6 +62,9 @@ enum {
     ENGINE_FENCE_WAIT,        /* engine -> fence waiter: EngineFenceMsg (wait on fence) */
     ENGINE_FENCE_DONE,        /* fence waiter -> engine: EngineFenceMsg (fence done; rc) */
     ENGINE_KV_LOADED,         /* checkpoint read -> engine: wake-up (reads in sh->kv_loaded) */
+    ENGINE_SYNC,              /* engine -> the child's link (--isolate-engine): EngineSyncMsg; it
+                               * answers ENGINE_SYNCED once what it was sent is written */
+    ENGINE_SYNCED,            /* the child's link -> engine: EngineSyncMsg, the asker's seq */
     ENGINE_QUEUED = 0x20,     /* engine -> request: EngineQueuedMsg */
     ENGINE_STARTED,           /* engine -> request: EngineJobMsg */
     ENGINE_PIECES,            /* engine/device -> request: kind byte, then NUL-separated pieces
@@ -168,6 +171,7 @@ typedef struct { uint8_t kind; EngineJob *job; int position; } EngineQueuedMsg;
  * request share their id), else the first live job with public_id. */
 typedef struct { uint8_t kind; xtc_pid_t reply_to; char public_id[48]; EngineJob *job; } EngineCancelMsg;
 typedef struct { uint8_t kind; int ok; } EngineReplyMsg;
+typedef struct { uint8_t kind; uint32_t seq; xtc_pid_t reply_to; } EngineSyncMsg;
 typedef struct { uint8_t kind; DvFence fence; uint64_t tag; int rc; } EngineFenceMsg;
 
 /* Everything the engine needs, created by the server before the app runs. It

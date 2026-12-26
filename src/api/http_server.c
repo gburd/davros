@@ -3416,6 +3416,17 @@ static xtc_inject_fn test_step_fault_cb(const char *tf) {
     return NULL;
 }
 
+/* DAVROS_TEST_LINK_FLUSH_MS=N: --isolate-engine's engine process writes
+ * each frame to the server N ms late, so a step that ends the process
+ * right after a job started would beat that job's STARTED to the server
+ * if the engine did not wait for it (engine.c's sync_started). For
+ * tests/e2e_engine_process.sh only. */
+static int g_link_flush_ms;
+static void test_link_flush_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    (void)xtc_proc_sleep((int64_t)g_link_flush_ms * 1000000LL);
+}
+
 /* DAVROS_TEST_FAULT=update: the update server faults in init on every
  * start (contained: its services subtree restarts it after a delay that
  * doubles to 30 s, and never gives up). For tests/e2e_engine_restart.sh
@@ -5503,6 +5514,11 @@ static void guard_main(void *arg) {
             DLOG_WARN("[API] libxtc crash handler unavailable; an abort leaves no dump");
         if (xtc_fault_guard_install() != XTC_OK)
             DLOG_WARN("[API] could not install the fault guard; a crash in a request ends the server");
+    }
+    const char *lf = getenv("DAVROS_TEST_LINK_FLUSH_MS");
+    if (lf && atoi(lf) > 0) {
+        g_link_flush_ms = atoi(lf);
+        (void)xtc_inject_attach("davros.link.child_flush", test_link_flush_cb, NULL);
     }
     /* engine: the fault fires at a device completion; fence: right after a
      * GPU step's fence went to the waiter (the step still in flight). */

@@ -124,6 +124,8 @@ typedef struct EngineState {
     EngineJob    *admitting;       /* taken from sh->inbox, not yet admitted (drain_inbox) */
     int           pressure;        /* ENGINE_MEM_PRESSURE seen: drop the prompt store when idle */
     int           submit_failed;   /* the device refused work (busy, or a full queue): retry */
+    xtc_pid_t     sync_to;         /* link_child: owed a sync_started() before the next step */
+    uint32_t      sync_seq;        /* the last sync asked for */
     int           tag_seq;         /* sequence part of the last tag */
     int           core_jobs;       /* batched jobs handed to the core, not done */
     EngineJob    *core_pending;    /* granted batched jobs not yet added to the core */
@@ -483,6 +485,7 @@ static void gather_riders(Engine *e, EngineJob *head) {
         r->grant_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
         r->ride = NULL;
         (void)send_job_msg(r->requester, ENGINE_STARTED, r);
+        if (e->sh->link_child) e->sync_to = r->requester;
         *tail = r;
         tail = &r->ride;
         n++;
@@ -494,6 +497,7 @@ static void start_job(Engine *e, EngineJob *job) {
     job->grant_seq = atomic_fetch_add(&g_job_seq, 1) + 1;
     e->in_use += job->units;
     (void)send_job_msg(job->requester, ENGINE_STARTED, job);
+    if (e->sh->link_child) e->sync_to = job->requester;
     job->ride = NULL;
     if (job->kind == ENGINE_JOB_ENCODER) gather_riders(e, job);
     if (job->kind != ENGINE_JOB_BATCHED) {
@@ -806,6 +810,43 @@ static void add_pending_to_core(Engine *e) {
     CRIT_END();
 }
 
+/* How long the engine waits for the child's link to write a STARTED before
+ * it runs the job anyway. */
+#define SYNC_STARTED_NS (2LL * 1000 * 1000 * 1000)
+
+/* The answer to this sync: one a timed-out sync left behind does not match. */
+static int match_synced(const xtc_msg_info_t *msg, void *ud) {
+    const EngineSyncMsg *m = (const EngineSyncMsg *)msg->data;
+    return msg->data_size >= sizeof(*m) && m->kind == ENGINE_SYNCED &&
+           m->seq == *(const uint32_t *)ud;
+}
+
+/* --isolate-engine's engine process: before a device step can run a job
+ * started since the last step, wait until the child's link has written
+ * that job's STARTED to the server. A step that ends this process (a
+ * driver crash) then leaves the server knowing the job had started, so
+ * the next engine process is not given it again (engine_link.c's
+ * on_child_death). One round trip covers every job started since the last.
+ * NB: the wait is bounded: a server that stops reading must not hold the
+ * engine, and the job then runs as it did before. */
+static void sync_started(Engine *e) {
+    if (xtc_pid_is_none(e->sync_to)) return;
+    const xtc_pid_t link = e->sync_to;
+    e->sync_to = XTC_PID_NONE;
+    EngineSyncMsg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = ENGINE_SYNC;
+    m.seq = ++e->sync_seq;
+    m.reply_to = xtc_self();
+    uint64_t mark = 0;
+    void *r = NULL;
+    size_t rs = 0;
+    if (xtc_recv_mark(&mark) != XTC_OK || xtc_send(link, &m, sizeof(m)) != XTC_OK ||
+        xtc_recv_match_info(mark, match_synced, &m.seq, &r, &rs, NULL, SYNC_STARTED_NS) != XTC_OK)
+        DLOG_WARN("[engine] the server was not told of a started job before its first step");
+    xtc_free(r);
+}
+
 /* Starts device jobs on every idle device that has work: the exclusive job
  * on cpu0, else each batch core group on the device it needs next (a
  * group's collect of a finished GPU stage before any group's new stage). */
@@ -813,6 +854,7 @@ static void kick_device(Engine *e) {
     EngineShared *sh = e->sh;
     e->submit_failed = 0;
     if (e->recovering) return;          /* the devices still run the old engine's work */
+    sync_started(e);
     if (e->exclusive) {
         /* It takes every unit: it starts once no device touches the model
          * state (the batch core shares slot 0 with it). */
@@ -1404,6 +1446,8 @@ static void handle(Engine *e, void *msg, size_t sz) {
         break;
     case ENGINE_KV_LOADED:
         break;   /* a wake-up: the reads are in sh->kv_loaded, drained every iteration */
+    case ENGINE_SYNCED:
+        break;   /* sync_started gave up on it: late, and nothing waits for it */
     default:
         break;
     }

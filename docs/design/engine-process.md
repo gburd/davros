@@ -251,8 +251,16 @@ calls the body's three primitives itself (`xtc_xproc_spawn_entry`, `xtc_xproc_re
 - a job that had not started keeps its place: the next incarnation re-admits it to its
   child in the original order (priority, then the parent's admission order), with what is
   left of its `--queue-timeout`. A job whose `EP_STARTED` the dead child never delivered was
-  invisible to its client (no piece can precede `STARTED`), so running it again from the
-  start is correct;
+  invisible to its client (no piece can precede `STARTED`), and no device step had run it:
+  the child's engine does not submit a step while a `STARTED` it sent is unwritten. Before
+  the first step after a start, it asks the child's link (`ENGINE_SYNC`) and waits for the
+  answer (`ENGINE_SYNCED`), which the link sends once the frame holding that `STARTED` is on
+  the channel (`sync_started()` in engine.c; one round trip for every job started since the
+  last step, bounded at 2 s). So the job whose step ends the process is one the parent saw
+  start, and it is answered, never run again. Without that wait the step raced the write:
+  the next child was given the crashing job, died too, and the job queued behind it was
+  answered "died twice" with it (row 2-50; every run on illumos once libxtc v2026.12.25
+  ended a crashing child's channel before its dump, and often on Windows before);
 - a job that was in the child, not started, at two consecutive deaths is answered 503 too,
   with the reason in the body ("the engine process died twice while this request was
   queued"), so an operator can tell it from a restart's 503: it may be the cause, and
@@ -580,9 +588,9 @@ and reports the child's pid, restarts and state.
 live child's `xtc_xproc_parent_send` only at the child's exit; row 2-17). The child is the same
 `davros.exe` started again by `xtc_xproc_spawn_entry`, and `xtc_xproc_destroy` ends it with
 TerminateProcess. libxtc has no crash handler on Windows (`xtc_crash_handler_install` is
-`XTC_E_NOSYS`), so an engine process that crashes there leaves no dump in the log, and an
-access violation ends it before its `EP_STARTED` reaches the server, so the next process is
-given the job too (the "died twice" 503 below).
+`XTC_E_NOSYS`), so an engine process that crashes there leaves no dump in the log. (Until row
+2-50 an access violation there could also end it before its `EP_STARTED` reached the server,
+so the next process was given the job too; section 3 says what stops that.)
 
 **Removed** in the last commit (section 9), once the new transport passes everything the old
 one did:
