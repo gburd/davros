@@ -211,7 +211,7 @@ static void test_layers_by_ram(void) {
 
 /* ── Recovery ─────────────────────────────────────────────────────────── */
 
-enum { FW_DIM = 4, FW_VOCAB = 8, FW_SEQ = 80, FW_MAX_SEEN = 80 };
+enum { FW_DIM = 4, FW_VOCAB = 8, FW_SEQ = 96, FW_MAX_SEEN = 96 };
 
 /* A worker for layers 0-2 of a 2-layer model: answers INFO, and each FORWARD
  * at pos with x * 2 + pos. On its first connection it drops the socket when
@@ -473,6 +473,9 @@ static void test_wire_formats(void) {
 /* ── FORWARD_ROWS (ROADMAP 3.13) ──────────────────────────────────────── */
 
 enum { PF_N = 70 };   /* several frames: 16 rows, then as dist_prefill sizes them */
+/* More rows than three chunks can carry (4, then at most 4 times the last, then at most
+ * RPC_ROWS_MAX): a prompt this long has a fourth chunk however the first three are sized. */
+enum { PF_STOP_N = 4 + 16 + RPC_ROWS_MAX + 6 };
 
 typedef struct {
     int chunks, first[8], n[8];
@@ -490,7 +493,7 @@ static int pf_done(void *ud, int first, int n, float *logits) {
     return l->stop_after && l->chunks >= l->stop_after;
 }
 
-static int pf_tokens[PF_N];
+static int pf_tokens[PF_STOP_N];
 
 /* A fake worker for layers [l0, l1) on a fresh port, served on a thread.
  * drop_at -2: busy at the first connection (busy_first), then served.
@@ -617,9 +620,10 @@ static void test_rows_drop(void) {
  * one that stops after the third leaves the fourth's reply in flight, and
  * dist_prefill reads it before returning. Either way a one-row FORWARD
  * after it gets its own answer. The worker takes 50 ms a row, so the
- * third chunk holds about 2 s of rows (40) and a fourth is left. */
+ * third chunk holds about 2 s of rows (40), or more when a chunk before
+ * it ran late; the prompt has PF_STOP_N rows, so a fourth is always left. */
 static void test_rows_pipelined_stop(void) {
-    for (int r = 0; r < PF_N; r++) pf_tokens[r] = (r * 3 + 1) % FW_VOCAB;
+    for (int r = 0; r < PF_STOP_N; r++) pf_tokens[r] = (r * 3 + 1) % FW_VOCAB;
     for (int stop = 2; stop <= 3; stop++) {
         FakeWorker fw;
         pthread_t th;
@@ -632,7 +636,7 @@ static void test_rows_pipelined_stop(void) {
         PfLog log;
         memset(&log, 0, sizeof(log));
         log.stop_after = stop;
-        TEST_ASSERT_EQ(dist_prefill(&co.dp, &co.s, pf_tokens, 0, PF_N, 0, pf_done, &log),
+        TEST_ASSERT_EQ(dist_prefill(&co.dp, &co.s, pf_tokens, 0, PF_STOP_N, 0, pf_done, &log),
                        TN_OK, "the caller stops after a chunk");
         TEST_ASSERT_EQ(log.chunks, stop, "the chunks up to it reported");
         const int q = log.first[stop - 1] + log.n[stop - 1];   /* the next position to run */
@@ -645,7 +649,7 @@ static void test_rows_pipelined_stop(void) {
         /* The chunks reported, the one in flight when the caller stopped
          * (none after the second), then position q again. */
         const int seen_ok = stop == 2 ? fw.n_seen == q + 1 : fw.n_seen >= q + 2;
-        TEST_ASSERT(q < PF_N && seen_ok && fw.seen_pos[fw.n_seen - 1] == q,
+        TEST_ASSERT(q < PF_STOP_N && seen_ok && fw.seen_pos[fw.n_seen - 1] == q,
                     stop == 2 ? "the worker saw the two chunks, then position q"
                               : "the worker saw the fourth chunk, then position q again");
     }

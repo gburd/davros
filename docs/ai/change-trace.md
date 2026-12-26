@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_tensor_rpc: a sleep that fits a 32-bit long, and a prompt that always leaves a fourth chunk (wip/w9-small8, row 1-109)
+
+- What, in two commits: (1) tests/test_tensor_rpc.c's fake worker computes a frame's cost in
+  milliseconds, then splits it into seconds and nanoseconds; it was (long)k * row_ms * 1000000L.
+  (2) test_rows_pipelined_stop sends PF_STOP_N = 4 + 16 + RPC_ROWS_MAX + 6 = 90 rows, not 70
+  (FW_SEQ and FW_MAX_SEEN 80 -> 96).
+- Why (1): long has 32 bits on Windows. From 43 rows at 50 ms a row, or 22 at 100 ms, the
+  product is negative, the nanosleep shim hands Sleep() about 4.29e9 ms, and the fake worker
+  sleeps 49.7 days while the coordinator waits for its reply: a hang at 0 CPU (3 of 18, 1 of
+  10 and 1 of 12 runs of ctest -j 4 on the Windows builder). Chunk sizes come from measured
+  time; the usual ones (39 and 19 rows) sit just under the two limits.
+- Why (2): with the hang gone, the same late start showed the next premise. A first chunk 300
+  ms late makes the third chunk 51 rows, the whole rest of a 70-row prompt, so the "fourth
+  chunk" the test stops before does not exist: its check fails and it reads pf_tokens[70], one
+  past the array (UBSan on Linux says so). Three chunks carry at most 4 + 16 + 64 rows; 90
+  always leaves a fourth.
+- Tests: Windows builder, MSVC, the first chunk 300 ms late: the old line hangs 3 of 3 (killed
+  at 90 s); with (1) 3 of 3 end, at 158/159 on the fourth-chunk check. c7i, gcc and clang ASan,
+  0 warnings: 159/159 in 5 runs each; with the late chunk, 70 rows die in UBSan 3 of 3 and 90
+  rows pass 3 of 3.
+- Affected: tests/test_tensor_rpc.c. The product's RPC path did what it should in both.
+
 ### 2026-12-26: test_moe zeroes its MoEConfig before setting five fields (wip/w9-small8, row 1-110)
 
 - What: tests/test_moe.c, test_moe_ffn_output_finite: memset(&mc, 0, sizeof(mc)) before the five
