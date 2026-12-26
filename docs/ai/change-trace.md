@@ -1,8 +1,35 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-26: an MLA model's split KV no longer hands kv_store a table at address 0 (wip/w9-mlasplit, row 5-325)
+
+- What: kv_arg() (src/gpu/vk_model.c) gives every KV array its row of kv_tab once the KV is in
+  several buffers, a row of zeros for an array the cache does not have (V with MLA, the scales
+  unless 8-bit), and record_mla() passes kv_arg(m, 1) for V where it passed 0. With one buffer
+  both still give 0. No shader changed: kv_store.comp reads 0 from the row and skips the V
+  write, as it did for vc 0.
+- Why: since row 5-283, kv_store.comp forms V's buffer as `p.vc != 0 ? kv_buf(p.vc, blk,
+  KV_SPLIT) : 0`, and kv_buf() loads from a table when KV_SPLIT is not 0. llvmpipe runs a short
+  branch side without a jump and emits a load whose address is the same for every invocation
+  with no mask (Mesa's lp_should_flatten_cf_list() and visit_load_global()), so with MLA's vc 0
+  it read the table at address 0: SIGSEGV on the first forward of any MLA model whose KV was
+  split (`DAVROS_VK_MAX_BUFFER`, or a KV past the device's largest buffer). The SPIR-V keeps
+  the branch. It crashes where llvmpipe compiles for a CPU without AVX-512 (arnold; a c7i
+  under `GALLIUM_OVERRIDE_CPU_CAPS=avx`), on Mesa 25.2.8 and 26.3.2 alike; with AVX-512, and
+  on the UHD 630, master gave the unsplit reply. The same fault as attn.comp's row map
+  (mistakes.md, 2026-11-20).
+- Tests: part 23b of test_vk_model on the MLA tiny (tools/mktiny_mla.py). The part had two
+  expectations that no MLA model could meet: its block size halved a position's bytes (MLA's
+  one row is K alone, so it counted 8 buffers for 4), and it asked kv_read and kv_write of a
+  part that refuses the export (part 19). Planted on a c7i, Fedora 44's Mesa 26.3.2 in podman
+  with `GALLIUM_OVERRIDE_CPU_CAPS=avx`: master's vk_model.c under the new test dies with
+  SIGSEGV at part 23b's first split model, and the CLI exits 139 at 1, 2 and 4 blocks a
+  buffer; with the change the test prints its result line (510/512, the two near-tie lines of
+  row 1-103) with gcc and clang, and the CLI gives the unsplit reply. SmolLM2 F16 674/674 and
+  Q8_0 1090/1090 there.
 
 ### 2026-12-26: an engine process's crashing job is never run again (wip/w9-xtc1225-s2, row 2-50)
 

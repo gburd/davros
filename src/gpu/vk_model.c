@@ -2594,10 +2594,11 @@ static VkBuf *kv_buf_at(const VkModel *m, int a, int i) {
 }
 
 /* What the KV shaders take for array a: the buffer's address when the KV is one buffer,
- * else the address of its buffers' addresses (kv_tab's row a); 0 for an array the cache
- * does not have (V with MLA, the scales unless 8-bit). */
+ * else the address of its buffers' addresses (kv_tab's row a). An array the cache does not
+ * have (V with MLA, the scales unless 8-bit) is 0 as one buffer and a row of zeros as
+ * several: never a table at address 0, which llvmpipe reads even where the shader tests the
+ * argument first (kv_store.comp's vc). */
 static uint64_t kv_arg(const VkModel *m, int a) {
-    if (!kv_buf_at(m, a, 0)) return 0;
     if (m->kv_nb == 1) return vk_buf_addr(kv_buf_at(m, a, 0));
     return vk_buf_addr(m->kv_tab) + (uint64_t)a * (uint64_t)m->kv_nb * 8u;
 }
@@ -4894,7 +4895,7 @@ static void record_mla(VkModel *m, const Layer *y, int n, uint64_t pos_addr,
     vk_dispatch(m->vk, m->p_rope, &ro, (uint32_t)n, 1, 1);
     vk_barrier(m->vk);
     /* Step 3: the cache row [c | k_pe] at each row's position. */
-    PKv pk = { vk_buf_addr(m->mla_in), vk_buf_addr(m->mla_in), kv_arg(m, 0), 0,
+    PKv pk = { vk_buf_addr(m->mla_in), vk_buf_addr(m->mla_in), kv_arg(m, 0), kv_arg(m, 1),
                pos_addr, tbl_addr(m, slot_addr), (uint32_t)n, 1u, (uint32_t)kw,
                (uint32_t)m->max_seq, (uint32_t)y->kv_ofs, (uint32_t)m->pos_elems, 0, 0 };
     vk_dispatch(m->vk, m->p_kv, &pk, (uint32_t)n, 1, 1);

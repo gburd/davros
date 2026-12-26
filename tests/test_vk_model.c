@@ -2745,10 +2745,12 @@ static void part23b_kv_split(LoadedModel *M) {
     static const int kinds[2] = { VK_KV_DEFAULT, VK_KV_Q8 };
     for (int ki = 0; ki < 2; ki++) {
         const int kvt = kinds[ki];
-        /* A K block's bytes: half a position's K and V, for DV_KV_BLOCK positions (the
+        /* A K block's bytes: half a position's K and V (all of it with MLA, whose one row is
+         * K alone), for DV_KV_BLOCK positions (the
          * 8-bit cache's scales are in their own, smaller buffers). */
         const size_t blk = vk_model_kv_bytes_per_pos(&M->config, &M->moe_config, 0,
-                                                     M->config.n_layers, kvt) / 2 * DV_KV_BLOCK;
+                                                     M->config.n_layers, kvt) /
+                           (M->moe_config.has_mla ? 1 : 2) * DV_KV_BLOCK;
         char lim[32];
         snprintf(lim, sizeof(lim), "%zu", 4 * blk + blk / 2);
         VkCtx *vl = open_limited(lim, NULL, err, sizeof(err));
@@ -2817,11 +2819,13 @@ static void part23b_kv_split(LoadedModel *M) {
             vk_model_free(g[0]);
             vk_model_free(g[1]);
         }
-        {
+        if (!M->moe_config.has_linear_attn && !M->moe_config.has_mla &&
+            !M->moe_config.sconv_layers) {
             /* kv_read and kv_write (vk_runs_io's runs over several buffers): a fixed-table
              * model of 2 slots x 128 positions has the same 16 blocks, slot 1's 40-position
              * prompt in blocks 8-10 (buffer 2). Its read must equal the one-buffer model's;
-             * written into slot 0 (buffers 0 and 1) it must read back the same. */
+             * written into slot 0 (buffers 0 and 1) it must read back the same. Not for a
+             * part that refuses the per-position export (part 19). */
             VkModel *f[2];
             for (int k = 0; k < 2; k++) {
                 f[k] = vk_model_create_split(k ? vl : vk, &M->config, &M->weights,

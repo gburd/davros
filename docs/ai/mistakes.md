@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-26.
 
+### 2026-12-26 — A guarded table load crashed llvmpipe again, and an AVX-512 host hid it (row 5-325)
+
+- Row 5-283 put kv_buf() (a table load when the KV is split) behind `p.vc != 0 ? ... : 0` in
+  kv_store.comp. MLA passes vc 0, and llvmpipe ran the load: the fault of 2026-11-20 (below),
+  whose rule the change broke. Every MLA model with a split KV crashed on arnold's llvmpipe.
+- No gate saw it: none runs test_vk_model on an MLA model, part 23b could not pass on one (two
+  wrong expectations), and llvmpipe on a c7i (AVX-512) does not crash. A worker then read
+  "Mesa 25.2.8 does not crash" off that c7i; the same Mesa crashes once AVX-512 is off.
+- **Rule:** a shader argument that may be absent is never 0 where the shader can form a load
+  from it: the host passes a valid address (kv_arg()'s row of zeros) or the shader selects one.
+  To see what llvmpipe does on a CPU without AVX-512 from a host that has it, run with
+  `GALLIUM_OVERRIDE_CPU_CAPS=avx` (check with `GALLIUM_DUMP_CPU=1`: "avx2" is not a value it
+  knows and leaves the caps native). A new model family's Vulkan paths run test_vk_model on
+  that family's tiny model on such a llvmpipe before the merge.
+
 ### 2026-12-26 — Two --isolate-engine checks were merged that no run could pass (rows 2-47, 2-48)
 
 - **b82913901 moved the engine into the child and rewrote two e2e checks for it** (a lost GPU
