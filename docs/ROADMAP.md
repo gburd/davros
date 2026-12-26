@@ -682,6 +682,17 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
    ([report](reports/gpu-paged-kv-2026-12-22.md)). Open: paged KV with `--kv-disk-dir`, in data
    mode, through `--isolate-engine`'s proxy, for tensor-parallel parts and for Qwen4's indexer
    keys; the device draft's KV in blocks (3-141).)
+   (**2026-12-25**, row 3-147: the default `--placement auto` pages too. With a model that fits
+   the GPU whole it makes the part in blocks, probes that part, and keeps it when the GPU alone
+   serves. Data mode still keeps each request's whole context: the part is made again with the
+   fixed table when the probe picks data, and at once when the cached decision is data. On an
+   A10G, Qwen3-4B Q8_0 at `--parallel 16`, the default start holds 122,672 positions on CUDA
+   and 126,160 on Vulkan, as `--placement single` does, where it held 16 x 7424 and 16 x 7680;
+   it reaches /health in 21 s against 47 s on CUDA (the probe is shorter) and 3 to 5 s with
+   `--placement single`, which does not probe. Decode at 16 requests was already equal to
+   `--placement single`'s on that card and still is (0.9996x), so the gain there is capacity.
+   Not re-measured: thor's 1.104x at 16 requests for 3-13, which the default start should now
+   reach.)
    (**2026-12-25**, row 5-283: a Vulkan part's KV can pass a device's largest buffer at a model's
    default context with several slots (llvmpipe and NVK allocate 2 GiB at most; the UHD 630 and
    the Arc 140V make buffers of 4 GiB at most). The KV now splits into several buffers at the
