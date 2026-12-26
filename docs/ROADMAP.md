@@ -474,6 +474,12 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     measured 10x slower (no spin phase, a mutex and condvar per arrival): libxtc 21.1. Quiet
     decode on floki, 6 rounds: 4 threads master 25.32 against 25.62 tok/s, 8 threads 29.09
     against 30.44. BitNet b1.58 2B decode 11.68 to 16.17 tok/s at 8 threads on floki.)
+    (**2026-12-26**: with libxtc v2026.12.25 one pool thread that keeps losing its core shortens
+    every thread's poll (`contended_pool`; libxtc report 43), as 2.6 did. On a Xeon 8488C,
+    SmolLM2-1.7B Q8_0 decode against the per-thread form: +1.1% with a busy loop on one of 8
+    pool cores (24 rounds) and +2.5% with one on each of the eight (8 rounds); no difference
+    shown on a quiet host or with a 2 ms stray burst, at about 1% resolution. One untuned EC2
+    host; not measured while serving.)
 11. **Pinning and NUMA through libxtc.** Device and pool threads placed with
     `xtc_numa_node_of_cpu` and libxtc's thread affinity (`__os_thread_set_affinity` exists in
     the uninstalled `os_thread.h`; ask for a public call alongside U6); one engine per node for
@@ -528,8 +534,9 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     instead of 2.08 GB and is up in 12 s instead of 26; for an encoder or a reranker it reads the
     heads its requests need from the header too (a gte-reranker Q8_0 server holds 15 MB instead of
     166 MB; row 2-44), and it takes each model's context from the engine process (row 2-43). A call
-    made while no engine process serves gets an answer at once, `/ready` is 503 once the engine
-    process has sent nothing for 10 s, which covers a core being written, and an unloaded served
+    made while no engine process serves gets an answer at once, `/ready` is 503 from an engine
+    process's crash (its channel's end, before its core is written: 13 ms after the failing
+    request against 10 s, row 2-41) and while it has sent nothing for 10 s, and an unloaded served
     model's shell is freed only once the link no longer serves it, across an engine process's
     restart too (row 2-42, a use-after-free).)
     (**2026-12-23**,
@@ -1137,6 +1144,12 @@ to follow.
    same libxtc and the same two changes, before their rebase onto rows 1-97, 2-47 and 2-48;
    a rerun on the merged commits is owed. FreeBSD's ports gcc14 needs ASLR off and
    `-lexecinfo` (row 4-53).)
+   (**2026-12-26**: the illumos rerun on the merged commits passed: gcc 15.3 and clang 23
+   release at 0 warnings, `gmake test` 175 binaries with each, `e2e_engine_process` 88 checks.
+   Row 4-53: with a FreeBSD compiler that is not clang, `gmake debug` and `gmake test` run their
+   sanitizer builds with ASLR off (proccontrol), which gcc's libasan needs there; the gcc14 build
+   still stops at the link on `backtrace_symbols_fd` (libxtc report 65), and davros adds no
+   `-lexecinfo`. FreeBSD has no dependable run of today's merges: its one host faults (4-68).)
    (**2026-12-26**, row 4-63: `--isolate-engine` starts on FreeBSD. Its engine process runs
    `davros_main()` on a thread, and that function's frame was 4.67 MB (four model headers of
    1.5 MB each, by value), more than the 2 MB a thread gets there: the engine process died
@@ -1202,6 +1215,15 @@ to follow.
    against 44.9, prefill 147 against 202, c16 36.9 against 49.4. Open: Q4_K_M prefill and
    serving against llama.cpp on wini, the SIGTERM e2e checks under Git Bash (TerminateProcess),
    CUDA on Windows.)
+   (**2026-12-26**, rows 1-100, 1-96, 1-108, 1-109, 1-111, 4-52, 2-37: Windows ctest was failing
+   in more than half of its runs on a Windows Server 2022 builder: with MSVC 18 of 30 runs had
+   a failed test, with clang-cl 21 of 30, from tests that depended on timing, on a 32-bit
+   `long` or on a shared temporary directory. With the tests fixed, 0 of 30 with each; no
+   product code changed for those. On Windows `--expert-stream` waited 2 s a layer and then
+   took its experts from the mapping; with libxtc v2026.12.25 it reads them (4-52), and says
+   that its reads are buffered there. A crash on Windows leaves libxtc's dump, which the e2e
+   now requires (2-37). Row 1-110: a test read an uninitialised struct, which FreeBSD's gcc
+   14 showed.)
    (**2026-11-25, FreeBSD**: Vulkan on the nuc's Radeon Vega M (Mesa RADV) builds with plain
    `gmake VULKAN=1`; test_vk_ops, test_vk_model, the server and e2e_gpu_split pass; 1.7B decode
    GPU 34.4 / CPU 14.3 tok/s on Q8_0 and 40.1 / 24.2 on Q4_K_M. The engine waits for the GPU on
