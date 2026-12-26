@@ -236,11 +236,24 @@ relies on would change: a child's death would no longer end the proc that reques
 (`on_child_death()` drops the open calls for that reason); each frame to the child would take
 a hop and a copy through the body's mailbox, where a full mailbox refuses the send instead of
 parking the sender; and the app's drain would reach the body and the router separately.
-libxtc v2026.12.21 added `notify_down` (report 56), so `recv_to` now learns that it has seen a
-dead incarnation's last frame, but it still cannot learn the next incarnation's pid before
-that incarnation's frames arrive (report 59). So the link keeps one incarnation per child and
-calls the body's three primitives itself (`xtc_xproc_spawn_entry`, `xtc_xproc_recv_from`,
-`xtc_xproc_monitor`) plus an exit hook that destroys the child.
+libxtc v2026.12.21 added `notify_down` (report 56) and v2026.12.25 `notify_up` and
+`notify_end` (reports 59 and 63), so `recv_to` now sees, per incarnation, the pid its frames
+will come from, the frames, the channel's end and the DOWN, in that order. That answers the
+one thing the reports asked for, and row 2-21 looked at the body again with it (2026-12-26).
+It still does not replace code here. The body owns the child's handle, so the link could no
+longer write to the channel with `xtc_xproc_send`, which parks the sender while the socket is
+full; every frame would go through the body's mailbox and `forward`, one more copy and hop.
+The handle is also the only source of the child's OS pid (`xtc_xproc_os_pid`), which the
+"engine process started (pid N)" line prints and `tests/e2e_engine_process.sh` reads. And
+the simulator drives the link through `engine_link_ops_t` with children that are procs
+(`tests/dst/engine.c`), while the body starts a real process, so the `start`, `send` and
+`stop` seam stays whatever is behind it. What the body would take over is the 38 lines of
+`parent_start()`, `parent_stop()` and `destroy_on_pool()` in `engine_child.c`; in their place
+the link would fill a spec, spawn the body, wait for its start notice (`start` returns the
+frames' pid) and tell a spawn that failed from a child that died, which is no fewer. So the
+link keeps one incarnation per child and calls the body's primitives itself
+(`xtc_xproc_spawn_entry`, `xtc_xproc_notify_end`, `xtc_xproc_recv_from`, `xtc_xproc_monitor`)
+plus an exit hook that destroys the child.
 
 **A child that dies.** The DOWN reaches the link after every frame the child sent (section
 2), so the link's table is complete when it acts:

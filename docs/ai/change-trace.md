@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: xtc_xproc_child_body is not adopted for the engine link (wip/w9-xtc1225-s3, row 2-21)
+
+- What: docs only. engine-process.md section 2 said the link cannot use libxtc's supervised
+  process child because recv_to cannot learn an incarnation's pid before its frames (report
+  59). libxtc v2026.12.25 answers that (notify_up, and notify_end for report 63), so the
+  paragraph now gives the reasons that remain.
+- Why not adopted: the body owns the child's handle, so the link could not write with
+  xtc_xproc_send (which parks on a full socket) and every frame would take the body's mailbox
+  and `forward`; the handle is the only source of the child's OS pid, which the "engine
+  process started (pid N)" line prints and e2e_engine_process reads; and the simulator drives
+  the link through engine_link_ops_t with children that are procs, so the start/send/stop seam
+  stays. It would replace the 38 lines of parent_start(), parent_stop() and
+  destroy_on_pool() with a spec, a body spawn and a wait for the start notice: no fewer.
+- Affected: docs/design/engine-process.md.
+
 ### 2026-12-26: --expert-stream on Windows reads its experts, buffered (wip/w9-xtc1225-s3, row 4-52)
 
 - What: moe_stream_attach no longer warns on Windows that the expert reads hang, and
