@@ -47,7 +47,7 @@ Installer options, manual install and `davros config` (saved settings):
 From source, davros builds and passes its tests on Linux (x86-64, aarch64, and riscv64 with
 vector kernels), FreeBSD 15 (clang, `gmake`; Vulkan through Mesa), illumos (gcc or clang, `gmake`;
 the CPU engine: it builds, serves and, with `--isolate-engine`, restarts a crashed engine
-process, where a crash costs two restarts and one more failed request, row 2-50), and
+process), and
 Windows (MSVC with CMake; Vulkan on Intel Arc, CUDA on NVIDIA, and `--quantize` writes the same
 bytes as on Linux), and macOS on Apple silicon (CPU only; no Metal yet). Details:
 [docs/reports/platforms-2026-11-24.md](docs/reports/platforms-2026-11-24.md).

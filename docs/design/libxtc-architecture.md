@@ -804,7 +804,7 @@ dependency on `generation_mutex` (`http_server.c:610`).
 
 - **Submodule** `third_party/libxtc` (codeberg `gregburd/libxtc`), pinned at tag `v2.1.2` when
   this was written and at `v2026.12.25` (ABI level 3.0.0, a development release of libxtc's 3
-  line) since 2026-12-25. Initialized without `--recursive`: libxtc's `examples/` submodule is
+  line) since 2026-12-26. Initialized without `--recursive`: libxtc's `examples/` submodule is
   not needed, and configure says so and skips those tests.
 - **libxtc 3.0's outcome codes.** Every timed wait returns `XTC_E_TIMEDOUT` when it runs out
   (2.x returned `XTC_E_AGAIN` from most of them), and `XTC_E_AGAIN` means only "would block
