@@ -39,6 +39,18 @@
  * 1 s (+4.0%, every round). On the quiet host every arm read
  * 46.42-46.49, as did every arm with a 2 ms burst on CPU 3 every 1.1 s
  * (the stray the trigger must not mistake for a competitor).
+ *
+ * Pool-wide (TP_CONTENDED_WIDE; xtc_par's contended_pool, libxtc
+ * v2026.12.25): one thread's arming opens every thread's window, as 2.6's
+ * did, and each thread still renews its own. A pinned pool ignores it.
+ * The same host and decode against the per-thread lease (256 tokens,
+ * interleaved rounds, paired medians): a busy loop on CPU 3 +1.1% (24
+ * rounds, the fastest arm in 19); a busy loop on each of the pool's
+ * eight CPUs +2.5% (8 rounds, the fastest in all 8); the quiet host +0.6%
+ * and the 2 ms stray -0.2%, both inside the spread of two runs of one
+ * build (16 and 24 rounds). libxtc measured +3.9% for the busy core on a
+ * bare-metal host, and a loss on its own bench with every CPU busy,
+ * which this decode does not show.
  */
 
 /* Chunks per participant: more lets the others absorb a slow thread's
@@ -51,6 +63,10 @@
  * (A/B aid), which takes xtc_par's meaning of contended_ns: below 0 the
  * window is off, 0 is libxtc's default (a 50 ms lease), above 0 the length. */
 #define TP_CONTENDED_MS 1000
+/* 1: one thread's arming opens every thread's window (xtc_par's
+ * contended_pool). Overridable with DAVROS_POOL_CONTENDED_WIDE (A/B aid):
+ * 0 keeps each thread's window its own. */
+#define TP_CONTENDED_WIDE 1
 
 /* A positive integer from the environment, else `def`. */
 static int env_int(const char *name, int def) {
@@ -88,6 +104,7 @@ ThreadPool *threadpool_create_ex(int n, const int *cpus) {
     o.chunks_per_worker = tp_chunks_per_thread();
     const char *ce = getenv("DAVROS_POOL_CONTENDED_MS");
     o.contended_ns = (int64_t)(ce && *ce ? atoi(ce) : TP_CONTENDED_MS) * 1000000;
+    o.contended_pool = env_int("DAVROS_POOL_CONTENDED_WIDE", TP_CONTENDED_WIDE) != 0;
     o.name = "simd";
     if (xtc_par_create(&o, &tp->par) != XTC_OK) {
         free(tp);

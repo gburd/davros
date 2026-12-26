@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: the SIMD pool's contended window is pool-wide (wip/w9-xtc1225-s3, libxtc report 43)
+
+- What: threadpool_create_ex() sets xtc_par_opts_t.contended_pool (TP_CONTENDED_WIDE 1;
+  DAVROS_POOL_CONTENDED_WIDE=0 turns it off, an A/B aid): one pool thread's arming opens every
+  thread's 1 s window, as libxtc 2.6's window did. Pinned pools (--engines N) ignore it.
+- Why: libxtc 2.7 made the window a per-thread lease, which cost an unpinned pool part of the
+  gain on a shared core (report 43); v2026.12.25 offers the pool-wide form as the caller's
+  choice. Measured in davros on a c7i.4xlarge (a shared guest), SmolLM2-1.7B Q8_0 decode of
+  256 tokens, 8 threads on CPUs 0-7, against the per-thread lease, paired per round: a busy
+  loop on CPU 3 +1.11% [95% +0.51, +1.61] (24 rounds); the same binary with the switch on
+  against off +1.66% [-0.71, +2.61] (12 rounds); a busy loop on every pool CPU +2.48%
+  [+0.74, +3.76] (8 rounds); on CPUs 0-3 -0.34% [-1.45, +0.91]; four bursty processes +1.02%
+  [+0.24, +3.24]; quiet +0.62% [-0.30, +1.36] (16 rounds) and a 2 ms stray every 1.1 s
+  -0.23% [-1.05, +0.92] (24 rounds), both within two runs of one build.
+- Not shown: serving, any other host or model, a layout shuffle; libxtc's +3.85% (bare metal)
+  is three times this gain, and the loss its bench shows with every CPU busy does not appear.
+- Affected: src/threading/thread_pool.c, CHANGELOG.md.
+
 ### 2026-12-26: xtc_xproc_child_body is not adopted for the engine link (wip/w9-xtc1225-s3, row 2-21)
 
 - What: docs only. engine-process.md section 2 said the link cannot use libxtc's supervised
