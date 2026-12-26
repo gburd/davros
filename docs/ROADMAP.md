@@ -1076,6 +1076,18 @@ to follow.
    report 62). With that patched locally, `gmake test` passes 175 binaries on illumos with gcc
    15.3 and clang 23, and on FreeBSD 15.1 with clang 19; FreeBSD's ports gcc14 needs ASLR off
    and `-lexecinfo` (row 4-53).)
+   (**2026-12-26**, row 4-63: `--isolate-engine` starts on FreeBSD. Its engine process runs
+   `davros_main()` on a thread, and that function's frame was 4.67 MB (four model headers of
+   1.5 MB each, by value), more than the 2 MB a thread gets there: the engine process died
+   before it loaded the model, and on Linux `davros --version` died under `ulimit -s 4096`.
+   Those objects are static now and the frame is 24,960 bytes with gcc and 16,840 with clang;
+   the build warns when `davros_main`'s frame passes 64 KiB, and the engine process's thread
+   asks for 8 MiB whatever the host's default. On FreeBSD 15.1 `e2e_engine_process` passes 71
+   checks where the server on the commit before exits before it is ready; on Linux a prompt
+   run and the server work down to `ulimit -s 256`. illumos has the same 2 MB default and
+   waits for the libxtc bump before it builds at all (row 4-51). Open, row 4-66: six functions
+   off the engine process's path still keep a 1.5 MB header on the stack (`davros fit`,
+   `--quantize`, the imatrix pass, and a served model's load in the server process).)
 3. Windows: the thread pool, sockets and process spawn through libxtc (it builds with MinGW
    and MSVC), the console-control shutdown path, and a `CreateProcess` agent sandbox. Hosts:
    wina and wini. (M–L)
