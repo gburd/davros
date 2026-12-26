@@ -252,8 +252,9 @@ static int fake_rows(FakeWorker *fw, int c, const RpcHeader *h, float *buf) {
     memcpy(&k, buf, sizeof(k));
     if (fw->drop_at >= h->arg && fw->drop_at < h->arg + (int)k) return 1;
     if (fw->row_ms > 0) {
-        struct timespec ts = { 0, (long)k * fw->row_ms * 1000000L };
-        while (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        /* In ms first: k * row_ms * 1e6 ns does not fit a 32-bit long (Windows) from 2.15 s. */
+        const long ms = (long)k * fw->row_ms;
+        struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
         nanosleep(&ts, NULL);
     }
     for (uint32_t r = 0; r < k; r++) {
