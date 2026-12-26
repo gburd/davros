@@ -24,11 +24,17 @@ set -eu
 }
 fmt=$1
 ver=$2
-case $ver in
-*-*) base=${ver%%-*} pre=${ver#*-} ;;
-*) base=$ver pre= ;;
+# The packages' version forms, as build-pkg.sh writes them (the same rule).
+snap=$(printf '%s\n' "$ver" | sed -n 's/^.*-\([0-9][0-9]*\)-g\([0-9a-f][0-9a-f]*\)$/\1.g\2/p')
+rel=$ver
+[ -z "$snap" ] || rel=${ver%-*-g*}
+case $rel in
+*-*) base=${rel%%-*} pre=${rel#*-} ;;
+*) base=$rel pre= ;;
 esac
-tilde=$base${pre:+~$pre}
+tilde=$base${pre:+~$pre}${snap:++$snap}
+apkver=$base${pre:+_$pre}${snap:+_git${snap%%.*}}
+archver=$base$pre${snap:+.r$snap}
 
 fail() {
     echo "CHECK FAIL $fmt: $*"
@@ -166,7 +172,7 @@ rpm)
     check_removed
     ;;
 apk)
-    apk add --no-cache --allow-untrusted /out/davros-"$base${pre:+_$pre}"-r0.apk \
+    apk add --no-cache --allow-untrusted /out/davros-"$apkver"-r0.apk \
         >/tmp/install.log 2>&1 || fail "apk add: $(tail -n 2 /tmp/install.log)"
     check_binary /usr/bin/davros 1
     apk del davros >/dev/null
@@ -174,7 +180,7 @@ apk)
     ;;
 arch)
     pacman -Sy --noconfirm >/dev/null
-    pacman -U --noconfirm /out/davros-"$base$pre"-1-x86_64.pkg.tar.zst >/tmp/install.log 2>&1 ||
+    pacman -U --noconfirm /out/davros-"$archver"-1-x86_64.pkg.tar.zst >/tmp/install.log 2>&1 ||
         fail "pacman -U: $(tail -n 2 /tmp/install.log)"
     check_binary /usr/bin/davros 1
     pacman -R --noconfirm davros >/dev/null

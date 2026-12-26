@@ -775,6 +775,20 @@ DIST_BASELINE_TUS := core/isa_need math/gemm_tiled_neon multimodal/vision_encode
                      multimodal/vision_projector
 DIST_ISA_MACROS := TN_HAS_(AVX2|AVX512[A-Z0-9]*|AVXVNNI)|__(AVX2|AVX512[A-Z0-9]*|F16C|FMA)__
 DIST_ISA_GUARD := ^[[:space:]]*\#[[:space:]]*(el)?if.*($(DIST_ISA_MACROS))
+# The packages' version forms (tools/release/build-pkg.sh): a tag's names as
+# they have always been, and a commit past its tag in a form each format
+# accepts and sorts above the tag.
+check-pkg-versions:
+	@ok=1; chk() { got=$$(sh tools/release/build-pkg.sh versions "$$1"); \
+	    [ "$$got" = "$$2" ] || { echo "check-pkg-versions: $$1 -> '$$got', want '$$2'"; ok=0; }; }; \
+	 chk 1.0.0 "1.0.0 1.0.0 1.0.0"; \
+	 chk 1.0.0-rc1 "1.0.0~rc1 1.0.0_rc1 1.0.0rc1"; \
+	 chk 0.2.0-2216-g25ca304a0b12 \
+	     "0.2.0+2216.g25ca304a0b12 0.2.0_git2216 0.2.0.r2216.g25ca304a0b12"; \
+	 chk 1.0.0-rc1-5-g0123456789ab \
+	     "1.0.0~rc1+5.g0123456789ab 1.0.0_rc1_git5 1.0.0rc1.r5.g0123456789ab"; \
+	 [ $$ok = 1 ] && echo "check-pkg-versions: ok"
+
 check-dist-isa:
 	@[ -n "$(ISA_AVX2)" ] || { echo "check-dist-isa: not an x86-64 build, skipped"; exit 0; }; \
 	 tus=$$(find src -name '*.c' ! -path 'src/gpu/*' ! -path 'src/cuda/*' ! -path 'src/ov/*' \
@@ -1004,7 +1018,7 @@ test-packed: build/tests/test_packed_weights
 # release flags -- so only the test drivers ran under ASan/UBSan, never the
 # engine code they exercise. Sharing the `debug` variant means the usual
 # release -> test -> debug sequence still rebuilds only once.
-test: check-contract check-dist-isa
+test: check-contract check-dist-isa check-pkg-versions
 	$(call ensure_variant,debug)
 	$(MAKE) CFLAGS="$(CFLAGS_DEBUG)" CXXFLAGS="$(CXXFLAGS_DEBUG)" \
 	        LDFLAGS="$(LDFLAGS) $(SAN)" run-tests
@@ -1147,7 +1161,7 @@ $(DST_BUILD)/kvstore_bug%: tests/dst/kvstore.c $(DST_KV_SRCS) $(XTC_SIM_LIB) FOR
 	    $(foreach src,tests/dst/kvstore.c $(DST_KV_SRCS),$@.o.d/$(subst /,_,$(src)).o) \
 	    $(DST_KV_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
 
-.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval check-contract check-dist-isa
+.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval check-contract check-dist-isa check-pkg-versions
 FORCE_DST_OBJS:
 	@$(MAKE) --no-print-directory test-objs >/dev/null
 

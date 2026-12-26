@@ -17,7 +17,12 @@
 #
 # <version> drops the tag's v ("1.0.0", "1.0.0-rc1").  The distro version
 # forms put a pre-release below its release: 1.0.0~rc1 (deb, rpm), 1.0.0_rc1
-# (apk), 1.0.0rc1 (Arch).  Every package builds `make dist VULKAN=1
+# (apk), 1.0.0rc1 (Arch).  A commit past its tag (git describe's
+# "0.2.0-2216-g25ca304a0b12", a dry run before the tag exists) sorts above
+# the tag: 0.2.0+2216.g25ca304a0b12 (deb, rpm), 0.2.0_git2216 (apk, whose
+# grammar has no place for the hash), 0.2.0.r2216.g25ca304a0b12 (Arch).
+# `build-pkg.sh versions <version>` prints the three forms and builds
+# nothing (make check-pkg-versions).  Every package builds `make dist VULKAN=1
 # DIST_TLS=1`: the portable binary, the distro's OpenSSL for --tls-cert, and
 # davros-vulkan.so beside the binary in /usr/lib/davros.
 set -eu
@@ -29,6 +34,24 @@ set -eu
 fmt=$1
 ver=$2
 jobs=${3:-4}
+
+# The version's parts, <base>[-<pre>][-<n>-g<hash>], in each grammar.  NB:
+# check-pkg.sh names the packages by the same rule; change both together.
+snap=$(printf '%s\n' "$ver" | sed -n 's/^.*-\([0-9][0-9]*\)-g\([0-9a-f][0-9a-f]*\)$/\1.g\2/p')
+rel=$ver
+[ -z "$snap" ] || rel=${ver%-*-g*}
+case $rel in
+*-*) base=${rel%%-*} pre=${rel#*-} ;;
+*) base=$rel pre= ;;
+esac
+tilde=$base${pre:+~$pre}${snap:++$snap}
+apkver=$base${pre:+_$pre}${snap:+_git${snap%%.*}}
+archver=$base$pre${snap:+.r$snap}
+[ "$fmt" != versions ] || {
+    echo "$tilde $apkver $archver"
+    exit 0
+}
+
 src=davros-$ver
 tarball=/out/$src.tar.xz
 [ -f "$tarball" ] || {
@@ -40,14 +63,6 @@ tarball=/out/$src.tar.xz
 : "${SOURCE_DATE_EPOCH:?build-all.sh sets SOURCE_DATE_EPOCH}"
 export SOURCE_DATE_EPOCH
 
-# The version without the pre-release separator, for each grammar.
-case $ver in
-*-*) base=${ver%%-*} pre=${ver#*-} ;;
-*) base=$ver pre= ;;
-esac
-tilde=$base${pre:+~$pre}
-apkver=$base${pre:+_$pre}
-archver=$base$pre
 sha=$(sha256sum "$tarball" | cut -d' ' -f1)
 sha512=$(sha512sum "$tarball" | cut -d' ' -f1)
 

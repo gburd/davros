@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: packages build from a commit past its tag (wip/w9-estream, row 4-65)
+
+- What: tools/release/build-pkg.sh reads a version as <base>[-<pre>][-<n>-g<hash>] (what
+  `git describe` prints between tags) and writes the distance and hash in each format's own
+  form: `0.2.0+2216.g25ca304a0b12` (deb, rpm), `0.2.0_git2216` (apk: its grammar takes
+  `_git<digits>` and no hash), `0.2.0.r2216.g25ca304a0b12` (Arch, the VCS-package form).
+  `build-pkg.sh versions <version>` prints the three and builds nothing; check-pkg.sh names
+  the packages by the same rule; `make check-pkg-versions` (part of `make test`) holds four
+  versions to their forms.
+- Why: it split the version at its first hyphen, so `0.2.0-2216-g25ca304a0` gave rpm the
+  Version `0.2.0~2216-g25ca304a0` ("Illegal char -"), and apk and Arch likewise. A release
+  is built from a tag, but every dry run before the tag is not (the rc dry run tagged its
+  clone to get past it).
+- A tag's names are unchanged: `1.0.0` and `1.0.0-rc1` give the forms they gave.
+- Ordering: `+` and `.r` sort above the tag in deb, rpm and Arch, and apk's `_git` suffix
+  sorts above the bare version, so a snapshot upgrades its tag and the next tag upgrades it.
+- Affected: tools/release/build-pkg.sh, tools/release/check-pkg.sh, Makefile,
+  packaging/README.md.
+
 ### 2026-12-26: a grammar step no longer scans a rule's alternatives (wip/w9-estream, row 1-104)
 
 - What: GbnfGrammar holds each rule's alternatives as a list (alt_start, alts: the index of

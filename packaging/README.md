@@ -29,6 +29,10 @@ The recipes are templates: `tools/release/build-pkg.sh` replaces `@VERSION@` (th
 A pre-release sorts below its release in every format: `v1.0.0-rc1` becomes `1.0.0~rc1` (deb, rpm),
 `1.0.0_rc1` (apk) and `1.0.0rc1` (Arch).  Alpine accepts only `alpha`, `beta`, `pre`, `rc` and `p`
 as the pre-release word, so a tag like `v1.0.0-test` cannot be packaged for Alpine.
+A commit past its tag (a dry run before the tag exists) sorts above the tag: `git describe`'s
+`0.2.0-2216-g25ca304a0b12` becomes `0.2.0+2216.g25ca304a0b12` (deb, rpm), `0.2.0_git2216` (apk,
+whose version grammar has no place for the hash) and `0.2.0.r2216.g25ca304a0b12` (Arch).
+`sh tools/release/build-pkg.sh versions <version>` prints the three forms.
 
 ## Not packaged
 
