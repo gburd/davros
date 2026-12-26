@@ -23,7 +23,10 @@
 #     GPU reset leaves it; row 5-132): the request gets a retryable 503,
 #     the log says to restart or use --isolate-engine, and the server exits
 #     70; under --isolate-engine the request gets the 503 and, once a new
-#     engine process is up, the next request a 200 naming Paris;
+#     engine process is up, the next request a 200 naming Paris, the reply
+#     it had before the loss, and the log has the old process's exit 70
+#     and one new process; a request queued behind the one that loses the
+#     device answers 200 from the new process;
 #   - a step in several submits (a MoE model, E2E_STEP_FAIL_MOE, default
 #     models/tinymixtral.gguf when it exists, with --cpu-moe: the host runs
 #     the experts between them) whose earlier submit the kernel cancelled
@@ -241,8 +244,10 @@ fi
 # The same under --isolate-engine: the engine process ends on a lost
 # device (as an in-process server would), a new one opens the device
 # afresh, and the server stays up.
-start_server "$TMP/iso.log" --isolate-engine
+content() { sed -n 's/.*"content":"\([^"]*\)".*/\1/p' "$1"; }
+start_server "$TMP/iso.log" --isolate-engine --queue-size 4
 ask "$TMP/iso-before" false
+cp "$TMP/iso-before.out" "$TMP/iso-first.out"
 fail_case "$TMP/iso" false 4 "$LOSTF"
 if [ "$(cat "$TMP/iso.code")" = 503 ] && grep -q '"retryable":true' "$TMP/iso.out"; then
     pass "--isolate-engine, a lost device: 503, retryable"
@@ -261,10 +266,58 @@ else
     fail "--isolate-engine, after a lost device: [$(cat "$TMP/iso-after.code")]"
     head -c 200 "$TMP/iso-after.out"
 fi
-if grep -q 'the engine process ended' "$TMP/iso.log"; then
-    pass "--isolate-engine: the server logged the engine process's end"
+if [ -n "$(content "$TMP/iso-first.out")" ] &&
+   [ "$(content "$TMP/iso-first.out")" = "$(content "$TMP/iso-after.out")" ]; then
+    pass "--isolate-engine: the new engine process's reply equals the one before the loss"
 else
-    fail "--isolate-engine: no engine-process end in the log"
+    fail "--isolate-engine: before [$(content "$TMP/iso-first.out")]" \
+        "after [$(content "$TMP/iso-after.out")]"
+fi
+if grep -q 'the engine process ended (.*exit 70' "$TMP/iso.log"; then
+    pass "--isolate-engine: the server logged the engine process's end (exit 70)"
+else
+    fail "--isolate-engine: no engine-process end with exit 70 in the log"
+fi
+# One restart, not a loop of them: the new process's device is not lost.
+starts=$(grep -c 'engine process started' "$TMP/iso.log")
+if [ "$starts" = 2 ] && grep -q 'ending the engine process for a new one' "$TMP/iso.log" &&
+   ! grep -q 'restart the server, or run it with --isolate-engine' "$TMP/iso.log"; then
+    pass "--isolate-engine: one new engine process, and no advice to use --isolate-engine"
+else
+    fail "--isolate-engine: $starts engine processes started (wanted 2), or the wrong advice"
+fi
+# A request queued behind the one that loses the device keeps its place:
+# the engine process ends holding it, and the new one runs it (no 503 to
+# retry). A streams with its end-of-text ignored, B waits for the one slot,
+# then the hook loses the device under A.
+curl -s -m 120 -N -o "$TMP/iso-run.out" -H "Content-Type: application/json" \
+    -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+    -d '{"messages":[{"role":"user","content":"Count upward from one in words."}],
+         "max_tokens":2000,"temperature":0,"stream":true,"ignore_eos":true}' &
+run_pid=$!
+for _ in $(seq 1 100); do [ -s "$TMP/iso-run.out" ] && break; sleep 0.1; done
+ask "$TMP/iso-queued" false &
+queued_pid=$!
+waiting=0
+for _ in $(seq 1 100); do
+    waiting=$(curl -s -m 10 "http://127.0.0.1:$PORT/metrics" |
+        awk '/^davros_queue_waiting /{print $2}')
+    [ "${waiting:-0}" = 1 ] && break
+    sleep 0.1
+done
+touch "$LOSTF"
+wait "$run_pid" "$queued_pid"
+if [ "${waiting:-0}" != 1 ]; then
+    fail "--isolate-engine, a queued request: it never waited (davros_queue_waiting $waiting)"
+elif [ -e "$LOSTF" ] || grep -q '\[DONE\]' "$TMP/iso-run.out"; then
+    rm -f "$LOSTF"
+    echo "  (skipped: the running request ended before a step of it was waited on)"
+elif [ "$(cat "$TMP/iso-queued.code")" = 200 ] && grep -q Paris "$TMP/iso-queued.out" &&
+     grep -q '"error"' "$TMP/iso-run.out"; then
+    pass "--isolate-engine: a request queued behind the lost step runs on the new process (200)"
+else
+    fail "--isolate-engine, a queued request: [$(cat "$TMP/iso-queued.code")]" \
+        "$(head -c 200 "$TMP/iso-queued.out"), running: $(tail -c 200 "$TMP/iso-run.out")"
 fi
 stop_server
 if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error:' "$TMP"/*.log; then

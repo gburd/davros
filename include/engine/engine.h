@@ -228,9 +228,10 @@ typedef struct EngineShared {
      * first; tests substitute their own. */
     void                    (*on_hang)(struct EngineShared *sh, int64_t ran_ns);
     /* Called on the engine proc once, when a failed step found its GPU
-     * device lost (DvBackendOps.device_lost), after every request it ended
-     * was handed its 503 (NULL: nothing more; the engine refuses every
-     * request from then on). The server drains and exits 70. */
+     * device lost (DvBackendOps.device_lost), before the requests it ends
+     * are handed their 503 (NULL: nothing more; the engine refuses every
+     * request from then on). The server drains and exits 70; its
+     * --isolate-engine engine process ends in the call, for a new one. */
     void                    (*on_lost)(struct EngineShared *sh);
     /* Called on the engine proc once a drain has finished every job and
      * the devices are idle, before the engine returns (NULL: nothing). The

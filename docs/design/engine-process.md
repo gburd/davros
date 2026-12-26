@@ -503,7 +503,12 @@ drains and exits 70 (5-132), because no device is left. Under isolation the chil
 with a status that says so, and the next child opens the device afresh, which is what a
 reset GPU needs (the CHANGELOG: "the device process ends instead and a new one starts on a
 fresh device"). If the device cannot be opened, the new child's `EP_HELLO` carries the
-error, the link exits with it, and the restart budget runs out as below.
+error, the link exits with it, and the restart budget runs out as below. The exit is the
+child's own (`on_engine_lost()`: the log line, then `_exit(70)`), made before the engine
+hands any job its 503 (`device_lost()` calls `on_lost` first): the in-process path's SIGTERM
+to the thread that owns the app drains nothing in a child, whose app stops only when the
+server says so, and a child that ends holding every job leaves the link's rule to apply
+(started jobs the retryable 503, queued ones kept for the next child).
 
 **Restart limits** stay today's: 5 restarts a minute, the backoff isolate.c uses now (100 ms
 doubling to 5 s), and exit 70 at the 6th failure. The link runs under a supervisor of its own

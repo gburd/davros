@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: --isolate-engine recovers a lost GPU (wip/w9-iso5, row 2-47)
+
+- What: in the engine process on_engine_lost() logs "ending the engine process for a new
+  one" and `_exit(70)`s; in process it is unchanged (the flag, SIGTERM to the app's thread, the
+  drain, exit 70) and now prints the "restart the server, or run it with --isolate-engine"
+  advice itself, so an engine process no longer prints advice to use the flag it runs under.
+  engine.c's device_lost() calls on_lost before it rejects the queued and running jobs.
+- Why: since b82913901 the whole engine runs in the child, and the child's EngineShared got
+  the in-process on_lost: a SIGTERM to `owner_thread`, which in the child is the thread that
+  runs davros_main() with every signal blocked and no drain armed. The signal stayed
+  pending, the engine kept its sticky `lost`, and every later request got the 503 (UHD 630:
+  the same engine pid alive, one thread with SIGTERM pending, 6 of 6 requests 503). With
+  on_lost last, the queued jobs' 503s raced the exit through the child's parent link
+  (another thread): 3 of 6 runs answered a queued request 503 instead of keeping its place.
+- Tests: e2e_gpu_step_fail.sh (UHD 630: 16/2 on master, 21/0; three checks added: the reply
+  after the restart equals the one before the loss, one restart and no advice, a queued
+  request answers 200; and the check of the engine process's end now wants exit 70 in the
+  link's line); test_engine's lost_tests (on_lost runs before any request has its 503). The CHANGELOG's unreleased --isolate-engine entry already says
+  what the fix makes true, so it has no new line.
+- Affected: src/api/http_server.c, src/engine/engine.c, include/engine/engine.h, the two
+  tests, docs/design/engine-process.md.
+
 ### 2026-12-25: /metrics under --isolate-engine counts what the engine process did (wip/w9-small8, row 1-97)
 
 - What: the engine process sends a snapshot of the moment (child_snap_fill(), child_snap_send())

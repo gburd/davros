@@ -5442,13 +5442,27 @@ static int fault_guard_wanted(void) {
 #define wake_owner(ctx) ((void)pthread_kill((ctx)->owner_thread, SIGTERM))
 #endif
 
-/* A GPU device was lost (EngineShared.on_lost, 5-132): the requests it
- * ended have their 503s; drain the server as SIGTERM does, so those are
- * written, and exit 70 (EX_SOFTWARE, as the hang watchdog) for a service
- * manager to start a new process with a fresh device. */
+/* A GPU device was lost (EngineShared.on_lost, 5-132): the engine gives
+ * the requests it ends their 503s once this returns; drain the server as
+ * SIGTERM does, so those are written, and exit 70 (EX_SOFTWARE, as the
+ * hang watchdog) for a service manager to start a new process with a
+ * fresh device.
+ *
+ * --isolate-engine's engine process ends here instead, as on a hung step:
+ * no signal drains it (its app stops when the server says so), and the
+ * server starts a new one, which opens the device afresh. It still holds
+ * every job, so the server's link gives the started ones its retryable
+ * 503 and keeps the queued ones for the new process. */
 static void on_engine_lost(EngineShared *sh) {
     ApiContext *ctx = (ApiContext *)sh->run_exclusive_ud;
+    if (engine_child_is()) {
+        DLOG_ERROR("[engine] the GPU device was lost: ending the engine process for a new one");
+        davros_log_flush();   /* _exit runs no atexit drain */
+        _exit(70);
+    }
     if (atomic_exchange(&ctx->device_lost, 1)) return;
+    DLOG_ERROR("[engine] the GPU device was lost; restart the server, or run it with "
+               "--isolate-engine to recover on its own");
     wake_owner(ctx);
 }
 

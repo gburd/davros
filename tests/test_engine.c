@@ -2327,13 +2327,22 @@ static int lost_device_lost(const DvPart *p) {
     return atomic_load(&g_lost_answer);
 }
 
+/* lost_tests' two requests, and how many of them had their 503 when
+ * on_lost ran: none may (--isolate-engine's engine process ends in
+ * on_lost, and the server answers and keeps what it still holds). */
+static BatchReq *g_lost_req;
+static atomic_int g_lost_early;
+
 static void lost_on_lost(EngineShared *sh) {
     (void)sh;
     atomic_fetch_add(&g_on_lost, 1);
+    for (int i = 0; g_lost_req && i < 2; i++)
+        if (g_lost_req[i].t.job.reject_status == 503) atomic_fetch_add(&g_lost_early, 1);
 }
 
 static void lost_tests(void) {
     static BatchReq req[2];
+    g_lost_req = req;
     for (int i = 0; i < 2; i++) {
         memset(&req[i], 0, sizeof(req[i]));
         req[i].i = i;
@@ -2348,6 +2357,8 @@ static void lost_tests(void) {
                        strstr(req[i].t.job.reject_why, "lost; retry the request") != NULL;
         TEST_ASSERT(all_503, "a lost device: every running request gets the retryable 503");
         TEST_ASSERT(atomic_load(&g_on_lost) == 1, "a lost device: on_lost runs once");
+        TEST_ASSERT(atomic_load(&g_lost_early) == 0,
+                    "a lost device: on_lost runs before any request has its 503");
         /* After it: the engine refuses at once. */
         static BatchReq late;
         memset(&late, 0, sizeof(late));
@@ -2404,6 +2415,7 @@ static void lost_run(PrefixCache *pc, const DvBackendOps *const *ops, DvPart *co
     atomic_store(&g_lost_answer, lost);
     atomic_store(&g_lost_asks, 0);
     atomic_store(&g_on_lost, 0);
+    atomic_store(&g_lost_early, 0);
     TEST_ASSERT(SH.core != NULL, "a lost device: a two-part core");
     if (SH.core) { g_phase_rc = 3; run_app(); }
     for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);

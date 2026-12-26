@@ -1082,17 +1082,18 @@ static void finish_recovery(Engine *e);
 
 /* A failed core step found its GPU device lost (batch_core_device_lost):
  * no step can succeed on it again, so the engine refuses everything from
- * here on. The queued jobs get the 503 now; the recovery path, run once
- * every device is idle (this job's device is: its DONE is here), gives it
- * to the running ones (the failed step's included, which would otherwise
- * finish with a 500), and on_lost (the server: drain and exit 70) ends the
- * process, which only a new one can bring the device back from. */
+ * here on. on_lost comes first: --isolate-engine's engine process ends in
+ * it with every job still held, so the server answers the running ones
+ * and keeps the queued ones for the next process. Where it returns (the
+ * server in process: drain and exit 70), the queued jobs get the 503 now,
+ * and the recovery path, run once every device is idle (this job's device
+ * is: its DONE is here), gives it to the running ones (the failed step's
+ * included, which would otherwise finish with a 500). */
 static void device_lost(Engine *e) {
     EngineShared *sh = e->sh;
     e->lost = 1;
     atomic_store(&sh->lost, 1);
-    DLOG_ERROR("[engine] the GPU device was lost; restart the server, or run it with "
-               "--isolate-engine to recover on its own");
+    if (sh->on_lost) sh->on_lost(sh);
     while (e->q_head) {
         EngineJob *j = e->q_head;
         queue_remove(e, j);
@@ -1100,7 +1101,6 @@ static void device_lost(Engine *e) {
     }
     e->recovering = 1;
     if (dev_idle(sh)) finish_recovery(e);
-    if (sh->on_lost) sh->on_lost(sh);
 }
 
 static void on_fence_done(Engine *e, int rc);
