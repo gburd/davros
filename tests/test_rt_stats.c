@@ -100,7 +100,10 @@ static void test_records_and_render(void) {
     buf[0] = '\0';
     TEST_ASSERT_EQ(davros_stats_render(buf, 16384, &len), 0, "render");
     /* le is inclusive: 2.5 ms counts in le="0.0025", 3 ms first in
-     * le="0.005". The hand-off (ns) shows in seconds through its scale. */
+     * le="0.005". The hand-off (ns) shows in seconds through its scale:
+     * its bounds run from 1e-06 to 1.0. Which bucket the one hand-off fell
+     * in is the host's doing (a new thread's first run: 3.56 s once, beside
+     * other tests on Windows), so only its count is asked for. */
     const char *want[] = {
         "# HELP davros_step_seconds Seconds per batched engine step",
         "# TYPE davros_step_seconds histogram\n",
@@ -112,7 +115,8 @@ static void test_records_and_render(void) {
         "davros_step_seconds_count 2\n",
         "# TYPE davros_device_handoff_seconds histogram\n",
         "davros_device_handoff_seconds_bucket{le=\"1e-06\"} ",
-        "davros_device_handoff_seconds_bucket{le=\"1.0\"} 1\n",
+        "davros_device_handoff_seconds_bucket{le=\"1.0\"} ",
+        "davros_device_handoff_seconds_bucket{le=\"+Inf\"} 1\n",
         "davros_device_handoff_seconds_count 1\n",
         "# HELP davros_blocking_pool_wait_seconds ",
         "davros_blocking_pool_wait_seconds_count 1\n",
