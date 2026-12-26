@@ -97,8 +97,8 @@ typedef struct {
     int x8_pass;         /* x8_task: 0 gate and up, 1 down */
     int x8_amx;          /* x8_task: some x8 unit of the pass runs AMX tiles (16+ uses) */
     int x8_q6;           /* x8_task: the down pass has a Q6_K tile unit */
-    int be;              /* tn_mxfp4_be_ok(): MXFP4 experts run the block-exact units */
-    int be_next;         /* MXFP4 units prefetch the matrix's next unit (be_next_ok) */
+    int be;              /* tn_mxfp4_be_ok(): the form of the MXFP4 experts' units, or 0 */
+    int be_next;         /* tn_mxfp4_be_next_ok(): MXFP4 units read ahead the next unit */
     int p1_items;        /* phase1_x8_task: its first p1_items items are phase 1's chunks */
     int p1_rows;         /* phase 1's rows (act_first[n_act]) */
     uint8_t *x8_scratch; /* one tn_q4k_x8_unit_scratch_bytes slice per thread */
@@ -599,8 +599,8 @@ static int q6k_tile_down(const TnMoEExpertJob *jb, int n_uses, int dim) {
 /* 1 when expert jb's MXFP4 matrices run in x8_task's passes on the
  * block-exact units (tn_mxfp4_be_unit) at every use count, on a CPU where
  * tn_mxfp4_be_ok() (be) and for a model of width dim. The units' bits are
- * not the row dot's, so the choice is the device's (the AMX tier), never a
- * step's (3-29). */
+ * not the row dot's, so the choice is the device's (a CPU with AVX2 and FMA
+ * or more), never a step's (3-29). */
 static int mxfp4_be(const TnMoEExpertJob *jb, int be, int dim) {
     return be && jb->w_gate && jb->gate_type == GGUF_TYPE_MXFP4 &&
            jb->up_type == GGUF_TYPE_MXFP4 && jb->down_type == GGUF_TYPE_MXFP4 &&
@@ -713,15 +713,6 @@ static int x8_units(MoEPlan *m, int pass) {
     return n;
 }
 
-/* Pool threads from which an MXFP4 unit leaves the matrix's next unit
- * unprefetched: x8_task hands units out one at a time, so with many threads
- * the next unit is mostly another thread's, and the prefetch only adds
- * traffic (GPT-OSS-20B decode on a 48-core Xeon 8488C: +10% at 24 threads,
- * level at 32, -5% at 40, -11% at 48). A prefetch changes no result. */
-#define MOE_BE_NEXT_THREADS 32
-
-static int be_next_ok(int threads) { return threads < MOE_BE_NEXT_THREADS; }
-
 /* 16 rows from r0 of an MXFP4 expert's gate and up matrices against its n
  * uses' x rows from use_of place i0 (pass 0, into g and u), or of its down
  * matrix against their hidden vectors (pass 1, into dd), on the
@@ -739,16 +730,16 @@ static void mxfp4_unit(const MoEPlan *m, const TnMoEExpertJob *jb, int i0, int n
             m->be_next && r0 + 16 < jb->hdim ? jb->w_gate + w0 + 16 * rb : NULL;
         float *g = m->g + m->use_off[m->use_of[i0]] + r0;
         float *u = m->u + m->use_off[m->use_of[i0]] + r0;
-        tn_mxfp4_be_unit(jb->w_gate + w0, rb, nb, m->x0g + (size_t)i0 * nb, as_x, n, g,
+        tn_mxfp4_be_unit(m->be, jb->w_gate + w0, rb, nb, m->x0g + (size_t)i0 * nb, as_x, n, g,
                          (size_t)jb->hdim, jb->w_up + w0, scratch);
-        tn_mxfp4_be_unit(jb->w_up + w0, rb, nb, m->x0g + (size_t)i0 * nb, as_x, n, u,
+        tn_mxfp4_be_unit(m->be, jb->w_up + w0, rb, nb, m->x0g + (size_t)i0 * nb, as_x, n, u,
                          (size_t)jb->hdim, next, scratch);
         return;
     }
     const int nb = jb->hdim / 32;
     const size_t rb = (size_t)nb * TN_MXFP4_BYTES, w0 = (size_t)r0 * rb;
     const size_t as_h = (act_bytes(GGUF_TYPE_MXFP4, jb->hdim) + 63) & ~(size_t)63;
-    tn_mxfp4_be_unit(jb->w_down + w0, rb, nb, m->h0_of[i0], as_h, n,
+    tn_mxfp4_be_unit(m->be, jb->w_down + w0, rb, nb, m->h0_of[i0], as_h, n,
                      m->dd + (size_t)i0 * m->dim + r0, (size_t)m->dim,
                      m->be_next && r0 + 16 < m->dim ? jb->w_down + w0 + 16 * rb : NULL,
                      scratch);
@@ -1077,8 +1068,9 @@ static int forward_rows(const TnMoERows *r, int dim, int act_type, float situ_b,
     m.situ_b = situ_b;
     m.situ_lb = situ_lb;
     m.ext = ext ? ext->ext_of : NULL;
-    m.be = dim % 32 == 0 && tn_mxfp4_be_ok();
-    m.be_next = be_next_ok(tp && tp->num_threads > 1 ? tp->num_threads : 1);
+    m.be = dim % 32 == 0 ? tn_mxfp4_be_ok() : 0;
+    m.be_next = tn_mxfp4_be_next_ok(tp && tp->num_threads > 1 ? tp->num_threads : 1,
+                                    tn_mxfp4_be_amd());
     if (plan_build(&m, r, dim, tp && tp->num_threads > 1 ? tp->num_threads : 1) != 0) return -1;
     if (m.n_uses == 0 && !ext) return 0;
 

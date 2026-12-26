@@ -4,6 +4,48 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: MXFP4 block-exact units on AVX-512 VNNI and AVX2 (wip/w9-cpumoe6, row 5-320)
+
+- What: math/mxfp4_amx: tn_mxfp4_be_ok() returns the form the units take on this CPU
+  (TN_MXFP4_BE_AMX, _AVX512: F, BW, VL and VNNI, _AVX2: AVX2 and FMA, or 0) and
+  tn_mxfp4_be_unit takes it, so moe_experts runs GPT-OSS's MXFP4 experts on the units on every
+  x86 CPU with AVX2 and FMA, not only beside AMX. AVX-512 without tiles: 16+ vectors decode the
+  unit's lines once into the scratch and run groups of 16 vectors on vpdpbusd. AVX2: 8 rows a
+  register, vpmaddubsw with four lines an int16 lane (exact), row exponents by byte loads (no
+  gather). Without tiles the lines are unsigned bytes (weight + 12) against the activation bytes
+  as stored, less 12 x sum(a) a vector and block (usums, act_bias): no per-row correction, and
+  on AVX-512 the activation dword is vpdpbusd's embedded broadcast (AVX2 keeps signed lines from
+  16 vectors, where the correction a row is cheaper). tn_mxfp4_be_next_ok(threads, amd): the
+  next unit's read-ahead stays below 32 threads and is off on AMD CPUs.
+- Why: on CPUs without AMX the row dot (tn_dot_mxfp4_q8_0_multi) was 84% of GPT-OSS-20B's
+  prompt step, and llama.cpp's x8 GEMV spent the same share doing it 13% faster (c7i,
+  DAVROS_AMX=0, 16 threads: 138 against 157 tok/s; perf of both). No weight copy: rows are read
+  in place.
+- Bits: every form equals the scalar block-exact reference, so the kernel has one set of bits
+  on AMX, AVX-512 and AVX2; GPT-OSS-20B logits are equal on the c7i with and without
+  DAVROS_AMX=0, a c6i and a c7a (8db68c5d). CPUs that ran the row dot change (3-29 tier): KL vs
+  llama.cpp v1.1.1 CPU, 40x512 chat-wrapped, paired bootstrap: EPYC 9R14 (AVX-512) no-repack
+  base 0.03837 -> 0.03732 (-0.00104 [-0.0078, +0.0052]), repack base 0.03755 -> 0.03497
+  (-0.00258 [-0.0096, +0.0041]); EPYC 7R13 (AVX2) 0.03199 -> 0.03468 (+0.00269 [-0.0031,
+  +0.0086]) and 0.03369 -> 0.03733 (+0.00364 [-0.0009, +0.0089]), and at 160 chunks 0.03675 ->
+  0.03283 (-0.00392 [-0.0119, +0.0015]) and 0.03390 -> 0.03215 (-0.00175 [-0.0097, +0.0034]):
+  none resolved. Per-row KL at --rows 1 equals --rows 512 (1020/1020).
+- Speed (A = master 25ca304a0, A/A first, 6 rotated rounds, llama.cpp v1.1.1 -dev none at the
+  same threads, pinning and 512-row step): pp512 Xeon 8375C 16t 2.975x (2.477x llama.cpp), EPYC
+  9R14 16t 2.763x (2.674x), EPYC 7R13 16t 2.286x (1.996x), Xeon 8488C DAVROS_AMX=0 48t 2.396x
+  (1.935x). tg32: 8375C 1.230x (1.297x llama.cpp), 8488C 48t 1.011x (1.051x), 7R13 0.996x
+  (1.028x), 9R14 1.002x (0.960x llama.cpp: behind, as master was). AMX tier 48t: pp512 0.996,
+  tg32 1.003, same bits.
+- Tests: test_mxfp4_be_experts: each form the CPU has equals the reference at 11 vector counts
+  x 4 block counts x 2 row alignments with subnormal and large exponents and the largest byte
+  products; the units take the CPU's form; the read-ahead policy and the vendor read. Plants:
+  the vendor check on the wrong CPUID word, either gate off, AVX2
+  sums in one int16 lane (both paths), the second half's scales, no subnormal scales, the
+  AVX-512 bias off by one, the AMX tail on unsigned sums, row dots below 16 uses, read-ahead on
+  AMD: each fails its check on the host that runs that form.
+- Affected: src/math/mxfp4_amx.c, include/math/mxfp4_amx.h, src/transformer/moe_experts.c,
+  tests/test_moe_experts.c, CHANGELOG.md.
+
 ### 2026-12-26: e2e_prompt_cache prints a count line (wip/w9-estream, row 1-105)
 
 - What: tests/e2e_prompt_cache.sh ends with `=== N passed, M failed ===` like the other e2e

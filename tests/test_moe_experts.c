@@ -44,6 +44,7 @@
 #include "math/matmul_q5_0.h"
 #include "math/q8_0_amx.h"
 #include "math/mxfp4_amx.h"
+#include "core/isa_check.h"
 #include "memory/aligned_alloc.h"
 #include "math/matmul_nvfp4.h"
 #include "math/q8_0_act.h"
@@ -880,13 +881,110 @@ static float mxfp4_be_ref(const uint8_t *row, const TnQ8_0ActBlock *a, int nb) {
     return acc;
 }
 
-/* MXFP4 experts on the block-exact units (math/mxfp4_amx.h, row 5-298),
- * where tn_mxfp4_be_ok(): the unit equals the block-exact reference for 1,
- * 15, 16 and 17 vectors (the VNNI form alone, the tile unit and its VNNI
- * tail), and through the executor every row of 15-, 16-, 17- and 64-row
- * steps equals that row alone, with and without a pool, as expert 0's uses
- * cross from the VNNI form to the tiles at 16. Elsewhere the executor's
- * rows hold to the same check on today's row dots. */
+static const char *const k_mxfp4_forms[] = { "none", "AVX2", "AVX-512", "AMX" };
+
+/* test_mxfp4_be_experts' checks of what runs where: the units take the
+ * CPU's form (be), and the next unit's read-ahead follows its policy. */
+static void mxfp4_be_policy_checks(int be) {
+    printf("    MXFP4 block-exact units: %s\n", k_mxfp4_forms[be]);
+    const char *req = getenv("DAVROS_REQUIRE_AMX");
+    TEST_ASSERT(be == TN_MXFP4_BE_AMX || !req || strcmp(req, "1") != 0,
+                "DAVROS_REQUIRE_AMX=1: the MXFP4 units run on the tiles");
+#if TN_MXFP4_BE_BUILT
+    /* The units run on the best form the CPU has, not only beside AMX. */
+    const uint32_t isa = tn_isa_cpu(), v2 = TN_ISA_AVX2 | TN_ISA_FMA;
+    const uint32_t v512 = v2 | TN_ISA_AVX512F | TN_ISA_AVX512BW | TN_ISA_AVX512VL |
+                          TN_ISA_AVX512VNNI;
+    const int least = (isa & v512) == v512 ? TN_MXFP4_BE_AVX512
+                    : (isa & v2) == v2 ? TN_MXFP4_BE_AVX2 : TN_MXFP4_BE_NONE;
+    TEST_ASSERT(be >= least &&
+                (be == TN_MXFP4_BE_AMX) == (least == TN_MXFP4_BE_AVX512 && tn_q8_0_amx_ok()),
+                "the MXFP4 units take the CPU's form: AVX2 with FMA, AVX-512 VNNI, AMX");
+#endif
+    TEST_ASSERT(tn_mxfp4_be_next_ok(8, 0) && tn_mxfp4_be_next_ok(31, 0) &&
+                !tn_mxfp4_be_next_ok(32, 0) && !tn_mxfp4_be_next_ok(8, 1),
+                "the next unit is read ahead below 32 threads, and never on AMD's CPUs");
+#if TN_MXFP4_BE_BUILT
+    /* Where Linux names the CPU's vendor, the read-ahead's vendor check agrees. */
+    FILE *ci = fopen("/proc/cpuinfo", "r");
+    if (ci) {
+        char ln[256];
+        int amd = -1;
+        while (amd < 0 && fgets(ln, sizeof(ln), ci))
+            if (strncmp(ln, "vendor_id", 9) == 0) amd = strstr(ln, "AuthenticAMD") != NULL;
+        fclose(ci);
+        TEST_ASSERT(amd < 0 || tn_mxfp4_be_amd() == amd,
+                    "tn_mxfp4_be_amd() is /proc/cpuinfo's vendor_id");
+    }
+#endif
+}
+
+/* test_mxfp4_be_experts' check of one form of the unit against the
+ * block-exact reference. g holds 32 rows of nbd blocks (gr bytes a row), x
+ * n_x rows of nbd * 32 floats. */
+static void mxfp4_be_form_check(int form, const uint8_t *g, size_t gr, int nbd, const float *x,
+                                int n_x) {
+    enum { NV = 65 };
+    TnQ8_0ActBlock *a = (TnQ8_0ActBlock *)malloc(sizeof(TnQ8_0ActBlock) * NV * nbd);
+    for (int t = 0; t < NV; t++)
+        tn_quantize_q8_0_act(a + (size_t)t * nbd, x + (size_t)(t % n_x) * (size_t)(nbd * 32),
+                             nbd);
+    /* The largest byte products: vectors of all 127 and all -128 against
+     * rows of all 12 and all -12 (rows 5 and 6 below). */
+    for (int b = 0; b < nbd; b++) {
+        memset(a[b].qs, 127, sizeof(a[b].qs));
+        memset(a[(size_t)nbd + b].qs, -128, sizeof(a[b].qs));
+    }
+    void *scratch = tn_aligned_alloc(tn_mxfp4_be_scratch_bytes(nbd), 64);
+    float *o = (float *)malloc(sizeof(float) * NV * 16);
+    int ok = scratch != NULL && o != NULL;
+    static const int ns[] = { 1, 2, 7, 15, 16, 17, 31, 32, 33, 64, 65 };
+    const int nbs[] = { 1, 2, 5, nbd };
+    uint8_t *wb = (uint8_t *)malloc(32 * gr + 1);
+    ok = ok && wb != NULL;
+    for (int c = 0; ok && c < 11 * 4 * 2; c++) {
+        /* nb blocks of each row and vector (the first nb of nbd), the
+         * rows from an even and an odd address, with exponents at both
+         * ends of E8M0's range (0 and 1 are its subnormals). */
+        const int n = ns[c % 11], nb = nbs[c / 11 % 4];
+        const size_t rb = (size_t)nb * TN_MXFP4_BYTES;
+        uint8_t *w = wb + c / 44;
+        memcpy(w, g, 32 * gr);
+        w[0] = 0; w[rb] = 1; w[2 * rb] = 2; w[3 * rb + rb - TN_MXFP4_BYTES] = 200;
+        for (int b = 0; b < nb; b++) {
+            memset(w + 5 * rb + (size_t)b * TN_MXFP4_BYTES + 1, 0x77, 16);
+            memset(w + 6 * rb + (size_t)b * TN_MXFP4_BYTES + 1, 0xFF, 16);
+        }
+        if (form == TN_MXFP4_BE_AMX && n >= 16) tn_q8_0_amx_begin();
+        tn_mxfp4_be_unit(form, w, rb, nb, a, (size_t)nbd * sizeof(TnQ8_0ActBlock), n, o, 16,
+                         w + 16 * rb, scratch);
+        if (form == TN_MXFP4_BE_AMX && n >= 16) tn_q8_0_amx_end();
+        for (int t = 0; t < n; t++)
+            for (int k = 0; k < 16; k++) {
+                const float ref = mxfp4_be_ref(w + (size_t)k * rb, a + (size_t)t * nbd, nb);
+                if (o[t * 16 + k] == ref) continue;
+                if (ok) printf("    %s: %d vectors, %d blocks, offset %d: vector %d row "
+                               "%d differs\n", k_mxfp4_forms[form], n, nb, c / 44, t, k);
+                ok = 0;
+            }
+    }
+    free(wb);
+    char msg[96];
+    snprintf(msg, sizeof(msg), "MXFP4 unit (%s) == the block-exact reference", k_mxfp4_forms[form]);
+    TEST_ASSERT(ok, msg);
+    tn_aligned_free(scratch);
+    free(o);
+    free(a);
+}
+
+/* MXFP4 experts on the block-exact units (math/mxfp4_amx.h, rows 5-298 and
+ * 5-320), where tn_mxfp4_be_ok(): every form this CPU has (AVX2, AVX-512,
+ * AMX) equals the block-exact reference at vector counts on both sides of
+ * each form's switches (the in-register form below 16, groups of 16 and
+ * their tails), at four block counts, from unaligned rows and with the
+ * largest byte products; and through the executor every row of 15-, 16-,
+ * 17- and 64-row steps equals that row alone, with and without a pool.
+ * Elsewhere the executor's rows hold to the same check on the row dots. */
 static void test_mxfp4_be_experts(void) {
     enum { MD = 512, MH = 256, ME = 4, MP = 2, MR = 64 };
     unsigned long long r; rng_seed(&r, 5298);
@@ -906,30 +1004,9 @@ static void test_mxfp4_be_experts(void) {
     for (int k = 0; k < MR; k++)
         for (int i = 0; i < MD; i++) x[k][i] = rng_float(&r) * 2.0f - 1.0f;
     const int be = tn_mxfp4_be_ok();
-    printf("    MXFP4 block-exact units (AMX): %s\n", be ? "yes" : "no");
-    const char *req = getenv("DAVROS_REQUIRE_AMX");
-    TEST_ASSERT(be || !req || strcmp(req, "1") != 0, "DAVROS_REQUIRE_AMX=1: the MXFP4 units run");
-    if (be) {
-        TnQ8_0ActBlock *a = (TnQ8_0ActBlock *)malloc(sizeof(TnQ8_0ActBlock) * 17 * nbd);
-        for (int t = 0; t < 17; t++) tn_quantize_q8_0_act(a + (size_t)t * nbd, x[t], nbd);
-        void *scratch = NULL;
-        scratch = tn_aligned_alloc(tn_mxfp4_be_scratch_bytes(nbd), 64);
-        int ok = scratch != NULL;
-        static const int ns[] = { 1, 15, 16, 17 };
-        for (int c = 0; ok && c < 4; c++) {
-            float o[17][16];
-            if (ns[c] >= 16) tn_q8_0_amx_begin();
-            tn_mxfp4_be_unit(g, gr, nbd, a, (size_t)nbd * sizeof(TnQ8_0ActBlock), ns[c],
-                             &o[0][0], 16, g + 16 * gr, scratch);
-            if (ns[c] >= 16) tn_q8_0_amx_end();
-            for (int t = 0; t < ns[c]; t++)
-                for (int k = 0; k < 16; k++)
-                    ok &= o[t][k] == mxfp4_be_ref(g + (size_t)k * gr, a + (size_t)t * nbd, nbd);
-        }
-        TEST_ASSERT(ok, "MXFP4 unit == the block-exact reference at 1, 15, 16 and 17 vectors");
-        tn_aligned_free(scratch);
-        free(a);
-    }
+    mxfp4_be_policy_checks(be);
+    for (int form = TN_MXFP4_BE_AVX2; form <= be; form++)
+        mxfp4_be_form_check(form, g, gr, nbd, &x[0][0], MR);
     TnMoEExpertJob ex[ME];
     for (int e = 0; e < ME; e++) {
         const TnMoEExpertJob j = { g + (size_t)e * gr * MH, u + (size_t)e * gr * MH,
