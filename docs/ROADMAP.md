@@ -1057,7 +1057,7 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     precompiled masks are not planned: a state's first visit stalls a batch by about 20 ms at most
     on a 150k vocabulary, 0.07% of mask calls, and cold time to first token grows 15 ms.)
     (**2026-12-26**, row 1-104: the matcher found a rule's alternatives by scanning the rule, so
-    a step cost the alternatives' length: a 130-byte grammar (a 100-character literal repeated
+    a step cost the alternatives' length: a 129-byte grammar (a 100-character literal repeated
     `{2000}*`, then a reference to its rule) held a 48-token request for 2.7 s on a Xeon 8488C,
     0.17 s now. The grammar keeps each rule's alternatives as a list. No limit was added:
     llama.cpp accepts the same grammar. Found by the GBNF fuzz target, as a 174-byte input.)
