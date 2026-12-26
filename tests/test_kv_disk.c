@@ -1488,15 +1488,37 @@ static void busy_put_driver(void *arg) {
 /* The drain with the server's mailbox full at the engine's DOWN (row
  * 3-99): after one put is written (the server now monitors the writer),
  * the server (8-message cap) monitors a stand-in "engine" from the app's
- * drain and sits in a 500 ms lookup; the engine exits, a second put and
- * no-op casts fill the mailbox behind its DOWN, and the writer is killed,
- * whose DOWN passes the cap. So once the server takes the engine's DOWN
- * its mailbox is still full. It must handle the put (dropped: its writer
- * is gone) and everything behind it before it stops. */
+ * drain and sits in a lookup the driver holds open; the engine exits, a
+ * second put and no-op casts fill the mailbox behind its DOWN, and the
+ * writer is killed, whose DOWN passes the cap. So once the server takes
+ * the engine's DOWN its mailbox is still full. It must handle the put
+ * (dropped: its writer is gone) and everything behind it before it stops.
+ *
+ * Each step waits for its event, never for a fixed time (row 1-108). The
+ * lookup comes from a new thread, and a busy host can take seconds to run
+ * one; a server that meets the engine's DOWN outside the lookup has an
+ * empty mailbox and stops at once, as it should, and the put after it
+ * then fails. */
 static atomic_int g_eng_go;
 static void stand_in_engine(void *arg) {
     (void)arg;
     while (!atomic_load(&g_eng_go)) (void)xtc_proc_sleep(5LL * 1000000LL);
+}
+
+/* A held store: the server stays in the lookup until the driver clears
+ * g_hold. */
+static atomic_int g_hold, g_in_lookup;
+static void held_load(const char *name, void *ud) {
+    (void)name; (void)ud;
+    atomic_store(&g_in_lookup, 1);
+    while (atomic_load(&g_hold)) (void)xtc_proc_sleep(5LL * 1000000LL);
+}
+
+/* Messages waiting in the server's mailbox, queued or saved. */
+static size_t server_depth(xtc_pid_t srv) {
+    xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
+    (void)xtc_proc_mailbox_stats(srv, &mb);
+    return mb.depth + mb.saved;
 }
 
 static void full_drain_driver(void *arg) {
@@ -1522,20 +1544,38 @@ static void full_drain_driver(void *arg) {
     TEST_ASSERT(xtc_reg_put(g_ls.reg, "engine", eng, NULL, 0) == XTC_OK, "named engine");
     TEST_ASSERT(xtc_send(srv, XTC_APP_SHUTDOWN_MSG, sizeof XTC_APP_SHUTDOWN_MSG) == XTC_OK,
                 "the drain reaches the server");
-    (void)xtc_proc_sleep(50LL * 1000000LL);   /* it monitors the engine */
-    TEST_ASSERT(xtc_inject_attach("davros.kvstore.load", slow_load, NULL) == XTC_OK,
-                "attach the slow lookup");
+    /* One deadline for the steps up to the release, short of lookup_stopper's
+     * 12 s: a step that never comes fails here, and the release still runs. */
+    const int64_t give_up = xtc_clock_mono() + 8LL * 1000000000LL;
+    /* g_ls.engine_ref is the server's own field: it runs on this loop's
+     * thread, so the driver reads it between the server's callbacks. */
+    while (!g_ls.engine_ref && xtc_clock_mono() < give_up) (void)xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT(g_ls.engine_ref != 0, "it monitors the engine");
+    TEST_ASSERT(xtc_inject_attach("davros.kvstore.load", held_load, NULL) == XTC_OK,
+                "attach the held lookup");
     atomic_store(&g_lookup_done, 0);
+    atomic_store(&g_in_lookup, 0);
+    atomic_store(&g_hold, 1);
     pthread_t th;
     pthread_create(&th, NULL, full_lookup, NULL);
-    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the server is in the lookup */
+    while (!atomic_load(&g_in_lookup) && xtc_clock_mono() < give_up)
+        (void)xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT(atomic_load(&g_in_lookup), "the server is in the lookup");
+    size_t depth = server_depth(srv);
     atomic_store(&g_eng_go, 1);
-    (void)xtc_proc_sleep(50LL * 1000000LL);   /* the engine's DOWN is queued */
+    while (server_depth(srv) == depth && xtc_clock_mono() < give_up)
+        (void)xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT(server_depth(srv) > depth, "the engine's DOWN is queued");
     TEST_ASSERT_EQ(kvstore_put_state(&g_ls, key0, &s, a, 64, KV_DISK_COLD), 0, "a put");
     int full = 0;
     for (int i = 0; i < 64 && !full; i++) full = xtc_svr_cast(srv, "N", 1) == XTC_E_AGAIN;
     TEST_ASSERT(full, "the server's mailbox is full behind the DOWN");
+    depth = server_depth(srv);
     TEST_ASSERT(xtc_exit_pid(wr, 9) == XTC_OK, "kill the writer: its DOWN passes the cap");
+    while (server_depth(srv) == depth && xtc_clock_mono() < give_up)
+        (void)xtc_proc_sleep(5LL * 1000000LL);
+    TEST_ASSERT(server_depth(srv) > depth, "the writer's DOWN is queued past the cap");
+    atomic_store(&g_hold, 0);
     for (int i = 0; i < 400 && !atomic_load(&g_lookup_done); i++)
         (void)xtc_proc_sleep(10LL * 1000000LL);
     pthread_join(th, NULL);
@@ -1552,6 +1592,10 @@ static void full_drain_driver(void *arg) {
     TEST_ASSERT(down, "the server stops once drained");
     TEST_ASSERT_EQ((int)(atomic_load(&g_ls.puts) + atomic_load(&g_ls.put_drops)), 2,
                    "after handling the put queued at the DOWN");
+    /* Handled, not lost: a put the server never read is counted too, by the
+     * cast's destructor, as KV_DROP_SERVER. */
+    TEST_ASSERT_EQ((int)atomic_load(&g_ls.drops[KV_DROP_SERVER]), 0,
+                   "the server handled that put itself");
     TEST_ASSERT_EQ((long long)atomic_load(&g_ls.inflight), 0LL, "and releasing its bytes");
     atomic_store(&g_ldone, 1);
 }

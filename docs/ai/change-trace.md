@@ -4,6 +4,33 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_kv_disk's full_drain_driver waits for its events (wip/w9-small8, row 1-108)
+
+- What: tests/test_kv_disk.c, full_drain_driver only. Its three fixed 50 ms sleeps ("it monitors
+  the engine", "the server is in the lookup", "the engine's DOWN is queued") are waits on the
+  events: the server's engine_ref, a flag its own lookup hook (held_load) sets, and the server's
+  mailbox depth, with one 8 s deadline by the clock. The hook keeps the server in the lookup
+  until the driver lets go (it was a 500 ms sleep the later steps had to fit in), and the driver
+  lets go only once the writer's DOWN is queued too. One new check: drops[KV_DROP_SERVER] is 0.
+- Why: the lookup comes from a new thread (full_lookup), which had 50 ms to reach the server. A
+  server that takes the engine's DOWN outside the lookup has an empty mailbox and stops, as it
+  should; the put after it then fails, no cast finds the mailbox full, and the count stays 1:
+  "a put", "the server's mailbox is full behind the DOWN", "after handling the put queued at
+  the DOWN", the three lines that failed together on Windows (1 of 30 runs of ctest -j 4 on
+  master, 20 and 13 of 30 once row 1-100's fix let test_server_procs work beside it). A probe
+  on that builder timed a new thread's first instruction 0.1 ms to 2.95 s after pthread_create.
+- The new check: the test did not catch the bug it was written for (row 3-99). With
+  pending_settled() made to stop a draining server while messages are queued, master's test
+  passes 3 of 3: a put the server never read is counted as a drop by the cast's destructor, so
+  "puts + put_drops == 2" and "inflight == 0" hold either way. KV_DROP_SERVER tells the two
+  apart: that plant now fails "the server handled that put itself", alone, 2 of 2.
+- Tests (c7i, gcc and clang ASan, 0 warnings): 439/439 in 5 runs each. Plants, gcc: master's
+  test with the lookup thread 150 ms late fails those three lines in 3 of 3 runs; this one
+  passes with the thread 150 ms (3 of 3) and 1.5 s late (2 of 2); a server that never monitors
+  the engine, an engine that never exits and a writer that is not killed each fail their own
+  wait first, and the rest of the file runs on (no hook left holding the server).
+- Affected: tests/test_kv_disk.c. No product change.
+
 ### 2026-12-26: test_tokenizer_types times its encodes with the thread's CPU on Windows (wip/w9-small8, row 1-96)
 
 - What: tests/test_tokenizer_types.c: encode_cpu_min() reads thread_cpu(): the calling thread's
