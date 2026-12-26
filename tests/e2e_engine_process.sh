@@ -27,6 +27,8 @@
 #     ones the engine process sized;
 #   - /ready is 503 while the engine process is silent (SIGSTOP) and 200
 #     again when it sends (SIGCONT);
+#   - a SIGTERM or SIGINT the server did not send leaves the engine process
+#     serving; the server's drain ends it cleanly;
 #   - a config file's model-side setting is the start-time value in a
 #     restarted engine process, though the file changed on disk meanwhile;
 #   - no secret reaches the engine process's command line or arguments;
@@ -289,6 +291,34 @@ if want silent && [ -z "$WIN" ] && [ -n "$SERVER_PID" ]; then
         && pass "silent: after SIGCONT /ready is 200 again, with no restart" \
         || fail "silent: after SIGCONT /ready not 200 (restarts $r0 -> $(restarts))"
     stop_server silent
+fi
+
+# A stop signal the server did not send (a terminal's Ctrl-C, a service
+# manager's or `timeout`'s SIGTERM reach every process of the server's
+# group) does not end the engine process: the server's drain does, after
+# its requests. Sent here to the engine process alone, while a request
+# runs: the request answers 200 and no restart follows.
+if want termsig && [ -n "$WIN" ]; then
+    echo "  (termsig: skipped: Windows has no SIGTERM to send the engine process)"
+elif want termsig; then
+    start_server -- || fail "termsig: server did not start"
+fi
+if want termsig && [ -z "$WIN" ] && [ -n "$SERVER_PID" ]; then
+    kid=$(engine_kid)
+    r0=$(restarts)
+    chat 'Tell a long story.' 48 "$TMP/ts" ',"ignore_eos":true' &
+    T=$!
+    sleep 0.5
+    kill -TERM "$kid"; kill -INT "$kid"
+    wait $T
+    [ "$(cat "$TMP/ts.code")" = 200 ] && [ "$(engine_kid)" = "$kid" ] && [ "$(restarts)" = "$r0" ] \
+        && pass "termsig: SIGTERM and SIGINT from outside leave the engine process serving (200)" \
+        || fail "termsig: [$(cat "$TMP/ts.code")] engine $kid -> $(engine_kid)," \
+            "restarts $r0 -> $(restarts)"
+    stop_server termsig
+    grep -q 'engine process ended (down kind 0,' "$TMP/server.log" \
+        && pass "termsig: the server's drain ends the engine process cleanly" \
+        || fail "termsig: $(grep -o 'engine process ended (.*' "$TMP/server.log" | tail -1)"
 fi
 
 # Adapter calls between an engine process's death and the next one's hello

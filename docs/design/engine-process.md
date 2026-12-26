@@ -51,7 +51,7 @@ only in the child. The fields of `EngineJob` and `GenerationParams`, and how eac
 | `gp.prompt_ids`, `bias_ids` / `bias_vals`, `stop_token_ids` | arrays in `JobSpec` |
 | `gp.sampler`, `seed`, `max_tokens`, `min_tokens`, `json_mode`, `ignore_eos`, `raw_prompt`, `watermark`, `reasoning_budget`, `compute_logprobs`, `token_logprobs`, `top_logprobs`, `echo`, `piece_tag`, `spec_tokens`, `pool_mode`, `cache_salt`, `kv_dev`, `template_now` | scalars in `JobSpec` |
 | `gp.grammar` (`GbnfGrammar *`), `grammar_think`, `grammar_trigger` | rebuilt in the child from the GBNF text (`GrammarRef.text`) and the trigger; the parent still compiles it first, so a bad schema gets its 400 before admission and the child's compile cannot fail on that text |
-| `gp.prefix_cache`, `prompt_store`, `kv_store` | not sent: child-side objects; the child sets them as the engine does now, from its model and `use_cache` |
+| `gp.prefix_cache`, `prompt_store`, `kv_store` | not sent: child-side objects; the child sets them as the engine does now, from its model and `use_cache`. `kv_store` and `kv_dev` are decided in the child by the rule the server applies in process (`job_kv_use()`): the server opens no store and places no device, so what it sends for them says nothing |
 | `gp.lora` | the adapter's name; the child resolves it in its model's LoRA registry |
 | `gp.steer` (`SteerUse`) | the control vector's name and scale |
 | `request`, `extra`, `free_fn` | not sent: the parent's (ChatJob, its request data, its free) |
@@ -316,7 +316,8 @@ wait for a step:
 - **A request with a bound** (`EP_CALL`, answered by `EP_REPLY`): what is too large or too
   rare to push. `/debug/*` (the child's `xtc_dump`, its tail ring and its procs, each read on
   the child's blocking pool), `/v1/kv_blocks`' snapshot when it is not kept in the parent,
-  and `/metrics`' libxtc registry text. Each waits at most the call's timeout (2 s for
+  `/metrics`' libxtc registry text, and `GET /v1/prompt_cache`'s body (the caches and the
+  disk store are the child's; `EP_TEXT_PROMPT_CACHE`). Each waits at most the call's timeout (2 s for
   `/metrics` and `/debug`, as a scraper expects an answer), and on timeout or while no child
   runs the parent answers with what it has: `/metrics` its own registry and the last
   snapshot, with a new gauge `davros_engine_process_up` at 0; `/debug` the parent's own
@@ -557,7 +558,11 @@ is 503 (section 4).
 forwards it to the child; the child's engine drains as now (every admitted job finishes,
 `on_drained` writes the KV checkpoints) and exits cleanly, and the link exits with it.
 The parent's drain timeout bounds the whole, and `xtc_xproc_destroy`'s SIGTERM and SIGKILL
-end a child that overstays it.
+end a child that overstays it. A stop signal reaches the child too when it is sent to the
+server's process group or control group (a terminal's Ctrl-C, `timeout`, a service
+manager): the child ignores a SIGINT or SIGTERM that its parent did not send
+(`child_on_stop_signal()`, by `si_pid`), so the drain above ends it, after its requests and
+its checkpoints, and the parent's own SIGTERM still ends it at once.
 
 ## 7. What is removed, and the flag
 

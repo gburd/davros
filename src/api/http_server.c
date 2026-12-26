@@ -152,6 +152,7 @@
 #include <xtc_blocking.h>
 #include <xtc_exec.h>
 #include <xtc_fs.h>
+#include <xtc_future.h>
 #include <xtc_dump.h>
 #include <xtc_inject.h>
 #include <xtc_mctx.h>
@@ -534,11 +535,6 @@ static void handle_get_config(Conn *c, ApiContext *ctx, const char *extra_header
     send_json_heap(c, 200, api_config_json(ctx), extra_headers);
 }
 
-/* GET /v1/prompt_cache — Phase 26 store stats (informational counters). */
-static void handle_prompt_cache_stats(Conn *c, ApiContext *ctx, const char *extra_headers) {
-    send_json_heap(c, 200, api_prompt_cache_json(ctx), extra_headers);
-}
-
 /* "engine" in the app registry (engine_lookup). */
 static xtc_pid_t engine_pid(ApiContext *ctx) {
     return engine_lookup(&ctx->engine);
@@ -561,6 +557,20 @@ typedef struct ApiEngine {
 /* The server of --isolate-engine: its engines run in the engine process. */
 static int isolated_parent(const ApiContext *ctx) {
     return ctx->server_config.isolate_engine && !engine_child_is();
+}
+
+/* GET /v1/prompt_cache's body. Under --isolate-engine the caches and the
+ * disk store are the engine process's, so the counters are asked of it;
+ * while none is up, the server's own (empty) ones, as /metrics does. */
+static char *prompt_cache_json(ApiContext *ctx) {
+    char *j = isolated_parent(ctx)
+            ? engine_link_text(&ctx->elink, EP_TEXT_PROMPT_CACHE, 2000LL * 1000 * 1000) : NULL;
+    return j ? j : api_prompt_cache_json(ctx);
+}
+
+/* GET /v1/prompt_cache — Phase 26 store stats (informational counters). */
+static void handle_prompt_cache_stats(Conn *c, ApiContext *ctx, const char *extra_headers) {
+    send_json_heap(c, 200, prompt_cache_json(ctx), extra_headers);
 }
 
 /* The engine runs batched jobs: it has a batch core, here or (under
@@ -703,7 +713,7 @@ static int handle_prompt_cache_clear(Conn *c, ApiContext *ctx, const char *extra
                       extra_headers);
         return ok < 0 ? 503 : 429;
     }
-    send_json_heap(c, 200, api_prompt_cache_json(ctx), extra_headers);
+    send_json_heap(c, 200, prompt_cache_json(ctx), extra_headers);
     return 200;
 }
 
@@ -1883,6 +1893,24 @@ static EngineJob *encoder_from_spec(ApiContext *ctx, const EngineJob *spec, JobS
     return job;
 }
 
+/* Which KV a job's prompt may reuse, decided where the engine runs (the
+ * server in process, else --isolate-engine's engine process, which alone
+ * places the devices and opens the disk store).
+ * kv_dev: prompts on the prefill device are the primary model's batched
+ * jobs only (an exclusive job runs on the CPU and keeps the CPU's key); on
+ * --device parts the parts' arithmetic keys them likewise.
+ * kv_store (ROADMAP 3.15): the disk checkpoints, for jobs that reuse
+ * cached KV on the primary model (the store is keyed by its weights). With
+ * --device parts only batched jobs: an exclusive one runs on slot 0's host
+ * state, which holds none of the parts' KV. */
+static void job_kv_use(ApiContext *ctx, const ChatJob *cj, EngineJob *job) {
+    job->gp.kv_dev = !cj->mref && job->kind == ENGINE_JOB_BATCHED
+                   ? (ctx->prefill_part ? ctx->prefill_kv_key : ctx->parts_kv_key) : 0;
+    job->gp.kv_store = job->use_cache && !cj->mref && kvstore_enabled(&ctx->kv_store) &&
+                       (!ctx->n_parts || job->kind == ENGINE_JOB_BATCHED)
+                     ? &ctx->kv_store : NULL;
+}
+
 /* The child's ChatJob: its ChatRequest's messages from the payload, the
  * GenerationParams from the spec (pointing into rd), the adapter and
  * control vector looked up by name. An encoder job or a row is built by
@@ -1950,8 +1978,7 @@ EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec, Jo
                                             : steer_set_default(cj->mv.steer).v;
         if (!job->gp.steer.v) { chat_job_free(job); return NULL; }
     }
-    if (rd->want & JOB_SPEC_WANT_KV_STORE)
-        job->gp.kv_store = kvstore_enabled(&ctx->kv_store) ? &ctx->kv_store : NULL;
+    job_kv_use(ctx, cj, job);
     if (rd->want & JOB_SPEC_WANT_POOL_OUT) { chat_job_free(job); return NULL; }
     job->free_fn = chat_job_free;
     return job;
@@ -2611,23 +2638,12 @@ static int chat_job_build(ChatJob *cj, const char **why) {
     if (!req->session_id[0] && cj->session_hdr)
         snprintf(req->session_id, sizeof(req->session_id), "%s", cj->session_hdr);
     job->gp.session_id = req->session_id[0] ? req->session_id : NULL;
-    /* Prompts on the prefill device: the primary model's batched jobs only
-     * (an exclusive job runs on the CPU and keeps the CPU's key). On
-     * --device parts the parts' arithmetic keys them likewise. */
-    job->gp.kv_dev = !cj->mref && job->kind == ENGINE_JOB_BATCHED
-                   ? (ctx->prefill_part ? ctx->prefill_kv_key : ctx->parts_kv_key) : 0;
+    job_kv_use(ctx, cj, job);
     job->priority = req->priority;
     /* A served model runs no default steering (the default is the primary's
      * sum, at its width); a request's "steering" names its own copy. */
     if (cj->mref) job->gp.steer.v = NULL;
     if (chat_job_steering(cj, ctx, why) != 0) return 400;
-    /* ROADMAP 3.15: the disk checkpoints, for jobs that reuse cached KV on
-     * the primary model (the store is keyed by its weights). With --device
-     * parts only batched jobs: an exclusive one runs on slot 0's host
-     * state, which holds none of the parts' KV. */
-    job->gp.kv_store = job->use_cache && !cj->mref && kvstore_enabled(&ctx->kv_store) &&
-                       (!ctx->n_parts || job->kind == ENGINE_JOB_BATCHED)
-                     ? &ctx->kv_store : NULL;
     char id[40];
     if (make_id(id, sizeof(id)) != 0) {
         *why = "No random source for the request id";
@@ -6756,6 +6772,35 @@ char *api_engine_child_metrics(ApiContext *ctx) {
     buf[0] = '\0';
     if (davros_stats_render(buf, CAP, &len) != 0) { free(buf); return NULL; }
     return buf;
+}
+
+/* The engine process's GET /v1/prompt_cache body (EP_TEXT_PROMPT_CACHE).
+ * The prompt store's and the prefix cache's counters are plain fields the
+ * engine writes on the app's loop, and the caller is a proc of the engine
+ * child's root, on another thread: a proc on the app's loop renders them.
+ * NULL when the app is stopping or its loop did not run the proc within
+ * the server's own bound for the call (the server then answers from its
+ * own, empty, counters). */
+static void child_prompt_cache_main(void *arg) {
+    (void)xtc_promise_set((xtc_promise_t *)arg, (intptr_t)api_prompt_cache_json(g_child_ctx),
+                          XTC_OK);
+}
+
+char *api_engine_child_prompt_cache(void) {
+    xtc_promise_t *done = NULL;
+    xtc_future_t *fut = NULL;
+    if (xtc_future_create(&done, &fut) != XTC_OK) return NULL;
+    pthread_mutex_lock(&g_child_app_mu);
+    if (!g_child_app || xtc_proc_spawn(xtc_app_loop(g_child_app), child_prompt_cache_main, done,
+                                       NULL, NULL) != XTC_OK)
+        xtc_promise_destroy(done);   /* the future completes, with no body */
+    pthread_mutex_unlock(&g_child_app_mu);
+    intptr_t json = 0;
+    /* shortcut: a wait that runs out leaves the future (and a body set
+     * later) unfreed; only an app that is stopping does not run the proc,
+     * and its process exits next. Own the pair by reference if a live
+     * app's loop can ever stall this long. */
+    return xtc_future_wait(fut, &json, 2000LL * 1000 * 1000) == XTC_OK ? (char *)json : NULL;
 }
 
 void api_engine_child_stop(void) {

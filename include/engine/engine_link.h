@@ -81,6 +81,7 @@ enum {
 
 #define EP_TEXT_METRICS 1   /* the child's /metrics page (its registry and device mirrors) */
 #define EP_TEXT_SERVED  2   /* its served models' devices (served_models_child_text) */
+#define EP_TEXT_PROMPT_CACHE 3   /* GET /v1/prompt_cache's body (api_prompt_cache_json) */
 /* State calls (engine_link_state): the body is the key (a NUL-terminated
  * name), then what the change needs. */
 #define EP_STATE_FIRST       16

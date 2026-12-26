@@ -130,8 +130,7 @@ int job_spec_write(const EngineJob *job, const JobSpecRefs *refs, unsigned char 
     h.best_of = job->best_of;
     h.use_cache = job->use_cache;
     h.prompt_tokens = job->prompt_tokens;
-    h.want = (gp->kv_store ? JOB_SPEC_WANT_KV_STORE : 0u) |
-             (gp->pool_out ? JOB_SPEC_WANT_POOL_OUT : 0u);
+    h.want = gp->pool_out ? JOB_SPEC_WANT_POOL_OUT : 0u;
     memcpy(h.public_id, job->public_id, sizeof(h.public_id));
     h.link_deadline_ns = job->link_deadline_ns;
     GenerationParams g = *gp;

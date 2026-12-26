@@ -31,11 +31,13 @@
  *   - Objects that exist only where the engine runs are named, not sent:
  *     the LoRA adapter and the served model by the names in JobSpecRefs,
  *     the control vector by its name (SteerVec.name, "" for the default
- *     sum), and the disk KV store and pooled output by JOB_SPEC_WANT_*
- *     flags. The reader sets gp.lora, gp.steer.v, gp.kv_store and
- *     gp.pool_out itself from what JobSpecRead reports; job_spec_read()
- *     leaves them NULL. The prefix cache and prompt store are not named:
- *     the engine sets them from use_cache, as it does in process.
+ *     sum), and the pooled output by a JOB_SPEC_WANT_* flag. The reader
+ *     sets gp.lora, gp.steer.v and gp.pool_out itself from what
+ *     JobSpecRead reports; job_spec_read() leaves them NULL. The prefix
+ *     cache, the prompt store and the disk KV store (gp.kv_store, with
+ *     gp.kv_dev, the device that computes the KV) are not named: the
+ *     reader's side sets them from use_cache and its own devices, as the
+ *     server does in process. The writer's side has neither.
  *   - What the engine owns while it holds the job (gp.stats, gp.abort,
  *     gp.progress, the queue links, the core view) is not sent; the reader
  *     gets a job zeroed there, as a request's job is before engine_admit().
@@ -60,7 +62,6 @@ typedef struct JobSpecRefs {
 
 /* Child-side objects the reader must give the job (JobSpecRead.want): the
  * writer's job had them set. */
-#define JOB_SPEC_WANT_KV_STORE  1u   /* gp.kv_store: the server's disk KV store */
 #define JOB_SPEC_WANT_POOL_OUT  2u   /* gp.pool_out: an output of the model's width */
 
 /* What job_spec_read() found that the caller resolves, and the storage the

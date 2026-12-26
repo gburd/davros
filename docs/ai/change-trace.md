@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-25. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: --isolate-engine keeps disk KV checkpoints (wip/w9-iso5, row 2-48)
+
+- What, three holes behind one failing check: (1) job_kv_use() decides `gp.kv_store` and
+  `gp.kv_dev` where the engine runs; api_job_from_spec() calls it in the engine process and
+  JOB_SPEC_WANT_KV_STORE is gone. The server decided both from its own store and parts, and an
+  isolated server has neither, so no job ever asked the engine process's store: nothing was
+  written or loaded under --isolate-engine, on the CPU as on a device. (2) GET
+  /v1/prompt_cache (and the reply of POST /v1/prompt_cache/clear) is the engine process's
+  (EP_TEXT_PROMPT_CACHE, rendered on the engine app's loop, 2 s bound, the server's own page
+  while no engine process is up); it was the server's own, always empty. (3) The engine
+  process ignores a SIGINT or SIGTERM that its parent did not send (child_on_stop_signal(),
+  by si_pid; POSIX only). A signal to the server's process group (timeout, a terminal, a
+  service manager's control group) killed it at once, ahead of the server's drain: a
+  device's prompt checkpoint (queued after its job ends) and every shutdown checkpoint were
+  lost, and requests in flight got 503.
+- Not row 3-145: that row's "block tables through the proxy" was backend/isolate.c, removed
+  by b82913901; the engine process pages and checkpoints as an in-process server does.
+- Tests: e2e_kv_disk.sh (UHD 630: 44/1 on master, 49/0; added: an in-process server loads
+  the isolated server's device checkpoint, 10b the CPU under --isolate-engine, 11 under
+  --isolate-engine); e2e_engine_process.sh `termsig`; test_job_spec (the flag's checks go).
+  Plants in /scratch/davros/w9-iso5/report.md.
+- Affected: src/api/http_server.c, src/api/engine_child.c, src/engine/job_spec.c,
+  include/engine/{engine_link,job_spec}.h, include/api/engine_child.h, the three tests,
+  docs/design/engine-process.md, docs/WEBUI_GUIDE.md, CHANGELOG.md (folded into the
+  unreleased --isolate-engine entry).
+
 ### 2026-12-26: --isolate-engine recovers a lost GPU (wip/w9-iso5, row 2-47)
 
 - What: in the engine process on_engine_lost() logs "ending the engine process for a new

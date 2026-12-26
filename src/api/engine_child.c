@@ -20,6 +20,7 @@
 #include <xtc_xproc.h>
 
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -234,6 +235,7 @@ static char *child_config_json(void) { return api_config_json(g_child.ctx); }
 static char *child_text(uint8_t what, const void *body, size_t n) {
     if (what == EP_TEXT_METRICS) return api_engine_child_metrics(g_child.ctx);
     if (what == EP_TEXT_SERVED) return served_models_child_text(g_child.ctx);
+    if (what == EP_TEXT_PROMPT_CACHE) return api_engine_child_prompt_cache();
     if (what >= EP_STATE_FIRST) return api_engine_child_state(g_child.ctx, what, body, n);
     return NULL;
 }
@@ -309,11 +311,36 @@ static void *child_stop_thread(void *arg) {
     return NULL;
 }
 
+#if !defined(_WIN32)
+/* SIGINT or SIGTERM in the engine process. A terminal, a service manager
+ * or `timeout` signals the server's whole process group or control group,
+ * so the stop that the server drains reaches this process too: it is left
+ * to the server, whose drain ends this process once its requests have
+ * finished and its KV checkpoints are written. Only the server's own
+ * signal (xtc_xproc_destroy, for an engine process that is stuck or
+ * overstays the drain) ends it here, by the default action. */
+static void child_on_stop_signal(int sig, siginfo_t *si, void *uc) {
+    (void)uc;
+    if (!si || si->si_pid != getppid()) return;
+    (void)signal(sig, SIG_DFL);
+    (void)raise(sig);   /* delivered when this handler returns */
+}
+#endif
+
 /* The xtc_xproc root: starts main() with the parent's argv, waits for the
  * engines, then is the child root until the parent's drain or death. */
 static void child_entry(void *arg) {
     ChildProc *cp = &g_child;
     g_is_child = 1;
+#if !defined(_WIN32)
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = child_on_stop_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+#endif
     /* The server's log is this process's stdout too, a file or a pipe:
      * line-buffered, so each notice lands when it is printed, in order with
      * the server's, and none is lost to an _exit(). */

@@ -554,7 +554,9 @@ print(struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<i", b, 52)[0])' "$
         pass "a CPU server loads none of the device's checkpoints, answers as a cold one" ||
         fail "CPU after --device: loaded=$lt, $l_sha vs $cold_sha"
     # --isolate-engine: the engine process keeps the parts' checkpoints as
-    # an in-process server does, and a new isolated server loads them.
+    # an in-process server does, and a new isolated server loads them; so
+    # does an in-process server (the engine process keys them by the
+    # device that computed them, as it would in process).
     if [ "${KDEV%%:*}" != openvino ]; then
         clear_dir
         start "$PORT" "$TMP/m.log" --device "$KDEV" --gpu-layers all --isolate-engine || exit 1
@@ -567,15 +569,48 @@ print(struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<i", b, 52)[0])' "$
         [ "$lt" -ge 400 ] && [ "$mw_sha" = "$mi_sha" ] &&
             pass "--isolate-engine --device $KDEV: a new server loads $lt, the same reply" ||
             fail "--isolate-engine --device $KDEV: loaded=$lt reply $mw_sha vs $mi_sha"
+        start "$PORT" "$TMP/m3.log" --device "$KDEV" --gpu-layers all || exit 1
+        read -r _ mp_sha < <(chat "$PORT" 1)
+        lt=$(disk "$PORT" loaded_tokens)
+        stop "$SPID"
+        [ "$lt" -ge 400 ] && [ "$mp_sha" = "$mi_sha" ] &&
+            pass "--device $KDEV in process loads the isolated server's checkpoint ($lt)" ||
+            fail "--device $KDEV after --isolate-engine: loaded=$lt reply $mp_sha vs $mi_sha"
     fi
 else
     echo "  (--device $KDEV checks skipped: no $KDEV device)"
 fi
 
-# 11. --parallel 4: at shutdown the block cache's sequences are written,
-# so the checkpoint covers the reply too (whole blocks of it).
+# 10b. --isolate-engine on the CPU: the engine process writes the prompt's
+# checkpoint and a new isolated server loads it, and GET /v1/prompt_cache
+# is the engine process's (the server itself opens no store).
 clear_dir
-start "$PORT" "$TMP/p.log" --parallel 4 || exit 1
+start "$PORT" "$TMP/n.log" --isolate-engine || exit 1
+read -r _ ni_sha < <(chat "$PORT" 1)
+w=$(wait_disk "$PORT" writes 1)
+stop "$SPID"
+nf=$(find "$DIR" -name '*.dvkv' | wc -l)
+[ "$w" -ge 1 ] && [ "$nf" -ge 1 ] && [ "$ni_sha" = "$cold_sha" ] &&
+    pass "--isolate-engine: a cold prompt writes a checkpoint (writes=$w, $nf files)" ||
+    fail "--isolate-engine: writes=$w files=$nf reply $ni_sha vs $cold_sha"
+start "$PORT" "$TMP/n2.log" --isolate-engine || exit 1
+read -r _ nw_sha < <(chat "$PORT" 1)
+lt=$(disk "$PORT" loaded_tokens)
+stop "$SPID"
+[ "$lt" -ge 400 ] && [ "$nw_sha" = "$cold_sha" ] &&
+    pass "--isolate-engine: a new server loads $lt tokens from disk, the same reply" ||
+    fail "--isolate-engine: loaded=$lt reply $nw_sha vs $cold_sha"
+
+# 11. --parallel 4: at shutdown the block cache's sequences are written,
+# so the checkpoint covers the reply too (whole blocks of it). The same
+# under --isolate-engine, where the engine process writes them: stop()'s
+# SIGTERM reaches it too (timeout signals its process group, as a terminal
+# or a service manager does), and it must leave the stop to the server's
+# drain instead of dying with them unwritten.
+for iso in "" --isolate-engine; do
+clear_dir
+# shellcheck disable=SC2086  # iso is a flag or nothing
+start "$PORT" "$TMP/p.log" --parallel 4 $iso || exit 1
 np=$(python3 - "$PORT" <<'PY'
 import json, sys, urllib.request
 port = sys.argv[1]
@@ -596,8 +631,11 @@ print(max([struct.unpack_from("<i", open(f, "rb").read(48), 44)[0]
            for f in glob.glob(sys.argv[1] + "/*.dvkv")] or [0]))
 PY
 )
-[ "$nt" -ge $((np + 64)) ] && pass "--parallel 4 shutdown checkpoints the reply too ($nt positions, prompt $np)" ||
-    fail "--parallel 4 shutdown: longest checkpoint $nt positions, prompt $np"
+what="--parallel 4${iso:+ $iso} shutdown"
+[ "$nt" -ge $((np + 64)) ] &&
+    pass "$what checkpoints the reply too ($nt positions, prompt $np)" ||
+    fail "$what: longest checkpoint $nt positions, prompt $np"
+done
 
 # 11c. More shutdown checkpoints than the puts that may wait for the disk: with that
 # cap at 64 MiB (DAVROS_TEST_KV_INFLIGHT_MB) about 3 of these 8 conversations' KV

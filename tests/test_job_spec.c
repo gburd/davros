@@ -271,8 +271,8 @@ static void test_round_trip(void) {
     TEST_ASSERT(b->lora == NULL && str_eq(rd.lora_name, "french"), "LoRA by name");
     TEST_ASSERT(str_eq(rd.model_id, "smol"), "served model by id");
     TEST_ASSERT(b->kv_store == NULL && b->pool_out == NULL &&
-                rd.want == (JOB_SPEC_WANT_KV_STORE | JOB_SPEC_WANT_POOL_OUT) &&
-                b->pool_mode == 2, "disk store and pooled output by flag");
+                rd.want == JOB_SPEC_WANT_POOL_OUT && b->pool_mode == 2,
+                "pooled output by flag; the disk store is the reader's to set");
     TEST_ASSERT(b->compute_logprobs && b->piece_tag == 3 && b->token_logprobs &&
                 b->top_logprobs == 5 && b->echo && b->spec_tokens == 3, "output scalars");
     TEST_ASSERT(rd.payload_len == sizeof(f.payload) &&
@@ -370,7 +370,6 @@ static void m_grammar(Fixture *f) { f->refs.grammar_text = "root ::= \"maybe\"";
 static void m_lora(Fixture *f) { f->refs.lora_name = "german"; }
 static void m_model(Fixture *f) { f->refs.model_id = "big"; }
 static void m_payload(Fixture *f) { f->payload[0] = 'Q'; }
-static void m_kvs(Fixture *f) { f->job.gp.kv_store = NULL; }
 static void m_pool(Fixture *f) { f->job.gp.pool_out = NULL; }
 
 static void test_each_field_crosses(void) {
@@ -386,7 +385,7 @@ static void test_each_field_crosses(void) {
         { "bias_vals", m_bias }, { "stop_token_ids", m_stopid }, { "prompt_ids", m_pids },
         { "session_id", m_sess }, { "steer name", m_steer }, { "grammar text", m_grammar },
         { "lora name", m_lora }, { "model id", m_model }, { "payload", m_payload },
-        { "kv_store flag", m_kvs }, { "pool_out flag", m_pool },
+        { "pool_out flag", m_pool },
     };
     Fixture f;
     fixture(&f);

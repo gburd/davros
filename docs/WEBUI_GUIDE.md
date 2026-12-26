@@ -720,7 +720,12 @@ settings, and an encoder's or a reranker's heads), not its weights, and takes ea
 context from the engine process, so its request limits are the engine's.
 `GET /v1/config` is the engine process's, with `isolate_engine`: `on`, `restarts` (engine
 processes restarted since start) and `device_down`; `/metrics` adds the engine process's
-families.
+families, and `GET /v1/prompt_cache` reports the engine process's caches and disk store.
+`--kv-disk-dir` works as without the flag: the engine process writes and loads the
+checkpoints, a device's included. On Linux, macOS and the BSDs a `SIGINT` or `SIGTERM` that
+reaches the engine process from outside the server (a terminal's Ctrl-C, or a service manager
+that signals every process of the service) does not end it: the server's drain does, once the requests in flight have
+finished and the shutdown checkpoints are written.
 
 If the scheduler crashes, the server restarts it without dropping connections: requests that
 were generating get `503` with `Retry-After: 1` and an error of type `engine_restarted`

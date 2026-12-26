@@ -3,7 +3,23 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-12-04.
+> Last updated: 2026-12-26.
+
+### 2026-12-26 — Two --isolate-engine checks were merged that no run could pass (rows 2-47, 2-48)
+
+- **b82913901 moved the engine into the child and rewrote two e2e checks for it** (a lost GPU
+  restarts the engine process; a new isolated server loads a device's disk checkpoints), in
+  scripts no matrix runs with a device. Both failed from that commit on, for four days, until
+  the release-candidate gates ran them. The second could not pass on any host: it read
+  `loaded_tokens` from a route the isolated server answered from its own, unused, store.
+- **The causes were all "the server's side decides for the engine process":** the in-process
+  on_lost (a signal to a thread that, in the child, blocks it), the server's `gp.kv_store` and
+  `gp.kv_dev` (from a store and parts the isolated server does not have), and a process-group
+  SIGTERM taken by the child itself instead of the server's drain.
+- **Rule:** a check written for a path is run on that path before it merges, and its script
+  goes into the matrix that owns the path in the same change (row 1-105). When code moves to
+  another process, list every callback and every per-job decision that reads the old process's
+  state, and decide each one for the new owner.
 
 ### 2026-12-04 — An approved instance type was swapped without asking (w8-place)
 

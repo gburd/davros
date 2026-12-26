@@ -55,6 +55,9 @@ void api_engine_child_stop(void);
 /* The engine process's /metrics page (its registry and device mirrors),
  * malloc'd, or NULL. */
 char *api_engine_child_metrics(ApiContext *ctx);
+/* The engine process's GET /v1/prompt_cache body (malloc'd), or NULL
+ * while its app stops. Parks for up to 2 s: call it from a proc. */
+char *api_engine_child_prompt_cache(void);
 
 /* The ready() main() passes to api_engine_child_run(). */
 void engine_child_ready(ApiContext *ctx);
