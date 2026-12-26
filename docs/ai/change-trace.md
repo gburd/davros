@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_update_svr runs in a directory of its own and removes it (wip/w9-small8, row 1-111)
+
+- What: tests/test_update_svr.c makes its cache directory with mkdtemp and removes it with the
+  harness's tn_test_rmtree. It was TMPDIR/davros-updsvr-<pid>, removed by system("rm -r ...").
+- Why: cmd.exe has no rm, so on Windows every run left its directory, with a fresh cached
+  answer in it; a later run that got the same pid found that answer and its server started no
+  check: "a check is running", "no answer yet", "concurrent GET answered while the check runs",
+  "one fetch", "check now within force_min_interval_s: refused", "a tick started a check" and
+  "a tick re-checked the stale answer" failed together, more often the older the builder (1 of
+  30, then 3 and 4 of 30, then 5 of 20 runs of ctest -j 4). Seen on the builder: of 23 such
+  directories one had its file rewritten 387 s after the directory was made, 19 s before the
+  failing run's log was written.
+- Tests (c7i, gcc and clang ASan, 0 warnings): 27/27 in 5 runs each, no directory left. Plant:
+  a wrapper leaves a fresh cache file in davros-updsvr-<its pid> and execs the test under that
+  pid: master's test fails six of those seven lines in 2 of 2 runs, this one passes 2 of 2.
+- Affected: tests/test_update_svr.c. No product change.
+
 ### 2026-12-26: test_tensor_rpc: a sleep that fits a 32-bit long, and a prompt that always leaves a fourth chunk (wip/w9-small8, row 1-109)
 
 - What, in two commits: (1) tests/test_tensor_rpc.c's fake worker computes a frame's cost in

@@ -184,8 +184,11 @@ static void *stopper(void *arg) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== update checker as an xtc_svr (supervised) ===\n");
-    const char *t = getenv("TMPDIR");
-    snprintf(g_dir, sizeof(g_dir), "%s/davros-updsvr-%d", (t && *t) ? t : "/tmp", (int)getpid());
+    /* A directory of this run's own (mkdtemp), removed at the end: one named
+     * by the pid and left behind gave a later run with that pid a fresh
+     * cached answer, and its server then started no check (row 1-111). */
+    snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("davros_updsvr_XXXXXX"));
+    if (!mkdtemp(g_dir)) { printf("cannot create temp dir\n"); return 1; }
     davros_rt_init();
     update_set_fetcher(slow_fetch);
     atomic_store(&g_sleep_ms, 2000);
@@ -236,8 +239,6 @@ int main(void) {
     update_set_fetcher(NULL);
     davros_rt_shutdown();
 
-    char cmd[300];
-    snprintf(cmd, sizeof(cmd), "rm -r '%s' 2>/dev/null", g_dir);
-    if (system(cmd) != 0) { /* best effort */ }
+    if (tn_test_rmtree(g_dir) != 0) { /* best effort */ }
     TEST_SUMMARY();
 }
