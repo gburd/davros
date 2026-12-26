@@ -2959,8 +2959,7 @@ VkModel *vk_model_create_swa(VkCtx *vk, const Config *cfg, const TransformerWeig
         /* matmul_cm.comp shapes: {LOCAL, WM, WN, TM, TN, BK}. Large: 128 x
          * 128 tiles (prefill). Small: 16 x 64 tiles in 4 subgroups, for batches
          * of up to CM_SMALL_ROWS rows (more workgroups, less padding). */
-        /* 128 x 128 tiles, k slices of 64: sweeps on an RTX 3070 Ti and an L4, 2026-11-20 */
-        uint32_t big[6] = { 256, 4, 2, 2, 4, 64 };
+        uint32_t big[6] = VK_CM_BIG;
         const uint32_t small[6] = { 128, 1, 4, 1, 1, 32 };
         const char *eb = getenv("DAVROS_VK_CM_BIG");   /* "WM,WN,TM,TN,BK", for tuning */
         if (eb && sscanf(eb, "%u,%u,%u,%u,%u", &big[1], &big[2], &big[3], &big[4], &big[5]) == 5)

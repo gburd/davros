@@ -4,6 +4,41 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: the large cooperative-matrix tile takes k slices of 48 (wip/w9-vkxid, row 5-329)
+
+- What: include/gpu/vk.h VK_CM_BIG = {256, 4, 2, 2, 4, 48}, matmul_cm.comp's large tile (128 x 128
+  rows, k slices of 48, was 64), read by vk_model.c (DAVROS_VK_CM_BIG still overrides it there),
+  vk_encoder.c and tests/test_vk_ops.c, which each had a copy of the literal. test_vk_ops' last
+  case, test_cm_big_soak(), runs the tile back to back for 30 s on a device with cooperative
+  matrices (a skip line elsewhere): +30 s on such a device.
+- Why: NVIDIA's driver 620.70.10 (the AWS Deep Learning AMI's; an A10G and an L4) loses the device
+  (Xid 109, CTX SWITCH TIMEOUT) on the {4,2,2,4,64} shape 4.4 to 16.6 s after the kernel's first
+  use, by time and not by count, on F16 or BF16 weights past 64 rows a step. Qwen4-35B
+  --n-cpu-moe 40 at default steps lost it on 13 of 13 servers, SmolLM2-1.7B F16 at 128-row steps
+  on 4 of 4, a model-free probe on 8 of 8; bge-small F16 behind /v1/embeddings on 3 of 3, where
+  the encoder then ran every step on the CPU and no request failed. The same instance and binary
+  on driver 580.196.11 pass. This avoids the shape; it does not explain the hang: 11 other shapes
+  pass on 620.70.10, k slices of 32 and 48 among them, and no mechanism is known.
+- Same bits: 270 cases x {plain, accumulate} over F32, F16, Q8_0, Q4_K, Q6_K, Q5_K, at n that 48
+  does not divide and partial tiles both ways: 540 of 540 within 1e-5 of the f64 reference and 0
+  of 540 output hashes differing between k slices of 64, 48 and 32, on both drivers. The probe
+  fails 384 of 540 with 4f2fe10d's k bounds taken out and 90 Q8_0 cases with its scale index
+  undone.
+- Speed, SmolLM2-1.7B F16, one prompt step at 128 / 256 / 512 rows, GPU median, 48 against 64.
+  On driver 620.70.10 (64 measured in runs shorter than its onset): A10G +11.9 / +11.0 / +10.8%
+  (A/A 1.0000, 6 ABBA rounds), L4 +14.1 / +12.7 / +10.7% (4 rotated passes, A/A within 0.4%).
+  On an A10G with 580.196.11, two builds, 6 ABBA rounds: -3.7 / +0.2 / -9.6% (A/A within
+  0.1%). Times do not compare across the drivers: they were two A10G instances, one per
+  driver, and the step took 2.0x to 3.6x longer on the one with 580.196.11; not an A/B on one
+  instance, so the driver is the likely cause, not a shown one. A Q8_0 model does not change
+  (its projections take matmul_q8_cm). k slices of 32 cost 19 to
+  36% on 580.196.11 and were rejected there; not measured on 620.70.10.
+- An encoder that loses the device says so only on stderr: /ready and /health stay 200 and
+  /metrics has no counter for it (the lead files that as its own row).
+- Not shown: any other NVIDIA driver version; an RTX at 48; the hanging shape on a third card.
+- Affected: include/gpu/vk.h, src/gpu/vk_model.c, src/gpu/vk_encoder.c,
+  src/gpu/shaders/matmul_cm.comp (a comment), tests/test_vk_ops.c, CHANGELOG.md.
+
 ### 2026-12-26: the SIMD pool's contended window is pool-wide (wip/w9-xtc1225-s3, libxtc report 43)
 
 - What: threadpool_create_ex() sets xtc_par_opts_t.contended_pool (TP_CONTENDED_WIDE 1;

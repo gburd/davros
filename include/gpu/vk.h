@@ -57,6 +57,11 @@ uint32_t vk_subgroup_size(const VkCtx *c);
  * f16 x f16 -> f32 at subgroup scope, subgroups of 32. DAVROS_VK_NO_COOPMAT=1
  * turns it off. */
 int    vk_has_coopmat(const VkCtx *c);
+/* matmul_cm.comp's large tile, its specialization constants {LOCAL, WM, WN, TM, TN, BK}:
+ * 128 x 128 (input rows x weight rows) in k slices of 48. NB: with k slices of 64 this
+ * tile loses the device on NVIDIA's driver 620.70.10 (an A10G and an L4, Xid 109) 4 to 17 s
+ * after its first use, and tests/test_vk_ops.c's last case runs the tile for 30 s to show it. */
+#define VK_CM_BIG { 256, 4, 2, 2, 4, 48 }
 /* 1 when matmul_q8_cm.comp can run as well (2026-11-30): the device also
  * lists 16x16x32 s8 x s8 -> s32 at subgroup scope, and has int8
  * arithmetic. */

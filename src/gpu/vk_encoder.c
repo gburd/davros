@@ -380,7 +380,7 @@ static int make_pipes(VkEnc *e) {
     vk_pipe_set_name(e->p_rope, "enc_rope"); vk_pipe_set_name(e->p_attn, "enc_attn");
     if (vk_has_coopmat(vk)) {
         /* matmul_cm.comp's two shapes, as vk_model.c makes them. */
-        const uint32_t big[6] = { 256, 4, 2, 2, 4, 64 }, small[6] = { 128, 1, 4, 1, 1, 32 };
+        const uint32_t big[6] = VK_CM_BIG, small[6] = { 128, 1, 4, 1, 1, 32 };
         e->cm_bm = big[1] * big[3] * 16;
         e->cm_bn = big[2] * big[4] * 16;
         e->p_cm = vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), big, 6);

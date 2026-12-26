@@ -44,7 +44,7 @@ void main() {
         for (uint i = lid; i < BM * (BK / 8u); i += LOCAL) {          // x: 8 elements per item
             uint xr = i / (BK / 8u), xk = (i % (BK / 8u)) * 8u;
             vec4 x0 = vec4(0.0), x1 = vec4(0.0);
-            if (r0 + xr < p.rows && k0 + xk < p.n) {   // n % 32 == 0: a partial last slice of BK 64
+            if (r0 + xr < p.rows && k0 + xk < p.n) {   // n % 32 == 0: the last slice can run past n
                 V4Buf X = V4Buf(p.x + (uint64_t(r0 + xr) * p.n + k0 + xk) * 4u);
                 x0 = X.v[0]; x1 = X.v[1];
             }

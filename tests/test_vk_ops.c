@@ -2020,6 +2020,50 @@ static void test_trellis(VkCtx *vk) {
 }
 #endif
 
+#if defined(DAVROS_HAS_VULKAN)
+/* The large matmul_cm tile back to back for 30 s. NVIDIA's driver 620.70.10 loses the device
+ * (Xid 109) on the 128 x 128 tile with k slices of 64, 4.4 to 16.6 s after the kernel's first
+ * use: by time, not by count, so a case that runs the tile once cannot show it. F16 weights
+ * [32][2048] on 256 rows, two dispatches a submit. Returns -1 when a submit failed: the
+ * device is then lost, and the caller must not use it again. */
+static int test_cm_big_soak(VkCtx *vk, VkPipe *pc, const uint32_t big[6]) {
+    enum { N = 2048, D = 32, ROWS = 256, SECONDS = 30 };
+    const uint32_t bm = big[1] * big[3] * 16, bn = big[2] * big[4] * 16;
+    const size_t wb = wbytes(1, N, D), xb = (size_t)ROWS * N * 4, ob = (size_t)ROWS * D * 4;
+    void *w = make_w(1, N, D);
+    float *x = (float *)malloc(xb);
+    for (size_t i = 0; i < xb / 4; i++) x[i] = frand();
+    VkBuf *bw = vk_buf_new(vk, wb, 0), *bx = vk_buf_new(vk, xb, 0);
+    VkBuf *bo[2] = { vk_buf_new(vk, ob, 0), vk_buf_new(vk, ob, 0) };
+    vk_upload(vk, bw, 0, w, wb);
+    vk_upload(vk, bx, 0, x, xb);
+    free(w); free(x);
+    const double t0 = vk_now_ns();
+    long submits = 0;
+    int lost = 0;
+    while (!lost && vk_now_ns() - t0 < SECONDS * 1e9) {
+        vk_begin(vk);
+        for (int i = 0; i < 2; i++) {
+            PMatmul p = { vk_buf_addr(bw), vk_buf_addr(bx), vk_buf_addr(bo[i]),
+                          N, D, ROWS, 1, 0, 0 };
+            vk_dispatch(vk, pc, &p, (D + bn - 1) / bn, (ROWS + bm - 1) / bm, 1);
+        }
+        lost = vk_submit_wait(vk) != 0;
+        submits++;
+    }
+    char what[160];
+    snprintf(what, sizeof(what),
+             "matmul_cm, the large tile back to back for %d s: submit %ld %s %.1f s in",
+             SECONDS, submits, lost ? "FAILED (device lost)" : "was the last,",
+             (vk_now_ns() - t0) / 1e9);
+    TEST_ASSERT(!lost, what);
+    if (lost) return -1;
+    printf("  %s\n", what);
+    vk_buf_free(vk, bw); vk_buf_free(vk, bx); vk_buf_free(vk, bo[0]); vk_buf_free(vk, bo[1]);
+    return 0;
+}
+#endif
+
 #if defined(DAVROS_HAS_VULKAN) && defined(__linux__)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2087,7 +2131,8 @@ int main(void) {
     const uint32_t mv[2] = { 256, rpw };
     VkPipe *pv = vk_pipe_new(vk, VKS_MATVEC, VKS_MATVEC_LEN, sizeof(PMatmul), mv, 2);
     VkPipe *pm = vk_pipe_new(vk, VKS_MATMUL, VKS_MATMUL_LEN, sizeof(PMatmul), NULL, 0);
-    const uint32_t big[6] = { 256, 4, 2, 2, 4, 64 }, small[6] = { 128, 1, 4, 1, 1, 32 };   /* as in vk_model.c */
+    const uint32_t big[6] = VK_CM_BIG;
+    const uint32_t small[6] = { 128, 1, 4, 1, 1, 32 };   /* as in vk_model.c */
     VkPipe *pc = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), big, 6) : NULL;
     VkPipe *ps = vk_has_coopmat(vk) ? vk_pipe_new(vk, VKS_MATMUL_CM, VKS_MATMUL_CM_LEN, sizeof(PMatmul), small, 6) : NULL;
     TEST_ASSERT(pv && pm && ((pc && ps) || !vk_has_coopmat(vk)), "pipelines");
@@ -2173,6 +2218,11 @@ int main(void) {
     test_gpt_oss_moe(vk);
     test_moe_route(vk);
     test_moe_route_v3(vk);
+    /* Last, because a device this case loses cannot be used again, not even to free. */
+    if (!pc)
+        printf("  (no cooperative matrices on this device) matmul_cm large-tile soak skipped\n");
+    else if (test_cm_big_soak(vk, pc, big) != 0)
+        TEST_SUMMARY();
     vk_pipe_free(vk, pv); vk_pipe_free(vk, pm); vk_pipe_free(vk, pc); vk_pipe_free(vk, ps);
     free(kq_deq);
     vk_close(vk);

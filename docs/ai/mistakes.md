@@ -5,6 +5,24 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-26.
 
+### 2026-12-26 — A kernel shape picked on two cards hung a third driver, and no test runs a kernel for seconds (row 5-329)
+
+- 4f2fe10d (2026-11-20) moved matmul_cm's large tile to k slices of 64 on a sweep of an RTX
+  3070 Ti and an L4. On an A10G and an L4 with NVIDIA's driver 620.70.10 it loses the device 4.4
+  to 16.6 s after its first use, by time: F16 models whose steps of more than 64 rows go on
+  that long. The shape was in the tree five weeks before a run on that driver met it.
+- No gate could see it: every test_vk_ops case runs its kernel once, test_vk_model's steps end
+  in under a second, and no gate ran that driver. An encoder hid it further: it falls back to
+  the CPU for the rest of the server's life and keeps answering 200.
+- The shape was written three times (vk_model.c, vk_encoder.c, and test_vk_ops.c "as in
+  vk_model.c"); only vk_model.c's read DAVROS_VK_CM_BIG, so no sweep ever ran an encoder on
+  another shape.
+- **Rule:** a kernel's shape is one constant that the product and its test both read. A change
+  to a specialization constant names the drivers it ran on, and runs the kernel back to back
+  for 30 s on each: a single dispatch cannot show a hang that comes by time. Its speed is
+  measured per driver too: 48 against 64 is 4 to 10% faster on 580.196.11 and 11 to 14% slower
+  on 620.70.10.
+
 ### 2026-12-26 — A guarded table load crashed llvmpipe again, and an AVX-512 host hid it (row 5-325)
 
 - Row 5-283 put kv_buf() (a table load when the KV is split) behind `p.vc != 0 ? ... : 0` in
