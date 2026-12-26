@@ -121,7 +121,10 @@ static void sleep_ms(int ms) {
     (void)xtc_thrd_sleep_ns((int64_t)ms * 1000000LL);
 }
 
-/* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s;
+/* Device thread. "stubborn" in the prompt: ignore the cancel for 2.5 s by
+ * the clock, counted from when the job first sees it (a count of 5 ms
+ * sleeps is no measure: on Windows each takes a 15.6 ms timer tick or
+ * more, so 500 of them ran 7.8 to 15 s and the stop's 10 s bound failed);
  * "short": three pieces. Pieces are framed as the server's sessions frame
  * them (gen_params.h piece_tag): "T", the tag, the text. */
 /* Seeds of the jobs whose prompt holds "seeds", in the order they ran. */
@@ -159,11 +162,16 @@ static void fake_exclusive(EngineJob *job, void *ud) {
         if (k < 8) g_seeds[k] = job->gp.seed;
     }
     int stubborn = job->prompt && strstr(job->prompt, "stubborn") != NULL;
-    int n = stubborn ? 500 : (job->prompt && strstr(job->prompt, "short")) || job->gp.prompt_ids ? 3 : 4000;
+    int n = (job->prompt && strstr(job->prompt, "short")) || job->gp.prompt_ids ? 3 : 4000;
+    int64_t deaf_until = 0;   /* stubborn: when it stops ignoring the cancel */
     job->stats.finish_reason = GEN_FINISH_LENGTH;
     for (int i = 0; i < n; i++) {
         char piece[] = { 'T', (char)job->gp.piece_tag, ' ', 'x', '\0' };
-        if (engine_job_piece(job, piece) && !stubborn) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
+        if (engine_job_piece(job, piece)) {
+            if (!stubborn) { job->stats.finish_reason = GEN_FINISH_CANCELLED; break; }
+            if (!deaf_until) deaf_until = xtc_clock_mono() + 2500LL * 1000 * 1000;
+            if (xtc_clock_mono() >= deaf_until) break;
+        }
         job->stats.completion_tokens++;
         sleep_ms(5);
     }
@@ -359,15 +367,21 @@ static void segv_if_armed(const char *name, void *user) {
 }
 
 /* On the third pieces message of a "short" (3-piece) job: wait until the
- * engine's DONE is in this proc's mailbox, then fault. */
+ * engine's DONE is in this proc's mailbox, then fault. The wait is for the
+ * mailbox, for at most 3 s (less than the test's 5 s read): a fixed 100 ms
+ * was not always enough for the device thread's last sleep and the engine's
+ * send beside other tests (Windows, ctest -j 4). */
 static atomic_int g_pieces_seen;
 static void segv_after_done_queued(const char *name, void *user) {
     (void)name; (void)user;
     if (!atomic_load(&g_armed) || atomic_fetch_add(&g_pieces_seen, 1) != 2) return;
     atomic_store(&g_armed, 0);
-    (void)xtc_proc_sleep(100LL * 1000 * 1000);   /* the device finishes; the engine sends DONE */
     xtc_mailbox_stats_t st = XTC_MAILBOX_STATS_INIT;
-    (void)xtc_proc_mailbox_stats(xtc_self(), &st);
+    const int64_t give_up = xtc_clock_mono() + 3000LL * 1000 * 1000;
+    while (st.depth == 0 && xtc_clock_mono() < give_up) {
+        (void)xtc_proc_sleep(10LL * 1000 * 1000);   /* the device finishes; the engine sends DONE */
+        (void)xtc_proc_mailbox_stats(xtc_self(), &st);
+    }
     atomic_store(&g_done_queued, (int)st.depth);
     fault_now();
 }

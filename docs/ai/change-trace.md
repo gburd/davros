@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_server_procs' device job and DONE wait go by the clock (wip/w9-small8, row 1-100)
+
+- What: tests/test_server_procs.c: the "stubborn" fake device ignores the cancel for 2.5 s by
+  xtc_clock_mono(), not for 500 sleeps of 5 ms; segv_after_done_queued waits for the engine's
+  DONE in the mailbox (at most 3 s) instead of one fixed 100 ms.
+- Why: on Windows a 5 ms sleep lasts a 15.6 ms timer tick, so the device job ran 7.8 s at best
+  and 10 to 15 s beside three other tests, and drain_deadline_kills' "api_server_stop under 10
+  s" failed in 23 of 30 MSVC and 26 of 30 clang-cl runs of ctest -j 4 in a directory that had
+  run once (ctest's cost order starts it beside test_kv_disk and test_tensor_rpc). Timed: the
+  stop is the device job plus 0.03 s; the request drain met its 1 s budget (1.03 s), no child
+  was forced, join and teardown 0.000 s. The test's premise, not the product.
+- Tests: Windows, 30 + 30 runs: test_server_procs 0 failures. Linux: 133/133, gcc and clang
+  ASan; a short job's DONE made 150 ms late fails the old 100 ms wait in 3 of 3 runs.
+- Not fixed: the same Windows runs then show other tests' timing failures more often
+  (test_kv_disk's full_drain_driver: 8 of 12 against master's 2 of 12, run by turns).
+- Affected: tests/test_server_procs.c.
+
 ### 2026-12-25: FreeBSD's ports gcc runs the sanitizer builds with ASLR off (wip/w9-small8, row 4-53)
 
 - What: Makefile: on FreeBSD with a compiler that is not clang, `debug` and `test` run their
