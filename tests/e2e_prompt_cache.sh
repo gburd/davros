@@ -76,5 +76,7 @@ for i, (a, b) in enumerate(zip(on, off)):
 ok = all(c > 0 for c in cached_on[1:]) and all(c == 0 for c in cached_off)
 print(f"  [{'PASS' if ok else 'FAIL'}] cached_tokens on={cached_on} off={cached_off}")
 fails += not ok
+checks = 3 + len(on)  # two interleaved checks, one per turn, the cached_tokens check
+print(f"=== {checks - fails} passed, {fails} failed ===")
 sys.exit(1 if fails else 0)
 PY

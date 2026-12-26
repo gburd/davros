@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: e2e_prompt_cache prints a count line (wip/w9-estream, row 1-105)
+
+- What: tests/e2e_prompt_cache.sh ends with `=== N passed, M failed ===` like the other e2e
+  scripts (six checks on a three-turn conversation); its exit status is unchanged.
+- Why: row 1-105 adds the CPU e2e scripts no matrix named to /scratch/davros/aws/matrix.sh
+  (prompt_cache, ops, kv_disk, steering, tls, cli_cancel, repl_session, lora,
+  batch_invariance, ollama_api, quantize, replay, expert_stream, embeddings). The matrix's
+  run() reads a script's count line and calls a script without one "FAIL: no result line";
+  this script printed only its [PASS] lines.
+- Affected: tests/e2e_prompt_cache.sh.
+
 ### 2026-12-26: packages build from a commit past its tag (wip/w9-estream, row 4-65)
 
 - What: tools/release/build-pkg.sh reads a version as <base>[-<pre>][-<n>-g<hash>] (what
