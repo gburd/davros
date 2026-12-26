@@ -12,6 +12,7 @@
 #include <xtc_inject.h>
 #include <xtc_proc.h>
 #include <xtc_recovery.h>
+#include <xtc_xproc.h>
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -1067,6 +1068,23 @@ static void on_child_death(EngineLink *l) {
     }
 }
 
+/* The child's end of the channel closed (the transport's end notice): it
+ * sends nothing more, and its DOWN follows once it is reaped, which after
+ * a crash waits for its core. Until then no new job goes to it and /ready
+ * is 503, as from its death on; the jobs it holds wait for the DOWN,
+ * which answers them or gives them to the next child. */
+static void on_child_ending(EngineLink *l) {
+    EngineLinkState *s = l->state;
+    if (!s->hello) return;
+    s->hello = 0;
+    snap_store(l, NULL);
+    publish_snapshot(l, NULL);
+    atomic_store(&l->child_up, 0);
+    if (!s->shutdown)
+        DLOG_WARN("[engine-link] the engine process's channel ended: /ready is 503 until the "
+                  "next one says hello");
+}
+
 static void cancel_job(EngineLink *l, EngineJob *job) {
     EngineLinkState *s = l->state;
     if (!job || job->finishing) return;
@@ -1169,9 +1187,10 @@ static int64_t expire_held(EngineLink *l) {
 /* The silence watch: when the current child, which said hello, is due to
  * have sent something (its snapshots come at least once a second), or 0
  * when there is nothing to watch. The link's receive waits until then.
- * NB: the child's death gives no sign sooner: a process that dumps core
- * keeps its end of the channel open until the dump is written, so the
- * channel's end comes with its reaping. */
+ * NB: it is the only sign of a child that stops without ending its
+ * channel: a stopped or wedged one, and one killed by a signal libxtc's
+ * crash handler does not take (or with no handler, as under the
+ * sanitizers), which keeps the channel open until its core is written. */
 static int64_t silence_due(EngineLink *l) {
     const EngineLinkState *s = l->state;
     if (!l->silence_ns || !s->hello || !s->child_live || atomic_load(&l->child_silent)) return 0;
@@ -1226,6 +1245,7 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
     xtc_down_info_t di = XTC_DOWN_INFO_INIT;
     if (xtc_down_info(msg, sz, &di) == XTC_OK && (info->flags & XTC_MSG_SYS)) {
         if (xtc_pid_eq(di.pid, s->child)) {
+            XTC_INJECTION_POINT("davros.link.child_down");   /* tests: a child reaped late */
             DLOG_WARN("[engine-link] the engine process ended (down kind {}, exit {}, signal {})",
                       (int)di.kind, di.exit_code, di.signal);
             calls_end(s, 1);
@@ -1238,6 +1258,11 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
             return 0;
         }
         on_requester_down(l, di.pid);
+        return 0;
+    }
+    if ((info->flags & XTC_MSG_SYS) && xtc_pid_eq(info->from, s->child) &&
+        xtc_xproc_end_info(msg, sz, NULL) == XTC_OK) {
+        on_child_ending(l);
         return 0;
     }
     xtc_room_info_t room = XTC_ROOM_INFO_INIT;

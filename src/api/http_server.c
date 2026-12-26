@@ -989,9 +989,10 @@ static int engines_ready(ApiContext *ctx) {
 }
 
 /* GET /ready — 200 while the engine accepts work; 503 while it restarts or
- * the server drains (P3), and under --isolate-engine while the engine
- * process is silent (it may be dying: its end is seen only once it is
- * reaped). /health stays the liveness check. */
+ * the server drains (P3), and under --isolate-engine from the end of the
+ * engine process's channel (a crash: before its core and its reaping) or
+ * while it is silent (stopped, or dying with no such notice). /health
+ * stays the liveness check. */
 static int handle_ready(Conn *c, ApiContext *ctx, const char *extra_headers) {
     int up = engines_ready(ctx) &&
              !(isolated_parent(ctx) && atomic_load(&ctx->elink.child_silent));
@@ -3427,6 +3428,16 @@ static void test_link_flush_cb(const char *name, void *user) {
     (void)xtc_proc_sleep((int64_t)g_link_flush_ms * 1000000LL);
 }
 
+/* DAVROS_TEST_DOWN_MS=N: the server handles an engine process's DOWN N ms
+ * late, as when the process is reaped only after its core is written
+ * (minutes for a large model). What the server does meanwhile must come
+ * from the channel's end notice. For tests/e2e_engine_process.sh only. */
+static int g_child_down_ms;
+static void test_child_down_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    (void)xtc_proc_sleep((int64_t)g_child_down_ms * 1000000LL);
+}
+
 /* DAVROS_TEST_FAULT=update: the update server faults in init on every
  * start (contained: its services subtree restarts it after a delay that
  * doubles to 30 s, and never gives up). For tests/e2e_engine_restart.sh
@@ -5519,6 +5530,11 @@ static void guard_main(void *arg) {
     if (lf && atoi(lf) > 0) {
         g_link_flush_ms = atoi(lf);
         (void)xtc_inject_attach("davros.link.child_flush", test_link_flush_cb, NULL);
+    }
+    const char *dm = getenv("DAVROS_TEST_DOWN_MS");
+    if (dm && atoi(dm) > 0) {
+        g_child_down_ms = atoi(dm);
+        (void)xtc_inject_attach("davros.link.child_down", test_child_down_cb, NULL);
     }
     /* engine: the fault fires at a device completion; fence: right after a
      * GPU step's fence went to the waiter (the step still in flight). */

@@ -713,10 +713,11 @@ that was queued in it at two deaths in a row gets a `503` saying so). The server
 engine process, which loads the model again (and the served models and adapters loaded at run
 time) before it takes a request, and opens the GPU afresh. The engine process is restarted up to
 five times a minute; a sixth failure in a minute makes the server exit with code 70.
-`/health` answers once the engine process has loaded the model; `/ready` is `503` while it
-restarts, and while it has sent the server nothing for 10 s (it sends at least once a second, so
-it has stopped: while the kernel writes a crashed engine process's core dump, which can take a
-minute or more, the server cannot yet see that it ended). Every placement runs under it as without it (single, data, layers, auto, the MoE split,
+`/health` answers once the engine process has loaded the model; `/ready` is `503` from an engine
+process's crash until the next one has loaded the model (the server sees the crashed one's channel
+end before the kernel writes its core dump, which can take a minute or more), and while it has
+sent the server nothing for 10 s (it sends at least once a second, so it is stopped or hung).
+Every placement runs under it as without it (single, data, layers, auto, the MoE split,
 `--tensor-parallel`, `--expert-stream`), and CPU models too. With `--engines N` the N engines run
 in the one engine process: an engine's own fault restarts that engine, and a crash of the process
 restarts all of them together, within the one restart budget. On a floki RTX 3070 Ti it serves at

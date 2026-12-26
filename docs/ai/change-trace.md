@@ -4,6 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: /ready is 503 from an engine process's crash, not from its reaping (wip/w9-xtc1225-s3, row 2-41 follow-up)
+
+- What: the server's link asks libxtc for the engine process's end notice
+  (xtc_xproc_notify_end in engine_child.c's parent_start, before xtc_xproc_recv_from). On
+  that notice link_handle() calls on_child_ending(): hello and child_up go to 0 and the
+  snapshot is cleared, so /ready is 503, new jobs are held for the next engine process and
+  control calls get the restart's answer. Jobs already sent still wait for the DOWN, and so
+  does the restart: the old process must be reaped before the next one maps the model.
+- Why: a crashed engine process is reaped only once the kernel has written its core, and
+  until then /ready stayed 200 for up to ENGINE_SILENCE_NS (10 s), the stand-in row 2-41
+  added. libxtc v2026.12.25's crash handler ends the child's channel before its dump
+  (davros's report 63), and the end notice tells the parent at that moment. The silence
+  deadline stays for what ends no channel: a stopped or hung engine process, and one killed
+  by a signal the handler does not take or with no handler (sanitizer builds).
+- Tests: e2e_engine_process gains "dying": the abort case with the DOWN handled 3 s late
+  (DAVROS_TEST_DOWN_MS, injection point davros.link.child_down); /ready must be 503 within
+  2 s of the crash request, a request sent meanwhile is served by the next engine process,
+  one restart. With the xtc_xproc_notify_end call removed /ready stays 200 through the hold.
+- Affected: src/api/engine_child.c, src/engine/engine_link.c, include/engine/engine_link.h,
+  src/api/http_server.c (the test hook, the /ready comment), tests/e2e_engine_process.sh,
+  docs/design/engine-process.md, docs/WEBUI_GUIDE.md, CHANGELOG.md.
+
 ### 2026-12-26: --isolate-engine's server frees the engine link at exit (wip/w9-small8, row 2-45)
 
 - What: server_teardown() calls engine_link_fini(&ctx->elink) right after xtc_app_destroy().

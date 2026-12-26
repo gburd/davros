@@ -18,6 +18,9 @@
 #     step histogram;
 #   - SIGTERM drains and the process exits 0, with no engine process left.
 # Then:
+#   - (dying) with the engine process's reaping held back, as its core write
+#     holds it, /ready is 503 from the crash on, not from the reaping, and a
+#     request sent meanwhile is served by the next engine process;
 #   - /health is not answered before the engine process has loaded the model
 #     (the listener waits for its hello), and /ready is 503 between a death
 #     and the next hello;
@@ -244,6 +247,35 @@ want hang && one_fault hang '@@davros-stall@@' DAVROS_TEST_STALL_MS=30000 --step
 # the next engine process.
 want lateflush && DAVROS_TEST_LINK_FLUSH_MS=300 \
     one_fault lateflush '@@davros-crash-engine@@' DAVROS_TEST_FAULT=abort
+
+# A crashed engine process is reaped only once its core is written, which
+# for a large model takes minutes; DAVROS_TEST_DOWN_MS stands in for that
+# (the server handles the DOWN 3 s late). The server must act on the end of
+# the engine process's channel instead: /ready 503 at once, and a request
+# sent before the reaping waits for the next engine process.
+want dying && { start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_DOWN_MS=3000 -- ||
+    fail "dying: server did not start"; }
+if want dying && [ -n "$SERVER_PID" ]; then
+    chat 'Hello @@davros-crash-engine@@' 8 "$TMP/dy" &
+    R=$!
+    t0=$(date +%s%N) t503=
+    for _ in $(seq 1 100); do
+        [ "$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")" = 503 ] &&
+            { t503=$(( ($(date +%s%N) - t0) / 1000000 )); break; }
+        sleep 0.02
+    done
+    [ -n "$t503" ] && [ "$t503" -lt 2000 ] \
+        && pass "dying: /ready is 503 $t503 ms after the crash request, before the reaping" \
+        || fail "dying: /ready 503 after '${t503:-never}' ms (the reaping is held 3000 ms)"
+    chat 'What is the capital of France?' 16 "$TMP/dq"
+    wait $R
+    [ "$(cat "$TMP/dq.code")" = 200 ] && grep -q Paris "$TMP/dq.json" \
+        && pass "dying: a request sent before the reaping is served by the next engine process" \
+        || fail "dying: the request sent before the reaping: code '$(cat "$TMP/dq.code")'"
+    [ "$(restarts)" = 1 ] && pass "dying: one restart" || fail "dying: restarts '$(restarts)'"
+    wait_ready && pass "dying: /ready is 200 again" || fail "dying: /ready not 200 again"
+    stop_server dying
+fi
 
 # /ready during a restart: 503 between the death and the next hello. The
 # hold keeps the gap long enough to see (the engine process sleeps before

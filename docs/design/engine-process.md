@@ -353,13 +353,19 @@ child one render on its blocking pool, not a step.
 neither `hung` nor `recovering` nor `shutdown`, and the link has had its child's `EP_HELLO`.
 From a child's death until the next `EP_HELLO` it is 503 ("Engine not ready"), as it is
 now while the engine recovers, so a load balancer drains this server during a restart
-while `/health`, the liveness check, stays 200. It is 503 too while the child is silent:
-the link has had nothing from it for `ENGINE_SILENCE_NS` (10 s; the child sends a snapshot
-at least once a second, and the longest gap measured on a c7i through big loads and
-prompts was 1006 ms). That is the only sign of a child that is dying slowly: the kernel
-keeps a process's descriptors open while it writes its core, so the channel's end and the
-DOWN come only once the dump is written (66-126 s on arnold with systemd-coredump; libxtc
-report 63). Requests already sent to it still wait for the DOWN.
+while `/health`, the liveness check, stays 200. A crash makes it 503 before the death: the
+kernel keeps a process's descriptors open while it writes its core, so the DOWN comes only
+once the dump is written (66-126 s on arnold with systemd-coredump), but libxtc's crash
+handler shuts the child's end of the channel before its dump (v2026.12.25, davros's report
+63), and the link, which asks for the channel's end notice (`xtc_xproc_notify_end`), then
+treats the child as gone for new work: `/ready` is 503, new jobs are held for the next
+child, and adapter and model calls get the restart's answer. Requests already sent to it
+still wait for the DOWN, and so does the restart: the next child starts once the old one
+is reaped. It is 503 too while the child is silent: the link has had nothing from it for
+`ENGINE_SILENCE_NS` (10 s; the child sends a snapshot at least once a second, and the
+longest gap measured on a c7i through big loads and prompts was 1006 ms). That covers what
+ends no channel: a stopped or wedged child, and one killed by a signal the crash handler
+does not take, or with no handler (a sanitizer build), while its core is written.
 
 **KV events** (`--kv-events`): the engine's `on_kv_events` callback runs in the child, where
 `batch_core_take_kv_events()` has the pool's events; the parent link sends them as

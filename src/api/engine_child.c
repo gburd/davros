@@ -103,6 +103,10 @@ static xtc_pid_t parent_start(void *ud) {
         DLOG_ERROR("[engine-link] cannot start the engine process");
         return XTC_PID_NONE;
     }
+    /* The link learns that the child's channel ended when it ends, not
+     * when the child is reaped (engine_link.c's on_child_ending). */
+    if (xtc_xproc_notify_end(child) != XTC_OK)
+        DLOG_WARN("[engine-link] no end notice: /ready follows the engine process's reaping");
     if (xtc_xproc_recv_from(child, XTC_PID_NONE, &from) != XTC_OK ||
         xtc_xproc_monitor(child, &ref) != XTC_OK) {
         DLOG_ERROR("[engine-link] cannot watch the engine process");

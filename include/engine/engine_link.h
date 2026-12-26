@@ -185,7 +185,9 @@ typedef struct engine_link_ops {
     /* Starts a child and returns the pid its frames come from, as
      * ordinary messages to the calling proc, which also gets that pid's
      * DOWN after the last of them (start arranges both); XTC_PID_NONE
-     * when no child could start. */
+     * when no child could start. A transport that can tell when the
+     * child's end of the channel closed sends libxtc's end notice
+     * (xtc_xproc_end_info) from that pid, between the two. */
     xtc_pid_t (*start)(void *ud);
     /* Ends the child (the link is exiting). */
     void (*stop)(void *ud);
@@ -241,8 +243,9 @@ typedef struct EngineLink {
     /* The longest a child that said hello may send nothing before
      * child_silent is set (0: never); the server sets it. A child sends a
      * snapshot at least once a second, so silence means it stopped (a
-     * SIGSTOP, a wedged loop, a core dump being written): /ready reads
-     * child_silent, since the child's end comes only after its reaping. */
+     * SIGSTOP, a wedged loop, a core written with no end notice before
+     * it): /ready reads child_silent, since such a child's end comes only
+     * after its reaping. */
     int64_t                   silence_ns;
     atomic_int                child_silent;
 } EngineLink;
