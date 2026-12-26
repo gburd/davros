@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_update_check holds its fetch open instead of timing the run (wip/w9-small8, row 1-111)
+
+- What: tests/test_update_check.c, test_cli_checker. The fake fetch stays in flight while the
+  test holds it (g_hold, 5 s at most), and "the check in flight is not waited for" is now "the
+  run returned and the fetch had not ended"; it was "cli_run took under 250 ms" beside a 300 ms
+  fetch. The run "long enough for the check" waits in its mode for the server's check to end
+  (update_svr_get), not 800 ms; the two 2 s polls after it go by the clock (10 s).
+- Why: a wall-clock bound on creating, running and stopping an app. On the Windows builder it
+  failed 2 of 30 and 2 of 10 runs of ctest -j 4 once the tests that used to sleep beside it
+  worked (0 of 84 on master).
+- Tests (c7i, gcc and clang ASan, 0 warnings): 86/86 in 5 runs each. Plants, gcc: the run made
+  300 ms slower to start: master's test fails that check 2 of 2, this one passes 2 of 2;
+  cli_app.c made to destroy its app with a check in flight (the wait the check guards against):
+  this test fails it 2 of 2.
+- Affected: tests/test_update_check.c. No product change.
+
+### 2026-12-26: test_rt_stats no longer says which bucket a thread's first hand-off falls in (wip/w9-small8, row 1-111)
+
+- What: tests/test_rt_stats.c asks the rendered hand-off histogram for its seconds labels
+  (le="1e-06" and le="1.0") and for le="+Inf" 1; it asked for le="1.0" 1.
+- Why: the one hand-off it records is a new device thread's first job, and how long that
+  thread takes to run is the host's doing. A failing run on the Windows builder rendered
+  le="1.0" 0, le="+Inf" 1, _sum 3.5632489 (1 of 30, 1 of 10 and 1 of 12 runs of ctest -j 4; 0
+  of 84 on master, where slower neighbours hid it). What the check is for, that a nanosecond
+  histogram shows in seconds, does not depend on the bucket.
+- Tests (c7i, gcc and clang ASan, 0 warnings): 72/72 in 5 runs each. Plants, gcc: the device
+  thread made 1.5 s late: master's test fails "render content" 2 of 2, this one passes 2 of 2;
+  rt_stats.c without the seconds scale: this test fails "render content" (both labels missing).
+- Affected: tests/test_rt_stats.c. No product change.
+
 ### 2026-12-26: test_update_svr runs in a directory of its own and removes it (wip/w9-small8, row 1-111)
 
 - What: tests/test_update_svr.c makes its cache directory with mkdtemp and removes it with the

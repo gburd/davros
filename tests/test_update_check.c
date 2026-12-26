@@ -133,13 +133,16 @@ static void test_validation_and_env(void) {
 /* ---- fake network ---- */
 static atomic_int g_fetches;   /* the CLI checker's fetch counts on a pool thread */
 static int g_fail;
-static int g_delay_ms;   /* the CLI checker's fetch, on a blocking-pool thread */
+/* The CLI checker's fetch (on a blocking-pool thread) stays in flight while
+ * g_hold is set, for 5 s at most. */
+static atomic_int g_hold;
 static char g_seen_url[400], g_seen_ua[128];
 
 static int fake_fetch(const char *url, int timeout_s, const char *ua, char **body) {
     (void)timeout_s;
-    if (g_delay_ms > 0) {
-        struct timespec ts = { g_delay_ms / 1000, (long)(g_delay_ms % 1000) * 1000000L };
+    const int64_t let_go = xtc_clock_mono() + 5LL * 1000000000LL;
+    while (atomic_load(&g_hold) && xtc_clock_mono() < let_go) {
+        struct timespec ts = { 0, 10L * 1000000L };
         nanosleep(&ts, NULL);
     }
     atomic_fetch_add(&g_fetches, 1);
@@ -264,11 +267,21 @@ static void test_curl_inherits_no_fd(void) {
 }
 #endif
 
-/* The CLI app's mode: waits wait_ms (the user's generation), then returns. */
-static int g_mode_wait_ms;
+/* The CLI app's mode (the user's generation; arg: the update server).
+ * With g_mode_until_checked it returns once the server's check has ended
+ * (10 s at most), else at once. */
+static int g_mode_until_checked;
 static int idle_mode(CliApp *app, void *arg) {
-    (void)app; (void)arg;
-    if (g_mode_wait_ms > 0) (void)xtc_proc_sleep((int64_t)g_mode_wait_ms * 1000000LL);
+    (void)app;
+    const int64_t give_up = xtc_clock_mono() + 10LL * 1000000000LL;
+    while (g_mode_until_checked && xtc_clock_mono() < give_up) {
+        UpdateInfo ui;
+        int checking = 1;
+        if (update_svr_get((UpdateSvr *)arg, 0, 1000000000LL, &ui, NULL, &checking) == 0 &&
+            !checking && ui.status != UPDATE_STATUS_UNKNOWN)
+            break;
+        (void)xtc_proc_sleep(20LL * 1000000LL);
+    }
     return 7;
 }
 
@@ -280,7 +293,7 @@ static int cli_run(const UpdateOptions *o, UpdateInfo *u) {
     memset(&m, 0, sizeof(m));
     m.update = &svr;
     m.update_info = u;
-    return cli_app_run(&m, idle_mode, NULL);
+    return cli_app_run(&m, idle_mode, &svr);
 }
 
 static void test_cli_checker(void) {
@@ -290,19 +303,20 @@ static void test_cli_checker(void) {
     snprintf(o.cache_path, sizeof(o.cache_path), "%s/cli-cache", g_dir);
     unlink(o.cache_path);
     update_set_fetcher(fake_fetch);
-    g_fetches = 0; g_fail = 0; g_delay_ms = 300;
+    g_fetches = 0; g_fail = 0;
     TEST_ASSERT_EQ(davros_rt_init(), 0, "runtime");
 
     /* Stale cache: the check starts at once. A run that ends while it waits
-     * on the network says nothing and does not wait for it. */
-    g_mode_wait_ms = 0;
-    int64_t t0 = xtc_clock_mono();
+     * on the network says nothing and does not wait for it: the fetch is
+     * held open here until the run has returned. */
+    g_mode_until_checked = 0;
+    atomic_store(&g_hold, 1);
     TEST_ASSERT_EQ(cli_run(&o, &u), 7, "the mode's exit code");
-    int64_t t1 = xtc_clock_mono();
     TEST_ASSERT_EQ(u.status, UPDATE_STATUS_UNKNOWN, "no answer yet");
-    TEST_ASSERT((t1 - t0) / 1000000 < 250,
-                "the check in flight is not waited for");
-    for (int i = 0; i < 40 && g_fetches == 0; i++) {
+    TEST_ASSERT_EQ(atomic_load(&g_fetches), 0, "the check in flight is not waited for");
+    atomic_store(&g_hold, 0);
+    int64_t give_up = xtc_clock_mono() + 10LL * 1000000000LL;
+    while (g_fetches == 0 && xtc_clock_mono() < give_up) {
         struct timespec ts = { 0, 50L * 1000000L };
         nanosleep(&ts, NULL);
     }
@@ -310,7 +324,8 @@ static void test_cli_checker(void) {
     /* The fetcher counts before it returns; the background check writes the
      * cache after that. Unlinked before the write, the cache came back and
      * the next run answered from it (meh, 2026-11-30: 5 runs in 10). */
-    for (int i = 0; i < 40 && !xtc_fs_exists(o.cache_path); i++) {
+    give_up = xtc_clock_mono() + 10LL * 1000000000LL;
+    while (!xtc_fs_exists(o.cache_path) && xtc_clock_mono() < give_up) {
         struct timespec ts = { 0, 50L * 1000000L };
         nanosleep(&ts, NULL);
     }
@@ -318,17 +333,16 @@ static void test_cli_checker(void) {
 
     /* A run long enough for the check: its answer. */
     unlink(o.cache_path);
-    g_mode_wait_ms = 800;
+    g_mode_until_checked = 1;
     TEST_ASSERT_EQ(cli_run(&o, &u), 7, "second run");
     TEST_ASSERT_EQ(u.status, UPDATE_STATUS_AVAILABLE, "the check's answer");
     TEST_ASSERT_EQ(g_fetches, 2, "one fetch more");
 
     /* Fresh cache: answered from it, no fetch. */
-    g_mode_wait_ms = 0;
+    g_mode_until_checked = 0;
     TEST_ASSERT_EQ(cli_run(&o, &u), 7, "third run");
     TEST_ASSERT(u.from_cache && u.status == UPDATE_STATUS_AVAILABLE, "cached answer without network");
     TEST_ASSERT_EQ(g_fetches, 2, "still two fetches");
-    g_delay_ms = 0;
     davros_rt_shutdown();
     update_set_fetcher(NULL);
 }
