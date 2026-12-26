@@ -48,6 +48,7 @@ static void test_kv_i8_roundtrip(void) {
                    0.5f, -0.5f, 0.0f, 1.5f,  -1.5f, 2.5f,  -2.5f, 3.5f};
 
   CompressedKVSlot slot;
+  memset(&slot, 0, sizeof(slot));
   slot.data = (tn_i8 *)calloc(dim, sizeof(tn_i8));
 
   kv_compress_to_8bit(src, &slot, dim);
@@ -74,6 +75,7 @@ static void test_kv_i8_zero_vector(void) {
   float src[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
   CompressedKVSlot slot;
+  memset(&slot, 0, sizeof(slot));
   slot.data = (tn_i8 *)calloc(dim, sizeof(tn_i8));
 
   kv_compress_to_8bit(src, &slot, dim);
@@ -94,6 +96,7 @@ static void test_kv_i8_negative_values(void) {
   float src[4] = {-10.0f, -5.0f, -1.0f, -0.1f};
 
   CompressedKVSlot slot;
+  memset(&slot, 0, sizeof(slot));
   slot.data = (tn_i8 *)calloc(dim, sizeof(tn_i8));
 
   kv_compress_to_8bit(src, &slot, dim);
@@ -119,6 +122,7 @@ static void test_kv_i8_preserves_sign(void) {
   float src[6] = {1.0f, -1.0f, 2.0f, -2.0f, 0.0f, 3.0f};
 
   CompressedKVSlot slot;
+  memset(&slot, 0, sizeof(slot));
   slot.data = (tn_i8 *)calloc(dim, sizeof(tn_i8));
   kv_compress_to_8bit(src, &slot, dim);
 

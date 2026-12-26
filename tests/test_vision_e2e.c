@@ -67,6 +67,7 @@ int main(int argc, char **argv) {
     const int LLM_DIM     = 2560;  /* Qwen2-2B native dim                   */
 
     VisionConfig vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
     vcfg.patch_dim  = PATCH_SIZE * PATCH_SIZE * 3;   /* 588 floats/patch    */
     vcfg.embed_dim  = VISION_DIM;
     vcfg.hidden_dim = VISION_HDIM;

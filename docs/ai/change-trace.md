@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: test_moe zeroes its MoEConfig before setting five fields (wip/w9-small8, row 1-110)
+
+- What: tests/test_moe.c, test_moe_ffn_output_finite: memset(&mc, 0, sizeof(mc)) before the five
+  field assignments. The same line, for the repo's rule (memset a struct before partial init),
+  in the other tests that declare a struct bare and then set some of its fields:
+  tests/forensic_audit_suite.c (Config, 2 fields), tests/test_kv_cache.c (CompressedKVSlot, 4
+  places), tests/test_vision_e2e.c (VisionConfig, 5 of 6 fields).
+- Why: MoEConfig has some forty fields; the forward pass read the unset ones as whatever the
+  stack held. FreeBSD's gcc 14.2: 16 x "No NaN", 37/53, in 3 of 3 runs; every other compiler
+  passed by luck of the stack.
+- Tests: nuc, gcc14 ASan debug (linked with LDL=-lexecinfo, a diagnostic: libxtc report 65):
+  test_moe 53/53 in 3 of 3 runs (master's copy 37/53 in 3 of 3). The other three files pass
+  before and after: none reads a field it left unset, so those edits change no result.
+- How the rest of tests/ was checked: two scans for a bare struct declaration followed by field
+  assignments (15 and 16 hits), each read: the others set every field, assign the whole struct,
+  or fill an array element by element. A clang build with -ftrivial-auto-var-init=pattern runs
+  all 174 test binaries clean before this change too (test_moe included: the pattern is a
+  finite float), so that flag is no detector for this bug.
+- Affected: tests only.
+
 ### 2026-12-26: test_config_writer waits for its reader and its slow save (wip/w9-small8, row 1-100)
 
 - What: tests/test_config_writer.c. The driver waits for the reader thread's first read before

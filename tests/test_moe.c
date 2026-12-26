@@ -266,6 +266,7 @@ static void test_moe_ffn_output_finite(void) {
     tn_simd_init();
     Config cfg = tiny_config();
     MoEConfig mc;
+    memset(&mc, 0, sizeof(mc));
     mc.is_moe = true;
     mc.num_experts = 4;
     mc.num_experts_per_tok = 2;

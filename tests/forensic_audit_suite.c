@@ -229,6 +229,7 @@ void test_concurrency_threadpool(void) {
     if (!tp) return;
     
     Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
     cfg.dim = 1024;
     cfg.n_heads = 8;
     
