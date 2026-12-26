@@ -2428,10 +2428,12 @@ static int df_context_holds(const Slot *sl, int pos) {
  * context does not reach its first row (on the CPU, no slot's draft
  * context held the prefix a cache hit or a preempted job skipped; see
  * df_take_context()) starts over only at position 0: until then it
- * drafts nothing (mtp_n -1). A session whose request
- * never drafts (spec_tokens 0) gets no context rows: it never asks for a
- * block, and the context pass of a draft on the part runs on the device
- * between the target's steps. */
+ * drafts nothing (mtp_n -1). On the CPU a session whose request does
+ * not draft gets context rows too: a later request that does may reuse
+ * its prefix from the cache. On a part it gets none: a step without a
+ * drafting job hands the draft no taps (step_drafts()), so its context
+ * would be whole only if a drafting job ran beside its every step, and
+ * the pass costs the step. */
 static void df_process(BatchCore *bc, const Group *gr) {
     const int wide = bc->df_w.dflash->n_taps * bc->cfg->dim;
     int n = 0;
@@ -2441,7 +2443,7 @@ static void df_process(BatchCore *bc, const Group *gr) {
         while (kept < gr->count[gr->order[o]] && !gr->row_spec[r + kept]) kept++;
         kept += sl->sp_kept;
         if (!sl->job || sl->job->g.done || kept == 0) continue;
-        if (sl->job->g.gp->spec_tokens <= 0) {
+        if (bc->opt.n_parts > 0 && sl->job->g.gp->spec_tokens <= 0) {
             sl->mtp_n = -1;
             continue;
         }

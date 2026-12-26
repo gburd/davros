@@ -4,6 +4,41 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-26: on the CPU a request that does not draft writes the DFlash draft's context again (wip/w9-draft5-fallback-cpu, row 3-148, the CPU half)
+
+- What: df_process() skips a session whose request does not draft only when the core runs a
+  GPU part (87dee1e58's skip, row 3-139, kept there); with the model on the CPU every session
+  gets its context rows. Nothing else: no cap on a drafting request's cache hit, no flag, no
+  ABI change.
+- Why: since 87dee1e58 a request that does not draft left no draft context for its rows, and
+  the prompt cache then gave a later drafting request that prefix: its first row sat past the
+  draft's context, so it drafted nothing to its end (row 3-148). On a CPU-only server requests
+  draft by default, so the request that does not draft is one that sends "speculative": false.
+- What it fixes: a server with the model on the CPU. A step there always hands the draft its
+  taps, so a request that does not draft writes the draft's rows, and the drafting request
+  that reuses its prefix drafts.
+- What it does not fix: a model on a GPU part (the draft on the part or on the CPU's threads
+  beside it), where requests draft only on request. stage_collect() asks the part for the taps
+  only when a job of the step drafts (step_drafts()), so requests that do not draft leave no
+  context and a later drafting request on their prefix drafts nothing, as on master and as
+  since the draft first read a part's taps (3-134). The device's behaviour is master's. Rows
+  3-148 (device half) and 3-141 stay open; wip/w9-draft5-rb holds the fix that was measured
+  and not taken.
+- Why the skip stays on a part: without it a request that does not draft, in a step beside one
+  that does, runs the device's context pass again, and nothing reads those rows.
+- Cost: on a CPU server a request that sends "speculative": false pays the draft's context
+  pass again (87dee1e58's saving there, given back): 5% of its tokens a second on a c7i.4xlarge
+  (Xeon 8488C, Qwen3-4B Q8_0, 8 threads on 8 cores; 15.04-15.08 against 15.79-15.87 at one
+  request, 30.17-30.46 against 32.03-32.19 at four, 6 interleaved rounds each), and 2.6 to
+  3.3% when its prompt's prefix is cached (a 400-word shared prefix: 0.967x at one request,
+  0.974x at four, 6 rounds each). The requests that draft again run at 0.95 to 1.02x of the
+  speed without drafts there (row 3-158).
+- Tests: test_gguf_loader_checks dflash_after_plain (a core with the CPU draft: a job that does
+  not draft, then a drafting job sharing 16 tokens: 16 cached, drafts proposed, the text
+  without the draft) fails with the skip unconditional; run 5 (on a part the non-drafting
+  request's slot gets no context rows, master's check) fails with the skip removed.
+- Affected: src/engine/batch_core.c, tests/test_gguf_loader_checks.c, CHANGELOG.md.
+
 ### 2026-12-27: the e2e drains check libxtc's "freed N proc(s) that had not unwound" line (wip/w9-xtc1226, row 4-74)
 
 - What: tests only. tests/e2e_engine_process.sh and tests/e2e_server_io.sh start their servers

@@ -2127,6 +2127,90 @@ static void dfc_cache_hits(LoadedModel *M, LoadedModel *Dm, Tokenizer *tok, Thre
     }
 }
 
+/* A DFlash draft on the CPU, one slot, a fresh core a run. Two prompts share DFRC_P tokens
+ * (whole blocks, so the block cache keeps them). A job that does not draft (a request without
+ * "speculative", or a warm-up) runs the first, then a drafting job the second: the first left
+ * the draft's context of the shared tokens, so the second reuses them from the cache and
+ * drafts, and writes the text it writes without the draft. */
+enum { DFRC_P = 16, DFRC_T = 24 };
+
+static int dfrc_job(BatchCore *bc, const int *ids, int n, int spec, char *text,
+                    GenerationStats *st) {
+    static GenerationParams gp;
+    static BatchCoreJob job;
+    static atomic_int ab;
+    memset(&job, 0, sizeof(job));
+    memset(st, 0, sizeof(*st));
+    gen_params_default(&gp);
+    gp.prompt_ids = ids;
+    gp.n_prompt_ids = n;
+    gp.max_tokens = DFRC_T;
+    gp.ignore_eos = true;
+    gp.sampler.temperature = 0.0f;
+    gp.spec_tokens = spec;
+    gp.stats = st;
+    atomic_store(&ab, 0);
+    job.prompt = "";
+    job.gp = &gp;
+    job.abort = &ab;
+    job.use_cache = 1;
+    text[0] = '\0';
+    batch_core_add(bc, &job);
+    int done = 0;
+    for (int it = 0; it < 4000 && !done; it++) {
+        batch_core_iterate(bc);
+        for (size_t q = 0; q < job.out_len; q += strlen(job.out + q) + 1)
+            dfc_piece(job.out + q, text);
+        job.out_len = job.out_pieces = 0;
+        done = batch_core_take_done(bc) != NULL;
+    }
+    free(job.out);
+    return done;
+}
+
+static void dflash_after_plain(LoadedModel *M, LoadedModel *Dm, Tokenizer *tok, ThreadPool *tp) {
+    enum { N = DFRC_P + 2 };
+    static int ids[2][N];
+    for (int q = 0; q < N; q++) ids[0][q] = ids[1][q] = 1 + (3 * q + 1) % (DFV - 1);
+    ids[0][DFRC_P] = 1;
+    ids[1][DFRC_P] = 2;
+    static char text[2][DFCT * 4], scratch[DFCT * 4];
+    int cached = 0, ok = 1;
+    long long prop = 0;
+    /* k 0: a core without the draft (the text to match); k 1: the second job drafts. */
+    for (int k = 0; k < 2 && ok; k++) {
+        static PrefixCache pc;
+        prefix_cache_init(&pc, M->state->max_seq_len);
+        BatchCoreOptions o;
+        memset(&o, 0, sizeof(o));
+        o.n_slots = 1; o.max_batch_rows = 16; o.groups = 1;
+        o.spec_tokens = k ? DFB - 1 : 0;
+        if (k) {
+            o.draft_cfg = &Dm->config;
+            o.draft_w = &Dm->weights;
+            o.draft_mc = &Dm->moe_config;
+        }
+        BatchCore *bc = batch_core_create(&M->config, &M->weights, M->state, &pc, NULL,
+                                          &M->moe_config, tok, tp, &o);
+        GenerationStats st;
+        ok = bc && dfrc_job(bc, ids[0], N, 0, scratch, &st);
+        const long long p0 = ok ? batch_core_spec_proposed(bc) : 0;
+        ok = ok && dfrc_job(bc, ids[1], N, o.spec_tokens, text[k], &st);
+        cached = st.cached_tokens;
+        prop = ok ? batch_core_spec_proposed(bc) - p0 : 0;
+        if (bc) batch_core_destroy(bc);
+        prefix_cache_free(&pc);
+    }
+    TEST_ASSERT(ok, "both cores' jobs finish");
+    printf("    DFlash, a drafting job after a job that did not draft: %d cached, %lld drafts\n",
+           cached, prop);
+    TEST_ASSERT(ok && cached >= DFRC_P && prop > 0,
+                "a drafting job after a job that did not draft reuses their shared prefix and "
+                "drafts");
+    TEST_ASSERT(ok && strcmp(text[1], text[0]) == 0,
+                "and writes the text it writes without the draft");
+}
+
 static void dflash_beside_a_part(int slow) {
     /* The target: build_llama's shape at DFT wide, 3 layers (the draft taps
      * layers 1 and 2), an F32 file loaded as a server loads it. */
@@ -2348,6 +2432,7 @@ static void dflash_beside_a_part(int slow) {
         prefix_cache_free(&pc);
     }
     if (loaded && !slow) dfc_cache_hits(&M, &Dm, &tok, tp);
+    if (loaded && !slow) dflash_after_plain(&M, &Dm, &tok, tp);
     if (part) cpu->part_free(part);
     if (dev) cpu->close(dev);
     cpu_backend_set_pool(NULL);
