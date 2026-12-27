@@ -11,10 +11,10 @@
   90% of the room) and mapped_file_hints_wanted() (its opposite: whether MoE layers ask the OS to
   read experts ahead). The loader's Q8_0 16-row repack (r16_wanted), the Q4_K x8 experts
   (weights_gguf_r16_realize) and the KV sizer's count of mapped weights ask the first. Where
-  there is no MAP_POPULATE (FreeBSD, illumos, macOS) and on Windows the open now reads a byte of
-  each page of a file that fits (Windows: PrefetchVirtualMemory first), under
-  mapped_file_set_populate(), so "read in at open" is true by what was done; a file that does
-  not fit, and --expert-stream, read nothing. The GGUF store frees the repacks' buffers with
+  there is no MAP_POPULATE (FreeBSD, illumos, macOS) and on Windows a file that fits with
+  mapped_file_set_populate() on is resident and pending, and mapped_file_read_in() reads a byte
+  of each of its pages (Windows: PrefetchVirtualMemory first) once start-up has sized what it
+  sizes from the free memory; a file that does not fit, and --expert-stream, read nothing. The GGUF store frees the repacks' buffers with
   tn_aligned_free (free() on an _aligned_malloc block was heap corruption on Windows, which no
   load reached before).
 - Why: the open passed `g_populate && MAP_POPULATE != 0` (0 off Linux; a literal 0 on Windows)
@@ -33,11 +33,15 @@
   (i9-12900H, gcc, a desktop under load): tg64 84 -> 100, pp512 304 -> 428. macOS: not run.
   FreeBSD load, 1.7 GB file: in memory 1.58 -> 2.42 s (the repack 0.8 s, the read-in 0.04);
   cold 13.5 -> 15.5 s (the disk's 125 MiB/s bounds both).
-- A later reader of the free count: once the open has read the file in, FreeBSD's, illumos's
-  and Windows's free counts leave its pages out (Linux's keeps them), so the repacks' room rule
-  and the KV sizing at load add mapped_file_held() (the bytes read in at open and not released;
-  0 on Linux). tn_get_free_ram() and its other callers are unchanged: the server's admission
-  budget and the placement's host room read it after the load and see the file as taken there.
+- Why the read-in is not in the open: FreeBSD's, illumos's and Windows's free counts leave a
+  file's pages out once the process has read them (Linux's keeps them), and the room rule, the
+  KV sizing and the server's pools read that count after the open. Read in at open, a 7.7 GiB
+  model on 15.3 GiB free lost its context tier on FreeBSD; adding the bytes back at the readers
+  double counts the pages FreeBSD still holds inactive (the load then repacked and fell to a
+  1024-token window). Calls: api_engine_setup after start_engines, served_model_load, main.c
+  before the CLI's prompt run and the REPL, tools/bench_pp. Paths without the call (--embed,
+  --perplexity, --imatrix, --eval-vectors, tools/kl_divergence, fit, quantize) fault pages in
+  at first use, as master, with the hints on.
   Not reached by this change: a model past 90% of a free count that leaves the ZFS ARC out
   (row 4-72), and Windows Q8_0 (row 4-73).
 - Tests: test_mmap asserts both predicates on every platform and that reading a populated
@@ -49,7 +53,8 @@
   fail test_mmap on FreeBSD; the skipped read fails on Windows; illumos reports no faults to
   getrusage, so there the fault check skips.
 - Affected: src/memory/mapped_file.c, include/memory/mapped_file.h, src/core/gguf_loader.c,
-  src/cli/model_load.c, src/cli/main.c, tests/test_mmap.c, tests/test_gguf_loader_checks.c,
+  src/api/http_server.c, src/api/served_model.c, src/cli/main.c, tools/bench_pp.c,
+  tests/test_mmap.c, tests/test_gguf_loader_checks.c,
   CHANGELOG.md.
 
 ### 2026-12-27: an engine process that stops without ending is replaced (wip/w9-xtc67, row 4-74 e)
