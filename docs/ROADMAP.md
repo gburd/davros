@@ -29,13 +29,14 @@ The comparison set is vLLM, SGLang, TensorRT-LLM, LMDeploy, Ollama/llama.cpp, na
 ds4 (DwarfStar). Section [Where davros stands](#where-davros-stands-2026-11-27) holds the
 feature matrix, the measured numbers and the models davros cannot run yet.
 
-The detail is in seven reports:
+The detail is in eight reports:
 
 | Report | Covers |
 |---|---|
 | [docs/research/llm-engines-survey.md](research/llm-engines-survey.md) | vLLM, SGLang, LMDeploy, TensorRT-LLM, Ollama/llama.cpp: features, process model, KV management, scheduling; feature matrix; gap list (§8); ideas for libxtc (§9) |
 | [docs/research/vllm-nano-vllm-scope.md](research/vllm-nano-vllm-scope.md) | nano-vllm's minimal throughput core and davros against it; vLLM's full scope today (incl. its Rust frontend); Must/Should/Could/Won't tiering; where libxtc lets davros do more (§4); benchmarks (§5) |
 | [docs/research/ds4-dwarfstar.md](research/ds4-dwarfstar.md) (2026-11-15) | ds4 (DwarfStar): the models it runs and the ones it cannot, backends, SSD expert streaming, disk KV checkpoints, tensor and pipeline parallel across hosts, speculative decoding, server model; what davros should take from it (§7) |
+| [docs/research/infire-samir-vllm.md](research/infire-samir-vllm.md) (2026-12-27) | infire (Cloudflare's H200 reference engine: tensor and pipeline parallelism, prefill and decode on separate servers, sampling on the device) and samir-vllm (a teaching engine: page credits, paged online-softmax attention) held against davros's code; what to take, what to test first, and what not to take |
 | [docs/design/libxtc-architecture.md](design/libxtc-architecture.md) | davros's threads and locks; which libxtc primitives apply; supervision tree, messages, request lifecycle; build integration; phases P0–P6 |
 | [docs/research/models-and-accelerators.md](research/models-and-accelerators.md) | model support verified from code and against llama.cpp; building blocks B1–B23 per model family; GPU/NPU APIs and how their completions reach an event loop; backend vtable; placement policy (§4.3) |
 | [docs/research/encrypted-inference.md](research/encrypted-inference.md) (2026-12-01) | FHE building blocks for serving on encrypted tokens: Belfort's Bel-0, CKKS libraries with bootstrapping and their licences and GPU support, open FHE transformer work, encrypted sampling, evaluation key size, the threat model (what leaks, key-recovery attacks, integrity), MoE under FHE (Stage 6) |
@@ -1125,6 +1126,11 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
 Not planned: prefill/decode disaggregation across machines (vLLM documents that it does not
 raise throughput; survey §1.1), expert parallel and elastic EP, TPU support. Splitting prefill
 and decode across the devices of one host is part of 5.4.
+(**2026-12-27**: infire splits prefill and decode across two servers over RDMA and gives no
+number for it; its case by reading is that a long prompt never delays another request's
+tokens. The RDMA form stays not planned. A small form on the disk KV store, a request that
+writes its prompt's checkpoint before it replies and a second server that loads it, is row
+3-166, after v1; [report](research/infire-samir-vllm.md) §1.10.)
 
 ### Stage 4: Platforms (portability §5)
 
@@ -2026,6 +2032,40 @@ for `--isolate-engine`, `xtc_slab_pressure_listen` to shrink the prompt store un
 pressure, `xtc_reg` names for `--engines N` (needs report 08), `xtc_accel_wait_fence` for the
 Vulkan device worker, `xtc_tls` for HTTPS when TLS is in scope, `xtc_prob` Bloom filter for
 "admit on second hit" in the block prefix cache.
+
+## From the infire and samir-vllm review (2026-12-27)
+
+The owner asked what davros should change or take from infire and samir-vllm. Three readers
+compared both against master's code; the findings, with file and line on both sides, are in
+[research/infire-samir-vllm.md](research/infire-samir-vllm.md). davros has every serving
+mechanism of both. What the comparison exposed, in the order the work should run:
+
+| Row | Stage | What | First step | When |
+|---|---|---|---|---|
+| 3-164 | 3.18 | Does a reply taken from the block cache change a follow-up turn's bits on a GPU part (decode-row KV read where a cold run computes prompt-row KV)? By reading only | The two-turn test on `--device cuda`: turn 2 cold against turn 2 after turn 1 | Before v1: it is a test, and a failure belongs in 3.18's list of bit switches |
+| 1-130 | 1.9 | A long-context retrieval check (several thousand tokens, one planted fact) as the gate for attention and KV kernel changes | One e2e leg on the CPU and each GPU backend | Before v1 |
+| 1-131 | 1.9 | Four small tests: a batched request whose first token ends it; prompt lengths around one block; the paged device tests on a pool filled with NaN; the top-two logit gap printed when an invariance test fails | The tests | Before v1 |
+| 3-165 | 3.3 | A counter for admissions that waited for KV and a peak gauge; nothing committed at the end of the pool's tests and when the engine goes idle (debug); the dry-pool branch unreachable under `--admission reserve` | The assertions | Before v1 |
+| 3-167 | 3.20 | An option that pads each streamed event with a field of random length, so packet sizes on a TLS stream do not give away token lengths (infire does this by default) | The option and a test that event sizes vary | After v1, small |
+| 5-342 | 5.5 | The CUDA logits buffer sized by the rows that can want logits, in passes of 64 as Vulkan does: 250 to 297 MiB of VRAM and as much pinned memory back at the default 512 rows | `nvidia-smi` at `--max-batched-tokens` 64 against 512 | After v1, first |
+| 3-163 | 3.3 | Admission charges a new request for prefix blocks a running request holds, which it will share: 8 run where 12 fit in a worked case | N requests sharing a long prefix on a pool of prefix + N tails under reserve | After v1 |
+| 5-347 | 5.5 | Prompt chunks past 512 rows on a GPU (infire: 4,096 best, their number) | A sweep of `--max-batched-tokens` on an L4, no code | After v1; a measurement |
+| 5-341 | 5.5 | For rows that sample on a GPU with `top_k` or `min_p` set, return the surviving (logit, id) pairs in place of the whole logits row: the same token for the same seed. Rows with `top_p` or temperature alone, `logit_bias`, penalties or a grammar need the whole row with today's bits | Count sampled rows by case on a served workload; close the row if the share is small | After v1 |
+| 5-343 | 5.6 | Tensor parallel under NCCL: reduce to one rank and broadcast for 3 or more ranks (a row's bits stop following the step's rows), F16 partials on the wire, the add and the norm folded into the collective's tail | The existing TP invariance test under reduce plus broadcast | After v1 |
+| 5-346 | 5.5 | The batched CUDA prompt-attention kernel exists for head widths 64 and 128 only | List the supported models with another width | After v1 |
+| 5-344 | 5.15 | MLA attention on the GPU with a row's heads as the tile's rows, so the latent is read once | A DeepSeek-V2-Lite profile on a CUDA part | With MLA on the GPU |
+| 3-166 | 3.25 | Prefill on one server and decode on another over the disk KV store | A measured need | After v1, on request |
+
+Smaller items ride with row 5-246 (the prompt GEMM): decode rows sorted by context length,
+graph captures counted during steady decode, the FFN's gate and up weights stacked, memset
+nodes in a captured graph. A 4-bit expert layout in tensor-core order belongs with the routed
+experts' prompt path, not the dense GEMM.
+
+Not taken, with the reason in the report's section 3: FP8 KV (davros's 8-bit codes with a scale
+are within 6% of its size), the Hopper-only kernels, peer-mapped all-reduce and multicast memory
+(they need peer access; revisit with 5-44), sampling wholly on the device (it gives up logprobs
+and grammar), two steps in flight, kernels compiled at run time, and reserve as the default
+admission.
 
 ## Points where the reports changed the brief
 
