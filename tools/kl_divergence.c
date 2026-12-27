@@ -43,6 +43,7 @@
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
+#include "memory/mapped_file.h"
 #include "runtime/xtc_rt.h"
 #include "threading/thread_pool.h"
 #include "transformer/forward.h"
@@ -525,6 +526,7 @@ int main(int argc, char **argv) {
         base = load_tokens(&a, &t, &M.config, bos, save, &tok, &n_chunk);
     KlDev k;
     if (tok && dev_open(&k, a.device, &M, a.n_ctx, a.rows, a.cpu_moe, tp) == 0) {
+        mapped_file_read_in();   /* as the CLI and the server do once the device part is sized */
         printf("kl_divergence: %s on %s, %d chunk(s) of %d, steps of %d rows, BOS %d\n", a.model,
                a.device, n_chunk, a.n_ctx, a.rows, bos);
         if (k.p) printf("kl_divergence: the part holds %.2f GB of device memory\n",

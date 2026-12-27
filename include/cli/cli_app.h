@@ -70,7 +70,9 @@ typedef struct {
     ApiContext               *dev;
 } CliAppModel;
 
-/* Call davros_rt_init() first. Starts the app, runs mode(app, arg) on its request
+/* Call davros_rt_init() first. Reads the mapped files in (mapped_file_read_in:
+ * the caller has sized everything it sizes from the free memory), starts the
+ * app, runs mode(app, arg) on its request
  * proc until it returns, drains the app and stops the device worker.
  * Returns the mode's exit code, or 1 when the app could not start. */
 int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg);

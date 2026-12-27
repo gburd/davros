@@ -18,6 +18,7 @@
 #include "core/text_file.h"
 #include "kv_cache/kv_disk.h"
 #include "kv_cache/kv_strategy.h"
+#include "memory/mapped_file.h"
 #include "quant/fit.h"
 #include "quant/fit_calib.h"
 #include "quant/fit_measure.h"
@@ -228,6 +229,7 @@ static int collect_imatrix(const char *src, const char *path, ThreadPool *tp) {
     LoadedModel lm;
     printf("[fit] measuring an importance matrix on the built-in text\n");
     if (load_gguf_model(&lm, src, false, 512, tp, false) != TN_OK) return -1;
+    mapped_file_read_in();   /* nothing after the load is sized from the free memory */
     Tokenizer t;
     memset(&t, 0, sizeof(t));
     const char *text = fit_calib_text();
@@ -905,6 +907,7 @@ int fit_measure_mode(CliArgs *a, ThreadPool *tp) {
         goto done;
     }
     if (measure_fits(&src) != 0) goto done;
+    mapped_file_read_in();   /* after measure_fits, which reads the free memory */
     const char *base = strrchr(a->model_path, '/');
     /* The floor of the .partial until this run measures one: a run killed
      * after its last item's save and before the rename has nothing left to

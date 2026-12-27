@@ -10,6 +10,7 @@
 #include "update/semver.h"
 #include "update/update_check.h"
 #include "cli/cli_app.h"
+#include "memory/mapped_file.h"
 #include "api/json_fields.h"
 #include "runtime/file_io.h"
 #include "runtime/xtc_rt.h"
@@ -471,6 +472,44 @@ static void test_curl_no_window(void) {
 }
 #endif
 
+/* The CLI app's mode for test_cli_reads_in: whether the MoE layers would
+ * still ask the OS to read ahead (arg: an int). */
+static int hints_mode(CliApp *app, void *arg) {
+    (void)app;
+    *(int *)arg = mapped_file_hints_wanted();
+    return 0;
+}
+
+/* cli_app_run reads the mapped files in before the mode runs: every CLI
+ * mode that runs a forward pass (a prompt, the REPL, --perplexity, --embed,
+ * --imatrix-collect, --eval-vectors) starts there, with its context sized.
+ * Off Linux the open leaves the file to that call; without it the hints
+ * stay on for the life of the process. */
+static void test_cli_reads_in(void) {
+    const char *path = tn_test_tmp("tn_test_cli_read_in.bin");
+    FILE *f = fopen(path, "wb");
+    char page[4096];
+    memset(page, 7, sizeof(page));
+    TEST_ASSERT(f && fwrite(page, 1, sizeof(page), f) == sizeof(page), "cli: file written");
+    if (f) fclose(f);
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    MappedFile mf;
+    TEST_ASSERT(mapped_file_open(&mf, path) == TN_OK, "cli: mapped");
+#if !defined(__linux__)
+    TEST_ASSERT(mapped_file_hints_wanted(), "cli: the open alone reads nothing in");
+#endif
+    int wanted = -1;
+    CliAppModel m;
+    memset(&m, 0, sizeof(m));
+    TEST_ASSERT_EQ(davros_rt_init(), 0, "runtime");
+    TEST_ASSERT_EQ(cli_app_run(&m, hints_mode, &wanted), 0, "cli: the mode ran");
+    TEST_ASSERT_EQ(wanted, 0, "cli: the mapped files are read in before the mode runs");
+    davros_rt_shutdown();
+    mapped_file_close(&mf);
+    unsetenv("DAVROS_TEST_FREE_RAM");
+    remove(path);
+}
+
 int main(int argc, char **argv) {
     const char *t = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/davros-upd-%d", (t && *t) ? t : "/tmp", (int)getpid());
@@ -486,6 +525,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_validation_and_env);
     RUN_TEST(test_check_and_cache);
     RUN_TEST(test_cli_checker);
+    RUN_TEST(test_cli_reads_in);
 #if defined(__linux__)
     RUN_TEST(test_curl_inherits_no_fd);
 #endif

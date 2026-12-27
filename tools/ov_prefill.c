@@ -36,6 +36,7 @@
 #include "cli/model_load.h"
 #include "core/gguf_quant.h"
 #include "math/simd_dispatch.h"
+#include "memory/mapped_file.h"
 #include "ov/ov_graph.h"
 #include "runtime/xtc_rt.h"
 #include "speculative/spec_scratch.h"
@@ -427,6 +428,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot load %s\n", argv[1]);
         return 1;
     }
+    mapped_file_read_in();   /* as the CLI and the server do once start-up has sized the KV */
     const char *why = ov_graph_supported(&M.config, &M.weights, &M.moe_config);
     if (why) { printf("model not supported by the OpenVINO graph: %s\n", why); return 1; }
     /* DAVROS_OV_TEST_YARN=<factor>: YaRN RoPE on the loaded model (factor,

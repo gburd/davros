@@ -45,6 +45,27 @@
   same way, so a server whose pools and file together pass the room reclaims the file's pages
   and reads them back (the case above: ready in 63 s, 7255 MiB read, where master's 1024-token
   server was ready in 2 s).
+- Every CLI mode that runs a forward pass reaches the read-in (review R2, R8): one
+  mapped_file_read_in() at the top of cli_app_run() replaces main.c's two (the prompt and the
+  REPL), so `--perplexity`, `--embed`, `--imatrix-collect` and `--eval-vectors` no longer keep
+  the mapping pending, and the per-layer hints on, for the life of the process. The direct
+  loaders call it after their load: `--fit`'s importance-matrix pass, `--fit-measure` (after
+  measure_fits(), which reads the free memory), tools/kl_divergence (after the device part is
+  made), tools/ov_prefill, tools/src_compare. Without a call, on purpose: `quantize --calib` and
+  `--fit-calib` (requant.c sizes each H pass from the free memory after the load, and
+  trh_supported() refuses MoE models, so no hint is ever asked there), `--watermark-detect` (no
+  forward pass), `--rpc-worker` (not run here). Test: test_update_check's test_cli_reads_in (a
+  file mapped before cli_app_run(); inside the mode the hints must be off); with the call
+  removed it fails. `--perplexity` on TinyMixtral Q4_K_M, 28 chunks of 256, 8 threads, by turns
+  x6: FreeBSD 15.2 master 9.57 s, the reviewed branch 8.13, this 6.79 (the same tree built
+  twice: 6.78); Windows Server 2022 clang-cl 16.93, 13.05, 11.68 (the same binary again:
+  11.71); the PPL is equal in every run.
+- Measured beside it, for the record: the Q4_K x8 experts trade decode for prefill on FreeBSD as
+  on Linux. bench_pp TinyMixtral, the head against the head with the x8 experts never taken
+  (GGUF rows, hints off in both), 6 rounds by turns, the same source built twice within 0.3%:
+  FreeBSD tg64 211.9 against 219.5 (-3.5%), pp512 1198 against 964 (+24%); Linux 226.4 against
+  241.4 (-6.2%), 2403 against 1343 (+79%). Master's FreeBSD decode in that run was 87.7: the
+  per-layer hint, not the kernels.
 
 ### 2026-12-27: FreeBSD, illumos and Windows take the repacked weight forms (wip/w9-repack, row 4-69)
 

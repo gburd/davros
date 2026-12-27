@@ -21,6 +21,7 @@
  */
 #include "cli/model_load.h"
 #include "math/simd_dispatch.h"
+#include "memory/mapped_file.h"
 #include "runtime/xtc_rt.h"
 #include "threading/thread_pool.h"
 #include "tokenizer/tokenizer.h"
@@ -250,6 +251,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "load failed\n");
         return 1;
     }
+    mapped_file_read_in();   /* as the CLI and the server do once start-up has sized the KV */
     Tokenizer ta, tb;
     memset(&ta, 0, sizeof(ta));
     memset(&tb, 0, sizeof(tb));

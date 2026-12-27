@@ -3,6 +3,7 @@
  */
 #include "cli/cli_app.h"
 #include "core/log.h"
+#include "memory/mapped_file.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -289,6 +290,11 @@ static int app_start(CliApp *app) {
 int cli_app_run(const CliAppModel *m, CliModeFn mode, void *arg) {
     CliApp *app = (CliApp *)calloc(1, sizeof(*app));
     if (!app) return 1;
+    /* Every mode that runs a forward pass starts here, with its context
+     * and any placement sized: the mapped files are read in now (off Linux
+     * the open leaves that to this call), or the model's pages come in at
+     * their first use and the MoE layers' read-ahead hints stay on. */
+    mapped_file_read_in();
     /* --device: the engine and its batch core are the ApiContext's, set
      * up by api_engine_setup as the server's are; the CLI's exclusive jobs
      * (a draft model, MCTS, best-of) still run through run_cli_job. */
