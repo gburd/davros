@@ -24,14 +24,22 @@
   TinyMixtral Q4_K_M, plain, --expert-stream, and in cgroups of 1.1x and 1.5x the file.
 - Measured (Xeon 8488C, 8 threads on 8 cores, master c54adb8a8 against the branch, by turns):
   FreeBSD 15.2 SmolLM2-1.7B Q8_0 tg128 36.2 -> 46.5, pp16 193 -> 380; TinyMixtral Q4_K_M tg64
-  156 -> 215, pp512 940 -> 1200; built -march=skylake with TN_CPU_DISABLE=avx512f,avxvnni
+  156 -> 215, pp512 940 -> 1200 (w9-bsdec2's instance, same type and commit: 106 -> 219 and
+  942 -> 1312 with the planted flag; master's 106 there is not explained); built -march=skylake with TN_CPU_DISABLE=avx512f,avxvnni
   (an AVX2-only CPU's path) 129 -> 168 and 700 -> 950, Q8_0 unchanged. Windows Server 2022,
-  TinyMixtral: clang-cl tg64 107 -> 183-201, pp512 560 -> 860-1040; MSVC 106 -> 184, 540 -> 834;
+  TinyMixtral: clang-cl tg64 107 -> 202, pp512 570 -> 1000; MSVC 104 -> 185, 550 -> 840;
   Q8_0 unchanged (math/q8_0_r16.c builds no 16-row kernel on Windows). With the hints left on
   on Windows the x8 experts decoded at 86: PrefetchVirtualMemory per layer and token. illumos
   (i9-12900H, gcc, a desktop under load): tg64 84 -> 100, pp512 304 -> 428. macOS: not run.
   FreeBSD load, 1.7 GB file: in memory 1.58 -> 2.42 s (the repack 0.8 s, the read-in 0.04);
   cold 13.5 -> 15.5 s (the disk's 125 MiB/s bounds both).
+- A later reader of the free count: once the open has read the file in, FreeBSD's, illumos's
+  and Windows's free counts leave its pages out (Linux's keeps them), so the repacks' room rule
+  and the KV sizing at load add mapped_file_held() (the bytes read in at open and not released;
+  0 on Linux). tn_get_free_ram() and its other callers are unchanged: the server's admission
+  budget and the placement's host room read it after the load and see the file as taken there.
+  Not reached by this change: a model past 90% of a free count that leaves the ZFS ARC out
+  (row 4-72), and Windows Q8_0 (row 4-73).
 - Tests: test_mmap asserts both predicates on every platform and that reading a populated
   mapping takes no page fault (getrusage; GetProcessMemoryInfo on Windows) while a lazy one
   takes one a page; test_gguf_loader_checks' test_repack_follows_read_in loads a Q8_0 and a
@@ -41,7 +49,8 @@
   fail test_mmap on FreeBSD; the skipped read fails on Windows; illumos reports no faults to
   getrusage, so there the fault check skips.
 - Affected: src/memory/mapped_file.c, include/memory/mapped_file.h, src/core/gguf_loader.c,
-  tests/test_mmap.c, tests/test_gguf_loader_checks.c, CHANGELOG.md.
+  src/cli/model_load.c, src/cli/main.c, tests/test_mmap.c, tests/test_gguf_loader_checks.c,
+  CHANGELOG.md.
 
 ### 2026-12-27: an engine process that stops without ending is replaced (wip/w9-xtc67, row 4-74 e)
 
