@@ -238,7 +238,9 @@ fi
 # the crash loop never spends the subtree's budget: the config writer keeps
 # saving, and the services stay up. The update check is on (no
 # --no-update-check) but goes nowhere: init faults first.
-DAVROS_TEST_FAULT=update DAVROS_FAULT_GUARD=1 XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= \
+# The cache is the server's own under either variable (DAVROS_CACHE_DIR wins).
+DAVROS_TEST_FAULT=update DAVROS_FAULT_GUARD=1 DAVROS_CACHE_DIR="$TMP/cache" \
+    XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= \
     DAVROS_NO_UPDATE_CHECK= DAVROS_CONFIG="$TMP/svc.toml" $BIN --model "$MODEL" --port "$PORT" \
     --server --web-ui off --metrics --update-api https://10.255.255.1 > "$TMP/svc.log" 2>&1 &
 SERVER_PID=$!

@@ -4,6 +4,19 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: two e2e servers keep their update cache when the caller exports DAVROS_CACHE_DIR (wip/w9-small11, row 1-126)
+
+- What: tests/e2e_server_io.sh (part 5b, start_server_upd) and tests/e2e_engine_restart.sh (the
+  crashing update checker) start their server with DAVROS_CACHE_DIR="$TMP/cache" beside
+  XDG_CACHE_HOME.
+- Why: update_cache_path() takes DAVROS_CACHE_DIR before XDG_CACHE_HOME, so a caller that exports
+  it (rc gate 5 on Windows does) gave the server a shared cache; a fresh result there from an
+  earlier script meant no check started and part 5b failed "checking":false (52 passed, 1 failed).
+- Shown on Linux with a fresh result in an exported DAVROS_CACHE_DIR: master's e2e_server_io 52/1,
+  the fixed one 53/0; without the variable both 53/0. e2e_engine_restart passes all four ways (its
+  update server faults before it reads a cache): that edit only keeps the caller's cache out.
+- Areas: tests/e2e_server_io.sh, tests/e2e_engine_restart.sh.
+
 ### 2026-12-27: Windows: stdout unbuffered, so a log line is not cut around a warning (wip/w9-small11, row 4-70)
 
 - What: under _WIN32, main() (src/cli/main.c) and the engine process's entry

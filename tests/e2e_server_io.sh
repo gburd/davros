@@ -138,7 +138,10 @@ kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
 # (an unroutable --update-api; curl gives up after 5 s) does not hold GET
 # /v1/update, which answers from the server's copy.
 start_server_upd() {
-    XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= DAVROS_NO_UPDATE_CHECK= DAVROS_CONFIG="$TMP/davros.toml" \
+    # DAVROS_CACHE_DIR wins over XDG_CACHE_HOME (update_cache_path): set both, so a caller's
+    # cache, where another run may have left a fresh result, is never this server's.
+    DAVROS_CACHE_DIR="$TMP/cache" XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= \
+        DAVROS_NO_UPDATE_CHECK= DAVROS_CONFIG="$TMP/davros.toml" \
         $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --debug-endpoints \
         --update-api https://10.255.255.1 > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
