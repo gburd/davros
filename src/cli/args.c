@@ -367,7 +367,10 @@ void print_usage(const char *prog_name) {
     printf("                      70. Linux, macOS and the BSDs.\n");
     printf("  --parallel <N>      Serve up to N chat requests at once, batched into one\n");
     printf("                      forward pass per token (default: 1 = one at a time;\n");
-    printf("                      max %d). Dense models only; others stay sequential.\n", DAVROS_PARALLEL_MAX);
+    printf("                      max %d). Every architecture batches except RWKV,\n",
+           DAVROS_PARALLEL_MAX);
+    printf("                      PrismML's Q2_0 Qwen3.5 files and --remote-layers,\n");
+    printf("                      which serve one request at a time.\n");
     printf("  --max-batched-tokens <N> Tokens per batched pass: every active reply's next\n");
     printf("                      token, then chunks of waiting prompts, so no pass is\n");
     printf("                      larger (default: %d, %d with --device <gpu>, %d with\n",

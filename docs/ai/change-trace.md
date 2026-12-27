@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: --parallel's help says which models do not batch (wip/w9-small10, row 3-161)
+
+- What: `davros --help`, --parallel: "Every architecture batches except RWKV, PrismML's Q2_0
+  Qwen3.5 files and --remote-layers, which serve one request at a time." It said "Dense
+  models only; others stay sequential", false since Qwen3, Mixtral, Qwen3-MoE, MLA, Mamba,
+  Qwen3.5/3.6 and Nemotron-H were batched (2026-11-16 to 2026-12-02).
+- From: transformer_rows_supported() (the Q2_0 Qwen3.5 head, RWKV 6 and 7, and two guards a
+  loaded model never trips) and transformer_forward_multi_supported() (--remote-layers).
+  --max-batched-tokens' text names no architecture and stays. README's Features line names the
+  batched families; the lead edits it.
+- Affected: src/cli/args.c.
+
 ### 2026-12-27: a core destroyed with KV I/O queued drops it before its slots go (wip/w9-small10, row 2-60)
 
 - What: free_all() (batch_core_destroy) pops each part's queued KV I/O first, then frees the
