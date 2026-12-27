@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "memory/mapped_file.h"
 #include "core/platform.h"
+#include "kv_cache/kv_strategy.h"
 #include <string.h>
 #include <stdint.h>
 #if TN_POSIX
@@ -228,6 +229,53 @@ static void open_reads_nothing_child(void) {
 }
 #endif
 
+#if defined(__FreeBSD__)
+/* Maps the file, reads it in and unmaps it: its pages stay in memory,
+ * mapped by nobody, as a model's are when it is run a second time. */
+static int read_once(const char *path) {
+    MappedFile m;
+    if (mapped_file_open(&m, path) != TN_OK) return -1;
+    mapped_file_read_in();
+    mapped_file_close(&m);
+    return 0;
+}
+
+/* The open leaves a file's pages that are already in memory where they
+ * are. FreeBSD's free count holds them (they are inactive), and WILLNEED
+ * advice activates every one: given at the open, start-up would size the KV
+ * cache as if the file's size were gone from the host. The second file
+ * shows what that advice costs here; where it costs nothing the count
+ * shows nothing. */
+static void open_keeps_free_count_child(void) {
+    const char *a = tn_test_tmp("tn_test_hints_j.bin"), *b = tn_test_tmp("tn_test_hints_k.bin");
+    const size_t n = 32 << 20;
+    TEST_ASSERT(write_file(a, n) == 0 && write_file(b, n) == 0, "count: files written");
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    TEST_ASSERT(read_once(a) == 0 && read_once(b) == 0, "count: both files read once");
+    MappedFile ma;
+    const long long f0 = (long long)tn_get_free_ram();
+    TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "count: mapped again");
+    const long long f1 = (long long)tn_get_free_ram();
+    const int fd = open(b, O_RDONLY);
+    void *p = fd >= 0 ? mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    if (p != MAP_FAILED) (void)posix_madvise(p, n, POSIX_MADV_WILLNEED);
+    const long long f2 = (long long)tn_get_free_ram();
+    printf("  free memory across the open of a %zu MiB file already in memory: %+lld MiB; "
+           "across WILLNEED on another: %+lld MiB\n", n >> 20, (f1 - f0) / (1 << 20),
+           (f2 - f1) / (1 << 20));
+    if (p == MAP_FAILED || f1 - f2 < (long long)(n / 2))
+        printf("  (skipped: WILLNEED takes nothing off the free count here)\n");
+    else
+        TEST_ASSERT(f0 - f1 < (long long)(n / 2),
+                    "count: the open leaves the file's pages in the free count");
+    if (p != MAP_FAILED) munmap(p, n);
+    if (fd >= 0) close(fd);
+    mapped_file_close(&ma);
+    remove(a);
+    remove(b);
+}
+#endif
+
 #if defined(__linux__)
 /* Reads n bytes of a mapping of path, one page at a time, after dropping
  * the file from the page cache; MADV_RANDOM, so each page is a fault of its
@@ -386,6 +434,10 @@ static void test_mmap_hints(void) {
     TEST_ASSERT(in_child(populated_child) == 0, "a resident mapping is read in");
 #if !defined(__linux__)
     TEST_ASSERT(in_child(open_reads_nothing_child) == 0, "the open alone reads nothing in");
+#endif
+#if defined(__FreeBSD__)
+    TEST_ASSERT(in_child(open_keeps_free_count_child) == 0,
+                "the open leaves pages already in memory in the free count");
 #endif
     TEST_ASSERT(in_child(hints_lazy_child) == 0,
                 "a mapping opened with populate off keeps them on");

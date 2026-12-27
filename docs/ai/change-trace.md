@@ -20,7 +20,31 @@
   api_engine_setup() without its read-in each fail one check of it (FreeBSD 15.2). Measured on
   FreeBSD (7.5 GiB Q8_0 primary, room 15.3 GiB, `--parallel 4 --serve-model`): the wrong order
   did not move kv_budget_tokens there (master 50768, the reviewed branch 50000: FreeBSD keeps
-  read-in pages in its count as inactive); the count that drops them is Windows's.
+  read-in pages in its count as inactive); the count that drops them is Windows's: EC2 Windows
+  Server 2022, 32 GiB, `--parallel 8`, a served SmolLM2-135M: Qwen2.5-7B Q8_0 primary master
+  107328 / 108592, the reviewed branch 67824 / 68656 (-37%), this commit 107904 / 108608;
+  SmolLM2-1.7B Q8_0 primary 36656 / 33856 (-7.6%) / 36640; without a served model all three
+  within 0.5%.
+- The open no longer gives POSIX_MADV_WILLNEED to a mapping it leaves for mapped_file_read_in()
+  (review R12). On FreeBSD that advice alone activates every page the file already has in memory
+  (a model's second run), which takes them off the free count (free + inactive + laundry) before
+  the KV sizer runs: master and the reviewed branch sized a 7.7 GiB Q8_0 model at 1024 tokens
+  (Sliding Window I8) with 15.3 GiB of room where the first run got 32768 (Quantized I8); the
+  count fell 15268 -> 8077 MiB across the load. Now 32768 both times (15295 -> 18345), and the
+  server's budget with a served model 57152 against 4096. This is master's own behaviour, fixed
+  (the proposed row "master sizes the KV by whether the model's pages are in memory"). A
+  pending mapping gets no advice at all: the read-in's touch loop reads every page. A file past
+  the room keeps the advice, `--expert-stream` keeps MADV_RANDOM, Linux is unchanged
+  (MAP_POPULATE; 12 of 12 load signatures equal master's). Test: test_mmap's
+  open_keeps_free_count_child (FreeBSD: the free count across the open of a 32 MiB file already
+  in memory; a second file shows what the advice costs: +0 against -31 MiB); with the advice
+  back it fails. A fault-count check was tried first and failed on the clean tree: FreeBSD's
+  mmap maps resident pages itself, so a second open reads without faults either way.
+  Left open: off Linux the KV sizer does not take the model's file off the room (true_room in
+  kv_strategy.c is Linux only), on a first run on master as here; the second run now sizes the
+  same way, so a server whose pools and file together pass the room reclaims the file's pages
+  and reads them back (the case above: ready in 63 s, 7255 MiB read, where master's 1024-token
+  server was ready in 2 s).
 
 ### 2026-12-27: FreeBSD, illumos and Windows take the repacked weight forms (wip/w9-repack, row 4-69)
 

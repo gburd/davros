@@ -325,6 +325,21 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
         return TN_ERR_MMAP_FAILED;
     }
 
+    /* Without MAP_POPULATE (FreeBSD, illumos, macOS) nothing has read the
+     * file yet: a file that fits is left for mapped_file_read_in. One that
+     * does not fit stays lazy, as its first pages would be evicted before
+     * the last is read. */
+    const int fits = hints_fits(file_size);
+    int populated = g_populate && MAP_POPULATE != 0;
+    int pending = 0;
+#if !defined(__linux__)
+    if (g_populate && !populated && fits) {
+        pend_add(data, file_size);
+        populated = pending = 1;
+    }
+#endif
+    hints_note_mapping(fits, populated);
+
     /* RANDOM, on a lazy mapping only (--expert-stream): MoE routing reads
      * expert weights in arbitrary order, so read-ahead would pre-load unused
      * pages. A populated mapping is read in whole and meant to stay
@@ -333,9 +348,12 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
      * weights every token reads age out like cold cache (row 5-177: Gemma 4
      * 31B on a 30 GB host decoded at 0.03 tok/s with 10 GB still
      * "available").
-     * WILLNEED: belt-and-suspenders for kernels that ignore MAP_POPULATE. */
-    if (g_populate) posix_madvise(data, file_size, POSIX_MADV_WILLNEED);
-    else posix_madvise(data, file_size, POSIX_MADV_RANDOM);
+     * WILLNEED: belt-and-suspenders for kernels that ignore MAP_POPULATE.
+     * Not for a mapping left for mapped_file_read_in: the advice alone maps
+     * the pages a file already has in memory (a model's second run), which
+     * takes them off FreeBSD's free count before start-up has sized. */
+    if (!g_populate) posix_madvise(data, file_size, POSIX_MADV_RANDOM);
+    else if (!pending) posix_madvise(data, file_size, POSIX_MADV_WILLNEED);
 
     /*
      * K-3 RAM optimization: request Transparent Huge Pages (THP) backing.
@@ -356,19 +374,6 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
     madvise(data, file_size, MADV_HUGEPAGE);
 #endif
 
-    /* Without MAP_POPULATE (FreeBSD, illumos, macOS) nothing has read the
-     * file yet: a file that fits is left for mapped_file_read_in. One that
-     * does not fit stays lazy, as its first pages would be evicted before
-     * the last is read. */
-    const int fits = hints_fits(file_size);
-    int populated = g_populate && MAP_POPULATE != 0;
-#if !defined(__linux__)
-    if (g_populate && !populated && fits) {
-        pend_add(data, file_size);
-        populated = 1;
-    }
-#endif
-    hints_note_mapping(fits, populated);
 #if defined(__linux__)
     maps_set(data, file_size, fd);
 #endif
