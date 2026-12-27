@@ -724,8 +724,17 @@ static int davros_main(int argc, char **argv);
 int main(int argc, char **argv) {
     /* Line-buffer stdout: a server's log usually takes stdout and stderr in
      * one file or pipe, where a fully buffered stdout writes its lines late
-     * and cut at buffer boundaries, around stderr's warnings. */
+     * and cut at buffer boundaries, around stderr's warnings. Windows' C
+     * runtime has no line buffering (_IOLBF is full buffering there), so
+     * its stdout is unbuffered.
+     * shortcut: that runtime writes an unbuffered stream to a file a byte
+     * at a time, so another thread's stderr line can still land inside a
+     * stdout line; flush after each line instead if a log shows one. */
+#if defined(_WIN32)
+    setvbuf(stdout, NULL, _IONBF, 0);
+#else
     setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
+#endif
     tn_isa_require();   /* also a constructor where the compiler has them */
     /* --isolate-engine's engine process is this binary re-exec'd by libxtc:
      * register its entry and let libxtc take the run when this is that

@@ -347,8 +347,13 @@ static void child_entry(void *arg) {
 #endif
     /* The server's log is this process's stdout too, a file or a pipe:
      * line-buffered, so each notice lands when it is printed, in order with
-     * the server's, and none is lost to an _exit(). */
+     * the server's, and none is lost to an _exit(). Unbuffered on Windows,
+     * as in main(). */
+#if defined(_WIN32)
+    setvbuf(stdout, NULL, _IONBF, 0);
+#else
     setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
+#endif
     if (!arg) _exit(2);
     /* The spawn's bytes (engine_child_args_set): the count, then that many
      * NUL-terminated arguments. libxtc's copy lives as long as the root. */

@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: Windows: stdout unbuffered, so a log line is not cut around a warning (wip/w9-small11, row 4-70)
+
+- What: under _WIN32, main() (src/cli/main.c) and the engine process's entry
+  (src/api/engine_child.c) call setvbuf(stdout, NULL, _IONBF, 0); elsewhere _IOLBF as before.
+- Why: Microsoft's runtime treats _IOLBF as _IOFBF (its setvbuf page), so row 1-49's line
+  buffering did nothing there: stdout reached the log in 512-byte blocks, and a stderr warning
+  landed inside a stdout line. tests/e2e_gpu_split.sh's line-anchored grep for the placement
+  warning missed it on the Arc (26 passed, 1 failed; 27 and 0 now).
+- Cost: that runtime writes an unbuffered stream to a file a byte at a time: 20000 lines of 80
+  bytes take 5.6 s against 23 ms buffered and 83 ms with a flush a line (wini, MSVC, 3 rounds).
+  A server prints 53 stdout lines (2.7 kB) in its life, 92 under --isolate-engine, and none
+  under load at --log-level debug (its log records are stderr, one write each): about 10 ms.
+- Limit: a line written a byte at a time can still be cut by another thread's stderr line; a
+  flush after each line at the print sites would close that (not done: about 990 sites).
+- Areas: src/cli/main.c, src/api/engine_child.c.
+
 ### 2026-12-27: a request waiting for the next engine ends when a drain starts (wip/w9-small11, row 2-55a)
 
 - What: engine_wait_restart() (src/engine/engine.c) waits in 100 ms slices of the caller's
