@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: the e2e drains check libxtc's "freed N proc(s) that had not unwound" line (wip/w9-xtc1226, row 4-74)
+
+- What: tests only. tests/e2e_engine_process.sh and tests/e2e_server_io.sh start their servers
+  with `--log-level debug`, which is also the floor of libxtc's default logger
+  (davros_log_set_level), so libxtc's own debug records reach the server's log, the engine
+  process's too. After every SIGTERM drain the scripts now check that the log has no "loop N:
+  freed M proc(s) that had not unwound" line (20 checks in e2e_engine_process.sh: one per
+  stop_server and one after the draingap leg's drain; 3 in e2e_server_io.sh: a request in
+  flight, a hung update check, a /v1/kv_events subscriber). Each check compares a `grep -c`
+  count with 0, so a grep that fails is a failed check: illumos grep has no -a, and a first
+  form (`grep -aq ... && fail || pass`) passed there whatever the log held. Two new legs in e2e_engine_process.sh: `drainlog`, a drain with
+  a streaming request in flight, and `parked`, the restart budget's give-up with a request
+  waiting for the next engine process, which must print the line (not on Windows: it needs
+  SIGSTOP).
+- Why: libxtc v2026.12.26 logs, per loop it destroys, how many procs it freed without
+  unwinding and what of theirs did not run (its answer to davros's report 67). A proc freed
+  that way keeps what its finalizers own, and a synchronization object it was parked on may
+  only be destroyed afterwards. An ordinary drain must leave none; the give-up is known to
+  leave one (row 2-55b, libxtc report 68), and that leg is what shows the check can see the
+  line. When row 2-55b is fixed the `parked` leg must expect no line.
+- No new switch: `--log-level debug` was enough. No product code changes.
+- Affected: tests/e2e_engine_process.sh, tests/e2e_server_io.sh.
+- Plants: the same tests on libxtc v2026.12.25 (no such line there): only `parked` fails. A
+  server whose guard proc parks for good with an at-exit hook: every drain check fails and
+  nothing else does.
+
 ### 2026-12-27: libxtc v2026.12.26 (wip/w9-xtc1226, row 4-74)
 
 - What: third_party/libxtc from 61c409e5 (v2026.12.25) to 3251a464 (v2026.12.26, the sixth

@@ -41,6 +41,9 @@
 #     (5 restarts a minute; the 6th death) the server exits 70;
 #   - (draingap) a request that waits for the next engine process when the
 #     server is told to stop gets its 503 at once, not after its whole wait;
+#   - no drain frees a proc that had not unwound (libxtc's debug line, in
+#     every leg's SIGTERM and with a request in flight), and the give-up
+#     with a request parked does, which shows the check can see the line;
 #   - an engine process that fails before its hello fails the start (exit 1);
 #   - requests past the channel's socket buffer and 1 MiB cap cross whole;
 #   - --spec auto follows the engine process's parts (no drafts on the CPU),
@@ -75,10 +78,14 @@ start_server() {  # start_server [env assignments...] -- [extra flags]
     local envs=()
     while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
     [ "${1:-}" = -- ] && shift
+    # --log-level debug: libxtc's own debug records reach the log too (the
+    # server's and, through its stderr, each engine process's); stop_server
+    # reads one of them.
     # shellcheck disable=SC2086  # E2E_SERVER_ARGS is a flag list
     env "${envs[@]}" "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off \
         --metrics --no-update-check --threads 2 ${PARALLEL_ARGS---parallel 2} --queue-size 4 \
-        --device "$DEV" --isolate-engine ${E2E_SERVER_ARGS:-} "$@" > "$TMP/server.log" 2>&1 &
+        --device "$DEV" --isolate-engine --log-level debug ${E2E_SERVER_ARGS:-} "$@" \
+        > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 480); do
         curl -s -m 2 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -136,6 +143,21 @@ kid_rss_kb() {  # kid_rss_kb <pid>: its resident set (Windows: working set) in k
     win_ps "$1" '[int64]($p.WorkingSetSize / 1024)'
 }
 
+# unwound_line: libxtc's debug line in the server's log, from "freed" on, or
+# nothing. A loop destroyed with a proc still parked on it frees the proc
+# without running its scope finalizers, recovery records or at-exit hooks,
+# and libxtc says so at debug level.
+unwound_line() {
+    sed -n 's/.*\(freed [0-9]* proc.*had not unwound.*\)/\1/p' "$TMP/server.log" | head -1
+}
+
+drained() {  # drained <what>: after a drain, which must leave no such proc
+    # A count, so that a grep that fails is a failed check.
+    [ "$(grep -c 'had not unwound' "$TMP/server.log")" = 0 ] \
+        && pass "$1: the drain freed no proc that had not unwound" \
+        || fail "$1: the drain $(unwound_line)"
+}
+
 stop_server() {  # stop_server <what>: SIGTERM, expect exit 0 and no engine process left
     local spid=$SERVER_PID
     kill -TERM "$SERVER_PID"
@@ -147,6 +169,7 @@ stop_server() {  # stop_server <what>: SIGTERM, expect exit 0 and no engine proc
     [ "$rc" = 0 ] && pass "$1: SIGTERM drains, exit 0" || fail "$1: SIGTERM exit code $rc"
     [ "$(engine_kids "$spid")" = 0 ] && pass "$1: no engine process outlives the server" \
         || fail "$1: an engine process outlived the server"
+    drained "$1"
 }
 
 restarts() {
@@ -606,6 +629,67 @@ if want draingap && [ -n "$SERVER_PID" ]; then
     else
         wait "$SERVER_PID"; SERVER_PID=
         pass "draingap: the server stops"
+        drained draingap
+    fi
+fi
+
+# A drain with a request in flight: it is answered, and stop_server's checks
+# hold (the request's proc has left before the loop is destroyed).
+want drainlog && { start_server -- || fail "drainlog: server did not start"; }
+if want drainlog && [ -n "$SERVER_PID" ]; then
+    chat 'Tell a long story.' 48 "$TMP/dl" ',"ignore_eos":true' &
+    T=$!
+    sleep 0.5
+    stop_server drainlog
+    wait $T
+    code=$(cat "$TMP/dl.code")
+    case "$code" in
+        200|503) pass "drainlog: the request in flight at SIGTERM is answered ($code)";;
+        *) fail "drainlog: the request in flight at SIGTERM got '$code'";;
+    esac
+fi
+
+# The give-up with a request parked: the sixth engine process is stopped, so
+# a request sent then waits for the next one, and its death ends the restart
+# budget. Nothing tells that request (the root supervisor's give-up runs no
+# application code first), so its proc is still parked when the loop is
+# destroyed, and libxtc's debug line says so. That line here is what shows
+# stop_server's check can see it. NB: once the server answers such a request
+# before it stops, this leg must expect no line, and the proof that the check
+# sees one has to come from somewhere else.
+if want parked && [ -n "$WIN" ]; then
+    echo "  (parked: skipped: Windows has no SIGSTOP to stop the engine process with)"
+elif want parked; then
+    start_server -- || fail "parked: server did not start"
+fi
+if want parked && [ -z "$WIN" ] && [ -n "$SERVER_PID" ]; then
+    spid=$SERVER_PID
+    deaths=0
+    for _ in 1 2 3 4 5; do
+        kid=$(engine_kid)
+        [ -n "$kid" ] || break
+        kill -KILL "$kid"; deaths=$((deaths + 1))
+        sleep 0.3
+        wait_ready || break
+    done
+    kid=$(engine_kid)
+    if [ "$deaths" = 5 ] && [ -n "$kid" ]; then
+        kill -STOP "$kid"
+        chat 'Say hi' 8 "$TMP/pk" &
+        T=$!
+        sleep 1
+        kill -KILL "$kid"
+        wait $T
+    fi
+    for _ in $(seq 1 160); do kill -0 "$spid" 2>/dev/null || break; sleep 0.25; done
+    if kill -0 "$spid" 2>/dev/null; then
+        fail "parked: still running 40 s after the sixth death ($deaths deaths before it)"
+    else
+        wait "$spid"; SERVER_PID=
+        line=$(unwound_line)
+        [ -n "$line" ] && pass "parked: the give-up with a request parked: libxtc $line" \
+            || fail "parked: no 'had not unwound' line after a give-up with a request parked\
+ ($deaths deaths before it, request [$(cat "$TMP/pk.code" 2>/dev/null)])"
     fi
 fi
 

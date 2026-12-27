@@ -28,9 +28,10 @@ SERVER_PID=
 cleanup() { [ -n "$SERVER_PID" ] && kill -9 "$SERVER_PID" 2>/dev/null; rm -rf "$TMP"; }
 trap cleanup EXIT
 
+# --log-level debug: libxtc's own debug records reach the log; drained reads one.
 start_server() {
-    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check "$@" \
-        > "$TMP/server.log" 2>&1 &
+    $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --metrics --no-update-check \
+        --log-level debug "$@" > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -39,6 +40,18 @@ start_server() {
     fail "server did not start"
     kill -TERM "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null; SERVER_PID=
     return 1
+}
+
+# drained <what>: after a SIGTERM's drain. A loop destroyed with a proc still
+# parked on it frees the proc without running its scope finalizers, recovery
+# records or at-exit hooks, and libxtc says so at debug level. A drain must
+# leave none (tests/e2e_engine_process.sh's "parked" leg shows the line).
+drained() {
+    # A count, so that a grep that fails is a failed check.
+    [ "$(grep -c 'had not unwound' "$TMP/server.log")" = 0 ] \
+        && pass "$1: the drain freed no proc that had not unwound" \
+        || fail "$1: the drain $(sed -n 's/.*\(freed [0-9]* proc.*\)/\1/p' "$TMP/server.log" |
+            head -1)"
 }
 
 body() { printf '{"messages":[{"role":"user","content":"%s"}],"max_tokens":%s,"temperature":0%s}' "$1" "$2" "${3:-}"; }
@@ -107,6 +120,7 @@ if kill -0 "$SERVER_PID" 2>/dev/null; then fail "server still running 30 s after
 else
     wait "$SERVER_PID"; rc=$?; SERVER_PID=
     [ "$rc" = "0" ] && pass "SIGTERM: server exits 0" || fail "SIGTERM: exit code $rc"
+    drained "SIGTERM with a request in flight"
 fi
 wait $A $B 2>/dev/null
 code=$(cat "$TMP/b.code" 2>/dev/null)
@@ -143,7 +157,7 @@ start_server_upd() {
     DAVROS_CACHE_DIR="$TMP/cache" XDG_CACHE_HOME="$TMP/cache" CI= DO_NOT_TRACK= \
         DAVROS_NO_UPDATE_CHECK= DAVROS_CONFIG="$TMP/davros.toml" \
         $BIN --model "$MODEL" --port "$PORT" --server --web-ui off --debug-endpoints \
-        --update-api https://10.255.255.1 > "$TMP/server.log" 2>&1 &
+        --log-level debug --update-api https://10.255.255.1 > "$TMP/server.log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && return 0
@@ -180,6 +194,7 @@ curl -s "http://127.0.0.1:$PORT/debug/procs" | python3 -c \
     && pass "/debug/procs names the config server" || fail "/debug/procs: no config server"
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
 [ "$rc" = 0 ] && pass "SIGTERM during a hung update check: exits 0" || fail "exit $rc during an update check"
+drained "SIGTERM during a hung update check"
 
 # 6. --debug-endpoints: libxtc's view of the running server.
 export DAVROS_STATE_DIR="$TMP/state"   # the scheduler trace is spilled here at shutdown
@@ -588,6 +603,7 @@ kv() { awk -v k="$1" '$1 == k {print $2}' "$TMP/kv.out"; }
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID"; rc=$?; SERVER_PID=
 [ "$rc" = 0 ] && pass "SIGTERM with a /v1/kv_events subscriber: exits 0" \
     || fail "SIGTERM with a subscriber: exit $rc"
+drained "SIGTERM with a /v1/kv_events subscriber"
 # 7c. The same stream with --parallel 1 (no paged pool: the engine's own
 #     KV and its prompt snapshots, ROADMAP 3.25): a request's prompt is
 #     published as chained full blocks with its tokens, /v1/kv_blocks holds
