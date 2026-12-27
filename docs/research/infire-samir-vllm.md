@@ -130,7 +130,8 @@ classed as a near tie or a real error.
 infire has no trick that reduces the number of collectives in a layer (two, as davros), and its
 peer-mapped all-reduce needs peer access between GPUs, which davros's 4 x T4 host does not have
 and where vLLM falls back to NCCL as well.  So infire does not explain davros's 0.76 / 0.65 /
-0.56x of vLLM there; that gap grows with concurrency and points at per-rank compute (row 5-246).
+0.56x of vLLM there; that gap grows with concurrency and points at per-rank compute (the
+prompt GEMM, ROADMAP 5.5).
 Three things do transfer to a host without peer access:
 
 - **Reduce to one rank, then broadcast**, in place of an all-reduce, for three or more ranks.
@@ -184,10 +185,11 @@ the receiver reserves its whole budget before it tells anyone where to write.
 
 - **Sort a step's decode rows by context length** (infire's batcher does, to even out the
   attention pass).  A few host lines; pays only when contexts differ tenfold within a step.
-  With row 5-246.
+  With the prompt GEMM work (ROADMAP 5.5, row 5-119).
 - **Count graph captures during steady decode.**  davros keys a CUDA graph on six shape numbers
   and keeps 48; if captures keep growing at 16 or more requests, bucket the block counts.  With
-  row 5-246.  davros's 64-row graph cap is supported by its own measurement and stays.
+  the prompt GEMM work (row 5-119).  davros's 64-row graph cap is supported by its own
+  measurement and stays.
 - **Preemption victim.**  infire evicts the request with the least KV to recompute and never one
   whose sample is in flight; davros preempts the newest admitted, which is usually the same.
   Note beside 3.3; act only if preemption shows in a trace.
@@ -207,8 +209,8 @@ the receiver reserves its whole budget before it tells anyone where to write.
   lengths (`infire-server/src/sse.rs:5-33`).  davros has no such option.  About ten lines in
   the stream writer, off by default; it matters to a server reached over TLS by third
   parties.  Row 3-167.
-- **Stack the FFN's gate and up weights** at upload so the first half of a dense FFN is one
-  launch.  With row 5-246.
+- **Stacking the FFN's gate and up weights** into one GEMM, as infire does.  Not taken: davros
+  measured fused QKV and gate-up GEMMs on an L4 and did not ship them (ROADMAP 5.5, row 5-207).
 - **Memset nodes in a captured graph** run on the copy engine and stalled the next node in
   infire ("100+ us", their number).  davros queues two a layer for Qwen4.  One `nsys` look.
 - **A 4-bit expert GEMM layout** in tensor-core fragment order with flat scales, and a compact
@@ -225,11 +227,12 @@ the receiver reserves its whole budget before it tells anyone where to write.
 
 - **FP8 KV.**  infire stores unscaled E4M3 for the MLA latent only and publishes no quality or
   speed number.  davros's 8-bit codes with a scale are within 6% of that size and already run in
-  every kernel.  Rows 5-27 and 5-133 keep their place after v1.
+  every kernel.  FP8 and FP4 kernels and checkpoints (ROADMAP 5.15) keep their place after v1.
 - **The Hopper kernels** (WGMMA, TMA, thread-block clusters): nothing in infire's attention,
   expert, or sampling kernels loads on a T4, A10G, L4, or RTX card.
 - **Peer-mapped all-reduce, multicast memory, Lamport mailboxes**: they need peer access or an
-  NVLink switch.  Revisit with row 5-44 for such hosts; build the two-shot pull first.
+  NVLink switch.  Revisit with multi-host tensor parallel (ROADMAP 5.6) for such hosts; build
+  the two-shot pull first.
 - **Sampling wholly on the device**: it gives up logprobs and grammar.  Section 1.1 is the form
   that keeps them.  infire's own pick rule returns the token one rank before the inverse-CDF
   token, by reading; it is not a reference.

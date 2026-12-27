@@ -2056,16 +2056,16 @@ mechanism of both. What the comparison exposed, in the order the work should run
 | 5-344 | 5.15 | MLA attention on the GPU with a row's heads as the tile's rows, so the latent is read once | A DeepSeek-V2-Lite profile on a CUDA part | With MLA on the GPU |
 | 3-166 | 3.25 | Prefill on one server and decode on another over the disk KV store | A measured need | After v1, on request |
 
-Smaller items ride with row 5-246 (the prompt GEMM): decode rows sorted by context length,
-graph captures counted during steady decode, the FFN's gate and up weights stacked, memset
-nodes in a captured graph. A 4-bit expert layout in tensor-core order belongs with the routed
-experts' prompt path, not the dense GEMM.
+Smaller items ride with the prompt GEMM work of 5.5 (row 5-119): decode rows sorted by context
+length, graph captures counted during steady decode, memset nodes in a captured graph. A 4-bit
+expert layout in tensor-core order belongs with the routed experts' prompt path, not the dense
+GEMM. Stacking the FFN's gate and up weights is not taken: measured and not shipped (5-207).
 
 Not taken, with the reason in the report's section 3: FP8 KV (davros's 8-bit codes with a scale
 are within 6% of its size), the Hopper-only kernels, peer-mapped all-reduce and multicast memory
-(they need peer access; revisit with 5-44), sampling wholly on the device (it gives up logprobs
-and grammar), two steps in flight, kernels compiled at run time, and reserve as the default
-admission.
+(they need peer access; revisit with multi-host tensor parallel, 5.6), sampling wholly on the
+device (it gives up logprobs and grammar), two steps in flight, kernels compiled at run time,
+and reserve as the default admission.
 
 ## Points where the reports changed the brief
 
