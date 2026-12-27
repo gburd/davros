@@ -25,7 +25,8 @@
 - Measured (Xeon 8488C, 8 threads on 8 cores, master c54adb8a8 against the branch, by turns):
   FreeBSD 15.2 SmolLM2-1.7B Q8_0 tg128 36.2 -> 46.5, pp16 193 -> 380; TinyMixtral Q4_K_M tg64
   156 -> 215, pp512 940 -> 1200 (w9-bsdec2's instance, same type and commit: 106 -> 219 and
-  942 -> 1312 with the planted flag; master's 106 there is not explained); built -march=skylake with TN_CPU_DISABLE=avx512f,avxvnni
+  942 -> 1312 with the planted flag; the first instance six hours later: 80 -> 212 and 867 ->
+  1207: master's MoE decode moves with the host's memory state, the branch's does not); built -march=skylake with TN_CPU_DISABLE=avx512f,avxvnni
   (an AVX2-only CPU's path) 129 -> 168 and 700 -> 950, Q8_0 unchanged. Windows Server 2022,
   TinyMixtral: clang-cl tg64 107 -> 202, pp512 570 -> 1000; MSVC 104 -> 185, 550 -> 840;
   Q8_0 unchanged (math/q8_0_r16.c builds no 16-row kernel on Windows). With the hints left on
