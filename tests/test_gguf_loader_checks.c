@@ -5025,23 +5025,17 @@ static int rp_load(int *q8, int *ex) {
     return rc;
 }
 
-/* The loader's own rules (gguf_loader.c r16_wanted, ex8_defer_layer and
- * weights_gguf_r16_realize): the CPU has the form's kernels and the mapped
- * files are resident. */
-static int rp_r16(void) { return tn_q8_0_r16_wanted() && mapped_file_resident(); }
-static int rp_x8(void) {
-    return tn_q4k_x8_has_simd() && moe_fused_enabled() && mapped_file_resident();
-}
-
 /* Files that fit, read in at open: resident, and each takes the form the
- * CPU has kernels for. */
+ * CPU has kernels for (the rest of the loader's rule: gguf_loader.c
+ * r16_wanted and ex8_defer_layer). */
 static void rp_read_in(void) {
     int q8 = -1, ex = -1;
     TEST_ASSERT(rp_load(&q8, &ex) == 0, "read in: both fixtures load");
     TEST_ASSERT(mapped_file_resident(), "read in: files that fit are resident after the open");
-    TEST_ASSERT(q8 == (rp_r16() ? WEIGHT_TYPE_Q8_0_R16 : WEIGHT_TYPE_Q8_0),
+    TEST_ASSERT(q8 == (tn_q8_0_r16_wanted() ? WEIGHT_TYPE_Q8_0_R16 : WEIGHT_TYPE_Q8_0),
                 "read in: Q8_0 projections take the 16-row form where the CPU has it");
-    TEST_ASSERT(ex == (rp_x8() ? TN_MOE_TYPE_Q4K_X8 : GGUF_TYPE_Q4_K),
+    TEST_ASSERT(ex == (tn_q4k_x8_has_simd() && moe_fused_enabled() ? TN_MOE_TYPE_Q4K_X8
+                                                                   : GGUF_TYPE_Q4_K),
                 "read in: Q4_K experts take the x8 form where the CPU has it");
 }
 
