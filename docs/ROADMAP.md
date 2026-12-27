@@ -1308,9 +1308,10 @@ and a placement planner decides which device runs which layers and which rows.
      14% slower a prompt step on 620.70.10. On 580.196.11 it is 4% faster at 128 rows and 10% at
      512 on the A10G, and 2 to 9% slower on the L4; that driver runs this tile 2 to 3 times
      slower than 620.70.10 does (one L4, the driver changed under it). Other driver versions
-     are untested, thor's among them. A 64 x 128 tile has the same bits, has not hung, is faster
-     than 48 in 11 of 12 cells on the two cards and keeps its speed on either driver: row
-     5-335, not the default until a third card agrees;
+     are untested, thor's among them. A 64 x 128 tile has the same bits and has not hung. It is
+     faster than 48 on the A10G at every step size and on the L4 at 128 and 256 rows, and on a
+     T4 (the same driver) it is 12% faster at 128 rows and 10 and 13% slower at 256 and 512.
+     So it is not the default: the best shape differs by card (row 5-335);
    - TTFT under load (the 3.6 step budget); (F16 KV is the default since 2026-11-30, `--kv-type`
      picks f32 or i8;) (attention that splits long contexts done
      2026-12-02: decode's attn_gqa and the prompt rows' attn_rows split a context of 1,024+
