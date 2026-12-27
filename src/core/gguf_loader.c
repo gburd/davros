@@ -156,6 +156,8 @@ struct GGUFWeightStore {
     void **bufs;
     size_t count;
     size_t cap;
+    void **abufs;       /* buffers from tn_aligned_alloc (store_add_aligned) */
+    size_t acount, acap;
     R16Deferred *r16;   /* deferred repacks (weights_gguf_set_r16_defer) */
     size_t n_r16, cap_r16;
     ExpX8Deferred *ex8; /* deferred expert repacks, realized with the r16 ones */
@@ -188,6 +190,20 @@ static int store_add(GGUFWeightStore *s, void *ptr) {
         s->cap  = new_cap;
     }
     s->bufs[s->count++] = ptr;
+    return 0;
+}
+
+/* Records a buffer from tn_aligned_alloc: weights_free_gguf frees these with
+ * tn_aligned_free, which only POSIX lets free() stand in for. */
+static int store_add_aligned(GGUFWeightStore *s, void *ptr) {
+    if (s->acount == s->acap) {
+        size_t new_cap = s->acap ? s->acap * 2 : 64;
+        void **nb = (void **)realloc(s->abufs, new_cap * sizeof(void *));
+        if (!nb) return -1;
+        s->abufs = nb;
+        s->acap = new_cap;
+    }
+    s->abufs[s->acount++] = ptr;
     return 0;
 }
 
@@ -290,6 +306,8 @@ void weights_free_gguf(GGUFWeightStore *s) {
     if (s->pub_mapped) kv_strategy_add_mapped(-s->pub_mapped);
     for (size_t i = 0; i < s->count; i++) free(s->bufs[i]);
     free(s->bufs);
+    for (size_t i = 0; i < s->acount; i++) tn_aligned_free(s->abufs[i]);
+    free(s->abufs);
     free(s->r16);
     free(s->ex8);
     free(s);
@@ -339,7 +357,7 @@ static TernaryError r16_repack(GGUFWeightStore *store, tn_i8 **field, int *type,
     uint8_t *r16 = (uint8_t *)tn_aligned_alloc(rb, TN_SIMD_ALIGN);
     if (!r16) return TN_ERR_OOM;
     dv_q8_0_pack_r16(r16, (const unsigned char *)t->data, n_inner, d_rows);
-    if (store_add(store, r16) != 0) { tn_aligned_free(r16); return TN_ERR_OOM; }
+    if (store_add_aligned(store, r16) != 0) { tn_aligned_free(r16); return TN_ERR_OOM; }
     release_converted(t);
     *field = (tn_i8 *)r16;
     *type = WEIGHT_TYPE_Q8_0_R16;
@@ -434,7 +452,7 @@ static TernaryError ex8_repack(GGUFWeightStore *store, ExpX8Deferred *d, ThreadP
     if (!x8) return TN_ERR_OOM;
     Ex8RepackJob j = { d, x8 };
     threadpool_dispatch_chunked(tp, ex8_repack_task, &j, d->n_experts * (d->rows / 8), 0);
-    if (store_add(store, x8) != 0) { tn_aligned_free(x8); return TN_ERR_OOM; }
+    if (store_add_aligned(store, x8) != 0) { tn_aligned_free(x8); return TN_ERR_OOM; }
     for (int e = 0; e < d->n_experts; e++) d->experts[e] = (tn_i8 *)x8 + (size_t)e * per;
     d->done = 1;
     return TN_OK;
