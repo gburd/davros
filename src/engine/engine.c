@@ -1803,6 +1803,10 @@ int engine_call(EngineShared *sh, uint8_t kind, const char *id, int64_t timeout_
     return ok;
 }
 
+/* The registry wakes a waiter only for a live holder of the name, so a
+ * waiter reads sh->shutdown itself, this often. */
+#define RESTART_WAIT_SLICE_NS (100LL * 1000 * 1000)
+
 /* Woken by the supervisor's naming of the next incarnation, not a timer.
  * A successor that dies before we monitor it answers with an immediate
  * DOWN; one that is already gone again is skipped. */
@@ -1812,11 +1816,14 @@ xtc_pid_t engine_wait_restart(EngineShared *sh, xtc_pid_t old, int64_t timeout_n
     xtc_pid_t not_pid = old;
     for (;;) {
         int64_t left = end - xtc_clock_mono();
+        if (left < 0) left = 0;
+        const int64_t slice = left < RESTART_WAIT_SLICE_NS ? left : RESTART_WAIT_SLICE_NS;
         xtc_pid_t p = XTC_PID_NONE;
         uint64_t ref;
-        if (atomic_load(&sh->shutdown) ||
-            xtc_reg_whereis_wait(sh->reg, engine_name(sh), not_pid, left > 0 ? left : 0, &p) != XTC_OK)
-            return XTC_PID_NONE;
+        if (atomic_load(&sh->shutdown)) return XTC_PID_NONE;
+        int rc = xtc_reg_whereis_wait(sh->reg, engine_name(sh), not_pid, slice, &p);
+        if (xtc_err_is_timeout(rc) && slice < left) continue;
+        if (rc != XTC_OK) return XTC_PID_NONE;
         if (xtc_monitor(p, &ref) == XTC_OK) return p;
         not_pid = p;
     }

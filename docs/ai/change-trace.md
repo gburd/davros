@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: a request waiting for the next engine ends when a drain starts (wip/w9-small11, row 2-55a)
+
+- What: engine_wait_restart() (src/engine/engine.c) waits in 100 ms slices of the caller's
+  timeout and reads EngineShared.shutdown before each; listener_stop() (src/api/http_server.c)
+  stores shutdown on every engine (under --isolate-engine also on the link's engines, which
+  include the served models' shells) before it drains the request procs.
+- Why: the flag had two writers, the engine proc and the engine link, each on the app's shutdown
+  message, and a request waits in engine_wait_restart() only while neither runs (in a drain the
+  supervisor's replacement skips its body). So a SIGTERM in a restart gap left the request in
+  its whole 10 s wait: 503 at 9.0 s after SIGTERM with the request sent 1 s before it; 12 ms now.
+- Not this: the restart-budget give-up (row 2-55b) is unchanged and open. libxtc tells the app
+  nothing before the root supervisor stops the loop, so no listener runs this path there
+  (reports 67 and 68). The job such a request had admitted is still not freed (row 2-61).
+- Tests: test_engine_restart wait_shutdown_test; tests/e2e_engine_process.sh leg "draingap".
+- Areas: src/engine/engine.c, src/api/http_server.c, tests/test_engine_restart.c,
+  tests/e2e_engine_process.sh.
+
 ### 2026-12-27: --parallel's help says which models do not batch (wip/w9-small10, row 3-161)
 
 - What: `davros --help`, --parallel: "Every architecture batches except RWKV, PrismML's Q2_0

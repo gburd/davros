@@ -39,6 +39,8 @@
 #   - no secret reaches the engine process's command line or arguments;
 #   - an engine process that dies at every step: after the restart budget
 #     (5 restarts a minute; the 6th death) the server exits 70;
+#   - (draingap) a request that waits for the next engine process when the
+#     server is told to stop gets its 503 at once, not after its whole wait;
 #   - an engine process that fails before its hello fails the start (exit 1);
 #   - requests past the channel's socket buffer and 1 MiB cap cross whole;
 #   - --spec auto follows the engine process's parts (no drafts on the CPU),
@@ -569,6 +571,41 @@ if want giveup && [ -n "$SERVER_PID" ]; then
         wait "$spid"; rc=$?; SERVER_PID=
         [ "$rc" = 70 ] && pass "give-up: the server exits 70 after its restart budget" \
             || fail "give-up: exit code $rc"
+    fi
+fi
+
+# A drain while a request waits for the next engine process (no engine link
+# runs: DAVROS_TEST_RESTART_MS holds the gap open 8 s): the request ends
+# with a 503 when the drain starts, not when its 10 s wait runs out. The
+# server's exit code is not checked: the job the request had admitted is
+# not freed (a sanitizer build reports it).
+want draingap && { start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_RESTART_MS=8000 -- ||
+    fail "draingap: server did not start"; }
+if want draingap && [ -n "$SERVER_PID" ]; then
+    chat 'Hello @@davros-crash-engine@@' 8 "$TMP/dg0"
+    for _ in $(seq 1 40); do
+        [ "$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")" = 503 ] &&
+            break
+        sleep 0.05
+    done
+    chat 'Hello' 8 "$TMP/dg" &
+    R=$!
+    sleep 1
+    t0=$(date +%s%N)
+    kill -TERM "$SERVER_PID"
+    wait "$R"
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    [ "$(cat "$TMP/dg.code")" = 503 ] && [ "$ms" -lt 3000 ] \
+        && pass "draingap: a request waiting for the next engine process gets its 503 ${ms} ms\
+ after SIGTERM" \
+        || fail "draingap: the waiting request: [$(cat "$TMP/dg.code")] ${ms} ms after SIGTERM\
+ (limit 3000)"
+    for _ in $(seq 1 160); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+    if kill -0 "$SERVER_PID" 2>/dev/null; then
+        fail "draingap: still running 40 s after SIGTERM"
+    else
+        wait "$SERVER_PID"; SERVER_PID=
+        pass "draingap: the server stops"
     fi
 fi
 

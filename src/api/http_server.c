@@ -5257,6 +5257,14 @@ static void drain_requests(ApiContext *ctx) {
 }
 
 static void listener_stop(ApiContext *ctx) {
+    /* A request waiting for an engine's next incarnation reads the flag
+     * (engine_wait_restart): nothing that sets it runs then, and in a drain
+     * nothing starts. --isolate-engine's link also serves the shells of the
+     * served models. */
+    const EngineLink *l = &ctx->elink;
+    for (int k = 0; k < engines_n(ctx); k++) atomic_store(&engine_at(ctx, k)->shutdown, 1);
+    for (int k = 0; isolated_parent(ctx) && k < l->n_eng; k++)
+        if (l->eng[k]) atomic_store(&l->eng[k]->shutdown, 1);
     drain_requests(ctx);
 }
 

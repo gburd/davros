@@ -494,6 +494,32 @@ static void call_demonitor_test(void) {
     TEST_ASSERT(!xtc_pid_is_none(next), "the engine came back");
 }
 
+/* engine_wait_restart() with no successor: the whole timeout when nothing
+ * says stop, and within a slice of EngineShared.shutdown being set (the
+ * registry wakes a waiter only for a live holder of the name). */
+static void set_shutdown_soon(void *arg) {
+    (void)arg;
+    xtc_proc_sleep(150LL * 1000000LL);
+    atomic_store(&SH.shutdown, 1);
+}
+
+static void wait_shutdown_test(void) {
+    xtc_pid_t eng = xtc_atomic_pid_load(&SH.pid), sp;
+    int64_t t0 = xtc_clock_mono();
+    xtc_pid_t p = engine_wait_restart(&SH, eng, 300LL * 1000000LL);
+    long long ms = (long long)((xtc_clock_mono() - t0) / 1000000LL);
+    TEST_ASSERT(xtc_pid_is_none(p) && ms >= 300 && ms < 1000,
+                "no successor: the wait runs its whole timeout, then none");
+    TEST_ASSERT(xtc_proc_spawn(xtc_app_loop(APP), set_shutdown_soon, NULL, NULL, &sp) == XTC_OK,
+                "the proc that sets shutdown");
+    t0 = xtc_clock_mono();
+    p = engine_wait_restart(&SH, eng, 5LL * 1000000000LL);
+    ms = (long long)((xtc_clock_mono() - t0) / 1000000LL);
+    atomic_store(&SH.shutdown, 0);
+    TEST_ASSERT(xtc_pid_is_none(p) && ms < 1000,
+                "shutdown set during the wait: the waiter leaves within a second");
+}
+
 /* ── Harness ──────────────────────────────────────────────────────────── */
 
 static int g_phase;
@@ -515,6 +541,7 @@ static void driver(void *arg) {
         RUN_TEST(hang_progress_test);
         RUN_TEST(call_dies_test);
         RUN_TEST(forged_down_test);
+        RUN_TEST(wait_shutdown_test);
         RUN_TEST(call_demonitor_test);
         xtc_app_stop(APP);
     } else {
