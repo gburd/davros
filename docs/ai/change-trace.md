@@ -1,8 +1,26 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-27. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-27: what outlives the loop: the teardown audit libxtc asked for (wip/w9-xtc67, row 4-74 b)
+
+- What: docs/design/libxtc-architecture.md section 3.2 gains "What outlives the loop": the rule
+  (an object a fiber of the app's loop can park on is, after xtc_app_destroy, only destroyed), the
+  table of davros's synchronization objects against it, and the copies of the app's registry
+  pointer that are not cleared. No code.
+- Why: libxtc's answer to report 67 (section 4): a proc freed with its loop while parked stays
+  queued on an application object, and a later signal or unlock wakes the freed fiber. Every
+  xtc_notify, xtc_gate, xtc_amutex, future and the pool credit in src/ was read for who parks on
+  it, whether those procs are ended first, and what is called on it after the destroy.
+- Result: no object breaks the rule. AddressSanitizer runs on c53107188 (c7i, gcc make debug):
+  the give-up with a request parked x8, the in-process give-up with --kv-disk-dir x3, a forced
+  stop with a device step that ends after the destroy x2: 0 use-after-free.
+- Found beside it, not fixed: row 2-62 (by reading): KvStore.reg still points at the app's
+  registry after xtc_app_destroy freed it; a device job that outlives the destroy reads it in
+  kvstore_put_begin, kvstore_put_end and kvstore_fetch. Row 2-63 (measured): a request proc cut
+  by a forced stop leaves its ChatJob and parsed request unfreed (3 leak reports, exit 0).
 
 ### 2026-12-26: on the CPU a request that does not draft writes the DFlash draft's context again (wip/w9-draft5-fallback-cpu, row 3-148, the CPU half)
 

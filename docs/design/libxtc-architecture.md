@@ -469,6 +469,53 @@ Root intensity: `max_restarts = 5`, `period_ns = 60 s`, set explicitly. When exc
 root exits, `xtc_app_run` returns, and davros exits non-zero, so an external manager
 (systemd, a container runtime) restarts the process.
 
+#### What outlives the loop (audited 2026-12-27 on libxtc v2026.12.25)
+
+libxtc frees a proc that is still on its loop at `xtc_app_destroy` without unwinding it. If that
+proc was parked on a synchronization object, its wait record (on the freed fiber's stack) stays
+queued there, and a later signal, unlock, post or completion wakes freed memory. The rule for
+davros: **an object a fiber of the app's loop can park on is, after `xtc_app_destroy`, only
+destroyed.** A plain thread (a device thread, a blocking-pool thread, `main`) waits on a
+condition variable and leaves no such record, so an object only threads wait on is not bound by
+the rule. libxtc v2026.12.26, the pin since, changes this for libxtc's own wait records only
+(the registry wait and `xtc_send_wait`, which a destroy now unlinks); the records on davros's
+objects below are as they were.
+
+Which procs can be on the loop at the destroy: after a drain, none of the request procs unless
+one outlasted the kill (`ApiContext.requests_left`); at the restart give-up nothing is drained,
+so every request proc in flight is frozen where it parked. Static children (engine, listener,
+link, kvstore server and writer, services) are killed and waited for on both paths.
+
+| Object | Fibers that can park on it | Called on it after the destroy |
+|---|---|---|
+| `ApiContext.req_gate` | the listener, in a drain only | `xtc_gate_destroy` |
+| `LoraRegistry.wmu` (the server's and each served model's) | request procs (`/v1/lora/unload` runs inline) | `xtc_amutex_destroy` (`lora_registry_fini` takes no lock) |
+| `davros_stats.pool_credit` | request procs and the link, when the pool window is full | nothing: a credit is given back only by a proc; destroyed at `davros_rt_shutdown` |
+| `KvStore.stage_mu` | the kvstore server and writer (static children) | lock and unlock by a device job that is still running, and by `batch_core_destroy` |
+| `BatchCore.kvio_mu` | the engine, in `finish_recovery` only (the device is idle then, so it never queues) | lock and unlock by `batch_core_destroy` |
+| `BatchCore.mu`, `DeviceWorker.go`, `models_gate`, `models_note`, `ModelRegistry.wmu` and `freed_note`, the OTLP exporter's two notifies, the expert-tracking mutex | none: device threads, pool threads and `main` | signals and unlocks, to threads |
+| a device job's completion future (`xtc_dispatch`) | the next completion fiber | nothing: only a fiber of the same loop completes it |
+| `ExpertCache.stop` and its slot gates | the keeper, on the cache's own loop | nothing: the keeper is signalled and its loop joined before that loop is destroyed |
+
+The engine process adds one loop that is never destroyed (its xproc root's: the process ends
+with `_exit`); a proc of that loop may park on `ModelRegistry.freed_note` and the registries'
+mutexes while the engines' app is torn down beside it, which the rule allows.
+
+No object breaks the rule. Under AddressSanitizer the give-up with a request parked, the
+give-up of an in-process server with `--kv-disk-dir`, and a forced stop with a device step that
+ends after the destroy report no use-after-free (13 runs, 2026-12-27). New code keeps it so by
+ending its procs before the loop stops, or by making every call on such an object before
+`xtc_app_destroy`.
+
+The app's registry is a separate matter: `xtc_app_destroy` frees it, so every copy of the
+pointer must be dead by then. `engines_reg_clear` and `served_models_detach` clear the
+engines'; `KvStore.reg`, `EngineLink.reg`, the config writer's and the update server's copies
+are not cleared and rely on nothing reading them afterwards. One reader exists (row 2-62, open):
+a device job that is still running at the destroy reaches `xtc_reg_get(k->reg)` through
+`kvstore_put_begin`, `kvstore_put_end` or `kvstore_fetch` before `api_engine_teardown` joins
+it. A request proc cut by a forced stop also leaves its job and parsed request unfreed (row
+2-63, open).
+
 ### 3.3 The required decisions
 
 #### (a) The SIMD matmul pool stays a dedicated spin pool of OS threads
