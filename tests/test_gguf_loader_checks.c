@@ -5053,10 +5053,8 @@ static void rp_lazy(void) {
     TEST_ASSERT(rp_load(&q8, &ex) == 0, "not read in: both fixtures load");
     mapped_file_set_populate(1);
     TEST_ASSERT(!mapped_file_resident(), "not read in: the files are not resident");
-    TEST_ASSERT(q8 == (rp_r16() ? WEIGHT_TYPE_Q8_0_R16 : WEIGHT_TYPE_Q8_0),
-                "not read in: Q8_0 projections stay GGUF rows");
-    TEST_ASSERT(ex == (rp_x8() ? TN_MOE_TYPE_Q4K_X8 : GGUF_TYPE_Q4_K),
-                "not read in: Q4_K experts stay GGUF rows");
+    TEST_ASSERT(q8 == WEIGHT_TYPE_Q8_0, "not read in: Q8_0 projections stay GGUF rows");
+    TEST_ASSERT(ex == GGUF_TYPE_Q4_K, "not read in: Q4_K experts stay GGUF rows");
 }
 
 static void test_repack_follows_read_in(void) {
