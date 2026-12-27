@@ -203,6 +203,10 @@ typedef struct engine_link_ops {
      * may free it. Must not park. */
     void (*left)(void *ud, EngineShared *sh);
     void  *ud;
+    /* 1 while the child, though it stopped sending, must not be ended:
+     * the kernel is writing its core, which the kill would cut. NULL:
+     * never. Asked only by a link with stuck_ns set. Must not park. */
+    int  (*keep)(void *ud);
 } engine_link_ops_t;
 
 /* What one link serves: the parent-side EngineShared of each engine (the
@@ -248,6 +252,10 @@ typedef struct EngineLink {
      * after its reaping. */
     int64_t                   silence_ns;
     atomic_int                child_silent;
+    /* The longest a child may stay unreaped after the link saw it stop (the
+     * end of its channel, or child_silent) before the link ends it with
+     * ops->stop (0: never); the server sets it. */
+    int64_t                   stuck_ns;
 } EngineLink;
 
 /* A consistent copy of the link's last snapshot (any thread); 0, or -1 when

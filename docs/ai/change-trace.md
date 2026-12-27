@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-27. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: an engine process that stops without ending is replaced (wip/w9-xtc67, row 4-74 e)
+
+- What: the engine link (src/engine/engine_link.c: stuck_due(), stuck_check()) notes when it saw
+  its child stop (the end notice of its channel, or the silence mark) and ends it with
+  ops->stop (xtc_xproc_destroy) when it is still unreaped EngineLink.stuck_ns later; the server
+  sets 10 s (ENGINE_STUCK_NS, src/api/http_server.c), on Linux only. A new op,
+  engine_link_ops_t.keep (src/api/engine_child.c: parent_keep()), says "its core is being
+  written" from CoreDumping in /proc/<pid>/status, and the link then waits another stuck_ns.
+  Test hooks: DAVROS_TEST_FAULT=free (a chunk freed twice on the device thread) and
+  DAVROS_TEST_STUCK_MS. tests/e2e_engine_process.sh gains the legs stuck, free and dump.
+- Why: libxtc's answer to report 67: a crash with the allocator's lock held can leave the process
+  stopped in its crash handler, and "whatever supervises the engine process should bound its
+  wait". Measured on master (c7i, release): an engine process stopped with SIGSTOP was never
+  ended or replaced (150 s, restarts 0, /ready 503 from 10 s, the running request unanswered, a
+  new one 429 at its queue timeout); the free() fault ended by itself 20 of 20 with glibc's
+  default arenas and stayed for good 20 of 20 with glibc.malloc.arena_max=1. The link backstop
+  that docs/design/engine-process.md section 6 planned on --step-timeout was never built.
+- The number: an engine process that ends is reaped 0.13 s after its channel's end with no core
+  and 1.14-1.27 s after it with a core or a core pipe; 10 s is the same factor over the longest
+  as ENGINE_SILENCE_NS has over the longest snapshot gap, and a core being written is not
+  counted at all.
+- Not done: FreeBSD, illumos and Windows (nothing there tells a core being written from a
+  stopped process); the in-process server, where the same fault stops the only process.
+
 ### 2026-12-27: what outlives the loop: the teardown audit libxtc asked for (wip/w9-xtc67, row 4-74 b)
 
 - What: docs/design/libxtc-architecture.md section 3.2 gains "What outlives the loop": the rule

@@ -898,6 +898,19 @@ Where the implementation departs from the sections above:
   next) is not lost. An unloaded shell's `EngineShared` is the link's until the link drops it
   and says so (`engine_link_ops_t.left`): the shell waits on the retired list until then, and
   its index is given out again only after it, and after the engine process's unload.
+- **The link's backstop** (section 6) is not keyed on `--step-timeout`. On Linux the link ends
+  (`xtc_xproc_destroy`) an engine process that is still unreaped `ENGINE_STUCK_NS` (10 s) after
+  the link saw it stop: after the end notice of its channel, or after it went silent
+  (`ENGINE_SILENCE_NS`, so 20 s after its last message). The death is counted and restarted as
+  any other. That covers a stopped or wedged engine process and one that faulted with the
+  allocator's lock held: libxtc's crash handler allocates, so with the lock taken by the
+  faulting thread's own arena (always, with one arena: `glibc.malloc.arena_max=1`) the process
+  stops in the handler after its banner, with no core and no exit (20 of 20; with glibc's
+  default arenas a device thread's fault ended by itself 20 of 20, in 1.3 s). An engine process
+  whose core the kernel is writing (`CoreDumping` in `/proc/<pid>/status`) is left to finish and
+  asked about again 10 s later. Other hosts cannot tell a core being written from a stopped
+  process, so there the link ends nothing and `/ready` stays 503 until an operator kills the
+  engine process. Not during a drain, whose own deadline ends the link and its child.
 - **The parent's weights.** The server loads its models lite (`model_load_set_lite()`): it
   maps each file without reading it in, and keeps the header, `Config`, `MoEConfig`,
   tokenizer, template and the context the KV sizer gives (until the engine process's hello

@@ -157,9 +157,30 @@ static void parent_left(void *ud, EngineShared *sh) {
     served_model_engine_down(pl->ctx, sh, 1);
 }
 
+/* 1 while the kernel writes the engine process's core (CoreDumping in
+ * /proc/<pid>/status, Linux 4.15): such a process sends nothing and is not
+ * reaped for as long as the write takes (66-126 s measured with
+ * systemd-coredump), and a kill would cut the core. Only Linux says, and
+ * only there is it asked (http_server.c's elink_prepare). */
+static int parent_keep(void *ud) {
+    int dumping = 0;
+#if defined(__linux__)
+    ParentLink *pl = (ParentLink *)ud;
+    char path[64], line[128];
+    snprintf(path, sizeof(path), "/proc/%ld/status", pl->child ? xtc_xproc_os_pid(pl->child) : -1L);
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof(line), f))
+        if (sscanf(line, "CoreDumping: %d", &dumping) == 1) break;
+    if (f) fclose(f);
+#else
+    (void)ud;
+#endif
+    return dumping == 1;
+}
+
 static const engine_link_ops_t PARENT_OPS = { parent_send, parent_start, parent_stop,
                                               parent_refs, parent_done, parent_left,
-                                              &g_parent };
+                                              &g_parent, parent_keep };
 
 const engine_link_ops_t *engine_child_link_ops(ApiContext *ctx) {
     g_parent.ctx = ctx;

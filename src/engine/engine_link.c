@@ -375,6 +375,7 @@ typedef struct EngineLinkState {
     xtc_pid_t  child;           /* where the child's frames and death come from */
     xtc_pid_t  self_pid;        /* this incarnation (the next drops its names) */
     int64_t    heard_ns;        /* the current child's last message (silence_due) */
+    int64_t    stopped_ns;      /* when the link saw it stop sending, 0: it has not (stuck_due) */
 } EngineLinkState;
 
 static EngineLinkState *link_state(EngineLink *l) {
@@ -1034,6 +1035,7 @@ static void on_child_death(EngineLink *l) {
     EngineLinkState *s = l->state;
     s->hello = 0;
     s->child_live = 0;
+    s->stopped_ns = 0;
     s->in.n = 0;      /* a dead child's half-sent frame */
     for (int i = 0; i < s->n_calls; i++) free(s->calls[i].state);
     s->n_calls = 0;   /* their callers' engine_call monitors see the link's DOWN */
@@ -1075,6 +1077,9 @@ static void on_child_death(EngineLink *l) {
  * which answers them or gives them to the next child. */
 static void on_child_ending(EngineLink *l) {
     EngineLinkState *s = l->state;
+    /* Also before its hello: a child that faults while it loads the model
+     * sends nothing more either. */
+    if (!s->stopped_ns) s->stopped_ns = xtc_clock_mono();
     if (!s->hello) return;
     s->hello = 0;
     snap_store(l, NULL);
@@ -1204,8 +1209,45 @@ static void silence_check(EngineLink *l) {
     const int64_t due = silence_due(l);
     if (!due || xtc_clock_mono() < due) return;
     atomic_store(&l->child_silent, 1);
+    l->state->stopped_ns = xtc_clock_mono();
     DLOG_WARN("[engine-link] the engine process sent nothing for {} ms: /ready is 503 until it "
               "sends again or the next one says hello", (long long)(l->silence_ns / 1000000));
+}
+
+/* The stop watch: when a child the link saw stop (its channel ended, or it
+ * went silent) is due to have been reaped, or 0 when there is nothing to
+ * watch. A child that ends takes about a second from the end of its
+ * channel; one that is still there after stuck_ns will not end by itself:
+ * it is stopped, or wedged, or it faulted with the allocator's lock held
+ * and libxtc's crash handler, which allocates, waits for that lock. */
+static int64_t stuck_due(EngineLink *l) {
+    const EngineLinkState *s = l->state;
+    /* Not in a drain: the child's root ends its snapshots before it waits
+     * for its engines' last checkpoints, and the app's drain deadline ends
+     * the link, and with it the child, anyway. */
+    if (!l->stuck_ns || !s->stopped_ns || !s->child_live || s->shutdown) return 0;
+    return s->stopped_ns + l->stuck_ns;
+}
+
+/* Ends a child past that time, unless it must be kept (ops->keep: its core
+ * is being written), which is asked again a stuck_ns later. Its DOWN
+ * follows, and the restart is the one every death gets. */
+static void stuck_check(EngineLink *l) {
+    EngineLinkState *s = l->state;
+    const int64_t due = stuck_due(l);
+    if (!due || xtc_clock_mono() < due) return;
+    if (l->ops->keep && l->ops->keep(l->ops->ud)) {
+        s->stopped_ns = xtc_clock_mono();
+        return;
+    }
+    s->stopped_ns = 0;
+    DLOG_ERROR("[engine-link] the engine process stopped {} ms ago and has not ended: ending it",
+               (long long)(l->stuck_ns / 1000000));
+    /* As link_at_exit(): the sender first, so that it is not inside a send
+     * on the channel the stop frees. */
+    if (!xtc_pid_is_none(s->sender)) (void)xtc_exit_pid(s->sender, 1);
+    s->sender = XTC_PID_NONE;
+    l->ops->stop(l->ops->ud);
 }
 
 /* The app's drain: no new jobs, held ones refused, the child told. */
@@ -1270,6 +1312,7 @@ static int link_handle(EngineLink *l, void *msg, size_t sz, const xtc_msg_info_t
     if (xtc_app_is_shutdown_msg(msg, sz)) { begin_shutdown(l); return 0; }
     if (xtc_pid_eq(info->from, s->child)) {
         s->heard_ns = xtc_clock_mono();
+        s->stopped_ns = 0;
         if (atomic_exchange(&l->child_silent, 0))
             DLOG_INFO("[engine-link] the engine process sends again: /ready follows it");
         RecCtx c = { l, 0, 0, 0 };
@@ -1342,6 +1385,7 @@ void engine_link_main(void *arg) {
     link_sync(l);
     s->out.n = 0;   /* records for a dead child */
     s->hello = 0;
+    s->stopped_ns = 0;
     s->sender = XTC_PID_NONE;
     publish_snapshot(l, NULL);   /* until the child's first snapshot */
     if (!xtc_pid_is_none(prev)) recover(l);
@@ -1373,7 +1417,10 @@ void engine_link_main(void *arg) {
         if (s->shutdown && !s->child_live && !s->jobs) break;
         int64_t d = expire_held(l), timeout = -1;
         silence_check(l);
-        const int64_t quiet = silence_due(l);
+        stuck_check(l);
+        int64_t quiet = silence_due(l);
+        const int64_t stuck = stuck_due(l);
+        if (stuck && (!quiet || stuck < quiet)) quiet = stuck;
         if (quiet && (!d || quiet < d)) d = quiet;
         out_flush(s);
         publish(l);

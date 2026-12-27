@@ -712,7 +712,7 @@ static void link_refs(void *ud, const EngineJob *job, JobSpecRefs *refs) {
 }
 
 static const engine_link_ops_t LINK_OPS = {
-    link_send, link_start, link_stop, link_refs, NULL, NULL, NULL
+    link_send, link_start, link_stop, link_refs, NULL, NULL, NULL, NULL
 };
 
 /* Reads the link's snapshot as the server's /ready and /metrics do: while

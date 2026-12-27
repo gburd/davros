@@ -194,6 +194,15 @@
  * prompts at --parallel 4 (loads run on the blocking pool, not the loop
  * the snapshots come from). Ten times that leaves room for a loaded host. */
 #define ENGINE_SILENCE_NS    (10LL * 1000 * 1000 * 1000)
+/* --isolate-engine, Linux: an engine process still unreaped this long after
+ * the server saw it stop (the end of its channel, or the silence above) is
+ * ended (EngineLink.stuck_ns), unless its core is being written. One that
+ * ends by itself is reaped 0.13 s after its channel's end with no core and
+ * 1.14 to 1.27 s after it with a core or a core pipe; one that faulted with
+ * the allocator's lock held never is (libxtc's crash handler allocates).
+ * So a stopped engine process is replaced 20 s after its last message, and
+ * one stopped in its crash handler 10 s after its fault. */
+#define ENGINE_STUCK_NS      (10LL * 1000 * 1000 * 1000)
 #define SHUTDOWN_FORCE_NS    (2LL * 1000 * 1000 * 1000)
 /* The listener's drain of the request procs, then of the ones it had to
  * kill, ends inside xtc_app_shutdown's drain phase, so the listener returns
@@ -3373,6 +3382,25 @@ static void test_segv_cb(const char *name, void *user) {
     if (atomic_exchange(&g_fault_armed, 0)) *g_bad_ptr = 1;
 }
 
+/* DAVROS_TEST_FAULT=free: the marked step frees a chunk twice, so glibc
+ * aborts inside free() with the arena's lock held (a chunk this large is
+ * checked under the lock once the process has a second thread). libxtc's
+ * crash handler allocates, so the process may then stop in the handler,
+ * with no exit, until something kills it. An allocator that lets the
+ * second free pass reaches the plain abort(). The pointers are volatile
+ * so that no compiler sees the second free. For
+ * tests/e2e_engine_process.sh only. */
+static void test_free_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    if (!atomic_exchange(&g_fault_armed, 0)) return;
+    void *volatile chunk = malloc(4000);
+    void *volatile next = malloc(4000);   /* keeps `chunk` off the top of the heap */
+    free(chunk);
+    free(chunk);
+    (void)next;
+    abort();
+}
+
 /* DAVROS_TEST_FAULT=pool-segv: the marked step first runs a dispatch on
  * the SIMD pool whose chunks fault on the pool's own threads (xtc_par
  * workers, where most kernel work runs). The dispatcher holds its own
@@ -3412,6 +3440,7 @@ static xtc_inject_fn test_step_fault_cb(const char *tf) {
     if (!tf) return NULL;
     if (strcmp(tf, "abort") == 0) return test_abort_cb;
     if (strcmp(tf, "segv") == 0) return test_segv_cb;
+    if (strcmp(tf, "free") == 0) return test_free_cb;
     if (strcmp(tf, "pool-segv") == 0) return test_pool_segv_cb;
     if (strcmp(tf, "blocking-segv") == 0) return test_blocking_segv_cb;
     return NULL;
@@ -5872,6 +5901,15 @@ static void elink_prepare(ApiContext *ctx, xtc_reg_t *reg) {
     const char *quiet = getenv("DAVROS_TEST_SILENCE_MS");
     l->silence_ns = quiet && atoi(quiet) > 0 ? (int64_t)atoi(quiet) * 1000000LL
                                              : ENGINE_SILENCE_NS;
+    /* shortcut: Linux only, since elsewhere nothing tells an engine process
+     * whose core is being written from a stopped one and ending it would
+     * cut the core; add a host when its parent_keep() can tell.
+     * DAVROS_TEST_STUCK_MS=N: the wait, for tests. */
+    l->stuck_ns = 0;
+#if defined(__linux__)
+    const char *stuck = getenv("DAVROS_TEST_STUCK_MS");
+    l->stuck_ns = stuck && atoi(stuck) > 0 ? (int64_t)atoi(stuck) * 1000000LL : ENGINE_STUCK_NS;
+#endif
     (void)served_models_link(ctx, l);   /* the --serve-model shells, at their indices */
 }
 

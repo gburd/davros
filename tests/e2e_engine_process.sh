@@ -37,6 +37,10 @@
 #   - a config file's model-side setting is the start-time value in a
 #     restarted engine process, though the file changed on disk meanwhile;
 #   - no secret reaches the engine process's command line or arguments;
+#   - (stuck, free, dump; Linux) an engine process that stops for good is
+#     ended and replaced: one stopped with SIGSTOP, and one that faults
+#     inside free() with the allocator's lock held, which libxtc's crash
+#     handler then waits for; one whose core is being written is left alone;
 #   - an engine process that dies at every step: after the restart budget
 #     (5 restarts a minute; the 6th death) the server exits 70;
 #   - (draingap) a request that waits for the next engine process when the
@@ -234,7 +238,20 @@ one_fault() {  # one_fault <name> <marker> <env> [extra flags]
     rd=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/ready")
     [ "$h" = 200 ] && [ "$rd" = 200 ] && pass "$f: /health and /ready are 200" \
         || fail "$f: health $h ready $rd"
-    if [ "$f" != hang ]; then
+    if [ "$f" = free ]; then
+        # Its dump ends where the handler first allocates: only the banner is certain.
+        # (An allocator that takes no lock there lets the dump finish.)
+        if ! grep -q '\*\*\* xtc fatal signal' "$TMP/server.log"; then
+            fail "$f: no crash banner in the log"
+        elif grep -q 'has not ended: ending it' "$TMP/server.log"; then
+            pass "$f: the engine process stopped in its crash handler and the server ended it"
+        elif grep -q 'the engine process ended (down kind [0-9]*, exit 0, signal 6)' \
+                "$TMP/server.log"; then
+            pass "$f: the engine process ended by itself, of its abort"
+        else
+            fail "$f: the engine process neither ended by itself nor was ended by the server"
+        fi
+    elif [ "$f" != hang ]; then
         grep -q '\*\*\* xtc fatal signal' "$TMP/server.log" &&
             grep -q 'thread backtrace' "$TMP/server.log" \
             && pass "$f: the engine process left libxtc's crash dump in the server's log" \
@@ -350,6 +367,82 @@ if want silent && [ -z "$WIN" ] && [ -n "$SERVER_PID" ]; then
         && pass "silent: after SIGCONT /ready is 200 again, with no restart" \
         || fail "silent: after SIGCONT /ready not 200 (restarts $r0 -> $(restarts))"
     stop_server silent
+fi
+
+# An engine process that stops for good is ended and replaced (Linux): the
+# link ends one that is still there DAVROS_TEST_STUCK_MS (10 s by default)
+# after it went silent, or after its channel ended.
+LINUX=; [ "$(uname -s)" = Linux ] && LINUX=1
+if want stuck && [ -z "$LINUX" ]; then
+    echo "  (stuck: skipped: only on Linux does the server end a stopped engine process)"
+elif want stuck; then
+    start_server DAVROS_TEST_SILENCE_MS=2000 DAVROS_TEST_STUCK_MS=2000 -- ||
+        fail "stuck: server did not start"
+fi
+if want stuck && [ -n "$LINUX" ] && [ -n "$SERVER_PID" ]; then
+    kid=$(engine_kid)
+    chat 'Tell a very long story.' 2000 "$TMP/sa" ',"ignore_eos":true' &
+    A=$!
+    sleep 1
+    kill -STOP "$kid"   # and never continued
+    t0=$(date +%s)
+    chat 'What is the capital of France?' 16 "$TMP/sb" &
+    B=$!
+    wait $A $B
+    took=$(( $(date +%s) - t0 ))
+    [ "$(cat "$TMP/sa.code")" = 503 ] && grep -q '"type":"engine_restarted"' "$TMP/sa.json" &&
+        [ "$took" -lt 60 ] \
+        && pass "stuck: the request a stopped engine process was running got a retryable 503" \
+        || fail "stuck: running request: code '$(cat "$TMP/sa.code")' after $took s"
+    [ "$(cat "$TMP/sb.code")" = 200 ] && grep -q Paris "$TMP/sb.json" \
+        && pass "stuck: a request sent to it was served by the next engine process ($took s)" \
+        || fail "stuck: new request: code '$(cat "$TMP/sb.code")' after $took s"
+    wait_ready && [ "$(restarts)" = 1 ] && ! kill -0 "$kid" 2>/dev/null &&
+        grep -q 'has not ended: ending it' "$TMP/server.log" \
+        && pass "stuck: the server ended the stopped engine process and started the next" \
+        || fail "stuck: restarts '$(restarts)', the stopped process $(kill -0 "$kid" 2>/dev/null &&
+            echo 'still there' || echo gone)"
+    kill -KILL "$kid" 2>/dev/null   # what the server did not end
+    stop_server stuck
+fi
+
+# The real case: glibc aborts from a double free with the arena's lock held
+# (one arena, so it is the faulting thread's own), libxtc's crash handler
+# allocates, and the engine process stops in it with no core and no exit.
+if want free && [ -n "$LINUX" ] && getconf GNU_LIBC_VERSION > /dev/null 2>&1; then
+    GLIBC_TUNABLES=glibc.malloc.arena_max=1 DAVROS_TEST_STUCK_MS=2000 \
+        one_fault free '@@davros-crash-engine@@' DAVROS_TEST_FAULT=free
+elif want free; then
+    echo "  (free: skipped: needs Linux and glibc's abort from a double free)"
+fi
+
+# An engine process whose core the kernel is still writing when the wait
+# runs out is left to finish (the kill would cut the core). Checked where an
+# aborted engine process takes over 800 ms to be reaped (a core file, or a
+# core pipe such as apport's or systemd-coredump's), against a 400 ms wait.
+if want dump && [ -z "$LINUX" ]; then
+    echo "  (dump: skipped: only on Linux does the server end a stopped engine process)"
+elif want dump; then
+    start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_STUCK_MS=400 -- ||
+        fail "dump: server did not start"
+fi
+if want dump && [ -n "$LINUX" ] && [ -n "$SERVER_PID" ]; then
+    chat 'Say hi. @@davros-crash-engine@@' 16 "$TMP/da"
+    wait_ready || fail "dump: /ready not 200 within 30 s"
+    t1=$(sed -n 's/^\[\([0-9.]*\)\].*channel ended.*/\1/p' "$TMP/server.log" | head -1)
+    t2=$(sed -n 's/^\[\([0-9.]*\)\].*the engine process ended (down.*/\1/p' "$TMP/server.log" |
+        head -1)
+    ms=$(awk -v a="${t1:-0}" -v b="${t2:-0}" 'BEGIN { printf "%d", (b - a) * 1000 }')
+    if [ "$ms" -lt 800 ]; then
+        echo "  (dump: not checked: an aborted engine process is reaped in $ms ms on this host)"
+    elif ! grep -q 'has not ended: ending it' "$TMP/server.log" &&
+         grep -q 'the engine process ended (down kind [0-9]*, exit 0, signal 6)' "$TMP/server.log"
+    then
+        pass "dump: an engine process whose core is being written ($ms ms) is not ended"
+    else
+        fail "dump: the server ended an engine process that was writing its core ($ms ms)"
+    fi
+    stop_server dump
 fi
 
 # A stop signal the server did not send (a terminal's Ctrl-C, a service

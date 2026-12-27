@@ -717,6 +717,12 @@ five times a minute; a sixth failure in a minute makes the server exit with code
 process's crash until the next one has loaded the model (the server sees the crashed one's channel
 end before the kernel writes its core dump, which can take a minute or more), and while it has
 sent the server nothing for 10 s (it sends at least once a second, so it is stopped or hung).
+On Linux the server ends an engine process that stays in either state for 10 s more without
+ending (one that is stopped, or one that crashed inside the allocator and waits in its crash
+handler for the allocator's lock, which happens when glibc runs with a single arena,
+`GLIBC_TUNABLES=glibc.malloc.arena_max=1`), unless its core dump is still being written, and
+starts the next one: 11 s after such a crash, 23 s after a stop. On the other systems it stays
+`503` until someone kills the engine process.
 Every placement runs under it as without it (single, data, layers, auto, the MoE split,
 `--tensor-parallel`, `--expert-stream`), and CPU models too. With `--engines N` the N engines run
 in the one engine process: an engine's own fault restarts that engine, and a crash of the process
