@@ -935,6 +935,15 @@ growth, a block prefix cache keyed by chained hashes, and preemption by recomput
     (**2026-12-11**, row 3-104: the store's simulation test flips a bit of a checkpoint's header
     in a seeded share of its corrupt-I/O writes, so the header hash is under test: with the hash
     check planted out (bug 23) the sweep fails within 200 seeds.)
+    (**2026-12-27**, rows 3-162, 2-60: with a `--device` list (a CPU part beside a GPU part, or
+    two GPUs) and `--kv-disk-dir`, a request queued behind a cold prompt was never answered,
+    and the server spun: the checkpoint read waiting on one device's part was never run while
+    the scheduler woke the other device. Master, two device lists, 2 runs of 2 each: no answer
+    in 60 s; fixed: 0.5 to 1.1 s. It needs one group (`--parallel 1`, or `--placement
+    single`); a layer pipeline cannot reach it. A FreeBSD run found it, where one test reply
+    is shorter. And a core torn down with a checkpoint read still queued wrote into freed
+    memory, which only a sanitizer build shows. `e2e_kv_disk` covers the device list on a
+    device run (`E2E_KV_DEVICE`); not run on real GPUs or at two slots in one group.)
 16. **Activation steering:** llama.cpp-style control vectors and ds4's per-layer direction
     (`y -= scale * d * dot(d, y)`), per request, without rebuilding the KV. (S) (**done
     2026-11-22 on the CPU**: `--control-vector`, `--control-vector-scaled`, a layer range, add and
