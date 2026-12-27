@@ -71,10 +71,10 @@ void mapped_file_willneed(const void *p, size_t n);
 int mapped_file_resident(void);
 
 /**
- * Whether mapped_file_willneed asks the OS for anything: the opposite of
- * mapped_file_resident(), except on Windows, where it is always yes
- * (mapped_file_fault_check does nothing there, so the hints could not
- * come back once the model's pages are evicted). Any thread.
+ * Whether mapped_file_willneed asks the OS for anything: no while the
+ * mapped files are resident (mapped_file_resident()), where the call would
+ * cost kernel time in every MoE layer for pages already in memory. Any
+ * thread.
  */
 int mapped_file_hints_wanted(void);
 

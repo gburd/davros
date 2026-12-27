@@ -341,8 +341,7 @@ static void test_mmap_hints(void) {
 
 #if TN_WIN32
 /* Windows has no fork: the cases of test_mmap_hints that fit one process, in
- * the order the state allows. The hints stay on throughout (nothing there
- * could turn them back on). */
+ * the order the state allows. */
 static void test_mmap_resident_win(void) {
     const char *a = tn_test_tmp("tn_test_res_a.bin"), *b = tn_test_tmp("tn_test_res_b.bin");
     FILE *f = fopen(a, "wb"), *g = fopen(b, "wb");
@@ -358,13 +357,15 @@ static void test_mmap_resident_win(void) {
     MappedFile ma, mb;
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "win: first file mapped");
     TEST_ASSERT(mapped_file_resident(), "win: a mapping read in at open that fits is resident");
-    TEST_ASSERT(mapped_file_hints_wanted(), "win: the hints stay on");
+    TEST_ASSERT(!mapped_file_hints_wanted(), "win: and the hints are off");
     mapped_file_set_populate(0);
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "win: mapped with populate off");
     mapped_file_set_populate(1);
     TEST_ASSERT(!mapped_file_resident(), "win: a mapping not read in at open is not resident");
+    TEST_ASSERT(mapped_file_hints_wanted(), "win: and the hints are on");
     mapped_file_close(&mb);
-    TEST_ASSERT(!mapped_file_resident(), "win: still not resident after it is closed");
+    TEST_ASSERT(!mapped_file_resident() && mapped_file_hints_wanted(),
+                "win: still so after it is closed");
     mapped_file_close(&ma);
     unsetenv("DAVROS_TEST_FREE_RAM");
     remove(a);

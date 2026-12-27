@@ -168,15 +168,7 @@ int mapped_file_resident(void) {
     return atomic_load_explicit(&g_hints, memory_order_relaxed) == HINTS_RESIDENT;
 }
 
-int mapped_file_hints_wanted(void) {
-#if TN_WIN32
-    /* mapped_file_fault_check is POSIX's: here nothing would turn the hints
-     * back on once memory taken after the load evicts the model. */
-    return 1;
-#else
-    return !mapped_file_resident();
-#endif
-}
+int mapped_file_hints_wanted(void) { return !mapped_file_resident(); }
 
 #if TN_POSIX
 
@@ -474,6 +466,9 @@ size_t mapped_file_granule(void) {
 #endif
 }
 
+/* shortcut: nothing on Windows, so a resident model whose pages are evicted
+ * later gets no hints there; add a hard-fault count when a Windows host
+ * shows that case. */
 void mapped_file_fault_check(void) {
 #if TN_POSIX
     if (mapped_file_hints_wanted()) return;
