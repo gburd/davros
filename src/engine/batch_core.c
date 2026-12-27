@@ -30,6 +30,7 @@
 #include <xtc_sync.h>
 #include <xtc_tail.h>
 
+#include <assert.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1781,6 +1782,17 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
 
 /* Moves jobs batch_core_add pushed since the last call to pend_*, oldest
  * first. */
+#ifndef NDEBUG
+/* 1 when the core holds job: waiting to start, preempted, staged or in a
+ * slot. */
+static int core_holds(const BatchCore *bc, const BatchCoreJob *job) {
+    for (const BatchCoreJob *j = bc->pend_head; j; j = j->next) if (j == job) return 1;
+    for (const BatchCoreJob *j = bc->pre_head; j; j = j->next) if (j == job) return 1;
+    for (int i = 0; i < bc->opt.n_slots; i++) if (bc->slots[i].job == job) return 1;
+    return bc->staged == job;
+}
+#endif
+
 static void take_inbox(BatchCore *bc) {
     BatchCoreJob *lifo = (BatchCoreJob *)atomic_exchange(&bc->inbox, (uintptr_t)0), *fifo = NULL;
     while (lifo) {
@@ -1790,6 +1802,11 @@ static void take_inbox(BatchCore *bc) {
         lifo = nx;
     }
     if (!fifo) return;
+#ifndef NDEBUG
+    /* batch_core_add's contract: a job the core still holds, linked in
+     * again, would tie the pending list into a ring. */
+    for (const BatchCoreJob *j = fifo; j; j = j->next) assert(!core_holds(bc, j));
+#endif
     if (bc->pend_tail) bc->pend_tail->next = fifo; else bc->pend_head = fifo;
     while (fifo->next) fifo = fifo->next;
     bc->pend_tail = fifo;

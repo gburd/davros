@@ -339,7 +339,9 @@ int batch_core_kvio_pays(const BatchCoreKvioCosts *c, int have, int m, double *l
  * read piece the 16-position floor. */
 void batch_core_kvio_set_pos_rate(BatchCore *bc, double pos_s);
 
-/* Queues a job (FIFO). Engine side, any time. */
+/* Queues a job (FIFO). Engine side, any time. NB: a job is added once; not
+ * again before batch_core_take_done has returned it or a reset has dropped
+ * it (debug builds assert it when the core takes the job in). */
 void batch_core_add(BatchCore *bc, BatchCoreJob *job);
 
 /* The jobs that left for their checkpoint reads (BatchCoreFetch above),
