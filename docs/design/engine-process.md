@@ -518,6 +518,9 @@ engine, or a driver call made on a fiber), so the link also has a backstop: the 
 a snapshot at least every second while it holds work (section 4), and a child that holds
 started jobs and has sent nothing for twice `--step-timeout` is killed by the link
 (`xtc_xproc_destroy`: SIGTERM, then SIGKILL after 2 s); `--step-timeout 0` turns both off.
+(As built, the backstop is not keyed on `--step-timeout` and runs on Linux only: the link
+ends a child still unreaped 10 s after the link saw it stop. Until 2026-12-27 no backstop
+existed at all, and a stopped engine process left `/ready` at 503 for good; see section 11.)
 The parent never needs to know a step's age; it only needs to know the child is alive. A
 child that outlives its SIGKILL (a driver's uninterruptible sleep, `child-stuck` in today's
 e2e) still holds the device, so no new child can have it: as today, the server exits 70
