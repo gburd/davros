@@ -146,15 +146,101 @@ static void hints_note_mapping(int fits, int populated) {
 }
 
 #if !defined(__linux__)
-/* Reads one byte of each page of [data, data + n): the OS reads the file in
- * and enters every page in the page table, which is what Linux's
- * MAP_POPULATE does inside mmap. For the platforms without it, where the
- * WILLNEED advice (PrefetchVirtualMemory on Windows) is only advice. */
-static void read_in(const void *data, size_t n, size_t pg) {
-    volatile const unsigned char *p = (const unsigned char *)data;
-    unsigned sum = 0;
-    for (size_t i = 0; i < n; i += pg) sum += p[i];
-    (void)sum;
+#include <pthread.h>
+#if TN_WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+/* The mappings mapped_file_read_in has still to read in (the platforms
+ * without MAP_POPULATE). The open reads nothing itself: reading a file in
+ * takes its pages off these systems' free counts, and start-up sizes the
+ * KV cache and the server's pools from that count after the open. skip
+ * marks the 64 KiB chunks mapped_file_release gave back (a tensor the
+ * loader converted): reading those in again would undo the release. A
+ * mapping past PEND_SLOTS, or one whose bitmap could not be made, is
+ * simply not read in, as before. */
+#define PEND_SLOTS 64
+#define PEND_CHUNK 65536
+static struct { const char *base; size_t size; unsigned char *skip; } g_pend[PEND_SLOTS];
+static pthread_mutex_t g_pend_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int g_pending;   /* entries in g_pend */
+
+static void pend_add(const void *base, size_t size) {
+    unsigned char *skip = (unsigned char *)calloc(size / PEND_CHUNK / 8 + 1, 1);
+    if (!skip) return;
+    pthread_mutex_lock(&g_pend_mu);
+    int i = 0;
+    while (i < PEND_SLOTS && g_pend[i].base) i++;
+    if (i < PEND_SLOTS) {
+        g_pend[i].base = (const char *)base;
+        g_pend[i].size = size;
+        g_pend[i].skip = skip;
+        atomic_fetch_add(&g_pending, 1);
+    }
+    pthread_mutex_unlock(&g_pend_mu);
+    if (i == PEND_SLOTS) free(skip);
+}
+
+/* Drops the pending entry of the mapping at base (a close). */
+static void pend_remove(const void *base) {
+    pthread_mutex_lock(&g_pend_mu);
+    for (int i = 0; i < PEND_SLOTS; i++)
+        if (g_pend[i].base == (const char *)base) {
+            free(g_pend[i].skip);
+            g_pend[i].base = NULL;
+            atomic_fetch_sub(&g_pending, 1);
+            break;
+        }
+    pthread_mutex_unlock(&g_pend_mu);
+}
+
+/* Marks the whole chunks inside [lo, hi) of a pending mapping as released. */
+static void pend_skip(uintptr_t lo, uintptr_t hi) {
+    pthread_mutex_lock(&g_pend_mu);
+    for (int i = 0; i < PEND_SLOTS; i++) {
+        const uintptr_t b = (uintptr_t)g_pend[i].base;
+        if (!b || lo < b || hi > b + g_pend[i].size) continue;
+        for (size_t c = (lo - b + PEND_CHUNK - 1) / PEND_CHUNK; (c + 1) * PEND_CHUNK <= hi - b; c++)
+            g_pend[i].skip[c / 8] |= (unsigned char)(1u << (c % 8));
+        break;
+    }
+    pthread_mutex_unlock(&g_pend_mu);
+}
+
+/* Reads one byte of each page of every pending mapping's chunks that were
+ * not released: the OS reads the file in and enters the pages in the page
+ * table, which is what Linux's MAP_POPULATE does inside mmap. The WILLNEED
+ * advice (PrefetchVirtualMemory on Windows) is only advice. */
+void mapped_file_read_in(void) {
+    if (atomic_load(&g_pending) == 0) return;
+#if TN_WIN32
+    const size_t pg = 4096;
+#else
+    const long spg = sysconf(_SC_PAGESIZE);
+    const size_t pg = spg > 0 ? (size_t)spg : 4096;
+#endif
+    pthread_mutex_lock(&g_pend_mu);
+    for (int i = 0; i < PEND_SLOTS; i++) {
+        if (!g_pend[i].base) continue;
+        volatile const unsigned char *p = (const unsigned char *)g_pend[i].base;
+        const size_t n = g_pend[i].size;
+#if TN_WIN32
+        WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)g_pend[i].base, n };
+        (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+#endif
+        unsigned sum = 0;
+        for (size_t c = 0; c * PEND_CHUNK < n; c++) {
+            if (g_pend[i].skip[c / 8] & (1u << (c % 8))) continue;
+            const size_t end = (c + 1) * PEND_CHUNK < n ? (c + 1) * PEND_CHUNK : n;
+            for (size_t o = c * PEND_CHUNK; o < end; o += pg) sum += p[o];
+        }
+        (void)sum;
+        free(g_pend[i].skip);
+        g_pend[i].base = NULL;
+        atomic_fetch_sub(&g_pending, 1);
+    }
+    pthread_mutex_unlock(&g_pend_mu);
 }
 #endif
 
@@ -168,7 +254,13 @@ int mapped_file_resident(void) {
     return atomic_load_explicit(&g_hints, memory_order_relaxed) == HINTS_RESIDENT;
 }
 
-int mapped_file_hints_wanted(void) { return !mapped_file_resident(); }
+int mapped_file_hints_wanted(void) {
+#if !defined(__linux__)
+    /* Not read in yet: the hints are all that reads ahead. */
+    if (atomic_load_explicit(&g_pending, memory_order_relaxed) > 0) return 1;
+#endif
+    return !mapped_file_resident();
+}
 
 #if TN_POSIX
 
@@ -265,14 +357,14 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
 #endif
 
     /* Without MAP_POPULATE (FreeBSD, illumos, macOS) nothing has read the
-     * file yet: read it in here when it fits. One that does not fit stays
-     * lazy, as its first pages would be evicted before the last is read. */
+     * file yet: a file that fits is left for mapped_file_read_in. One that
+     * does not fit stays lazy, as its first pages would be evicted before
+     * the last is read. */
     const int fits = hints_fits(file_size);
     int populated = g_populate && MAP_POPULATE != 0;
 #if !defined(__linux__)
     if (g_populate && !populated && fits) {
-        const long pg = sysconf(_SC_PAGESIZE);
-        read_in(data, file_size, pg > 0 ? (size_t)pg : 4096);
+        pend_add(data, file_size);
         populated = 1;
     }
 #endif
@@ -300,6 +392,8 @@ void mapped_file_close(MappedFile *mf) {
         atomic_fetch_sub(&g_mapped, (long long)mf->size);
 #if defined(__linux__)
         maps_clear(mf->data);
+#else
+        pend_remove(mf->data);
 #endif
         munmap(mf->data, mf->size);
         if (mf->fd >= 0) {
@@ -343,16 +437,10 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
         return TN_ERR_MMAP_FAILED;
     }
 
-    /* Read a file that fits in at open, as the POSIX open does: one bulk
-     * read (PrefetchVirtualMemory, Windows 8+), then each page into the
-     * working set. */
+    /* A file that fits is left for mapped_file_read_in, as on POSIX. */
     const int fits = hints_fits((size_t)file_size.QuadPart);
     const int populated = g_populate && fits;
-    if (populated) {
-        WIN32_MEMORY_RANGE_ENTRY r = { data, (SIZE_T)file_size.QuadPart };
-        (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
-        read_in(data, (size_t)file_size.QuadPart, 4096);
-    }
+    if (populated) pend_add(data, (size_t)file_size.QuadPart);
     hints_note_mapping(fits, populated);
     mf->data   = data;
     mf->size   = (size_t)file_size.QuadPart;
@@ -363,6 +451,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
 void mapped_file_close(MappedFile *mf) {
     if (mf->data) {
         atomic_fetch_sub(&g_mapped, (long long)mf->size);
+        pend_remove(mf->data);
         UnmapViewOfFile(mf->data);
     }
     if (mf->handle) {
@@ -443,12 +532,14 @@ void mapped_file_release(const void *p, size_t n) {
      * (2026-12-06: a 64 MiB mapping 69 to 3.5 MB on FreeBSD, 68 to 2.4 MB on
      * illumos, bytes unchanged; on anonymous memory it changes nothing). */
     (void)msync((void *)lo, hi - lo, MS_INVALIDATE);
+    pend_skip(lo, hi);
 #endif
 #else
     /* shortcut: macOS, OpenBSD, NetBSD and Windows keep the pages, as no host
      * of ours runs them to measure the call that drops them without changing
-     * the bytes; measure it there before adding it. */
-    (void)p; (void)n;
+     * the bytes; measure it there before adding it. A mapping not read in
+     * yet does not read the range in later (the loader converted it). */
+    if (p && n) pend_skip((uintptr_t)p, (uintptr_t)p + n);
 #endif
 }
 

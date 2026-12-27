@@ -1953,6 +1953,7 @@ static int davros_main(int argc, char **argv) {
         const int up = on_dev && rt_err == 0 ? cli_device_up(&dev_ctx, &args, &mm, &t) : 2;
         if (up == 1) rt_err = 1;
         if (up == 0) cm.dev = &dev_ctx;
+        mapped_file_read_in();   /* the context and any placement are sized */
         printf("\n");
         exit_code = rt_err == 0 ? cli_app_run(&cm, one_shot_mode, &os) : 1;
         if (cm.dev) cli_device_down(&dev_ctx);
@@ -1967,6 +1968,7 @@ static int davros_main(int argc, char **argv) {
         CliAppModel cm = { &p, &w, &mc, &t, tp, s, &cli_update, update_notice ? &update_info : NULL,
                            kvstore_enabled(&repl_kv) ? &repl_kv : NULL, NULL };
         args.kv_store = cm.kv_store;
+        mapped_file_read_in();   /* the context is sized */
         exit_code = rt_err == 0 ? cli_app_run(&cm, repl_mode, &rr) : 1;
         kvstore_fini(&repl_kv);
     }

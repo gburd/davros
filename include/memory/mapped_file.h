@@ -58,8 +58,10 @@ long long mapped_file_offset(const void *p);
 void mapped_file_willneed(const void *p, size_t n);
 
 /**
- * Whether the mapped files are in memory and fit there: 1 once every
- * mapping opened so far was read in whole at open (mapped_file_set_populate)
+ * Whether the mapped files are kept in memory and fit there: 1 once every
+ * mapping opened so far is one the process reads in whole (Linux: at open;
+ * elsewhere: mapped_file_read_in, which start-up calls once it has sized
+ * what it sizes from the free memory; mapped_file_set_populate)
  * and the open mappings were at most 90% of the memory the process could
  * take at the first open (xtc_mem_avail; DAVROS_TEST_FREE_RAM, in bytes,
  * stands in for it). 0 before any mapping, and from the first mapping that
@@ -72,11 +74,28 @@ int mapped_file_resident(void);
 
 /**
  * Whether mapped_file_willneed asks the OS for anything: no while the
- * mapped files are resident (mapped_file_resident()), where the call would
- * cost kernel time in every MoE layer for pages already in memory. Any
+ * mapped files are resident (mapped_file_resident()) and read in, where the
+ * call would cost kernel time in every MoE layer for pages already in
+ * memory. Yes while a mapping still waits for mapped_file_read_in. Any
  * thread.
  */
 int mapped_file_hints_wanted(void);
+
+/**
+ * Reads in the mappings that fit and were opened with populate on, where
+ * the open could not (no MAP_POPULATE: FreeBSD, illumos, macOS, Windows):
+ * a byte of each page, except what mapped_file_release gave back since.
+ * NB: call it only after the last start-up step that sizes something from
+ * the free memory (the KV cache, the server's pools, a placement): on those
+ * systems the free count stops counting a file's pages once they are read.
+ * Without the call the pages come in at their first use and the per-layer
+ * hints stay on. Nothing to do on Linux. Any thread; calls may repeat.
+ */
+#if defined(__linux__)
+static inline void mapped_file_read_in(void) {}
+#else
+void mapped_file_read_in(void);
+#endif
 
 /**
  * Call once per forward pass (the MoE FFN does, at its first MoE layer).
@@ -104,10 +123,10 @@ void mapped_file_fault_check(void);
 int mapped_file_make_resident(const void *p, size_t n);
 
 /**
- * Whether later mapped_file_open calls read the whole file in at open
- * (the default: Linux by MAP_POPULATE whatever the file's size; FreeBSD,
- * illumos, macOS and Windows by reading a byte of each page of a file that
- * fits in 90% of the room) or leave each page to its first
+ * Whether later mapped_file_open calls mark the whole file to be read in
+ * (the default: Linux by MAP_POPULATE at open whatever the file's size;
+ * FreeBSD, illumos, macOS and Windows by mapped_file_read_in, for a file
+ * that fits in 90% of the room) or leave each page to its first
  * touch. A mapping opened with it off keeps mapped_file_willneed asking for
  * the rest of the process. --expert-stream turns it off around the streamed
  * model's load and back on after it: that model's routed experts are read

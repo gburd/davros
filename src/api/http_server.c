@@ -129,6 +129,7 @@
 #include "engine/spec_policy.h"
 #include "engine/device_worker.h"
 #include "kv_cache/kv_strategy.h"
+#include "memory/mapped_file.h"
 #include "kv_cache/kvstore.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "core/lora.h"
@@ -6537,6 +6538,8 @@ TernaryError api_engine_setup(ApiContext *ctx) {
         if (pe == TN_OK) kv_events_setup(ctx);
         if (pe == TN_OK) kv_demote_setup(ctx);
     }
+    /* Everything start-up sizes from the free memory is sized. */
+    if (pe == TN_OK) mapped_file_read_in();
     if (pe == TN_OK) {
         /* The startup probes (placement, the MoE split's groups, an
          * encoder's rounds) ran on the GPU and the SIMD pools: each

@@ -4824,6 +4824,7 @@ static void map_with_room(const char *room) {
     static MappedFile mf;
     TEST_ASSERT(mapped_file_open(&mf, path) == TN_OK, "R16: scratch file mapped");
     unsetenv("DAVROS_TEST_FREE_RAM");
+    mapped_file_read_in();
 }
 
 /* Runs fn in a child: the fit state is process-wide and, once a mapping
@@ -5025,9 +5026,10 @@ static int rp_load(int *q8, int *ex) {
     return rc;
 }
 
-/* Files that fit, read in at open: resident, and each takes the form the
- * CPU has kernels for (the rest of the loader's rule: gguf_loader.c
- * r16_wanted and ex8_defer_layer). */
+/* Files that fit with populate on: resident (the loader's question; off
+ * Linux their pages come in at mapped_file_read_in, after the load), and
+ * each takes the form the CPU has kernels for (the rest of the loader's
+ * rule: gguf_loader.c r16_wanted and ex8_defer_layer). */
 static void rp_read_in(void) {
     int q8 = -1, ex = -1;
     TEST_ASSERT(rp_load(&q8, &ex) == 0, "read in: both fixtures load");

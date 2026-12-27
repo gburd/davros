@@ -30,6 +30,7 @@
  *        (make build/tools/bench_pp)
  */
 #include "cli/model_load.h"
+#include "memory/mapped_file.h"
 #include "core/step_timing.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "kv_cache/kv_strategy.h"
@@ -198,6 +199,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot load %s\n", argv[1]);
         return 1;
     }
+    mapped_file_read_in();   /* as the CLI and the server do once start-up has sized the KV */
     if (!transformer_forward_multi_supported(&m.weights, &m.moe_config)) {
         fprintf(stderr, "the batched forward does not run this model\n");
         return 1;

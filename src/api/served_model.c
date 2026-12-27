@@ -2,6 +2,7 @@
  * api/served_model.c — see api/served_model.h.
  */
 #include "api/served_model.h"
+#include "memory/mapped_file.h"
 #include "api/engine_child.h"
 #include "api/json_fields.h"
 #include "cli/args.h"
@@ -827,6 +828,7 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     }
     m->bytes = *bytes;
     atomic_fetch_add(&ctx->models_kv_bytes, (long long)m->kv_bytes);
+    mapped_file_read_in();   /* this model's context and placement are sized */
     return m;
 }
 

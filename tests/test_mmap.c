@@ -122,8 +122,13 @@ static void hints_fit_child(void) {
     setenv("DAVROS_TEST_FREE_RAM", "4096", 1);
     MappedFile ma, mb;
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "hints: first file mapped");
-    TEST_ASSERT(!mapped_file_hints_wanted(), "hints: off once a mapping read in at open fits");
-    TEST_ASSERT(mapped_file_resident(), "hints: a mapping read in at open that fits is resident");
+    TEST_ASSERT(mapped_file_resident(), "hints: a mapping that fits is resident");
+#if !defined(__linux__)
+    TEST_ASSERT(mapped_file_hints_wanted(), "hints: on until the mapping is read in");
+#endif
+    mapped_file_read_in();
+    TEST_ASSERT(!mapped_file_hints_wanted(), "hints: off once a mapping that fits is read in");
+    TEST_ASSERT(mapped_file_resident(), "hints: and it is still resident");
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "hints: second file mapped");
     TEST_ASSERT(mapped_file_hints_wanted(), "hints: on once the mappings pass 90% of the room");
     TEST_ASSERT(!mapped_file_resident(), "hints: and the mappings are no longer resident");
@@ -149,11 +154,12 @@ static long touch_faults(const void *p, size_t n) {
     return (r1.ru_minflt - r0.ru_minflt) + (r1.ru_majflt - r0.ru_majflt);
 }
 
-/* "Read in at open" is what the open did, not what a flag says: a mapping
- * mapped_file_resident() answers for has every page in the page table when
- * the open returns (Linux: MAP_POPULATE; elsewhere the open reads a byte of
- * each page), so reading it takes no fault. A lazy one (populate off,
- * MADV_RANDOM: no fault-ahead) takes one a page. */
+/* "Read in" is what was done, not what a flag says: a resident mapping has
+ * every page in the page table after mapped_file_read_in (Linux: after the
+ * open, by MAP_POPULATE), so reading it takes no fault. A lazy one (populate
+ * off, MADV_RANDOM: no fault-ahead) takes one a page, and off Linux the
+ * open alone reads nothing: start-up sizes the KV cache from a free count
+ * that would otherwise have lost the file's pages. */
 static void populated_child(void) {
     const char *a = tn_test_tmp("tn_test_hints_g.bin"), *b = tn_test_tmp("tn_test_hints_h.bin");
     const size_t n = 4 << 20;
@@ -162,7 +168,17 @@ static void populated_child(void) {
     MappedFile ma, mb;
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "populated: mapped");
     TEST_ASSERT(mapped_file_resident(), "populated: a mapping that fits is resident");
-    const long in = touch_faults(ma.data, ma.size);
+#if defined(__FreeBSD__) || defined(__sun)
+    /* A range the loader gave back before the read-in (a converted tensor)
+     * is not read in again: the second megabyte. */
+    mapped_file_release((const char *)ma.data + (1 << 20), 1 << 20);
+#endif
+    mapped_file_read_in();
+#if defined(__FreeBSD__) || defined(__sun)
+    const long gone = touch_faults((const char *)ma.data + (1 << 20), 1 << 20);
+#endif
+    const long in = touch_faults(ma.data, 1 << 20) +
+                    touch_faults((const char *)ma.data + (2 << 20), ma.size - (2 << 20));
     mapped_file_set_populate(0);
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "populated: a second file, populate off");
     mapped_file_set_populate(1);
@@ -173,12 +189,44 @@ static void populated_child(void) {
         printf("  (skipped: a lazy mapping reads %s in %ld faults; the count shows nothing)\n",
                b, lazy);
     else
-        TEST_ASSERT(in < 16, "populated: every page was read in when the open returned");
+        TEST_ASSERT(in < 16, "populated: every page of a resident mapping was read in");
+#if defined(__FreeBSD__) || defined(__sun)
+    printf("  reading the released megabyte after the read-in: %ld faults\n", gone);
+    /* As open_reads_nothing_child: FreeBSD maps what is in memory around a
+     * fault, so few faults; none would mean the range was read in. */
+#if defined(__FreeBSD__)
+    TEST_ASSERT(gone > 0, "populated: a released range is not read in again");
+#endif
+#endif
     mapped_file_close(&mb);
     mapped_file_close(&ma);
     remove(a);
     remove(b);
 }
+
+#if !defined(__linux__)
+/* Off Linux the open itself reads nothing in: what start-up sizes from the
+ * free memory after the open must see the file's pages still unread. */
+static void open_reads_nothing_child(void) {
+    const char *a = tn_test_tmp("tn_test_hints_i.bin");
+    const size_t n = 4 << 20;
+    TEST_ASSERT(write_file(a, n) == 0, "open: file written");
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    MappedFile ma;
+    TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "open: mapped");
+    TEST_ASSERT(mapped_file_resident(), "open: a mapping that fits is resident");
+    const long f = touch_faults(ma.data, ma.size);
+    printf("  reading %zu pages after the open alone: %ld faults\n", n / 4096, f);
+    /* FreeBSD maps what is already in memory around a fault, so a file
+     * just written reads in few faults; none at all means it was read in.
+     * illumos reports no faults (the check shows nothing there). */
+#if defined(__FreeBSD__)
+    TEST_ASSERT(f > 0, "open: the open alone read nothing in");
+#endif
+    mapped_file_close(&ma);
+    remove(a);
+}
+#endif
 
 #if defined(__linux__)
 /* Reads n bytes of a mapping of path, one page at a time, after dropping
@@ -335,7 +383,10 @@ static void rand_read_child(void) {
 
 static void test_mmap_hints(void) {
     TEST_ASSERT(in_child(hints_fit_child) == 0, "hints follow whether the mappings fit");
-    TEST_ASSERT(in_child(populated_child) == 0, "a resident mapping was read in at open");
+    TEST_ASSERT(in_child(populated_child) == 0, "a resident mapping is read in");
+#if !defined(__linux__)
+    TEST_ASSERT(in_child(open_reads_nothing_child) == 0, "the open alone reads nothing in");
+#endif
     TEST_ASSERT(in_child(hints_lazy_child) == 0,
                 "a mapping opened with populate off keeps them on");
     TEST_ASSERT(in_child(hints_fault_child) == 0, "hints come back on after major faults");
@@ -376,8 +427,12 @@ static void test_mmap_resident_win(void) {
     setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
     MappedFile ma, mb;
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "win: first file mapped");
-    TEST_ASSERT(mapped_file_resident(), "win: a mapping read in at open that fits is resident");
-    TEST_ASSERT(!mapped_file_hints_wanted(), "win: and the hints are off");
+    TEST_ASSERT(mapped_file_resident(), "win: a mapping that fits is resident");
+    TEST_ASSERT(mapped_file_hints_wanted(), "win: the hints are on until it is read in");
+    /* The open alone reads nothing in: a page of the mapping faults. */
+    TEST_ASSERT(touch_faults_win(ma.data, 4096) >= 1, "win: the open alone read nothing in");
+    mapped_file_read_in();
+    TEST_ASSERT(!mapped_file_hints_wanted(), "win: and off once it is");
     const long in = touch_faults_win(ma.data, ma.size);
     mapped_file_set_populate(0);
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "win: mapped with populate off");
@@ -390,7 +445,7 @@ static void test_mmap_resident_win(void) {
     if (lazy < 16)
         printf("  (skipped: a lazy mapping reads in %ld faults; the count shows nothing)\n", lazy);
     else
-        TEST_ASSERT(in >= 0 && in < 16, "win: every page was read in when the open returned");
+        TEST_ASSERT(in >= 0 && in < 16, "win: every page of a resident mapping was read in");
     mapped_file_close(&mb);
     TEST_ASSERT(!mapped_file_resident() && mapped_file_hints_wanted(),
                 "win: still so after it is closed");
