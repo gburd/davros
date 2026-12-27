@@ -1724,6 +1724,36 @@ static void kvio_wait_case(BatchCore *bc, KvStore *k) {
     for (int i = 0; i < 2; i++) free(job[i].out);
 }
 
+/* A core destroyed with a checkpoint read still queued on its parts (row
+ * 2-60): the read is dropped as batch_core_reset drops it, its bytes go
+ * back to the store and nothing is written. Dropping it marks the read's
+ * slot, so it must come before the slots are freed (ASan sees it if not).
+ * Destroys bc. */
+static void kvio_destroy_case(BatchCore *bc, KvStore *k) {
+    static BatchCoreJob job;
+    static GenerationParams gp;
+    static GenerationStats st;
+    static atomic_int ab;
+    core_job(&job, &gp, &ab, 0);
+    memset(&st, 0, sizeof(st));
+    gp.stats = &st;
+    gp.max_tokens = 4;
+    gp.kv_store = k;
+    job.use_cache = 1;
+    job.prompt = "Name the smallest planet.";   /* in no other case's checkpoint */
+    for (int i = 0; i < 1000 && atomic_load(&k->inflight) > 0; i++) sleep_ms(10);
+    const long long puts0 = atomic_load(&k->puts);
+    batch_core_add(bc, &job);
+    TEST_ASSERT(run_until(bc, &k->inflight, 1, 400) && batch_core_take_done(bc) == &job,
+                "kv I/O destroy: the job ends with its checkpoint read queued");
+    batch_core_destroy(bc);
+    TEST_ASSERT_EQ((long long)atomic_load(&k->inflight), 0LL,
+                   "kv I/O destroy: the queued read is dropped and its bytes given back");
+    TEST_ASSERT_EQ((long long)(atomic_load(&k->puts) - puts0), 0LL,
+                   "kv I/O destroy: the dropped read's checkpoint is not written");
+    free(job.out);
+}
+
 /* A checkpoint read while another job decodes (row 3-56 (a)): two slots,
  * job 0's prompt ends first while job 1 still runs, so its read is split
  * into pieces between job 1's steps, each a part's few milliseconds, and
@@ -1936,7 +1966,7 @@ static void *kvio_reset_driver(void *arg) {
     TEST_ASSERT(bc != NULL, "kv I/O reset: a core over the two parts with a disk store");
     if (bc) kvio_reset_cases(bc, r->k);
     if (bc) kvio_wait_case(bc, r->k);
-    batch_core_destroy(bc);
+    if (bc) kvio_destroy_case(bc, r->k);   /* destroys the core */
     prefix_cache_free(r->pc);
     /* Two slots for the split read. */
     prefix_cache_init(r->pc, M.state->max_seq_len);

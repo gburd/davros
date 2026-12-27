@@ -4135,6 +4135,9 @@ void batch_core_reset(BatchCore *bc) {
 /* ── Lifetime ─────────────────────────────────────────────────────────── */
 
 static void free_all(BatchCore *bc) {
+    /* KV I/O still queued is dropped first: kvio_finish marks its slot. */
+    for (int p = 0; p < API_MAX_PARTS_CORE; p++)
+        for (KvIo *io; bc->kvio_on && (io = kvio_pop(bc, p)) != NULL; ) kvio_finish(bc, io, 1);
     if (bc->slots) {
         for (int i = 0; i < bc->opt.n_slots; i++) {
             Slot *sl = &bc->slots[i];
@@ -4181,8 +4184,6 @@ static void free_all(BatchCore *bc) {
         free(gr->row0); free(gr->out0);
     }
     if (bc->mu) xtc_amutex_destroy(bc->mu);
-    for (int p = 0; p < API_MAX_PARTS_CORE; p++)
-        for (KvIo *io; bc->kvio_on && (io = kvio_pop(bc, p)) != NULL; ) kvio_finish(bc, io, 1);
     if (bc->kvio_mu) xtc_amutex_destroy(bc->kvio_mu);
     free(bc->logits);
     free(bc);

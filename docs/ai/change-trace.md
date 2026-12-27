@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: a core destroyed with KV I/O queued drops it before its slots go (wip/w9-small10, row 2-60)
+
+- What: free_all() (batch_core_destroy) pops each part's queued KV I/O first, then frees the
+  slots. kvio_finish(failed) as before: a queued read's checkpoint is aborted, its bytes go
+  back to the store, nothing is written.
+- Why: the pop ran about 30 lines after free(bc->slots), and kvio_finish writes the slot's
+  kv_reading (and kv_bad for a write): a use after free whenever a core was destroyed with a
+  checkpoint read or a load's writes still queued on a part. batch_core_reset already drops
+  them while the slots live. Found under row 3-162's plant, whose stuck read was still queued
+  at the destroy.
+- Read, the rest of free_all after the slots are freed: demote_cancel, the pools, the scratch
+  and group arrays, the mutexes; none touches a slot or a part.
+- Test: tests/test_engine.c kvio_destroy_case destroys the one-slot core with a read queued:
+  the store's in-flight bytes return to 0 and no checkpoint is written; with the old order
+  ASan reports the heap-use-after-free in kvio_finish (gcc and clang).
+- Affected: src/engine/batch_core.c, tests/test_engine.c.
+
 ### 2026-12-27: a checkpoint read queued on another device's part no longer strands a waiting request (wip/w9-small10, row 3-162)
 
 - What: batch_core_next(), for a group with no job to step and a job waiting: when no job
