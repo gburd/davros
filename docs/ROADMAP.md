@@ -1297,6 +1297,20 @@ and a placement planner decides which device runs which layers and which rows.
      by timing it on GPU timestamps at load, and its scales applied per element on NVIDIA's
      accumulator layout: T4 SmolLM2-1.7B Q4_K_M 512-row step 180.6 to 160.7 ms, Mistral-7B 687.8
      to 642.6);
+   - the F16 prompt tile on NVIDIA's driver 620.70.10 (**2026-12-27**, row 5-329): that driver, the
+     AWS Deep Learning AMI's, loses the device (`Xid 109`) on the large cooperative-matrix tile
+     at k slices of 64, 4 to 17 s after its first use, on an A10G and on an L4; driver
+     580.196.11 runs it on the same instances. A model with F16 or BF16 weights then answered
+     503 and exited within a few requests of steps past 64 rows, and an embedding model fell
+     back to the CPU without saying so (row 2-59). The tile now takes k slices of 48: the same
+     bits on every weight type and both cards, no loss in 300 s, and a test that runs the tile
+     for 30 s and fails with 64 on that driver. Against 64, for as long as 64 runs, 48 is 11 to
+     14% slower a prompt step on 620.70.10. On 580.196.11 it is 4% faster at 128 rows and 10% at
+     512 on the A10G, and 2 to 9% slower on the L4; that driver runs this tile 2 to 3 times
+     slower than 620.70.10 does (one L4, the driver changed under it). Other driver versions
+     are untested, thor's among them. A 64 x 128 tile has the same bits, has not hung, is faster
+     than 48 in 11 of 12 cells on the two cards and keeps its speed on either driver: row
+     5-335, not the default until a third card agrees;
    - TTFT under load (the 3.6 step budget); (F16 KV is the default since 2026-11-30, `--kv-type`
      picks f32 or i8;) (attention that splits long contexts done
      2026-12-02: decode's attn_gqa and the prompt rows' attn_rows split a context of 1,024+
