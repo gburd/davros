@@ -9,6 +9,10 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#elif TN_WIN32
+#define PSAPI_VERSION 2   /* GetProcessMemoryInfo from kernel32 */
+#include <windows.h>
+#include <psapi.h>
 #endif
 
 static void test_mmap_roundtrip(void) {
@@ -340,14 +344,30 @@ static void test_mmap_hints(void) {
 #endif
 
 #if TN_WIN32
+/* The page faults (soft ones too) that reading a byte of each page of
+ * [p, p + n) takes. */
+static long touch_faults_win(const void *p, size_t n) {
+    volatile const unsigned char *c = (const unsigned char *)p;
+    unsigned sum = 0;
+    PROCESS_MEMORY_COUNTERS m0, m1;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &m0, sizeof(m0))) return -1;
+    for (size_t i = 0; i < n; i += 4096) sum += c[i];
+    (void)sum;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &m1, sizeof(m1))) return -1;
+    return (long)(m1.PageFaultCount - m0.PageFaultCount);
+}
+
 /* Windows has no fork: the cases of test_mmap_hints that fit one process, in
- * the order the state allows. */
+ * the order the state allows. As populated_child: a resident mapping's
+ * pages are in the working set when the open returns, a lazy one's are
+ * not. */
 static void test_mmap_resident_win(void) {
     const char *a = tn_test_tmp("tn_test_res_a.bin"), *b = tn_test_tmp("tn_test_res_b.bin");
+    const size_t n = 4 << 20;
     FILE *f = fopen(a, "wb"), *g = fopen(b, "wb");
-    for (int i = 0; f && g && i < 3 * 4096; i++) {
-        fputc(i & 0xff, f);
-        fputc(i & 0xff, g);
+    for (size_t i = 0; f && g && i < n; i++) {
+        fputc((int)(i & 0xff), f);
+        fputc((int)(i & 0xff), g);
     }
     if (f) fclose(f);
     if (g) fclose(g);
@@ -358,11 +378,19 @@ static void test_mmap_resident_win(void) {
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "win: first file mapped");
     TEST_ASSERT(mapped_file_resident(), "win: a mapping read in at open that fits is resident");
     TEST_ASSERT(!mapped_file_hints_wanted(), "win: and the hints are off");
+    const long in = touch_faults_win(ma.data, ma.size);
     mapped_file_set_populate(0);
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "win: mapped with populate off");
     mapped_file_set_populate(1);
     TEST_ASSERT(!mapped_file_resident(), "win: a mapping not read in at open is not resident");
     TEST_ASSERT(mapped_file_hints_wanted(), "win: and the hints are on");
+    const long lazy = touch_faults_win(mb.data, mb.size);
+    printf("  reading %zu pages: %ld faults after a populated open, %ld after a lazy one\n",
+           n / 4096, in, lazy);
+    if (lazy < 16)
+        printf("  (skipped: a lazy mapping reads in %ld faults; the count shows nothing)\n", lazy);
+    else
+        TEST_ASSERT(in >= 0 && in < 16, "win: every page was read in when the open returned");
     mapped_file_close(&mb);
     TEST_ASSERT(!mapped_file_resident() && mapped_file_hints_wanted(),
                 "win: still so after it is closed");
