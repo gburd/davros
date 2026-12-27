@@ -125,8 +125,9 @@ template; davros replaces it at load with the model card's.
 ## Features
 
 - Web chat and an OpenAI-compatible `/v1/chat/completions`, with streaming, cancel, optional API
-  key and CORS, `/metrics`, `--log-level`, and `--parallel N` to serve several users at once (batched for
-  dense, Qwen3, Qwen3.5, Mixtral, Qwen3-MoE, DeepSeek-V2, Mamba and Nemotron-H models)
+  key and CORS, `/metrics`, `--log-level`, and `--parallel N` to serve several users at once, batched
+  into one forward pass per token for every architecture except RWKV, PrismML's Q2_0 Qwen3.5 files
+  and a server with `--remote-layers`, which serve one request at a time
 - With `--parallel`, dense models keep their KV in one pool of blocks: memory follows the
   tokens held, a prompt prefix shared by several requests is computed once, and when the pool
   runs out the newest request is preempted and recomputed later (`--max-batched-tokens` and
