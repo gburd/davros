@@ -243,7 +243,7 @@ static int put_file(const char *dst, const char *src, const char *bytes) {
  *   - with no good module, the error is the first candidate's reason.
  * mods is the directory holding davros-fake*.so. */
 static void test_search(const char *mods) {
-    char root[512], cwd[4096], p[4096], q[4096];
+    char root[512], cwd[4096], p[4096], q[4096 + 64];   /* q: mods and a module's file name */
     snprintf(root, sizeof(root), "%s", tn_test_tmp("davros_backend_XXXXXX"));
     if (!mkdtemp(root) || !getcwd(cwd, sizeof(cwd))) { TEST_ASSERT(0, "temp dir"); return; }
     static const char *const sub[4] = { "rel", "a", "b", "c" };

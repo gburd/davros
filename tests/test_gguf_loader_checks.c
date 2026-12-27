@@ -1074,7 +1074,7 @@ static void test_mixtral_ffn_applies_each_expert(void) {
     int ok = 1;
     float worst = 0.0f, scale = 0.0f;
     for (int c = 0; c < 6; c++) {
-        float xb[8] = { 0 }, ref[8], ones[8];
+        float xb[8] = { 0 }, ref[8], ones[8] = { 0 };
         xb[pairs[c][0]] = 1.0f;
         xb[pairs[c][1]] = 0.5f;
         /* moe_ffn_forward normalizes s->x with ffn_norm first; feed it an x
@@ -2543,6 +2543,8 @@ static void test_deepseek2_legacy_kv_b_split_q8_0(void) {
     float *wg, *wu, *wd;
     GGUFHeader *h = build_ds2_shexp(&wg, &wu, &wd);
     GGUFTensor *qt = find_mut(h, "blk.0.attn_q.weight");
+    TEST_ASSERT(qt != NULL, "legacy kv_b: the fixture has blk.0.attn_q.weight");
+    if (!qt) return;
     snprintf(qt->name, sizeof(qt->name), "%s", "blk.0.attn_q_b.weight");
     qt->dims[0] = QL;   /* [QL, 2 x 128]: the tensor's first values */
     qt->size_bytes = (size_t)QL * 2 * 128 * sizeof(float);
