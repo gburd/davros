@@ -1691,8 +1691,10 @@ static void kvio_reset_cases(BatchCore *bc, KvStore *k) {
  * asks for no checkpoint, so it stays in the core (a job with one to look
  * for leaves for the store meanwhile). The boundary runs on part 1's
  * device and reads that part only: part 0's read, on the other device,
- * must run too, or the slot never takes job 1. */
-static void kvio_wait_case(BatchCore *bc, KvStore *k) {
+ * must run too, or the slot never takes job 1. With the pipeline's two
+ * groups the boundary's run reads both parts (its lone group steps every
+ * part on one thread). prompt: one no other case has checkpointed. */
+static void kvio_wait_case(BatchCore *bc, KvStore *k, const char *prompt) {
     static BatchCoreJob job[2];
     static GenerationParams gp[2];
     static GenerationStats st[2];
@@ -1703,7 +1705,7 @@ static void kvio_wait_case(BatchCore *bc, KvStore *k) {
         gp[i].stats = &st[i];
         gp[i].max_tokens = 4;
     }
-    job[0].prompt = "Name the largest planet.";   /* in no other case's checkpoint */
+    job[0].prompt = prompt;
     job[0].use_cache = 1;
     gp[0].kv_store = k;
     /* The earlier cases' checkpoints are written first. */
@@ -1965,9 +1967,20 @@ static void *kvio_reset_driver(void *arg) {
                        : NULL;
     TEST_ASSERT(bc != NULL, "kv I/O reset: a core over the two parts with a disk store");
     if (bc) kvio_reset_cases(bc, r->k);
-    if (bc) kvio_wait_case(bc, r->k);
+    if (bc) kvio_wait_case(bc, r->k, "Name the largest planet.");
     if (bc) kvio_destroy_case(bc, r->k);   /* destroys the core */
     prefix_cache_free(r->pc);
+    /* The waiting request again on the pipeline's two groups. */
+    prefix_cache_init(r->pc, M.state->max_seq_len);
+    o.groups = 2;
+    bc = up ? batch_core_create(&M.config, &M.weights, M.state, r->pc, NULL, &M.moe_config, &T,
+                                TP, &o)
+            : NULL;
+    TEST_ASSERT(bc != NULL, "kv I/O wait: a one-slot pipeline over the parts");
+    if (bc) kvio_wait_case(bc, r->k, "Which ocean is the largest?");
+    batch_core_destroy(bc);
+    prefix_cache_free(r->pc);
+    o.groups = 1;
     /* Two slots for the split read. */
     prefix_cache_init(r->pc, M.state->max_seq_len);
     o.n_slots = 2;

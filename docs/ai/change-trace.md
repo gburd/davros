@@ -47,6 +47,10 @@
 - Ends: with no job decoding the run reads all that is queued on its part and nothing is
   queued again before a job starts, so each such answer leaves one part fewer with I/O
   queued; then no slot is held and the boundary admits.
+- A pipeline (two or more groups) never hung: with no job decoding every group is the lone
+  group, which steps and reads every part on the last part's device, so the boundary's own
+  run reads them all, and the new answer there is the old one. kvio_wait_case runs a second
+  time on two groups as a guard; it passes with the old answer too.
 - Test: tests/test_engine.c kvio_wait_case (one slot, two CPU parts on devices 0 and 1): job 0
   ends with its read queued on both parts, job 1 (no store) is added; with the old answer the
   case fails 2 of its 3 checks. tests/e2e_kv_disk.sh, among its --device checks (a VULKAN=1 or
