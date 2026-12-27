@@ -559,6 +559,17 @@ waits for the fix rather than building its own (decision log 2026-11-11).
     or SIGKILL does. Not run: Windows beyond the build and unit tests, FreeBSD and illumos.
     Open, row 2-51: a sanitizer build no longer sees what the isolated server leaves
     allocated at exit, so row 2-45's fix waits for a test that does not rely on it.)
+    (**2026-12-27**, rows 2-55, 4-70, 1-126: a request whose engine died waits up to 10 s for
+    the next one, and nothing ended that wait when the server was told to stop: stopping a
+    server between two engine processes took the whole wait (9.0 s measured). The listener
+    now marks every engine as draining before it drains the requests, and the wait re-reads
+    that every 100 ms: the request gets its 503 9 to 19 ms after the signal
+    (`e2e_engine_process`, leg `draingap`). Open, row 2-55b: at a restart give-up nothing
+    tells the application before its loop stops, so a request in that wait is still cut
+    with no answer (libxtc reports 67 and 68); and the job it had admitted is not freed
+    (row 2-61). On Windows stdout is unbuffered (the C runtime there has no line
+    buffering), so a warning no longer lands inside a log line; another thread's line
+    still can. Two e2e scripts no longer read a caller's update cache.)
 15. **Logging and tracing.** Adopt `xtc_logf()` across the roughly 1000 `fprintf(stderr)` call
     sites once upstream ships it (report 09); request procs carry names and trace identity
     from the HTTP fiber through the engine to the device thread (U3–U5); OTLP export of
