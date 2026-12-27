@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: libxtc v2026.12.26 (wip/w9-xtc1226, row 4-74)
+
+- What: third_party/libxtc from 61c409e5 (v2026.12.25) to 3251a464 (v2026.12.26, the sixth
+  development release of libxtc's 3 line, ABI level 3.0.0 still; 26 commits). No davros source
+  line changes. In libxtc's public headers only comments changed, and xtc_dst_inject.h gained
+  five planted-bug numbers of libxtc's own simulator (289 to 293): no prototype, struct, enum
+  or macro davros reads is different.
+- Why: the owner's rule is the latest libxtc of the 3 line. The release answers davros's
+  reports 65 (a gcc sanitizer build on FreeBSD did not link: configure no longer takes the
+  execinfo tier on the BSDs) and 67 (a proc freed with its loop: the teardown now unlinks
+  libxtc's own wait records, which were woken after the free; the application's finalizers
+  still do not run, and the headers now say so). What a davros process does differently:
+  xtc_crash_handler_install takes one backtrace when the server installs it, so a later
+  crash under the allocator's lock still writes its frames; a loop's teardown logs, at debug
+  level, how many procs it freed that had not unwound.
+- Affected: third_party/libxtc; CHANGELOG.md (the libxtc entry names 2026.12.26);
+  docs/design/libxtc-architecture.md and docs/ai/project-overview.md (the pin).
+- Checked: the commit message lists what ran and where.
+
 ### 2026-12-27: two e2e servers keep their update cache when the caller exports DAVROS_CACHE_DIR (wip/w9-small11, row 1-126)
 
 - What: tests/e2e_server_io.sh (part 5b, start_server_upd) and tests/e2e_engine_restart.sh (the
