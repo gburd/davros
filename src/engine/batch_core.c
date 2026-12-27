@@ -3647,10 +3647,25 @@ int batch_core_next(const BatchCore *bc, int gi, int *collect) {
     int admit = atomic_load(&bc->n_waiting) > 0 &&
                 (bc->routes > 1 ? pick_route(bc, NULL) == gi
                                 : gi == 0 && atomic_load(&bc->n_active) < bc->opt.n_slots);
-    if (atomic_load(&gr->n_jobs) > 0 || gr->failed || admit) return part_device(bc, gr->p1 - 1);
+    if (atomic_load(&gr->n_jobs) > 0 || gr->failed) return part_device(bc, gr->p1 - 1);
     /* Nothing to step: a run of its own for KV I/O left queued (the last
      * job's checkpoint), so it is written before the engine drains. */
     int p = kvio_idle_part(bc, gi);
+    /* A job waits: the boundary admits it, unless no job decodes and every
+     * slot has a checkpoint read queued (Slot.kv_reading: pick_slot passes
+     * such a slot over). The boundary's run reads only the parts of its own
+     * device, so with a part on another device its read would stay queued,
+     * and the job waiting, for ever: that part's run goes first. This
+     * ends: with no job decoding the run reads all that is queued on its
+     * part, and nothing is queued again before a job starts, so each such
+     * answer leaves one part fewer with I/O queued; with none left no slot
+     * is held by a read and the answer is the boundary's again. */
+    if (admit) {
+        int stuck = p >= 0 && atomic_load(&bc->n_active) == 0;
+        for (int i = 0; stuck && i < bc->opt.n_slots; i++)
+            stuck = atomic_load(&bc->slots[i].kv_reading) > 0;
+        if (!stuck) return part_device(bc, gr->p1 - 1);
+    }
     return p >= 0 ? stage_device(bc, gi, p) : -1;
 }
 

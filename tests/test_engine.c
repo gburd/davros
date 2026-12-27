@@ -1685,6 +1685,45 @@ static void kvio_reset_cases(BatchCore *bc, KvStore *k) {
     for (int i = 0; i < 4; i++) free(job[i].out);
 }
 
+/* A request that waits for the slot while its checkpoint read is queued
+ * (row 3-162), on the one-slot core: job 0 ends with its prompt's read
+ * queued on both parts, and job 1 is added before any run reads them. It
+ * asks for no checkpoint, so it stays in the core (a job with one to look
+ * for leaves for the store meanwhile). The boundary runs on part 1's
+ * device and reads that part only: part 0's read, on the other device,
+ * must run too, or the slot never takes job 1. */
+static void kvio_wait_case(BatchCore *bc, KvStore *k) {
+    static BatchCoreJob job[2];
+    static GenerationParams gp[2];
+    static GenerationStats st[2];
+    static atomic_int ab[2];
+    for (int i = 0; i < 2; i++) {
+        core_job(&job[i], &gp[i], &ab[i], 0);
+        memset(&st[i], 0, sizeof(st[i]));
+        gp[i].stats = &st[i];
+        gp[i].max_tokens = 4;
+    }
+    job[0].prompt = "Name the largest planet.";   /* in no other case's checkpoint */
+    job[0].use_cache = 1;
+    gp[0].kv_store = k;
+    /* The earlier cases' checkpoints are written first. */
+    for (int i = 0; i < 1000 && atomic_load(&k->inflight) > 0; i++) sleep_ms(10);
+    const long long puts0 = atomic_load(&k->puts);
+    batch_core_add(bc, &job[0]);
+    TEST_ASSERT(run_until(bc, &k->inflight, 1, 400) && batch_core_take_done(bc) == &job[0],
+                "kv I/O wait: job 0 ends with its checkpoint read queued");
+    batch_core_add(bc, &job[1]);
+    (void)drive(bc, -1, 2000);
+    const int served = batch_core_take_done(bc) == &job[1] && job[1].out_pieces > 0 &&
+                       st[1].finish_reason != GEN_FINISH_ERROR;
+    TEST_ASSERT(served, "kv I/O wait: a request waiting for the slot is served once the read"
+                        " queued on each part's device has run");
+    for (int i = 0; served && i < 1000 && atomic_load(&k->inflight) > 0; i++) sleep_ms(10);
+    TEST_ASSERT_EQ((long long)(atomic_load(&k->puts) - puts0), 1LL,
+                   "kv I/O wait: job 0's checkpoint is written");
+    for (int i = 0; i < 2; i++) free(job[i].out);
+}
+
 /* A checkpoint read while another job decodes (row 3-56 (a)): two slots,
  * job 0's prompt ends first while job 1 still runs, so its read is split
  * into pieces between job 1's steps, each a part's few milliseconds, and
@@ -1896,6 +1935,7 @@ static void *kvio_reset_driver(void *arg) {
                        : NULL;
     TEST_ASSERT(bc != NULL, "kv I/O reset: a core over the two parts with a disk store");
     if (bc) kvio_reset_cases(bc, r->k);
+    if (bc) kvio_wait_case(bc, r->k);
     batch_core_destroy(bc);
     prefix_cache_free(r->pc);
     /* Two slots for the split read. */

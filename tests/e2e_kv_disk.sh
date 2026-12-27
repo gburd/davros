@@ -22,7 +22,8 @@
 #   - a --device server writes them from the parts and loads them back into
 #     them (whole on the GPU, and split with the CPU), in the parts' own KV
 #     type (F16 whole on the GPU, F32 beside a CPU part); a CPU server loads
-#     none.
+#     none; with a device list (cpu,<device>), a request queued behind a
+#     cold prompt is answered (row 3-162).
 #   - with --parallel 4 the shutdown checkpoint holds the reply's positions
 #     too (the block cache's sequences), not only the prompt's; one request
 #     at a time, the snapshot store's conversations are written at shutdown;
@@ -549,6 +550,8 @@ print(struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<i", b, 52)[0])' "$
     start "$PORT" "$TMP/l.log" || exit 1
     read -r _ l_sha < <(chat "$PORT" 1)
     lt=$(disk "$PORT" loaded_tokens)
+    layers=$(curl -s --max-time 10 "http://127.0.0.1:$PORT/v1/models" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["n_layers"])')
     stop "$SPID"
     [ "$lt" -eq 0 ] && [ "$l_sha" = "$cold_sha" ] &&
         pass "a CPU server loads none of the device's checkpoints, answers as a cold one" ||
@@ -576,6 +579,51 @@ print(struct.unpack_from("<I", b, 8)[0], struct.unpack_from("<i", b, 52)[0])' "$
         [ "$lt" -ge 400 ] && [ "$mp_sha" = "$mi_sha" ] &&
             pass "--device $KDEV in process loads the isolated server's checkpoint ($lt)" ||
             fail "--device $KDEV after --isolate-engine: loaded=$lt reply $mp_sha vs $mi_sha"
+        # Row 3-162: a --device list runs each part on its own device thread,
+        # as one group at --parallel 1. A second request that asks for no
+        # cached prefix ("cache_prompt": false), sent at the first one's
+        # first token, waits in the core while the first one's checkpoint is
+        # read out of the parts when it ends. It is answered once the reads
+        # on both devices have run, and the checkpoint is written.
+        clear_dir
+        start "$PORT" "$TMP/q.log" --device "cpu,$KDEV" \
+            --gpu-layers "$((layers / 2)),$((layers - layers / 2))" --parallel 1 --queue-size 4 ||
+            exit 1
+        r=$(python3 - "$PORT" <<'PY'
+import json, sys, threading, urllib.request
+url = f"http://127.0.0.1:{sys.argv[1]}/v1/chat/completions"
+def post(body, timeout):
+    return urllib.request.urlopen(urllib.request.Request(
+        url, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=timeout)
+system = "You are a careful assistant. " + " ".join(
+    f"Rule {i}: answer precisely and briefly." for i in range(60))
+first = {"messages": [{"role": "system", "content": system},
+                      {"role": "user", "content": "Explain what a CPU cache is."}],
+         "temperature": 0, "max_tokens": 64, "ignore_eos": True, "stream": True}
+second = {"messages": [{"role": "user", "content": "What is the capital of France?"}],
+          "temperature": 0, "max_tokens": 8, "cache_prompt": False}
+got = []
+def ask_second():
+    try:
+        got.append(json.load(post(second, 900))["choices"][0]["message"]["content"])
+    except Exception as e:
+        got.append("")
+t = None
+with post(first, 600) as resp:
+    for line in resp:
+        if t is None and line.startswith(b"data: {"):
+            t = threading.Thread(target=ask_second, daemon=True)
+            t.start()
+if t:
+    t.join(60)   # from the first reply's end
+print("answered" if got and got[0] else "no answer 60 s after the first reply ended")
+PY
+)
+        nw=$(wait_disk "$PORT" writes 1)
+        [ "$r" = answered ] && [ "${nw:-0}" -ge 1 ] &&
+            pass "--device cpu,$KDEV: a request queued behind a cold prompt is answered" ||
+            fail "--device cpu,$KDEV: the queued request: $r; $nw checkpoints written"
+        stop "$SPID"
     fi
 else
     echo "  (--device $KDEV checks skipped: no $KDEV device)"

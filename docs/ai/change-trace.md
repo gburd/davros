@@ -4,6 +4,40 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-26. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: a checkpoint read queued on another device's part no longer strands a waiting request (wip/w9-small10, row 3-162)
+
+- What: batch_core_next(), for a group with no job to step and a job waiting: when no job
+  decodes and every slot has a checkpoint read queued (Slot.kv_reading), it answers the device
+  of a part with KV I/O queued instead of the boundary's (the last part's) device.
+- Why: the boundary's run drains only the parts of its own device (kvio_drain_idle), and
+  pick_slot passes over a slot whose read is queued. With one group whose parts are on
+  different device threads (a --device list at --parallel 1 or --placement single) the read on
+  the other device's part was never run: the engine handed the last part's device a run that
+  did nothing, again and again, and the waiting request was never served. A request that
+  looks for a checkpoint of its own leaves the core for the store first, which let the idle
+  run read the parts; one that does not ("cache_prompt": false) stays. Found on FreeBSD
+  (w9-bsdec2), where test_engine's split case reaches the state because its job 1 ends by EOS
+  at 14 tokens (27 on Linux).
+- In the product, measured on master c54adb8a8 (EC2 c7i.4xlarge, llvmpipe, SmolLM2-135M Q8_0,
+  --device <list> --gpu-layers 15,15 --kv-disk-dir D --parallel 1 --queue-size 4): a request
+  with "cache_prompt": false queued behind a cold 110-token prompt got no answer in the 60 s
+  after the first reply ended, 2 runs of 2 on each of cpu,vulkan:0 (cpu0 + gpu0) and
+  vulkan,vulkan:0 (gpu0 + gpu1), while the server used 172% of a CPU; no restart is involved
+  (the trigger is the checkpoint's read after a cold prompt, not a load). It lasts while the
+  queued client stays connected: when it hangs up nothing waits and the idle run reads the
+  parts. With the change the queued request is answered 0.5 to 1.0 s after the first.
+  Not run: real GPUs, CUDA, --placement single with --parallel above 1.
+- Ends: with no job decoding the run reads all that is queued on its part and nothing is
+  queued again before a job starts, so each such answer leaves one part fewer with I/O
+  queued; then no slot is held and the boundary admits.
+- Test: tests/test_engine.c kvio_wait_case (one slot, two CPU parts on devices 0 and 1): job 0
+  ends with its read queued on both parts, job 1 (no store) is added; with the old answer the
+  case fails 2 of its 3 checks. tests/e2e_kv_disk.sh, among its --device checks (a VULKAN=1 or
+  CUDA=1 build): the two requests above on --device cpu,<device>; with the old answer that
+  check fails, 50 of 51. No CHANGELOG entry: --kv-disk-dir on device parts and the --device
+  list are both unreleased, and their entries describe what now holds.
+- Affected: src/engine/batch_core.c, tests/test_engine.c, tests/e2e_kv_disk.sh.
+
 ### 2026-12-26: the large cooperative-matrix tile takes k slices of 48 (wip/w9-vkxid, row 5-329)
 
 - What: include/gpu/vk.h VK_CM_BIG = {256, 4, 2, 2, 4, 48}, matmul_cm.comp's large tile (128 x 128
