@@ -157,48 +157,83 @@ static void hints_note_mapping(int fits, int populated) {
  * takes its pages off these systems' free counts, and start-up sizes the
  * KV cache and the server's pools from that count after the open. skip
  * marks the 64 KiB chunks mapped_file_release gave back (a tensor the
- * loader converted): reading those in again would undo the release. A
- * mapping past PEND_SLOTS, or one whose bitmap could not be made, is
- * simply not read in, as before. */
-#define PEND_SLOTS 64
+ * loader converted): reading those in again would undo the release.
+ *
+ * The table grows; a mapping it cannot hold (no memory) is not pending, and
+ * the open then counts it as not read in, so the hints stay on for it.
+ * g_pend_mu covers the table and the bitmaps, never the read itself: the
+ * read-in marks an entry busy and reads it with the mutex released, taking
+ * it a chunk at a time for the skip bit. A close of a busy entry asks the
+ * read to stop (closing) and waits on g_pend_cv until it has: no page of a
+ * mapping is touched after its unmap, and no other open, close or release
+ * waits for a read. */
 #define PEND_CHUNK 65536
-static struct { const char *base; size_t size; unsigned char *skip; } g_pend[PEND_SLOTS];
+typedef struct {
+    const char    *base;      /* NULL: a free entry */
+    size_t         size;
+    unsigned char *skip;      /* a bit a chunk: released, not to be read in */
+    int            busy;      /* a mapped_file_read_in is reading it */
+    int            closing;   /* its close waits: the read stops at the next chunk */
+} Pend;
+static Pend *g_pend;
+static int g_pend_cap;        /* entries in g_pend */
 static pthread_mutex_t g_pend_mu = PTHREAD_MUTEX_INITIALIZER;
-static atomic_int g_pending;   /* entries in g_pend */
+static pthread_cond_t g_pend_cv = PTHREAD_COND_INITIALIZER;
+static atomic_int g_pending;   /* entries in use */
 
-static void pend_add(const void *base, size_t size) {
+/* Makes the mapping at base pending. 0 when it cannot be tracked. */
+static int pend_add(const void *base, size_t size) {
     unsigned char *skip = (unsigned char *)calloc(size / PEND_CHUNK / 8 + 1, 1);
-    if (!skip) return;
+    if (!skip) return 0;
     pthread_mutex_lock(&g_pend_mu);
     int i = 0;
-    while (i < PEND_SLOTS && g_pend[i].base) i++;
-    if (i < PEND_SLOTS) {
-        g_pend[i].base = (const char *)base;
-        g_pend[i].size = size;
-        g_pend[i].skip = skip;
+    while (i < g_pend_cap && g_pend[i].base) i++;
+    if (i == g_pend_cap) {
+        const int cap = g_pend_cap ? 2 * g_pend_cap : 16;
+        Pend *t = (Pend *)realloc(g_pend, (size_t)cap * sizeof(*t));
+        if (t) {
+            memset(t + g_pend_cap, 0, (size_t)(cap - g_pend_cap) * sizeof(*t));
+            g_pend = t;
+            g_pend_cap = cap;
+        }
+    }
+    const int ok = i < g_pend_cap;
+    if (ok) {
+        g_pend[i] = (Pend){ (const char *)base, size, skip, 0, 0 };
         atomic_fetch_add(&g_pending, 1);
     }
     pthread_mutex_unlock(&g_pend_mu);
-    if (i == PEND_SLOTS) free(skip);
+    if (!ok) free(skip);
+    return ok;
 }
 
-/* Drops the pending entry of the mapping at base (a close). */
+/* Frees entry i. Under g_pend_mu. */
+static void pend_free(int i) {
+    free(g_pend[i].skip);
+    memset(&g_pend[i], 0, sizeof(g_pend[i]));
+    atomic_fetch_sub(&g_pending, 1);
+}
+
+/* Drops the pending entry of the mapping at base (a close), once no read-in
+ * is reading it. */
 static void pend_remove(const void *base) {
     pthread_mutex_lock(&g_pend_mu);
-    for (int i = 0; i < PEND_SLOTS; i++)
-        if (g_pend[i].base == (const char *)base) {
-            free(g_pend[i].skip);
-            g_pend[i].base = NULL;
-            atomic_fetch_sub(&g_pending, 1);
-            break;
-        }
+    for (int i = 0; i < g_pend_cap; i++) {
+        if (g_pend[i].base != (const char *)base) continue;
+        g_pend[i].closing = 1;
+        /* The read frees the entry when it stops, and wakes us. */
+        while (g_pend[i].base == (const char *)base && g_pend[i].busy)
+            pthread_cond_wait(&g_pend_cv, &g_pend_mu);
+        if (g_pend[i].base == (const char *)base) pend_free(i);
+        break;
+    }
     pthread_mutex_unlock(&g_pend_mu);
 }
 
 /* Marks the whole chunks inside [lo, hi) of a pending mapping as released. */
 static void pend_skip(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_lock(&g_pend_mu);
-    for (int i = 0; i < PEND_SLOTS; i++) {
+    for (int i = 0; i < g_pend_cap; i++) {
         const uintptr_t b = (uintptr_t)g_pend[i].base;
         if (!b || lo < b || hi > b + g_pend[i].size) continue;
         for (size_t c = (lo - b + PEND_CHUNK - 1) / PEND_CHUNK; (c + 1) * PEND_CHUNK <= hi - b; c++)
@@ -206,6 +241,31 @@ static void pend_skip(uintptr_t lo, uintptr_t hi) {
         break;
     }
     pthread_mutex_unlock(&g_pend_mu);
+}
+
+/* Takes the next pending entry no read-in has (busy from here on): its
+ * index, or -1 when there is none. */
+static int pend_take(const char **base, size_t *size) {
+    int i = 0;
+    pthread_mutex_lock(&g_pend_mu);
+    while (i < g_pend_cap && (!g_pend[i].base || g_pend[i].busy)) i++;
+    if (i < g_pend_cap) {
+        g_pend[i].busy = 1;
+        *base = g_pend[i].base;
+        *size = g_pend[i].size;
+    }
+    pthread_mutex_unlock(&g_pend_mu);
+    return i < g_pend_cap ? i : -1;
+}
+
+/* Whether the read of busy entry i goes on to chunk c: no when the chunk
+ * was released (*skip), or when a close waits for the entry. */
+static int pend_chunk_wanted(int i, size_t c, int *skip) {
+    pthread_mutex_lock(&g_pend_mu);
+    const int go = !g_pend[i].closing;
+    *skip = (g_pend[i].skip[c / 8] >> (c % 8)) & 1;
+    pthread_mutex_unlock(&g_pend_mu);
+    return go;
 }
 
 /* Reads one byte of each page of every pending mapping's chunks that were
@@ -220,27 +280,27 @@ void mapped_file_read_in(void) {
     const long spg = sysconf(_SC_PAGESIZE);
     const size_t pg = spg > 0 ? (size_t)spg : 4096;
 #endif
-    pthread_mutex_lock(&g_pend_mu);
-    for (int i = 0; i < PEND_SLOTS; i++) {
-        if (!g_pend[i].base) continue;
-        volatile const unsigned char *p = (const unsigned char *)g_pend[i].base;
-        const size_t n = g_pend[i].size;
+    const char *base = NULL;
+    size_t n = 0;
+    for (int i; (i = pend_take(&base, &n)) >= 0;) {
+        volatile const unsigned char *p = (const unsigned char *)base;
 #if TN_WIN32
-        WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)g_pend[i].base, n };
+        WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)base, n };
         (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
 #endif
         unsigned sum = 0;
-        for (size_t c = 0; c * PEND_CHUNK < n; c++) {
-            if (g_pend[i].skip[c / 8] & (1u << (c % 8))) continue;
+        int skip = 0;
+        for (size_t c = 0; c * PEND_CHUNK < n && pend_chunk_wanted(i, c, &skip); c++) {
+            if (skip) continue;
             const size_t end = (c + 1) * PEND_CHUNK < n ? (c + 1) * PEND_CHUNK : n;
             for (size_t o = c * PEND_CHUNK; o < end; o += pg) sum += p[o];
         }
         (void)sum;
-        free(g_pend[i].skip);
-        g_pend[i].base = NULL;
-        atomic_fetch_sub(&g_pending, 1);
+        pthread_mutex_lock(&g_pend_mu);
+        pend_free(i);
+        pthread_cond_broadcast(&g_pend_cv);
+        pthread_mutex_unlock(&g_pend_mu);
     }
-    pthread_mutex_unlock(&g_pend_mu);
 }
 #endif
 
@@ -333,10 +393,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
     int populated = g_populate && MAP_POPULATE != 0;
     int pending = 0;
 #if !defined(__linux__)
-    if (g_populate && !populated && fits) {
-        pend_add(data, file_size);
-        populated = pending = 1;
-    }
+    if (g_populate && !populated && fits && pend_add(data, file_size)) populated = pending = 1;
 #endif
     hints_note_mapping(fits, populated);
 
@@ -444,8 +501,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
 
     /* A file that fits is left for mapped_file_read_in, as on POSIX. */
     const int fits = hints_fits((size_t)file_size.QuadPart);
-    const int populated = g_populate && fits;
-    if (populated) pend_add(data, (size_t)file_size.QuadPart);
+    const int populated = g_populate && fits && pend_add(data, (size_t)file_size.QuadPart);
     hints_note_mapping(fits, populated);
     mf->data   = data;
     mf->size   = (size_t)file_size.QuadPart;

@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #elif TN_WIN32
@@ -15,6 +17,9 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+
+/* More mappings than any fixed table of them would hold. */
+#define MANY_FILES 70
 
 static void test_mmap_roundtrip(void) {
     /* Write a temp file */
@@ -429,6 +434,99 @@ static void rand_read_child(void) {
 #endif
 }
 
+#if !defined(__linux__)
+/* Any number of mappings is read in: 70 files (a split GGUF or a Hugging
+ * Face directory can have more shards than that), each resident and read
+ * in, the last as the first. */
+static void many_mappings_child(void) {
+    static MappedFile mf[MANY_FILES];
+    char path[MANY_FILES][64];
+    const size_t n = 1 << 20;
+    int ok = 1;
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    for (int i = 0; i < MANY_FILES; i++) {
+        snprintf(path[i], sizeof(path[i]), "tn_test_many_%02d.bin", i);
+        const char *p = tn_test_tmp(path[i]);
+        ok = ok && write_file(p, n) == 0 && mapped_file_open(&mf[i], p) == TN_OK;
+    }
+    TEST_ASSERT(ok, "many: 70 files written and mapped");
+    TEST_ASSERT(mapped_file_resident() && mapped_file_hints_wanted(),
+                "many: resident, with the hints on until they are read in");
+    /* A range released from the last one is not read in again. */
+    mapped_file_release((const char *)mf[MANY_FILES - 1].data + (n / 2), n / 2);
+    mapped_file_read_in();
+    TEST_ASSERT(mapped_file_resident() && !mapped_file_hints_wanted(),
+                "many: resident and the hints off once all are read in");
+    const long first = touch_faults(mf[0].data, n);
+    const long last = touch_faults(mf[MANY_FILES - 1].data, n / 2);
+    const long gone = touch_faults((const char *)mf[MANY_FILES - 1].data + (n / 2), n / 2);
+    mapped_file_set_populate(0);
+    MappedFile lazy;
+    TEST_ASSERT(mapped_file_open(&lazy, tn_test_tmp(path[0])) == TN_OK, "many: one more, lazy");
+    mapped_file_set_populate(1);
+    const long cold = touch_faults(lazy.data, n);
+    printf("  reading %zu pages: %ld faults in the first of 70, %ld in half of the last, "
+           "%ld in its released half, %ld after a lazy open\n", n / 4096, first, last, gone, cold);
+    if (cold < 16)
+        printf("  (skipped: a lazy mapping reads in %ld faults; the count shows nothing)\n", cold);
+    else
+        TEST_ASSERT(first < 16 && last < 16, "many: the last mapping was read in as the first");
+#if defined(__FreeBSD__)
+    /* FreeBSD maps what is in memory around a fault: a mapping not read in
+     * takes a few faults, one read in takes none. */
+    TEST_ASSERT(last == 0, "many: no page of the last mapping was left unread");
+    TEST_ASSERT(gone > 0, "many: a range released from the last mapping is not read in again");
+#endif
+    mapped_file_close(&lazy);
+    for (int i = 0; i < MANY_FILES; i++) {
+        mapped_file_close(&mf[i]);
+        remove(tn_test_tmp(path[i]));
+    }
+}
+
+/* A close while another thread reads the mapping in: the close waits for
+ * that read to stop, so no page is touched after the unmap (a fault here
+ * is a crash, and ThreadSanitizer sees the table). Opens and closes of
+ * other files go on meanwhile. */
+#define RACE_ROUNDS 40
+static const char *g_race_path;
+static atomic_int g_race_go;
+
+static void *race_reader(void *arg) {
+    (void)arg;
+    while (atomic_load(&g_race_go)) mapped_file_read_in();
+    return NULL;
+}
+
+static void close_races_read_in_child(void) {
+    const char *a = tn_test_tmp("tn_test_race_a.bin"), *b = tn_test_tmp("tn_test_race_b.bin");
+    const size_t n = 8 << 20;
+    TEST_ASSERT(write_file(a, n) == 0 && write_file(b, 4096) == 0, "race: files written");
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    g_race_path = a;
+    atomic_store(&g_race_go, 1);
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, race_reader, NULL) == 0, "race: reader started");
+    int ok = 1;
+    for (int r = 0; r < RACE_ROUNDS; r++) {
+        MappedFile ma, mb;
+        ok = ok && mapped_file_open(&ma, g_race_path) == TN_OK;
+        ok = ok && mapped_file_open(&mb, b) == TN_OK;
+        /* Releases all over the file, beside the reader's look at each chunk. */
+        for (size_t o = (size_t)(r % 2) << 16; o + (1 << 16) <= n; o += 2 << 16)
+            mapped_file_release((const char *)ma.data + o, 1 << 16);
+        mapped_file_close(&mb);
+        mapped_file_close(&ma);   /* while the reader may be inside ma */
+    }
+    atomic_store(&g_race_go, 0);
+    pthread_join(th, NULL);
+    TEST_ASSERT(ok, "race: 40 opens and closes beside a read-in");
+    TEST_ASSERT(mapped_file_resident(), "race: still resident");
+    remove(a);
+    remove(b);
+}
+#endif
+
 static void test_mmap_hints(void) {
     TEST_ASSERT(in_child(hints_fit_child) == 0, "hints follow whether the mappings fit");
     TEST_ASSERT(in_child(populated_child) == 0, "a resident mapping is read in");
@@ -438,6 +536,11 @@ static void test_mmap_hints(void) {
 #if defined(__FreeBSD__)
     TEST_ASSERT(in_child(open_keeps_free_count_child) == 0,
                 "the open leaves pages already in memory in the free count");
+#endif
+#if !defined(__linux__)
+    TEST_ASSERT(in_child(many_mappings_child) == 0, "70 mappings are all read in");
+    TEST_ASSERT(in_child(close_races_read_in_child) == 0,
+                "a close waits for a read-in of its file");
 #endif
     TEST_ASSERT(in_child(hints_lazy_child) == 0,
                 "a mapping opened with populate off keeps them on");
@@ -465,7 +568,10 @@ static long touch_faults_win(const void *p, size_t n) {
  * pages are in the working set when the open returns, a lazy one's are
  * not. */
 static void test_mmap_resident_win(void) {
-    const char *a = tn_test_tmp("tn_test_res_a.bin"), *b = tn_test_tmp("tn_test_res_b.bin");
+    /* Copies: tn_test_tmp's four buffers are reused by the 70 files below. */
+    static char a[512], b[512];
+    snprintf(a, sizeof(a), "%s", tn_test_tmp("tn_test_res_a.bin"));
+    snprintf(b, sizeof(b), "%s", tn_test_tmp("tn_test_res_b.bin"));
     const size_t n = 4 << 20;
     FILE *f = fopen(a, "wb"), *g = fopen(b, "wb");
     for (size_t i = 0; f && g && i < n; i++) {
@@ -486,6 +592,31 @@ static void test_mmap_resident_win(void) {
     mapped_file_read_in();
     TEST_ASSERT(!mapped_file_hints_wanted(), "win: and off once it is");
     const long in = touch_faults_win(ma.data, ma.size);
+    /* Any number of mappings is read in: 70 more, the last as the first. */
+    static MappedFile many[MANY_FILES];
+    static char block[1 << 18];
+    char name[64];
+    int many_ok = 1;
+    for (int i = 0; i < MANY_FILES; i++) {
+        snprintf(name, sizeof(name), "tn_test_many_%02d.bin", i);
+        FILE *h = fopen(tn_test_tmp(name), "wb");
+        many_ok = many_ok && h && fwrite(block, 1, sizeof(block), h) == sizeof(block);
+        if (h) fclose(h);
+        many_ok = many_ok && mapped_file_open(&many[i], tn_test_tmp(name)) == TN_OK;
+    }
+    TEST_ASSERT(many_ok && mapped_file_resident() && mapped_file_hints_wanted(),
+                "win: 70 more mappings are resident, the hints on until they are read in");
+    mapped_file_read_in();
+    TEST_ASSERT(!mapped_file_hints_wanted(), "win: and off once they are");
+    const long last = many_ok ? touch_faults_win(many[MANY_FILES - 1].data, sizeof(block)) : -1;
+    printf("  reading the last of 70 mappings (%zu pages): %ld faults\n", sizeof(block) / 4096,
+           last);
+    TEST_ASSERT(last >= 0 && last < 16, "win: the last of them was read in as the first");
+    for (int i = 0; i < MANY_FILES; i++) {
+        snprintf(name, sizeof(name), "tn_test_many_%02d.bin", i);
+        mapped_file_close(&many[i]);
+        remove(tn_test_tmp(name));
+    }
     mapped_file_set_populate(0);
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "win: mapped with populate off");
     mapped_file_set_populate(1);

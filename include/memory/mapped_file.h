@@ -89,7 +89,10 @@ int mapped_file_hints_wanted(void);
  * the free memory (the KV cache, the server's pools, a placement): on those
  * systems the free count stops counting a file's pages once they are read.
  * Without the call the pages come in at their first use and the per-layer
- * hints stay on. Nothing to do on Linux. Any thread; calls may repeat.
+ * hints stay on. Nothing to do on Linux. Any thread; calls may repeat or
+ * overlap (a mapping one call is reading is left to that call), and a
+ * mapping may be closed meanwhile: its close waits until the read has
+ * stopped, at most one 64 KiB chunk later.
  */
 #if defined(__linux__)
 static inline void mapped_file_read_in(void) {}

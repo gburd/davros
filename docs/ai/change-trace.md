@@ -60,6 +60,22 @@
   x6: FreeBSD 15.2 master 9.57 s, the reviewed branch 8.13, this 6.79 (the same tree built
   twice: 6.78); Windows Server 2022 clang-cl 16.93, 13.05, 11.68 (the same binary again:
   11.71); the PPL is equal in every run.
+- The pending table of mapped_file.c no longer drops a mapping, and the read-in no longer holds
+  its mutex across the read (review R3, R4). The table was 64 fixed slots: a 65th mapping (a
+  split GGUF or Hugging Face directory of more than 64 shards) was counted resident, never read
+  in, and lost its hints once the others were read. It now grows; a mapping that cannot be
+  tracked (no memory) is counted not read in, which is master's behaviour for it (hints on, no
+  repack). mapped_file_read_in() held g_pend_mu while it touched every page (a minute for a
+  cold 7.7 GiB file), so every other open, close and release in the process waited, a run-time
+  model load beside live requests included. It now marks one entry busy, reads it with the
+  mutex released and takes the mutex once a 64 KiB chunk (for the chunk's released bit and for
+  a waiting close); a close of a busy entry asks the read to stop and waits on a condition
+  variable, so no page is touched after the unmap and nothing else waits for a read. Tests
+  (test_mmap): 70 mappings, the last read in as the first (FreeBSD: 0 faults; the reviewed
+  table left 7), on Windows too; a thread reading in while another opens, releases from and
+  closes the file 40 times, clean under ThreadSanitizer on FreeBSD (gmake test-tsan
+  TSAN_TESTS=test_mmap). With the wait removed that test dies on an unmapped page; with the
+  released bit read outside the mutex ThreadSanitizer reports the race.
 - Measured beside it, for the record: the Q4_K x8 experts trade decode for prefill on FreeBSD as
   on Linux. bench_pp TinyMixtral, the head against the head with the x8 experts never taken
   (GGUF rows, hints off in both), 6 rounds by turns, the same source built twice within 0.3%:
