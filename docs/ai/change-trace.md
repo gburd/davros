@@ -4,6 +4,45 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-27. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: FreeBSD, illumos and Windows take the repacked weight forms (wip/w9-repack, row 4-69)
+
+- What: memory/mapped_file.c answers two questions from one state instead of one:
+  mapped_file_resident() (every mapping was read in whole at open and the open mappings fit in
+  90% of the room) and mapped_file_hints_wanted() (its opposite: whether MoE layers ask the OS to
+  read experts ahead). The loader's Q8_0 16-row repack (r16_wanted), the Q4_K x8 experts
+  (weights_gguf_r16_realize) and the KV sizer's count of mapped weights ask the first. Where
+  there is no MAP_POPULATE (FreeBSD, illumos, macOS) and on Windows the open now reads a byte of
+  each page of a file that fits (Windows: PrefetchVirtualMemory first), under
+  mapped_file_set_populate(), so "read in at open" is true by what was done; a file that does
+  not fit, and --expert-stream, read nothing. The GGUF store frees the repacks' buffers with
+  tn_aligned_free (free() on an _aligned_malloc block was heap corruption on Windows, which no
+  load reached before).
+- Why: the open passed `g_populate && MAP_POPULATE != 0` (0 off Linux; a literal 0 on Windows)
+  as "read in", so off Linux the state was "paging" from the first open and the repacks, which
+  took the hints' flag as their gate, never ran. Linux is unchanged: 12 of 12 load signatures
+  ([GGUF] lines, kernels, KV line, reply) equal master's for SmolLM2 Q8_0, SmolLM2-1.7B Q8_0 and
+  TinyMixtral Q4_K_M, plain, --expert-stream, and in cgroups of 1.1x and 1.5x the file.
+- Measured (Xeon 8488C, 8 threads on 8 cores, master c54adb8a8 against the branch, by turns):
+  FreeBSD 15.2 SmolLM2-1.7B Q8_0 tg128 36.2 -> 46.5, pp16 193 -> 380; TinyMixtral Q4_K_M tg64
+  156 -> 215, pp512 940 -> 1200; built -march=skylake with TN_CPU_DISABLE=avx512f,avxvnni
+  (an AVX2-only CPU's path) 129 -> 168 and 700 -> 950, Q8_0 unchanged. Windows Server 2022,
+  TinyMixtral: clang-cl tg64 107 -> 183-201, pp512 560 -> 860-1040; MSVC 106 -> 184, 540 -> 834;
+  Q8_0 unchanged (math/q8_0_r16.c builds no 16-row kernel on Windows). With the hints left on
+  on Windows the x8 experts decoded at 86: PrefetchVirtualMemory per layer and token. illumos
+  (i9-12900H, gcc, a desktop under load): tg64 84 -> 100, pp512 304 -> 428. macOS: not run.
+  FreeBSD load, 1.7 GB file: in memory 1.58 -> 2.42 s (the repack 0.8 s, the read-in 0.04);
+  cold 13.5 -> 15.5 s (the disk's 125 MiB/s bounds both).
+- Tests: test_mmap asserts both predicates on every platform and that reading a populated
+  mapping takes no page fault (getrusage; GetProcessMemoryInfo on Windows) while a lazy one
+  takes one a page; test_gguf_loader_checks' test_repack_follows_read_in loads a Q8_0 and a
+  Q4_K MoE fixture read in (repacked where the loader's rule says) and lazily (GGUF rows) on
+  every platform, and test_q8_0_projections_r16 guards on tn_q8_0_r16_wanted() and asserts the
+  residency it assumed. Plants: the old open, "read in" without a read, and a skipped read each
+  fail test_mmap on FreeBSD; the skipped read fails on Windows; illumos reports no faults to
+  getrusage, so there the fault check skips.
+- Affected: src/memory/mapped_file.c, include/memory/mapped_file.h, src/core/gguf_loader.c,
+  tests/test_mmap.c, tests/test_gguf_loader_checks.c, CHANGELOG.md.
+
 ### 2026-12-27: an engine process that stops without ending is replaced (wip/w9-xtc67, row 4-74 e)
 
 - What: the engine link (src/engine/engine_link.c: stuck_due(), stuck_check()) notes when it saw
