@@ -200,8 +200,8 @@
  * ends by itself is reaped 0.13 s after its channel's end with no core and
  * 1.14 to 1.27 s after it with a core or a core pipe; one that faulted with
  * the allocator's lock held never is (libxtc's crash handler allocates).
- * So a stopped engine process is replaced 20 s after its last message, and
- * one stopped in its crash handler 10 s after its fault. */
+ * Measured: a stopped engine process is gone 22 s after its last message
+ * (SIGKILL after SIGTERM's 2 s), one stopped in its handler 10 s after it. */
 #define ENGINE_STUCK_NS      (10LL * 1000 * 1000 * 1000)
 #define SHUTDOWN_FORCE_NS    (2LL * 1000 * 1000 * 1000)
 /* The listener's drain of the request procs, then of the ones it had to

@@ -180,7 +180,12 @@ template; davros replaces it at load with the model card's.
   (`davros-cuda.so`): the same models as Vulkan, cuBLAS for
   batched steps, and `--cpu-moe`
 - `--isolate-engine` (Linux, FreeBSD, illumos, Windows) runs the whole engine in a child process
-  that the server restarts after a driver crash, a hung step or a lost GPU, for every placement
+  that the server restarts after a driver crash, a hung step or a lost GPU, for every placement.
+  On Linux the server also ends an engine process that stops without ending (stopped, or
+  waiting in its crash handler after a fault inside the allocator) and starts the next one.
+  Without the option such a crash can leave the server itself stopped, answering nothing and
+  ignoring `SIGTERM`: run it under a service manager that checks `/health` and kills with
+  `SIGKILL`
 - OpenAI request options: `logprobs`/`top_logprobs`, `n` (`--max-n`), `logit_bias`,
   `min_tokens`, `stop_token_ids`, and on `/v1/completions` `echo` and token-id prompts
 - Tool calling (`tools`, `tool_choice`) in Hermes JSON (Qwen2.5/3), Qwen XML (Qwen3.5/3.6,
