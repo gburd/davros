@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-27. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-27: row 4-69's fix round after review (wip/w9-repack2)
+
+- A `--serve-model` model no longer reads the mapped files in before the primary's pools are
+  sized (review R1). served_model_load() ended with mapped_file_read_in(), which reads every
+  pending mapping; at start-up it runs (main.c's server_models) before api_engine_setup(), whose
+  engines_plan() and start_parallel() size the primary's KV pool from the free memory, and before
+  the next `--serve-model` model's context is sized. Now ApiContext.startup_sized is set by
+  api_engine_setup() just before its own read-in, and served_model_load() reads in only when it
+  is set: the start-up loads are covered by api_engine_setup()'s call, a model loaded while the
+  server runs by its own. An order, not a list of whose mappings: after start-up's call nothing
+  of start-up is pending, and loads are serial (the registry's write mutex). Test:
+  test_server_procs' served_model_read_in_order (a real served_model_load before
+  api_server_start, then one after); the reviewed order, a load that never reads in, and
+  api_engine_setup() without its read-in each fail one check of it (FreeBSD 15.2). Measured on
+  FreeBSD (7.5 GiB Q8_0 primary, room 15.3 GiB, `--parallel 4 --serve-model`): the wrong order
+  did not move kv_budget_tokens there (master 50768, the reviewed branch 50000: FreeBSD keeps
+  read-in pages in its count as inactive); the count that drops them is Windows's.
+
 ### 2026-12-27: FreeBSD, illumos and Windows take the repacked weight forms (wip/w9-repack, row 4-69)
 
 - What: memory/mapped_file.c answers two questions from one state instead of one:

@@ -6538,8 +6538,12 @@ TernaryError api_engine_setup(ApiContext *ctx) {
         if (pe == TN_OK) kv_events_setup(ctx);
         if (pe == TN_OK) kv_demote_setup(ctx);
     }
-    /* Everything start-up sizes from the free memory is sized. */
-    if (pe == TN_OK) mapped_file_read_in();
+    /* Everything start-up sizes from the free memory is sized: the mapped
+     * files are read in, the --serve-model models' too. */
+    if (pe == TN_OK) {
+        ctx->startup_sized = 1;
+        mapped_file_read_in();
+    }
     if (pe == TN_OK) {
         /* The startup probes (placement, the MoE split's groups, an
          * encoder's rounds) ran on the GPU and the SIMD pools: each

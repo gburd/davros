@@ -54,7 +54,11 @@
 #include "test_harness.h"
 #include "api/api_server.h"
 #include "api/debug_endpoints.h"
+#include "api/served_model.h"
+#include "math/simd_dispatch.h"
+#include "memory/mapped_file.h"
 #include "runtime/xtc_rt.h"
+#include "threading/thread_pool.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -189,6 +193,17 @@ static int g_no_request_template;
 static int g_max_conn, g_keepalive_s;
 static int g_auth_cors;
 
+/* Starts the server on CTX as it stands. */
+static void server_listen(void) {
+    /* xtc_net_listen refuses port 0 (no kernel-chosen port): try a few. */
+    TernaryError rc = TN_ERR_SOCKET_BIND;
+    for (int i = 0; i < 50 && rc != TN_OK; i++) {
+        g_port = 30000 + (int)((test_pid() * 7 + i * 131) % 20000);
+        rc = api_server_start(g_port, &CTX);
+    }
+    TEST_ASSERT(rc == TN_OK, "server starts");
+}
+
 static void server_up(int64_t drain_ns, int queue) {
     api_context_init(&CTX, g_cfg, NULL, NULL, NULL, g_tok, NULL);
     CTX.server_config.allow_request_template = !g_no_request_template;
@@ -203,13 +218,7 @@ static void server_up(int64_t drain_ns, int queue) {
     }
     CTX.engine.run_exclusive = fake_exclusive;
     CTX.request_drain_ns = drain_ns;
-    /* xtc_net_listen refuses port 0 (no kernel-chosen port): try a few. */
-    TernaryError rc = TN_ERR_SOCKET_BIND;
-    for (int i = 0; i < 50 && rc != TN_OK; i++) {
-        g_port = 30000 + (int)((test_pid() * 7 + i * 131) % 20000);
-        rc = api_server_start(g_port, &CTX);
-    }
-    TEST_ASSERT(rc == TN_OK, "server starts");
+    server_listen();
 }
 
 static int dial(void) {
@@ -1003,6 +1012,58 @@ static void keep_alive_idle_gives_way(void) {
     g_max_conn = g_keepalive_s = 0;
 }
 
+/* A --serve-model model loads before the server starts (main.c's
+ * server_models), and the primary's pools are sized from the free memory
+ * after it: off Linux its file must still be unread then (reading a file
+ * in takes its pages off those systems' free counts). Start-up's own
+ * read-in covers it, and a model loaded while the server runs is read in
+ * by its own load. With a model only (DAVROS_TEST_MODEL or
+ * models/smollm2-q8_0.gguf). */
+static void served_model_read_in_order(void) {
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path || !*path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        printf("  (no model at %s; set DAVROS_TEST_MODEL) skipped\n", path);
+        return;
+    }
+    fclose(f);
+    tn_simd_init();
+    /* Room for the file whatever the host has free: the mapping is resident. */
+    setenv("DAVROS_TEST_FREE_RAM", "8589934592", 1);
+    ThreadPool *tp = threadpool_create(2);
+    api_context_init(&CTX, NULL, NULL, NULL, NULL, NULL, tp);
+    CTX.server_config.web_ui = WEBUI_MODE_OFF;
+    CTX.engine.run_exclusive = fake_exclusive;
+    /* The registry, as server_models sets it up (no budget). */
+    ModelLoaderOps ops = served_model_ops(&CTX);
+    const int reg = model_registry_init(&CTX.models, &ops, 0) == 0 &&
+                    xtc_gate_create(&CTX.models_gate) == XTC_OK &&
+                    xtc_notify_create(NULL, &CTX.models_note) == XTC_OK;
+    pthread_mutex_init(&CTX.models_mu, NULL);
+    CTX.models_on = 1;
+    char why[256] = "";
+    ModelLoadSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.name = "s";
+    TEST_ASSERT(reg && model_registry_load(&CTX.models, "s", path, &spec, MODEL_REG_PINNED, why,
+                                           sizeof(why)) == MODEL_REG_OK,
+                "a model loads before the server starts");
+#if !defined(__linux__)
+    TEST_ASSERT(mapped_file_hints_wanted(),
+                "its file is not read in before the primary's pools are sized");
+#endif
+    server_listen();
+    TEST_ASSERT(!mapped_file_hints_wanted(), "start-up's read-in covers its file");
+    spec.name = "t";
+    TEST_ASSERT(model_registry_load(&CTX.models, "t", path, &spec, 0, why, sizeof(why)) ==
+                MODEL_REG_OK, "a second model loads while the server runs");
+    TEST_ASSERT(!mapped_file_hints_wanted(), "a model loaded at run time is read in by its load");
+    api_server_stop(&CTX);
+    threadpool_destroy(tp);
+    unsetenv("DAVROS_TEST_FREE_RAM");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -1027,6 +1088,7 @@ int main(void) {
     RUN_TEST(keep_alive_idle_gives_way);
     RUN_TEST(request_framing);
     RUN_TEST(keep_alive_state_reset);
+    RUN_TEST(served_model_read_in_order);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

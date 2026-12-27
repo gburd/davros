@@ -828,7 +828,10 @@ static void *served_model_load(void *ud, const char *path, const ModelLoadSpec *
     }
     m->bytes = *bytes;
     atomic_fetch_add(&ctx->models_kv_bytes, (long long)m->kv_bytes);
-    mapped_file_read_in();   /* this model's context and placement are sized */
+    /* This model's context and placement are sized. A --serve-model model
+     * loads before the primary's pools and the next such model are: its
+     * files wait for api_engine_setup's read-in. */
+    if (ctx->startup_sized) mapped_file_read_in();
     return m;
 }
 

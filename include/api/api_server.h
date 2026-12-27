@@ -308,6 +308,11 @@ typedef struct {
      * primary); the server frees it at shutdown. */
     ModelRegistry    models;
     int              models_on;
+    /* 1 once api_engine_setup has sized everything start-up sizes from the
+     * free memory and read the mapped files in. A model loaded before that
+     * (--serve-model) leaves its files to that read-in; one loaded after
+     * reads its own in (served_model_load). */
+    int              startup_sized;
     char            *models_dir;      /* --models-dir: loads by name read DIR/<name>.gguf */
     atomic_llong     models_kv_bytes; /* the loaded served models' host KV (served_model.c) */
     /* The primary's file and GGUF metadata (main.c; NULL for a Hugging
