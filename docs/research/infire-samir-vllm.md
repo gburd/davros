@@ -64,9 +64,11 @@ one row a running request plus its draft rows, but the count is not bounded by `
 a step with no `want` list wants every row (the start-up probes), `echo` with prompt logprobs
 wants every prompt row, and `tools/kl_divergence` wants all 512 rows of a step.  So the fix is
 Vulkan's: passes of 64 rows through a 64-row device buffer, with every case still served.
-That returns about 220 MiB of VRAM on a 1B model, which is F16 KV for about three more
-2048-token contexts.  samir-vllm sizes this buffer by requests, which is what showed
-the difference.
+By arithmetic that returns 219 MiB of VRAM for Llama 3.2 1B and 260 MiB for Qwen2.5 (448 fewer
+rows), the first being F16 KV for about three more 2048-token contexts.  davros's own
+measurement agrees: on a T4, raising the row limit from 256 to 512 cost Qwen2.5-7B 220 MiB
+([report](../reports/serve-t4-batch-2026-12-04.md)), of which 256 more rows of logits are 148.
+samir-vllm sizes this buffer by requests, which is what showed the difference.
 
 ### 1.3 Admission that knows a new request will share blocks (row 3-163, stage 3.3)
 
