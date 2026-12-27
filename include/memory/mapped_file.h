@@ -25,9 +25,14 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path);
  * have been converted into an engine-owned buffer (I2_S repack, embedding
  * conversion). The mapping stays valid — a later read refaults from the file —
  * so this only lowers RSS (the file is mapped with MAP_POPULATE). Partial pages
- * at either end are kept. Linux, FreeBSD and illumos; a no-op elsewhere.
+ * at either end are kept. Linux, FreeBSD and illumos; elsewhere (Windows,
+ * macOS) the pages stay until the system trims them, and the call only
+ * keeps a later mapped_file_read_in from reading the range in.
  */
 void mapped_file_release(const void *p, size_t n);
+
+/** Whether mapped_file_release gives the pages back here (the list above). */
+int mapped_file_release_drops(void);
 
 /**
  * The unit in which the OS reads a populated mapping's pages back after an
@@ -92,7 +97,7 @@ int mapped_file_hints_wanted(void);
  * hints stay on. Nothing to do on Linux. Any thread; calls may repeat or
  * overlap (a mapping one call is reading is left to that call), and a
  * mapping may be closed meanwhile: its close waits until the read has
- * stopped, at most one 64 KiB chunk later.
+ * stopped, at most a megabyte later.
  */
 #if defined(__linux__)
 static inline void mapped_file_read_in(void) {}
@@ -109,7 +114,9 @@ void mapped_file_read_in(void);
  * loaded, read back once) does not. Faults in any file count (a
  * --kv-disk-dir page read back too): a false alarm costs only the hints.
  * The first call only takes the count. Any thread; a no-op once hints are
- * on, and on Windows.
+ * on, and on Windows. On illumos it can never fire for a model on ZFS,
+ * whose faults the system does not count: there, as on Windows, a resident
+ * model that is evicted later stays without hints.
  */
 void mapped_file_fault_check(void);
 

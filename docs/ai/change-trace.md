@@ -76,6 +76,21 @@
   closes the file 40 times, clean under ThreadSanitizer on FreeBSD (gmake test-tsan
   TSAN_TESTS=test_mmap). With the wait removed that test dies on an unmapped page; with the
   released bit read outside the mutex ThreadSanitizer reports the race.
+- What the release gives back, said where it is used (review R5, R6, R10). Windows and macOS
+  keep a released range's pages (mapped_file_release's shortcut), so a repacked load there holds
+  the file's pages and the copies until the system trims the file's: Windows Server 2022,
+  TinyMixtral, peak working set 1347 MiB on master, 1618 MiB here (+271 MiB, the x8 copies).
+  The loader's comments now say so, mapped_file_release_drops() tells the KV rule (ex8_kv_ok)
+  that nothing comes back there, and Windows's read-in no longer prefetches the released
+  chunks: it asks PrefetchVirtualMemory for each run of unreleased chunks instead of the whole
+  view (test_mmap on Windows: the released half of a mapping takes its 32 faults after the
+  read-in). illumos has Windows's limit for the hints: mapped_file_fault_check() reads
+  getrusage's ru_majflt, and illumos counts no fault of a file mapped from ZFS there or in
+  /proc/self/usage (lixi: 512 MiB read from the disk, both unchanged; tmpfs counts), so a
+  resident model evicted later gets no hints back; the shortcut comment and the header name
+  it. Tried and left out: mincore() over the mapping each pass costs what the hint does.
+  Measured and proposed as a row, not made: VirtualUnlock in Windows's release takes the peak
+  to 1319 MiB at the same decode speed. The CHANGELOG entry for row 4-69 is 113 words.
 - Measured beside it, for the record: the Q4_K x8 experts trade decode for prefill on FreeBSD as
   on Linux. bench_pp TinyMixtral, the head against the head with the x8 experts never taken
   (GGUF rows, hints off in both), 6 rounds by turns, the same source built twice within 0.3%:

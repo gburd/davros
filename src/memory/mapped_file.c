@@ -163,7 +163,7 @@ static void hints_note_mapping(int fits, int populated) {
  * the open then counts it as not read in, so the hints stay on for it.
  * g_pend_mu covers the table and the bitmaps, never the read itself: the
  * read-in marks an entry busy and reads it with the mutex released, taking
- * it a chunk at a time for the skip bit. A close of a busy entry asks the
+ * it once for each megabyte's skip bits. A close of a busy entry asks the
  * read to stop (closing) and waits on g_pend_cv until it has: no page of a
  * mapping is touched after its unmap, and no other open, close or release
  * waits for a read. */
@@ -258,20 +258,30 @@ static int pend_take(const char **base, size_t *size) {
     return i < g_pend_cap ? i : -1;
 }
 
-/* Whether the read of busy entry i goes on to chunk c: no when the chunk
- * was released (*skip), or when a close waits for the entry. */
-static int pend_chunk_wanted(int i, size_t c, int *skip) {
+/* The next chunks the read of busy entry i takes, from chunk c of nc on:
+ * *first is the first one not released and the result how many follow it
+ * unreleased, PEND_RUN at most; 0 when none is left or a close waits for
+ * the entry. */
+#define PEND_RUN 16
+static size_t pend_run(int i, size_t c, size_t nc, size_t *first) {
+    size_t run = 0;
     pthread_mutex_lock(&g_pend_mu);
-    const int go = !g_pend[i].closing;
-    *skip = (g_pend[i].skip[c / 8] >> (c % 8)) & 1;
+    const unsigned char *skip = g_pend[i].skip;
+    if (!g_pend[i].closing) {
+        while (c < nc && ((skip[c / 8] >> (c % 8)) & 1)) c++;
+        while (run < PEND_RUN && c + run < nc && !((skip[(c + run) / 8] >> ((c + run) % 8)) & 1))
+            run++;
+    }
     pthread_mutex_unlock(&g_pend_mu);
-    return go;
+    *first = c;
+    return run;
 }
 
 /* Reads one byte of each page of every pending mapping's chunks that were
  * not released: the OS reads the file in and enters the pages in the page
- * table, which is what Linux's MAP_POPULATE does inside mmap. The WILLNEED
- * advice (PrefetchVirtualMemory on Windows) is only advice. */
+ * table, which is what Linux's MAP_POPULATE does inside mmap. Windows is
+ * asked for each run of chunks first (PrefetchVirtualMemory: one read per
+ * run instead of one a page), never for a released chunk. */
 void mapped_file_read_in(void) {
     if (atomic_load(&g_pending) == 0) return;
 #if TN_WIN32
@@ -284,16 +294,16 @@ void mapped_file_read_in(void) {
     size_t n = 0;
     for (int i; (i = pend_take(&base, &n)) >= 0;) {
         volatile const unsigned char *p = (const unsigned char *)base;
-#if TN_WIN32
-        WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)base, n };
-        (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
-#endif
+        const size_t nc = (n + PEND_CHUNK - 1) / PEND_CHUNK;
         unsigned sum = 0;
-        int skip = 0;
-        for (size_t c = 0; c * PEND_CHUNK < n && pend_chunk_wanted(i, c, &skip); c++) {
-            if (skip) continue;
-            const size_t end = (c + 1) * PEND_CHUNK < n ? (c + 1) * PEND_CHUNK : n;
-            for (size_t o = c * PEND_CHUNK; o < end; o += pg) sum += p[o];
+        for (size_t c = 0, run; (run = pend_run(i, c, nc, &c)) > 0; c += run) {
+            const size_t lo = c * PEND_CHUNK;
+            const size_t hi = (c + run) * PEND_CHUNK < n ? (c + run) * PEND_CHUNK : n;
+#if TN_WIN32
+            WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)(base + lo), hi - lo };
+            (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+#endif
+            for (size_t o = lo; o < hi; o += pg) sum += p[o];
         }
         (void)sum;
         pthread_mutex_lock(&g_pend_mu);
@@ -567,6 +577,14 @@ int mapped_file_make_resident(const void *p, size_t n) {
 #endif
 }
 
+int mapped_file_release_drops(void) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 /* Every mapping mapped_file_open makes is PROT_READ and nothing in davros
  * makes one writable, so a released page holds no change of the process's
  * own: MS_INVALIDATE, which discards a MAP_PRIVATE page's changes, loses
@@ -618,9 +636,13 @@ size_t mapped_file_granule(void) {
 #endif
 }
 
-/* shortcut: nothing on Windows, so a resident model whose pages are evicted
- * later gets no hints there; add a hard-fault count when a Windows host
- * shows that case. */
+/* shortcut: nothing on Windows, and nothing that can fire on illumos, so a
+ * resident model whose pages are evicted later gets no hints there. illumos
+ * counts no fault of a file mapped from ZFS, in getrusage or in
+ * /proc/self/usage (lixi, 2026-12-27: 512 MiB read from the disk, both
+ * counters unchanged; on tmpfs both count). Add a hard-fault count when a
+ * Windows host shows that case; illumos needs another signal (mincore over
+ * the mapping costs what the hint does). */
 void mapped_file_fault_check(void) {
 #if TN_POSIX
     if (mapped_file_hints_wanted()) return;

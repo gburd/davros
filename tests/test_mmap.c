@@ -606,12 +606,19 @@ static void test_mmap_resident_win(void) {
     }
     TEST_ASSERT(many_ok && mapped_file_resident() && mapped_file_hints_wanted(),
                 "win: 70 more mappings are resident, the hints on until they are read in");
+    /* A range released before the read-in is not read in: the second half
+     * of the last one. */
+    const size_t half = sizeof(block) / 2;
+    if (many_ok) mapped_file_release((const char *)many[MANY_FILES - 1].data + half, half);
     mapped_file_read_in();
     TEST_ASSERT(!mapped_file_hints_wanted(), "win: and off once they are");
-    const long last = many_ok ? touch_faults_win(many[MANY_FILES - 1].data, sizeof(block)) : -1;
-    printf("  reading the last of 70 mappings (%zu pages): %ld faults\n", sizeof(block) / 4096,
-           last);
+    const long last = many_ok ? touch_faults_win(many[MANY_FILES - 1].data, half) : -1;
+    const long gone = many_ok
+        ? touch_faults_win((const char *)many[MANY_FILES - 1].data + half, half) : -1;
+    printf("  reading the last of 70 mappings: %ld faults in its first %zu pages, %ld in its "
+           "released half\n", last, half / 4096, gone);
     TEST_ASSERT(last >= 0 && last < 16, "win: the last of them was read in as the first");
+    TEST_ASSERT(gone >= 16, "win: a range released before the read-in is not read in");
     for (int i = 0; i < MANY_FILES; i++) {
         snprintf(name, sizeof(name), "tn_test_many_%02d.bin", i);
         mapped_file_close(&many[i]);
