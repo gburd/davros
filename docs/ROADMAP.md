@@ -1170,6 +1170,20 @@ to follow.
    sanitizer builds with ASLR off (proccontrol), which gcc's libasan needs there; the gcc14 build
    still stops at the link on `backtrace_symbols_fd` (libxtc report 65), and davros adds no
    `-lexecinfo`. FreeBSD has no dependable run of today's merges: its one host faults (4-68).)
+   (**2026-12-27**, row 4-74: davros pins libxtc v2026.12.26. Its configure no longer takes
+   the execinfo backtrace tier on the BSDs, so FreeBSD's ports gcc 14 links the sanitizer
+   builds (libxtc report 65): `gmake test CC=gcc14 CXX=g++14` builds all 174 test binaries,
+   none before, and 173 pass; `gmake debug` gives an ASan `./davros`. The one failure, with
+   gcc and with clang, is on the native AVX-512 build: eight checks that the loader repacks
+   Q8_0 rows, which it does not do off Linux (row 4-69, open); the AVX2-level build passes
+   all 175 runs. FreeBSD now runs on EC2 (15.2, two builds), since the LAN host is unsound.
+   The release also fixes two use-after-frees in libxtc's own wait records at a loop's
+   teardown, found from davros's report 67, and logs at debug level each proc it frees
+   that had not unwound; `e2e_engine_process` and `e2e_server_io` fail when an ordinary
+   drain prints that line. It costs 0.2% at 4 concurrent requests with `--isolate-engine`
+   and nothing measurable elsewhere. Still open on davros's side: a request waiting for a
+   restarted engine when the restart budget ends is cut with no answer (row 2-55b, libxtc
+   report 68).)
    (**2026-12-26**, row 4-63: `--isolate-engine` starts on FreeBSD. Its engine process runs
    `davros_main()` on a thread, and that function's frame was 4.67 MB (four model headers of
    1.5 MB each, by value), more than the 2 MB a thread gets there: the engine process died
