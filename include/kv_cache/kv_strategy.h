@@ -71,9 +71,10 @@ int kv_strategy_counts_mapped(void);
 /* What the OS's reclaim keeps free beside a working set, which the true room
  * leaves out (row 5-177): Linux's zone high watermarks with their largest
  * boost (/proc/zoneinfo, vm.watermark_boost_factor); FreeBSD's
- * vm.stats.vm.v_free_target; illumos's lotsfree; 512 MiB on Windows (the
- * step measured there, kv_strategy.c); 0 on macOS. DAVROS_TEST_RECLAIM
- * (bytes) stands in for it in tests. */
+ * vm.stats.vm.v_free_target and 256 MiB over it (a load that ends on the
+ * target has its file read again, kv_strategy.c); illumos's lotsfree; 512
+ * MiB on Windows (the step measured there); 0 on macOS.
+ * DAVROS_TEST_RECLAIM (bytes) stands in for it in tests. */
 tn_i64 kv_reclaim_reserve(void);
 /* kv_reclaim_reserve()'s figure from a /proc/zoneinfo stream: the zones'
  * high watermarks less the boost in force, times 1 + boost_factor / 10000,

@@ -779,6 +779,18 @@ static void test_strategy_count_holds_mapped(void) {
                  "Windows, illumos, macOS: the 60% share");
 #endif
   unsetenv("DAVROS_TEST_RECLAIM");
+#if defined(__FreeBSD__)
+  /* The reserve this host reads: the free target and 256 MiB over it. A
+   * context that leaves the target alone ends the load under it, and the
+   * file is read from disk again (2026-12-28: 5 of 16 starts). */
+  unsigned int target = 0;
+  size_t len = sizeof(target);
+  TEST_ASSERT(sysctlbyname("vm.stats.vm.v_free_target", &target, &len, NULL, 0) == 0 && target > 0,
+              "FreeBSD: vm.stats.vm.v_free_target reads");
+  TEST_ASSERT_EQ((long long)kv_reclaim_reserve(),
+                 (long long)target * (long long)sysconf(_SC_PAGESIZE) + 256 * (long long)mb,
+                 "FreeBSD: the reserve is the free target and 256 MiB over it");
+#endif
 }
 
 /* 4-75 on Windows and illumos: their free count drops a mapped file's pages

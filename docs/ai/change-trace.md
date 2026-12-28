@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-28: FreeBSD's KV reserve stands 256 MiB over the free target (row 4-75, fix round)
+
+- The review of f72d2a41 ran a second run of a 7723 MiB model in a 12950 MiB room six times: three
+  read the whole file again. Reproduced with a 10-a-second sample of the vm counters: with
+  `vm.stats.vm.v_free_target` alone as the reserve 5 of 16 starts read 7092 to 7187 MiB again (59 to
+  61 s). The sizer left the target exactly; the process then took page tables, pv entries (up to
+  40 MiB) and its own buffers, and the count held a few inactive pages that are not the model's:
+  the least free memory of a start was 49 to 162 MiB under the reserve (32 starts with 128 MiB or
+  more over the target, none of which read more than 6 MiB). Under the target the page daemon
+  freed the model's pages just ahead of the read-in (mincore of the file through three such
+  starts: 20 to 141 MiB of it out of memory at any time, the gap walking the length of the file).
+- `KV_BSD_MARGIN` (src/kv_cache/kv_strategy.c): `kv_reclaim_reserve()` is the target and 256 MiB
+  on FreeBSD. The cliff: 64 MiB over the target 3 of 7 starts read 100 to 378 MiB; 128, 192 and
+  256 MiB none of 32 read more than 6. A constant from one host and model (a shortcut, as
+  `KV_WIN_RESERVE` is). Cost: 2340 positions of that model's context (about 25000 for 27400).
+- Not answered by a margin, and not measured here: a room made mostly of OTHER files' inactive
+  pages, where the KV cache can only be had through the page daemon and its queue order decides
+  whose pages go.
+- tests/test_kv_cache.c: the reserve FreeBSD reads is the target and 256 MiB (fails with the margin
+  off; the other three FreeBSD binaries pass either way).
+
 ### 2026-12-28: Windows's and illumos's KV sizer leaves out the bytes not read in yet (row 4-75)
 
 - Their free counts drop a mapped file's pages as they are read (the probe of the entry below), and

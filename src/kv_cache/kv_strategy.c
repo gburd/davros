@@ -404,6 +404,23 @@ tn_i64 kv_reclaim_reserve_read(FILE *zoneinfo, long page_size, long long boost_f
  * measured or the system figure behind it is found. */
 #define KV_WIN_RESERVE ((tn_i64)512 << 20)
 
+/* What a KV cache must leave above FreeBSD's free target. A context sized
+ * to leave exactly the target has the load end under it: the process takes
+ * page tables, pv entries and its own buffers after the sizer has run, and
+ * the count holds a few inactive pages that are not the model's. The page
+ * daemon then frees the oldest inactive pages, which are the model's, just
+ * ahead of the read-in, and the file is read from disk again, whole. On a
+ * 32 GiB FreeBSD 15.2 host (2026-12-28, a 7723 MiB model whose pages were
+ * inactive, 12250 and 12950 MiB of room) the least free memory of a start
+ * was 49 to 162 MiB under what the sizer had left. With the target alone
+ * 5 of 16 starts read 7092 to 7187 MiB again in 59 to 61 s; with 64 MiB
+ * over it 3 of 7 read 100 to 378 MiB; with 128, 192 or 256 none of 32
+ * read more than 6. shortcut: a constant from that one
+ * host and model, twice its first clean step; page tables and pv entries
+ * grow with the context and the model (up to 40 MiB there): upgrade to a
+ * term in them when a larger host is measured. */
+#define KV_BSD_MARGIN ((tn_i64)256 << 20)
+
 #if defined(__sun)
 /* illumos's page scanner runs while fewer than lotsfree pages are free
  * (kstat unix:0:system_pages:lotsfree, 1/64 of memory by default), and the
@@ -434,13 +451,13 @@ tn_i64 kv_reclaim_reserve(void) {
 #elif defined(__FreeBSD__)
   /* The page daemon frees inactive pages, a mapped model's among them,
    * while fewer than v_free_target pages are free; the count holds those
-   * free pages too. */
+   * free pages too. KV_BSD_MARGIN keeps the load off that line. */
   const char *fake = getenv("DAVROS_TEST_RECLAIM");
   if (fake && *fake) return (tn_i64)atoll(fake);
   unsigned int pages = 0;
   size_t len = sizeof(pages);
   if (sysctlbyname("vm.stats.vm.v_free_target", &pages, &len, NULL, 0) != 0) return 0;
-  return (tn_i64)pages * (tn_i64)sysconf(_SC_PAGESIZE);
+  return (tn_i64)pages * (tn_i64)sysconf(_SC_PAGESIZE) + KV_BSD_MARGIN;
 #else
   const char *fake = getenv("DAVROS_TEST_RECLAIM");
   if (fake && *fake) return (tn_i64)atoll(fake);
