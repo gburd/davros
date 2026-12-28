@@ -29,13 +29,19 @@
 #endif
 #include <stdatomic.h>
 
-/* Whether tn_get_free_ram() counts a mapped file's resident pages as free:
- * Linux's MemAvailable and a cgroup's room count all file pages
- * reclaimable (2026-12-06: Gemma 4 31B's mapped rows, 11 GB resident, sat
- * inside an 11.8 GB MemAvailable). shortcut: Linux only, as no other
- * platform's free count has been measured with a model mapped; measure
- * FreeBSD's inactive pages and macOS's before turning it on there. */
-#if defined(__linux__)
+/* Whether tn_get_free_ram() goes on counting a mapped file's pages as free
+ * once the process has read them. Linux's MemAvailable and a cgroup's room
+ * count all file pages reclaimable (2026-12-06: Gemma 4 31B's mapped rows,
+ * 11 GB resident, sat inside an 11.8 GB MemAvailable), and FreeBSD's count
+ * holds them on the inactive queue (2026-12-27, UFS and ZFS: a 6144 MiB
+ * mapping read in whole took 223 and 273 MiB off it). Windows's available
+ * count and illumos's _SC_AVPHYS_PAGES fall by the file as it is read (4098
+ * of 4096 MiB, 3080 of 3072), so once mapped_file_read_in() has run they
+ * need no term. shortcut: before the read-in those two still hold what it
+ * will take and nothing comes off, upgrade when mapped_file reports the
+ * bytes of the mappings not read in yet; macOS's count has not been
+ * measured with a model mapped, measure it before turning it on there. */
+#if defined(__linux__) || defined(__FreeBSD__)
 #define KV_FREE_COUNTS_MAPPED 1
 #else
 #define KV_FREE_COUNTS_MAPPED 0
@@ -266,7 +272,11 @@ void kv_strategy_add_mapped(tn_i64 bytes) { atomic_fetch_add(&g_w_mapped, bytes)
 
 tn_i64 kv_strategy_mapped(void) { return atomic_load(&g_w_mapped); }
 
-int kv_strategy_counts_mapped(void) { return KV_FREE_COUNTS_MAPPED; }
+int kv_strategy_counts_mapped(void) {
+  const char *fake = getenv("DAVROS_TEST_COUNTS_MAPPED");   /* 0 or 1, in tests */
+  if (fake && *fake) return atoi(fake) != 0;
+  return KV_FREE_COUNTS_MAPPED;
+}
 
 void kv_strategy_set_options(const KVStrategyOptions *opt) {
   if (opt) g_kv_opts = *opt;
@@ -384,9 +394,18 @@ tn_i64 kv_reclaim_reserve(void) {
 #if defined(__linux__)
   const tn_i64 r = reclaim_reserve();
   return r > 0 ? r : 0;
+#elif defined(__FreeBSD__)
+  /* The page daemon frees inactive pages, a mapped model's among them,
+   * while fewer than v_free_target pages are free; the count holds those
+   * free pages too. */
+  const char *fake = getenv("DAVROS_TEST_RECLAIM");
+  if (fake && *fake) return (tn_i64)atoll(fake);
+  unsigned int pages = 0;
+  size_t len = sizeof(pages);
+  if (sysctlbyname("vm.stats.vm.v_free_target", &pages, &len, NULL, 0) != 0) return 0;
+  return (tn_i64)pages * (tn_i64)sysconf(_SC_PAGESIZE);
 #else
-  /* FreeBSD, illumos, macOS, Windows: not measured, and the true room is
-   * not applied there (KV_FREE_COUNTS_MAPPED). */
+  /* illumos, macOS, Windows: not measured. */
   return 0;
 #endif
 }
@@ -395,21 +414,15 @@ tn_i64 kv_reclaim_reserve(void) {
  * token reads (counted free, though the cache could take them only by
  * evicting them; 5-161), the largest forward pass's scratch
  * (spec_batch_scratch_bytes at --parallel-batch rows), and what reclaim
- * keeps free (reclaim_reserve). Linux only (KV_FREE_COUNTS_MAPPED): on
- * FreeBSD, illumos, macOS and Windows the free counts have not been
- * measured with a model mapped, so each term there is 0 and the bound is
- * not applied (-1). */
+ * keeps free (reclaim_reserve). Only where the free count holds the mapped
+ * weights (kv_strategy_counts_mapped): elsewhere the bound is not applied
+ * (-1). */
 static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram, tn_i64 mapped) {
-#if KV_FREE_COUNTS_MAPPED
-  if (free_ram < 0) return -1;
+  if (!kv_strategy_counts_mapped() || free_ram < 0) return -1;
   const int rows = g_kv_opts.pass_rows > 0 ? g_kv_opts.pass_rows : 128;
   tn_i64 room = free_ram - mapped - (tn_i64)spec_batch_scratch_bytes(cfg, mc, rows) -
                 kv_reclaim_reserve();
   return room > 0 ? room : 0;
-#else
-  (void)cfg; (void)mc; (void)free_ram; (void)mapped;
-  return -1;
-#endif
 }
 
 /* The positions the KV budget holds: --kv-ram-fraction of free_ram (or of

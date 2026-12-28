@@ -1,8 +1,43 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-27. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-28: FreeBSD's KV sizer leaves the mapped weights and the free target out (row 4-75)
+
+- true_room() in src/kv_cache/kv_strategy.c (free count less the mapped weights a token reads,
+  the largest pass's scratch and the reclaim reserve) applied on Linux only. It now applies on
+  FreeBSD too: KV_FREE_COUNTS_MAPPED is 1 there, kv_strategy_counts_mapped() says so (the loader
+  then publishes its mapped bytes on FreeBSD, and its repack rule, ex8_kv_ok, sees them; the
+  loader's three cases for that rule in test_gguf_loader_checks are still built for Linux only),
+  and kv_reclaim_reserve() returns vm.stats.vm.v_free_target on FreeBSD (the free pages the page
+  daemon restores by freeing inactive pages, a mapped model's among them). true_room() reads the
+  one switch through kv_strategy_counts_mapped(); DAVROS_TEST_COUNTS_MAPPED (0 or 1) stands in
+  for the platform in tests, as DAVROS_TEST_RECLAIM does for the reserve.
+- Why FreeBSD and not Windows or illumos, measured with one probe (a mapping read in whole, the
+  platform's count before and after; 2026-12-27): FreeBSD's free + inactive + laundry keeps the
+  file (223 of 6144 MiB off on ZFS, 273 on UFS, 0 on a second run), Linux's MemAvailable keeps
+  it (64 of 6144), Windows's available count and illumos's _SC_AVPHYS_PAGES drop it as it is
+  read (4098 of 4096 MiB; 3080 of 3072). There the count is wrong only between a load and
+  start-up's read-in, by the bytes not read in yet: not in this commit (the shortcut is named at
+  the macro). macOS: not run.
+- Measured (FreeBSD 15.2, c7i.4xlarge, Qwen2.5-7B Q8_0, its pages in memory from an earlier run,
+  13 GB free, a CLI load): master 1024 tokens (Sliding Window I4); the fix round's head 32768
+  tokens with 1354 MiB read back from disk (12 s, one run); this commit 26869 tokens, 6 MiB,
+  3 s, the file's 7186 MiB still inactive at the end. A first run (the file never read): 26982
+  tokens and one read of the file (7736 MiB, 62 s) against 32768 and 13550 MiB (108 s). The
+  reserve alone: the mapped term without it sized 32768 tokens at 13 GB free and read 7183 MiB
+  back (60 s); at 12.2 GB free 26710 and 26757 tokens with 7109 and 7155 MiB read back (60 s),
+  against 20532 and 20538 tokens, 5 and 6 MiB, 3 s with it.
+- Not fixed here (row 3-168): a `--parallel` server holds the run state's own context and a
+  pool floored at one whole context (http_server.c start_parallel), and off Linux both are
+  zeroed, so committed, at start-up (tn_aligned_calloc). With 15.3 GB free that model wants
+  17.6 GB: the pool was 55056 tokens and is now 32768, the floor, and the file is read again
+  either way (63 s, 61 s).
+- Test: test_kv_cache's test_strategy_count_holds_mapped (the server's numbers: a 9690 MiB
+  count, 7723 MiB mapped), on every platform through DAVROS_TEST_COUNTS_MAPPED, and the
+  platform's own rule.
 
 ### 2026-12-27: row 4-69's fix round after review (wip/w9-repack2)
 

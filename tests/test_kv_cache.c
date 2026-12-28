@@ -713,6 +713,73 @@ static void test_strategy_true_room_terms(void) {
   unsetenv("DAVROS_TEST_RECLAIM");
 }
 
+/* 4-75: the bound is applied where the free count goes on holding a mapped
+ * file's pages once they are read (Linux, FreeBSD; DAVROS_TEST_COUNTS_MAPPED
+ * stands in for the platform) and nowhere else. Qwen2.5-7B Q8_0 on a 32 GiB
+ * FreeBSD host (2026-12-27): the server's pool was sized at a count of 9690
+ * MiB with the model's 7723 MiB mapped and inactive inside it; 60% of the
+ * count (5814 MiB, 53157 positions) was past the 1940 MiB the file leaves,
+ * FreeBSD freed the file's pages for the pool and start-up read 7255 MiB
+ * back from disk. */
+static void test_strategy_count_holds_mapped(void) {
+  Config q7 = {.dim = 3584, .hidden_dim = 18944, .n_layers = 28, .n_heads = 28,
+               .n_kv_heads = 4, .vocab_size = 152064, .seq_len = 32768};
+  Config small = {.dim = 576, .hidden_dim = 1536, .n_layers = 30, .n_heads = 9,
+                  .n_kv_heads = 3, .vocab_size = 49152, .seq_len = 8192};
+  const tn_i64 mb = (tn_i64)1 << 20;
+  const tn_i64 F = 9690 * mb, M = 7723 * mb;
+  const tn_i64 per = kv_strategy_bytes_per_token(&q7, NULL);
+  const tn_i64 cap = (tn_i64)((double)F * (double)KV_DEFAULT_RAM_FRACTION) / per;
+  TEST_ASSERT(kv_strategy_mapped() == 0, "no weights published in this test");
+  setenv("DAVROS_TEST_RECLAIM", "702545920", 1);   /* 670 MiB: FreeBSD's v_free_target there */
+  /* The reserve is the platform's (0 where none is measured). */
+  const tn_i64 others = (tn_i64)spec_batch_scratch_bytes(&q7, NULL, 128) + kv_reclaim_reserve();
+
+  /* A count that holds the file: the pool is what the file leaves. */
+  setenv("DAVROS_TEST_COUNTS_MAPPED", "1", 1);
+  TEST_ASSERT(kv_strategy_counts_mapped() == 1, "count holds mapped pages: the loader publishes");
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, M),
+                 (long long)((F - M - others) / per),
+                 "count holds mapped pages: the pool is the room the file leaves");
+  TEST_ASSERT(kv_strategy_budget_tokens_w(&q7, NULL, F, M) < cap / 2,
+              "count holds mapped pages: far under the 60% share");
+  /* A small model in the same room, and the same model in a large one, are
+   * within the room: the 60% share to the token. */
+  const tn_i64 small_cap = (tn_i64)((double)F * (double)KV_DEFAULT_RAM_FRACTION) /
+                           kv_strategy_bytes_per_token(&small, NULL);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&small, NULL, F, 138 * mb),
+                 (long long)small_cap, "a 138 MiB model in that room: the 60% share");
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, 28000 * mb, M),
+                 (long long)((tn_i64)((double)(28000 * mb) * (double)KV_DEFAULT_RAM_FRACTION) /
+                             per),
+                 "the 7.7 GiB model in a 28 GiB room: the 60% share");
+  TEST_ASSERT(select_kv_strategy_w(&small, F, 138 * mb, NULL).max_seq_len ==
+                  select_kv_strategy_ex(&small, F, NULL, NULL).max_seq_len,
+              "a 138 MiB model in that room: its context as before");
+
+  /* A count that drops the file's pages as they are read: no bound. */
+  setenv("DAVROS_TEST_COUNTS_MAPPED", "0", 1);
+  TEST_ASSERT(kv_strategy_counts_mapped() == 0, "count drops read pages: nothing to publish");
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, M), (long long)cap,
+                 "count drops read pages: the 60% share, no term");
+
+  /* This platform's own rule. */
+  unsetenv("DAVROS_TEST_COUNTS_MAPPED");
+#if defined(__linux__) || defined(__FreeBSD__)
+  TEST_ASSERT(kv_strategy_counts_mapped() == 1, "Linux, FreeBSD: the count holds mapped pages");
+  TEST_ASSERT_EQ((long long)kv_reclaim_reserve(), 702545920LL,
+                 "Linux, FreeBSD: what reclaim keeps free comes off too");
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, M),
+                 (long long)((F - M - others) / per),
+                 "Linux, FreeBSD: the pool is the room the file leaves");
+#else
+  TEST_ASSERT(kv_strategy_counts_mapped() == 0, "Windows, illumos, macOS: no term");
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, M), (long long)cap,
+                 "Windows, illumos, macOS: the 60% share");
+#endif
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
 /* The reclaim reserve from a /proc/zoneinfo text: a zone's "high" line holds
  * the boost in force (arnold, 2026-12-11: Normal boost 43520 of high 92344
  * pages), which comes off before the boost factor scales the watermark.
@@ -772,6 +839,7 @@ int main(void) {
   RUN_TEST(test_strategy_moe_head_dim_safety_cap);
   RUN_TEST(test_strategy_mapped_weights);
   RUN_TEST(test_strategy_true_room_terms);
+  RUN_TEST(test_strategy_count_holds_mapped);
   RUN_TEST(test_reclaim_reserve_parse);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);
