@@ -61,6 +61,9 @@
 #if TN_POSIX
 #include <unistd.h>
 #include <sys/wait.h>
+#if defined(__FreeBSD__)
+#include <sys/mman.h>
+#endif
 #else
 #include <io.h>
 #endif
@@ -5145,6 +5148,24 @@ static void test_bf16_projections_zero_copy(void) {
     unload(&L, h);
 }
 
+#if defined(__FreeBSD__)
+/* resident_pages() below, from mincore(): with vm.mincore_mapped at its
+ * default of 1 it reports the pages this process's page table maps. */
+static long resident_pages(const void *p, size_t n) {
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t lo = ((uintptr_t)p + pg - 1) / pg, hi = ((uintptr_t)p + n) / pg;
+    if (hi <= lo) return 0;
+    char *vec = (char *)malloc(hi - lo);
+    long in = -1;
+    if (vec && mincore((const void *)(lo * pg), (hi - lo) * pg, vec) == 0) {
+        in = 0;
+        for (uintptr_t v = 0; v < hi - lo; v++) in += (vec[v] & MINCORE_INCORE) != 0;
+    }
+    free(vec);
+    return in;
+}
+#endif
+
 #if defined(__linux__)
 /* Resident whole pages inside [p, p + n) in this process's page table
  * (pagemap's present bit): mincore would also count the file's page-cache
@@ -5168,7 +5189,9 @@ static long resident_pages(const void *p, size_t n) {
     fclose(f);
     return in;
 }
+#endif
 
+#if defined(__linux__) || defined(__FreeBSD__)
 /* 5-161: the loader tells the KV sizer the file bytes a token reads from
  * the mapping (the true room leaves them out). The rows load publishes the
  * x8 load's mapped bytes plus the four projections the x8 load copied and
@@ -5211,7 +5234,14 @@ static void x8_kv_count_child(void) {
     loaded_model_free(&M);
     unsetenv("DAVROS_TEST_GRANULE");
     printf("  mapped at a 2 MiB granule: x8 %lld\n", x8_gr);
+#if defined(__linux__)
     TEST_ASSERT(x8_gr == 2097152, "tensors that share a granule count it once");
+#else
+    /* The granules come from the table of mappings, which only Linux keeps
+     * (mapped_file_offset): elsewhere the count is the tensors' bytes
+     * whatever the granule, and FreeBSD's own is one page. */
+    TEST_ASSERT(x8_gr == x8_mapped, "no table of mappings: the count is the tensors' bytes");
+#endif
 }
 
 /* Row 5-255: the x8 expert repack's KV rule (gguf_loader.c ex8_kv_ok). A
@@ -5447,6 +5477,23 @@ static void r16_kv_rule_child(void) {
     TEST_ASSERT(ex8_load(8 * gib + need / 2, 0, 0, out, sizeof(out)) == rows &&
                     strstr(out, "the trained context would no longer fit"),
                 "r16: the copies would leave a sliding window of 1024: GGUF rows kept");
+#if defined(__FreeBSD__)
+    /* Linux keeps a mapping resident in 2 MiB granules, and this fixture's
+     * rows share one with tensors that stay: releasing them gives nothing
+     * back, the copies cost their bytes and the rule decides (the cases
+     * below). FreeBSD gives back each page a release drops, and its loader
+     * counts the released rows as given back to the byte: the copies
+     * replace the rows, the sizing after the load is the sizing before it,
+     * and the rule has nothing to refuse. Each of those rooms takes the
+     * form and prints no cut. */
+    static const long long pos[4] = { 40000 + 1, 50000, 32768 + 1, 4 * 65536 + 1 };
+    for (int i = 0; i < 4; i++) {
+        kv_strategy_set_slots(i == 3 ? 4 : 1);
+        TEST_ASSERT(ex8_load(16 * gib, pos[i], 0, out, sizeof(out)) == r16 &&
+                        !strstr(out, " form: max context ") && !strstr(out, "rows kept"),
+                    "r16: the copies give back the rows they replace: R16, nothing cut");
+    }
+#else
     KVStrategyOptions ko = { 40000, 0.0f, KV_TYPE_F32, NULL, 0 };
     kv_strategy_set_options(&ko);
     TEST_ASSERT(ex8_load(16 * gib, 40000 + 1, 0, out, sizeof(out)) == rows &&
@@ -5468,6 +5515,7 @@ static void r16_kv_rule_child(void) {
     TEST_ASSERT(ex8_load(16 * gib, 4 * 40000 + 1, 0, out, sizeof(out)) == rows &&
                     strstr(out, "the --ctx-size x --parallel asked would no longer fit"),
                 "r16: --ctx-size 40000 --parallel 4 fit only without the copies: GGUF rows kept");
+#endif
     kv_strategy_set_options(NULL);
     kv_strategy_set_slots(1);
     TEST_ASSERT(ex8_load(16 * gib, 50000, 1, out, sizeof(out)) == rows &&
@@ -10725,7 +10773,7 @@ int main(void) {
      * through load_gguf_model(). */
     RUN_TEST(test_repack_follows_read_in);
     RUN_TEST(test_q8_0_projections_r16);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__FreeBSD__)
     RUN_TEST(test_q4k_x8_releases_file_pages);
     RUN_TEST(test_x8_experts_kv_rule);
     RUN_TEST(test_r16_kv_rule);
