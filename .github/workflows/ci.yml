@@ -183,6 +183,9 @@ jobs:
       - name: Layer split over RPC (a killed worker fails the run)
         run: tests/e2e_remote_layers.sh models/smollm2-q8_0.gguf
 
+      - name: Long-context retrieval (a code planted in 4704 tokens, on the CPU's block pool)
+        run: tests/e2e_long_context.sh models/smollm2-q8_0.gguf
+
   vulkan-llvmpipe:
     name: Vulkan backend on llvmpipe (shaders vs the CPU forward)
     runs-on: ubuntu-24.04

@@ -1,6 +1,45 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
+> Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
+> the Project Zero names.
+
+### 2026-12-28: a long-context retrieval check, the gate for attention and KV changes (row 1-130)
+
+- `tests/e2e_long_context.sh <model> [server flags]` (E2E_DEVICE picks the device, as in
+  e2e_prompt_cache_device.sh). A prompt of 4704 token ids (294 KV blocks of 16 positions, 37
+  prompt steps of 128 rows on the CPU, 10 of 512 on a device part) of filler with one six-digit
+  code in it; the prompt ends by asking for the code and the greedy reply must start with it.
+  (The step counts are the prompt's length over the rows a step takes, not a measurement.)
+  Six requests, each with its own code: an early block, across positions 1023/1024, 2047/2048,
+  3071/3072 and 4095/4096 (the last two requests at once, so their blocks interleave in the
+  pool) and the last blocks before the question; on a server that drafts (a device part's
+  default) one more with `"speculative": false`, whose decode steps are one row. The short
+  golden prompt is its first check. No reference engine. Model: SmolLM2-135M Q8_0, the file
+  every e2e already uses (of the matrix's models it, its F16 file, Qwen2.5-0.5B, Llama-3.2-1B
+  and SmolLM2-1.7B answered a chat form of the question at about 800, 2400 and 4700 prompt
+  tokens with the code early, in the middle and late, 9 of 9 each on the CPU; Qwen3-0.6B
+  spent the reply in its think block, 0 of 9).
+- Why: the golden prompt and 512-token KL chunks read a few blocks. Planted (never committed):
+  entry 128 of a sequence's block table read as the next block in decode steps only. The golden
+  prompt still passes under every plant (and golden_regression, 29 of 29, under the CPU's);
+  this script fails a request whose code crosses blocks 127 and 128, on every path: the CPU's
+  block pool (attention_forward's reads),
+  `--device vulkan` on llvmpipe and on a Tesla T4 and `--device cuda` on a T4 (the table
+  stage_tables writes for a step whose rows all want logits), the two-part pipeline
+  (`--gpu-layers 10 --placement layers`, the plant in the CPU part's reads or in the GPU
+  part's table), and tensor parallel over two T4s (the table of both ranks, or of rank 1).
+- What a leg can see depends on where the model copies. Of SmolLM2-135M's 30 layers a
+  pipeline split at 12 GPU layers survives a wrong table in the CPU part (layers 0 to 17) and a
+  split at 8 one in the GPU part (layers 22 to 29); 10 fails for either, so the copying is in
+  layers 18 to 21 (inferred from eight llvmpipe runs at 4, 8, 10 and 12 GPU layers, each
+  plant once; the three CUDA pipeline runs at 10 agree). Under tensor parallel rank 0 holds one
+  of its three KV heads and its wrong table alone is survived (the code's least
+  log-probability falls from -0.03 to -0.30). Four ranks are refused for this model (3 KV
+  heads). The script's header says so.
+- Listed in .github/workflows/ci.yml beside the other e2e scripts (the CPU leg). Runs on
+  FreeBSD 15.2 and illumos (the CPU leg, clean and under the plant); not yet run under Git Bash.
+
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
