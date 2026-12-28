@@ -4,6 +4,25 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-28: a reserve that cannot be read says so; each platform's read has a check (row 4-75)
+
+- `kv_reclaim_reserve()` gave 0 without a word when its read failed, and every test set
+  `DAVROS_TEST_RECLAIM`, so none saw the platform's own read: with FreeBSD's sysctl name misspelt
+  (the review's plant RS) all tests passed while a start read 12950 MiB of its model again.
+- src/kv_cache/kv_strategy.c: one seam (`DAVROS_TEST_RECLAIM`; a negative value is a read that
+  fails) over one platform read, `reclaim_reserve_host()`. A failed read (Linux: /proc/zoneinfo
+  does not open; FreeBSD: the sysctl fails or gives 0; illumos: no lotsfree) gives no reserve and
+  one line on stderr, the first time in a process: "Warning: cannot read <what>: the KV cache is
+  sized without the memory the system keeps free, ...". `kv_mapped_cap()` says the same of
+  kern.proc.vmmap ("... the context may come out smaller than the room allows").
+- tests/test_kv_cache.c `test_reclaim_reserve_host`: the reserve with no variable set is over 256
+  MiB on FreeBSD, not 0 on Linux (where /proc/zoneinfo opens) and illumos, 512 MiB on Windows; a
+  failed read gives 0 and the line once; FreeBSD's vmmap line once. Plants: RS fails 3 checks on
+  FreeBSD, LZ (Linux's read gives 0) 1, SK (illumos's kstat name misspelt) 3, no line printed 2
+  on FreeBSD and 1 on Linux, printed every time 3.
+- The product (FreeBSD, one load): 0 such lines on the clean tree, 1 under RS. Linux: 12 load
+  signatures the same as master's, 0 warning lines.
+
 ### 2026-12-28: FreeBSD's mapped term is bounded by what the count holds (row 4-75, fix round)
 
 - FreeBSD's count is free + inactive + laundry. A file's ACTIVE pages are in none of the three, so

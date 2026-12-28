@@ -353,8 +353,6 @@ tn_i64 kv_strategy_bytes_per_token(const Config *cfg, const MoEConfig *mc) {
  * counts it free, but a KV cache that takes it evicts the weights (row
  * 5-177: 213 MiB on a 30.8 GiB c7i). -1 when it cannot be read. */
 static tn_i64 reclaim_reserve(void) {
-  const char *fake = getenv("DAVROS_TEST_RECLAIM");   /* bytes, in tests */
-  if (fake && *fake) return (tn_i64)atoll(fake);
   static atomic_llong cached = -2;
   long long v = atomic_load(&cached);
   if (v != -2) return (tn_i64)v;
@@ -444,32 +442,57 @@ static tn_i64 sun_lotsfree(void) {
 }
 #endif
 
-tn_i64 kv_reclaim_reserve(void) {
+/* Says on stderr, the first time in a process (*said), that a figure the
+ * true room needs cannot be read from `what`, and what the sizer does
+ * without it. Such a failure used to be silent: with FreeBSD's free target
+ * unread a start read 12950 MiB of its model from disk again in 104 s and
+ * nothing said why. */
+static void room_unread(atomic_int *said, const char *what, const char *then) {
+  if (atomic_exchange(said, 1)) return;
+  fprintf(stderr, "Warning: cannot read %s: %s\n", what, then);
+}
+
+/* The platform's own read: bytes, 0 where none is measured (macOS), -1
+ * when the read fails. */
+static tn_i64 reclaim_reserve_host(const char **what) {
 #if defined(__linux__)
-  const tn_i64 r = reclaim_reserve();
-  return r > 0 ? r : 0;
+  *what = "/proc/zoneinfo";
+  return reclaim_reserve();
 #elif defined(__FreeBSD__)
   /* The page daemon frees inactive pages, a mapped model's among them,
    * while fewer than v_free_target pages are free; the count holds those
    * free pages too. KV_BSD_MARGIN keeps the load off that line. */
-  const char *fake = getenv("DAVROS_TEST_RECLAIM");
-  if (fake && *fake) return (tn_i64)atoll(fake);
   unsigned int pages = 0;
   size_t len = sizeof(pages);
-  if (sysctlbyname("vm.stats.vm.v_free_target", &pages, &len, NULL, 0) != 0) return 0;
+  *what = "vm.stats.vm.v_free_target";
+  if (sysctlbyname(*what, &pages, &len, NULL, 0) != 0 || pages == 0) return -1;
   return (tn_i64)pages * (tn_i64)sysconf(_SC_PAGESIZE) + KV_BSD_MARGIN;
-#else
-  const char *fake = getenv("DAVROS_TEST_RECLAIM");
-  if (fake && *fake) return (tn_i64)atoll(fake);
-#if TN_WIN32
+#elif TN_WIN32
+  *what = "";
   return KV_WIN_RESERVE;
 #elif defined(__sun)
-  return sun_lotsfree();
+  *what = "kstat unix:0:system_pages:lotsfree";
+  const tn_i64 lotsfree = sun_lotsfree();
+  return lotsfree > 0 ? lotsfree : -1;
 #else
   /* macOS: not measured. */
+  *what = "";
   return 0;
 #endif
-#endif
+}
+
+tn_i64 kv_reclaim_reserve(void) {
+  /* DAVROS_TEST_RECLAIM: bytes in the host's place; negative, a read that
+   * fails. */
+  const char *fake = getenv("DAVROS_TEST_RECLAIM");
+  const char *what = "the reclaim reserve";
+  const tn_i64 r = fake && *fake ? (tn_i64)atoll(fake) : reclaim_reserve_host(&what);
+  if (r >= 0) return r;
+  static atomic_int said;
+  room_unread(&said, what, "the KV cache is sized without the memory the system keeps free, "
+              "and a context that fills the room may have the model read from disk again (a "
+              "smaller --ctx-size or --kv-ram-fraction avoids it)");
+  return 0;
 }
 
 /* Where the free count stops counting a mapped file's pages as they are
@@ -520,6 +543,12 @@ tn_i64 kv_mapped_cap(void) {
   }
   /* No answer for the waiting files: no cap, the whole term comes off. */
   const tn_i64 absent = held < 0 ? -1 : (tn_i64)mapped_file_absent_bytes();
+  if (held >= 0 && absent < 0) {
+    static atomic_int said;
+    room_unread(&said, "kern.proc.vmmap", "the model's file counts as memory the KV cache may "
+                "not take whatever state its pages are in, and the context may come out "
+                "smaller than the room allows");
+  }
   return absent < 0 ? -1 : held + absent;
 }
 

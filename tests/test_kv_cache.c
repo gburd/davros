@@ -33,7 +33,9 @@
 #if defined(__linux__)
 #include <sys/stat.h>
 #endif
-#if defined(__APPLE__)
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -923,6 +925,37 @@ static void test_strategy_count_drops_mapped(void) {
  * of its file, 11225 MiB counted with 406 MiB inactive: the term took the
  * 7188 MiB off again and the context was 11583 tokens, with 7.9 GiB left
  * free; master gave 32768 and read nothing back either. */
+/* Runs fn with stderr sent to a temporary file and returns how often
+ * `needle` stands in what it printed there (-1: no temporary file). */
+static int stderr_count(void (*fn)(void), const char *needle) {
+  static char buf[8192];
+  FILE *t = tmpfile();
+  if (!t) return -1;
+  fflush(stderr);
+#if defined(_WIN32)
+  const int saved = _dup(2);
+  _dup2(_fileno(t), 2);
+  fn();
+  fflush(stderr);
+  _dup2(saved, 2);
+  _close(saved);
+#else
+  const int saved = dup(2);
+  dup2(fileno(t), 2);
+  fn();
+  fflush(stderr);
+  dup2(saved, 2);
+  close(saved);
+#endif
+  rewind(t);
+  const size_t n = fread(buf, 1, sizeof(buf) - 1, t);
+  fclose(t);
+  buf[n] = '\0';
+  int hits = 0;
+  for (const char *q = buf; (q = strstr(q, needle)) != NULL; q += strlen(needle)) hits++;
+  return hits;
+}
+
 #if defined(__FreeBSD__)
 /* Writes n bytes to path and leaves its pages in memory (in: read through
  * a mapping, unmapped) or out of it (dropped with msync MS_INVALIDATE).
@@ -946,6 +979,15 @@ static int bsd_file_state(const char *path, size_t n, int in) {
     ok = msync(p, n, MS_SYNC | MS_INVALIDATE) == 0;
   munmap(p, n);
   return ok && (!in || sum == 7u * (unsigned)(n / 4096));
+}
+#endif
+
+#if defined(__FreeBSD__)
+/* kv_mapped_cap() twice. */
+static tn_i64 g_cap[2];
+static void mapped_cap_calls(void) {
+  g_cap[0] = kv_mapped_cap();
+  g_cap[1] = kv_mapped_cap();
 }
 #endif
 
@@ -1040,6 +1082,11 @@ static void test_strategy_mapped_term_cap(void) {
     TEST_ASSERT_EQ((long long)mapped_file_absent_bytes(), absent,
                    "FreeBSD: the answer for a waiting mapping is kept");
     setenv("DAVROS_TEST_MAPPED_CAP", "0", 1);   /* nothing inactive */
+    if (st == 2) {
+      TEST_ASSERT_EQ(stderr_count(mapped_cap_calls, "Warning: cannot read kern.proc.vmmap: "),
+                     1, "FreeBSD: no answer from kern.proc.vmmap is said once, on stderr");
+      TEST_ASSERT(g_cap[0] == -1 && g_cap[1] == -1, "FreeBSD: no answer: no cap");
+    }
     const tn_i64 off = st == 2 ? (tn_i64)n : (tn_i64)absent;
     TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, X, (tn_i64)n),
                    (long long)((X - off - others) / per),
@@ -1062,6 +1109,54 @@ static void test_strategy_mapped_term_cap(void) {
 #endif
   setenv("DAVROS_TEST_MAPPED_CAP", "-1", 1);   /* as main() left it */
   unsetenv("DAVROS_TEST_RECLAIM");
+}
+
+/* A read of the reserve that fails, twice, then one that works. */
+static tn_i64 g_unread[3];
+static void reserve_unread_calls(void) {
+  setenv("DAVROS_TEST_RECLAIM", "-1", 1);
+  g_unread[0] = kv_reclaim_reserve();
+  g_unread[1] = kv_reclaim_reserve();
+  setenv("DAVROS_TEST_RECLAIM", "1048576", 1);
+  g_unread[2] = kv_reclaim_reserve();
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
+/* 4-75: each platform's own read of the reserve, with no variable in its
+ * place, and what happens when it fails. FreeBSD's sysctl failing gave a
+ * reserve of 0, every test passed (each one sets DAVROS_TEST_RECLAIM), and
+ * a start read 12950 MiB of its model from disk again in 104 s with no
+ * line that said why. */
+static void test_reclaim_reserve_host(void) {
+  unsetenv("DAVROS_TEST_RECLAIM");
+  const tn_i64 r = kv_reclaim_reserve();
+#if defined(__linux__)
+  FILE *zi = fopen("/proc/zoneinfo", "r");
+  if (zi) {
+    fclose(zi);
+    TEST_ASSERT(r > 0, "Linux: the reserve read from /proc/zoneinfo is not 0");
+  } else {
+    printf("  (skipped: /proc/zoneinfo cannot be opened here)\n");
+  }
+#elif defined(__FreeBSD__)
+  TEST_ASSERT(r > 256LL << 20, "FreeBSD: the reserve read from the free target is over 256 MiB");
+#elif defined(__sun)
+  TEST_ASSERT(r > 0, "illumos: the reserve read from lotsfree is not 0");
+#elif defined(_WIN32)
+  TEST_ASSERT_EQ((long long)r, 512LL << 20, "Windows: the reserve is 512 MiB");
+#else
+  TEST_ASSERT(r == 0, "macOS: no reserve is measured");
+#endif
+
+  /* A read that fails: no reserve, and one line on stderr that says so,
+   * the first time only. */
+  TEST_ASSERT_EQ(stderr_count(reserve_unread_calls, "Warning: cannot read the reclaim reserve: "
+                              "the KV cache is sized without the memory the system keeps free"),
+                 1, "reserve: a read that fails is said once, on stderr");
+  TEST_ASSERT(g_unread[0] == 0 && g_unread[1] == 0, "reserve: a read that fails gives none");
+  TEST_ASSERT(g_unread[2] == 1048576, "reserve: a read that works gives its figure");
+  TEST_ASSERT_EQ(stderr_count(reserve_unread_calls, "Warning"), 0,
+                 "reserve: nothing is said the second time");
 }
 
 /* The reclaim reserve from a /proc/zoneinfo text: a zone's "high" line holds
@@ -1131,6 +1226,7 @@ int main(void) {
   RUN_TEST(test_strategy_count_drops_mapped);
   RUN_TEST(test_strategy_mapped_term_cap);
   RUN_TEST(test_reclaim_reserve_parse);
+  RUN_TEST(test_reclaim_reserve_host);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);
   RUN_TEST(test_cgroup_mem_room);

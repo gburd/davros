@@ -73,16 +73,20 @@ int kv_strategy_counts_mapped(void);
  * boost (/proc/zoneinfo, vm.watermark_boost_factor); FreeBSD's
  * vm.stats.vm.v_free_target and 256 MiB over it (a load that ends on the
  * target has its file read again, kv_strategy.c); illumos's lotsfree; 512
- * MiB on Windows (the step measured there); 0 on macOS.
- * DAVROS_TEST_RECLAIM (bytes) stands in for it in tests. */
+ * MiB on Windows (the step measured there); 0 on macOS. Where the read
+ * fails: 0, and one "Warning: cannot read ..." line on stderr, the first
+ * time in a process. DAVROS_TEST_RECLAIM (bytes; a negative value is a
+ * read that fails) stands in for it in tests. */
 tn_i64 kv_reclaim_reserve(void);
 /* The most of the mapped weights the free count can hold, which bounds the
  * term the true room takes off for them: on FreeBSD the inactive and
  * laundry pages (a file's active pages are in no part of its count) and
  * the bytes of the files still to be read in that are not in memory; -1
  * (no bound) on other platforms, where DAVROS_TEST_FREE_RAM fakes the
- * count, and where a counter cannot be read. DAVROS_TEST_MAPPED_CAP
- * (bytes; -1 no bound) stands in for the inactive and laundry pages. */
+ * count, and where a counter or kern.proc.vmmap cannot be read (the
+ * latter with one "Warning: cannot read ..." line on stderr, the first
+ * time in a process). DAVROS_TEST_MAPPED_CAP (bytes; -1 no bound) stands
+ * in for the inactive and laundry pages. */
 tn_i64 kv_mapped_cap(void);
 /* kv_reclaim_reserve()'s figure from a /proc/zoneinfo stream: the zones'
  * high watermarks less the boost in force, times 1 + boost_factor / 10000,

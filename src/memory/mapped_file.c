@@ -338,6 +338,9 @@ static void pend_measure(const char *buf, size_t len) {
 }
 #endif
 
+/* NB: an answer that has gone stale (the load read pages in since) can
+ * only over-count the absent bytes, and never past the bytes still to
+ * read: the context comes out smaller, not larger. */
 long long mapped_file_absent_bytes(void) {
     long long sum = 0;
 #if defined(__FreeBSD__)
