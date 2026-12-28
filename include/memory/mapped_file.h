@@ -120,6 +120,21 @@ long long mapped_file_pending_bytes(void);
 #endif
 
 /**
+ * Of the bytes mapped_file_read_in() has still to read
+ * (mapped_file_pending_bytes), those that are in nobody's memory: the
+ * read-in will take that many free pages. FreeBSD only (0 elsewhere): a
+ * mapping's pages in memory are read from kern.proc.vmmap the first time
+ * this is asked after its open (30 ms for a 7.7 GiB file in memory) and
+ * that answer is kept until the read-in has run. -1 when the kernel gives
+ * no answer for a waiting mapping.
+ */
+#if defined(__linux__)
+static inline long long mapped_file_absent_bytes(void) { return 0; }
+#else
+long long mapped_file_absent_bytes(void);
+#endif
+
+/**
  * Call once per forward pass (the MoE FFN does, at its first MoE layer).
  * While hints are off, 64 or more major page faults (getrusage ru_majflt:
  * pages read from disk) in each of two passes in a row turn them on for

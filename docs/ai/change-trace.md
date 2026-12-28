@@ -4,6 +4,32 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-28: FreeBSD's mapped term is bounded by what the count holds (row 4-75, fix round)
+
+- FreeBSD's count is free + inactive + laundry. A file's ACTIVE pages are in none of the three, so
+  taking the mapped weights off the count took them off twice wherever the file had been read
+  with read(2) (a checksum, cp, cat). A 7723 MiB model in an 11230 MiB room, the file active: 12804
+  tokens, and 11583 after `sha256` of the file, where master gave 32768; nothing was read back
+  on either.
+- `kv_mapped_cap()` (src/kv_cache/kv_strategy.c): on FreeBSD the term is at most the inactive and
+  laundry pages plus `mapped_file_absent_bytes()`, the bytes of the files still waiting for the
+  read-in that are in nobody's memory (the read-in takes those from free pages). Without that
+  second part a file never read gets no term at all and the context of master's first run: 32768
+  tokens, 17067 and 17663 MiB read in 136 and 141 s (plant AB) against 21080 to 22482 tokens and
+  the file read once.
+- `mapped_file_absent_bytes()` (src/memory/mapped_file.c): kern.proc.vmmap's resident count of
+  each waiting mapping (the file's pages in memory whoever read them; mincore() answers for
+  this process's page table only), read once for a mapping and kept until the read-in has run: 30
+  ms for the 7723 MiB file in memory, 0.0 ms out of it. No answer (the sysctl refused): -1, no
+  cap, the whole term comes off as before.
+- A half-read file (read(2) of the first half, a 10040 MiB room): 25165 tokens with 1427 MiB left
+  free, where master's 32768 left 670, on the target. The cap counts every inactive page as the
+  file's, others' too: the safe side.
+- No cap where a test made the count up (`DAVROS_TEST_FREE_RAM`); `DAVROS_TEST_MAPPED_CAP` stands
+  in for the inactive and laundry pages; `DAVROS_TEST_VMMAP_FAIL` for a refused sysctl.
+- Linux: 12 load signatures the same as master's; kv_strategy.o is the only object of davros's
+  that differs.
+
 ### 2026-12-28: FreeBSD's KV reserve stands 256 MiB over the free target (row 4-75, fix round)
 
 - The review of f72d2a41 ran a second run of a 7723 MiB model in a 12950 MiB room six times: three

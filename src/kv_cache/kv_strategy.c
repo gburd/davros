@@ -491,20 +491,56 @@ static tn_i64 pending_mapped(void) {
 #endif
 }
 
+/* What FreeBSD's count can hold of the mapped weights: its inactive and
+ * laundry pages, and the bytes of the files still to be read in that were
+ * not in memory (the read-in takes those from free pages). A file's
+ * ACTIVE pages are in no part of the count, so taking them off it again
+ * cuts the context for nothing: after a checksum of the file, or any
+ * read(2) of it, a 7723 MiB model in an 11230 MiB room got 11583 and 12804
+ * tokens where 32768 fit (2026-12-28). -1: no cap (other platforms; a
+ * count a test made up, DAVROS_TEST_FREE_RAM, which says nothing of what
+ * is in it; a counter or kern.proc.vmmap that cannot be read: the whole
+ * term then comes off, the safe side). DAVROS_TEST_MAPPED_CAP (bytes;
+ * -1 no cap) stands in for the inactive and laundry pages in tests. */
+tn_i64 kv_mapped_cap(void) {
+  tn_i64 held = -1;
+  const char *fake = getenv("DAVROS_TEST_MAPPED_CAP");
+  if (fake && *fake) {
+    held = (tn_i64)atoll(fake);
+  } else if (!getenv("DAVROS_TEST_FREE_RAM")) {
+#if defined(__FreeBSD__)
+    static const char *const names[2] = { "vm.stats.vm.v_inactive_count",
+                                          "vm.stats.vm.v_laundry_count" };
+    unsigned int v[2] = { 0, 0 };
+    size_t len = sizeof(v[0]);
+    if (sysctlbyname(names[0], &v[0], &len, NULL, 0) == 0 &&
+        sysctlbyname(names[1], &v[1], &len, NULL, 0) == 0)
+      held = ((tn_i64)v[0] + (tn_i64)v[1]) * (tn_i64)sysconf(_SC_PAGESIZE);
+#endif
+  }
+  /* No answer for the waiting files: no cap, the whole term comes off. */
+  const tn_i64 absent = held < 0 ? -1 : (tn_i64)mapped_file_absent_bytes();
+  return absent < 0 ? -1 : held + absent;
+}
+
 /* The true room the KV cache may take: free_ram less the mapped weights a
  * token reads (counted free, though the cache could take them only by
  * evicting them; 5-161), the largest forward pass's scratch
  * (spec_batch_scratch_bytes at --parallel-batch rows), and what reclaim
  * keeps free (reclaim_reserve). Where the free count holds the mapped
- * weights (kv_strategy_counts_mapped) the weights are `mapped`; where it
- * drops a file's pages as they are read they are what the read-in has
- * still to take (pending_mapped), whatever was published; elsewhere the
- * bound is not applied (-1). */
+ * weights (kv_strategy_counts_mapped) the weights are `mapped`, as far as
+ * the count can hold them (kv_mapped_cap); where it drops a file's pages as
+ * they are read they are what the read-in has still to take
+ * (pending_mapped), whatever was published; elsewhere the bound is not
+ * applied (-1). */
 static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram, tn_i64 mapped) {
   if (free_ram < 0) return -1;
   if (!kv_strategy_counts_mapped()) {
     mapped = pending_mapped();
     if (mapped < 0) return -1;
+  } else {
+    const tn_i64 cap = kv_mapped_cap();
+    if (cap >= 0 && mapped > cap) mapped = cap;
   }
   const int rows = g_kv_opts.pass_rows > 0 ? g_kv_opts.pass_rows : 128;
   tn_i64 room = free_ram - mapped - (tn_i64)spec_batch_scratch_bytes(cfg, mc, rows) -

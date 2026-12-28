@@ -23,7 +23,9 @@
 
 #if defined(__FreeBSD__)
 #include <sys/types.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <stdio.h>
@@ -914,6 +916,154 @@ static void test_strategy_count_drops_mapped(void) {
   unsetenv("DAVROS_TEST_RECLAIM");
 }
 
+/* 4-75: the mapped term is bounded by what the count can hold of the file
+ * (DAVROS_TEST_MAPPED_CAP stands in for FreeBSD's inactive and laundry
+ * pages). FreeBSD's count is free + inactive + laundry: a file whose pages
+ * are active was never in it. Qwen2.5-7B Q8_0 (2026-12-28) after `sha256`
+ * of its file, 11225 MiB counted with 406 MiB inactive: the term took the
+ * 7188 MiB off again and the context was 11583 tokens, with 7.9 GiB left
+ * free; master gave 32768 and read nothing back either. */
+#if defined(__FreeBSD__)
+/* Writes n bytes to path and leaves its pages in memory (in: read through
+ * a mapping, unmapped) or out of it (dropped with msync MS_INVALIDATE).
+ * 1 when done. */
+static int bsd_file_state(const char *path, size_t n, int in) {
+  static char block[1 << 16];
+  memset(block, 7, sizeof(block));
+  FILE *f = fopen(path, "wb");
+  int ok = f != NULL;
+  for (size_t o = 0; ok && o < n; o += sizeof(block))
+    ok = fwrite(block, 1, sizeof(block), f) == sizeof(block);
+  if (f) ok = fclose(f) == 0 && ok;
+  const int fd = ok ? open(path, O_RDONLY) : -1;
+  unsigned char *p = fd >= 0 ? mmap(NULL, n, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+  if (fd >= 0) close(fd);
+  if (p == MAP_FAILED) return 0;
+  unsigned sum = 0;
+  if (in)
+    for (size_t o = 0; o < n; o += 4096) sum += p[o];
+  else
+    ok = msync(p, n, MS_SYNC | MS_INVALIDATE) == 0;
+  munmap(p, n);
+  return ok && (!in || sum == 7u * (unsigned)(n / 4096));
+}
+#endif
+
+static void test_strategy_mapped_term_cap(void) {
+  Config q7 = {.dim = 3584, .hidden_dim = 18944, .n_layers = 28, .n_heads = 28,
+               .n_kv_heads = 4, .vocab_size = 152064, .seq_len = 32768};
+  const tn_i64 mb = (tn_i64)1 << 20;
+  const tn_i64 F = 11225 * mb, M = 7188 * mb;
+  const tn_i64 per = kv_strategy_bytes_per_token(&q7, NULL);
+  const tn_i64 share = (tn_i64)((double)F * (double)KV_DEFAULT_RAM_FRACTION);
+  TEST_ASSERT(kv_strategy_mapped() == 0, "no weights published in this test");
+  setenv("DAVROS_TEST_RECLAIM", "970981376", 1);   /* 926 MiB: FreeBSD's reserve there */
+  setenv("DAVROS_TEST_COUNTS_MAPPED", "1", 1);
+  const tn_i64 others = (tn_i64)spec_batch_scratch_bytes(&q7, NULL, 128) + kv_reclaim_reserve();
+
+  /* The file inactive (7200 MiB of the count): the whole term, as without a cap. */
+  setenv("DAVROS_TEST_MAPPED_CAP", "7549747200", 1);
+  const tn_i64 whole = kv_strategy_budget_tokens_w(&q7, NULL, F, M);
+  TEST_ASSERT_EQ((long long)whole, (long long)((F - M - others) / per),
+                 "file inactive: the whole mapped term comes off");
+  setenv("DAVROS_TEST_MAPPED_CAP", "-1", 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, M), (long long)whole,
+                 "no cap: the whole mapped term comes off");
+
+  /* The file active (406 MiB inactive): only what the count holds comes
+   * off, and the 60% share binds as it did before the term. */
+  setenv("DAVROS_TEST_MAPPED_CAP", "425721856", 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, M), (long long)(share / per),
+                 "file active: the 60% share, the file's pages are not in the count");
+  TEST_ASSERT(select_kv_strategy_w(&q7, F, M, NULL).max_seq_len == 32768,
+              "file active: the whole trained context");
+  TEST_ASSERT(share / per > 2 * whole, "file active: more than twice the uncapped pool");
+
+  /* Half of it active (3861 MiB inactive): that half comes off. */
+  setenv("DAVROS_TEST_MAPPED_CAP", "4048551936", 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, M),
+                 (long long)((F - 3861 * mb - others) / per),
+                 "file half active: the inactive half comes off");
+
+  /* Where the count drops read pages the cap has no part. */
+  setenv("DAVROS_TEST_COUNTS_MAPPED", "0", 1);
+  setenv("DAVROS_TEST_PENDING", "7537164288", 1);   /* 7188 MiB */
+  setenv("DAVROS_TEST_MAPPED_CAP", "425721856", 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, 0),
+                 (long long)((F - M - others) / per),
+                 "count drops read pages: the bytes to read in are not capped");
+  unsetenv("DAVROS_TEST_PENDING");
+  unsetenv("DAVROS_TEST_COUNTS_MAPPED");
+
+  /* This platform's own read, with no variable in its place. */
+  unsetenv("DAVROS_TEST_MAPPED_CAP");
+#if defined(__FreeBSD__)
+  TEST_ASSERT(kv_mapped_cap() >= 0, "FreeBSD: the inactive and laundry counts read");
+#else
+  TEST_ASSERT(kv_mapped_cap() == -1, "Linux, Windows, illumos, macOS: no cap on the term");
+#endif
+  setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+  TEST_ASSERT(kv_mapped_cap() == -1, "a made-up count: no cap on the term");
+  unsetenv("DAVROS_TEST_FREE_RAM");
+
+#if defined(__FreeBSD__)
+  /* The kernel's own answer for a file that waits for the read-in. Out of
+   * memory (its pages dropped): the read-in will take its bytes from free
+   * pages, so they come off though nothing of it is inactive. In memory
+   * (read through a mapping that is gone): nothing is absent, and only
+   * what the count holds comes off. In memory with kern.proc.vmmap
+   * failing (a jail, a hardened sysctl): no answer, no cap, the whole
+   * term. */
+  const size_t n = 64 << 20;
+  const tn_i64 X = 2 * ((tn_i64)n + others);
+  const tn_i64 X_share = (tn_i64)((double)X * (double)KV_DEFAULT_RAM_FRACTION);
+  TEST_ASSERT(X - others < X_share, "FreeBSD: in that count the room binds, not the 60% share");
+  for (int st = 0; st < 3; st++) {
+    static char path[512];
+    snprintf(path, sizeof(path), "%s", tn_test_tmp("tn_test_kv_absent.bin"));
+    int ok = bsd_file_state(path, n, st > 0);
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);   /* the file fits: left for the read-in */
+    MappedFile mf;
+    ok = ok && mapped_file_open(&mf, path) == TN_OK;
+    unsetenv("DAVROS_TEST_FREE_RAM");
+    TEST_ASSERT(ok && mapped_file_pending_bytes() == (long long)n,
+                "FreeBSD: a mapped file waits for the read-in");
+    if (!ok) break;
+    if (st == 2) setenv("DAVROS_TEST_VMMAP_FAIL", "1", 1);
+    const long long absent = mapped_file_absent_bytes();
+    unsetenv("DAVROS_TEST_VMMAP_FAIL");
+    printf("  FreeBSD: a waiting file %s: %lld of %zu bytes absent\n",
+           st == 0 ? "out of memory" : st == 1 ? "in memory" : "in memory, no vmmap", absent, n);
+    if (st == 0) TEST_ASSERT(absent > (long long)n / 2, "FreeBSD: a file out of memory is absent");
+    if (st == 1) TEST_ASSERT(absent < (long long)n / 8, "FreeBSD: a file in memory is not absent");
+    if (st == 2) TEST_ASSERT(absent == -1, "FreeBSD: kern.proc.vmmap fails: no answer");
+    TEST_ASSERT_EQ((long long)mapped_file_absent_bytes(), absent,
+                   "FreeBSD: the answer for a waiting mapping is kept");
+    setenv("DAVROS_TEST_MAPPED_CAP", "0", 1);   /* nothing inactive */
+    const tn_i64 off = st == 2 ? (tn_i64)n : (tn_i64)absent;
+    TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, X, (tn_i64)n),
+                   (long long)((X - off - others) / per),
+                   st == 2 ? "FreeBSD: no answer from kern.proc.vmmap: the whole term comes off"
+                           : "FreeBSD: the absent bytes come off though nothing is inactive");
+    /* A megabyte the loader gave back is not read in: it is not absent. */
+    mapped_file_release((const char *)mf.data + (1 << 20), 1 << 20);
+    if (st == 0 && absent == (long long)n)
+      TEST_ASSERT_EQ((long long)mapped_file_absent_bytes(), (long long)n - (1 << 20),
+                     "FreeBSD: a released range is not read in, so not absent");
+    mapped_file_read_in();
+    TEST_ASSERT_EQ((long long)mapped_file_absent_bytes(), 0LL,
+                   "FreeBSD: nothing is absent once the read-in has run");
+    TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, X, (tn_i64)n),
+                   (long long)((X - others) / per),
+                   "FreeBSD: after the read-in only what the count holds comes off");
+    mapped_file_close(&mf);
+    remove(path);
+  }
+#endif
+  setenv("DAVROS_TEST_MAPPED_CAP", "-1", 1);   /* as main() left it */
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
 /* The reclaim reserve from a /proc/zoneinfo text: a zone's "high" line holds
  * the boost in force (arnold, 2026-12-11: Normal boost 43520 of high 92344
  * pages), which comes off before the boost factor scales the watermark.
@@ -947,6 +1097,10 @@ static void test_reclaim_reserve_parse(void) {
 /* ================================================================ */
 
 int main(void) {
+  /* The counts these cases size from are made up, so this host's inactive
+   * pages say nothing of what is in them: no cap on the mapped term but
+   * the one a case sets itself. */
+  setenv("DAVROS_TEST_MAPPED_CAP", "-1", 1);
   RUN_TEST(test_kv_i8_roundtrip);
   RUN_TEST(test_kv_i8_zero_vector);
   RUN_TEST(test_kv_i8_negative_values);
@@ -975,6 +1129,7 @@ int main(void) {
   RUN_TEST(test_strategy_true_room_terms);
   RUN_TEST(test_strategy_count_holds_mapped);
   RUN_TEST(test_strategy_count_drops_mapped);
+  RUN_TEST(test_strategy_mapped_term_cap);
   RUN_TEST(test_reclaim_reserve_parse);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);

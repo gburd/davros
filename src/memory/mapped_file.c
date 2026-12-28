@@ -152,6 +152,11 @@ static void hints_note_mapping(int fits, int populated) {
 #else
 #include <unistd.h>
 #endif
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+#endif
 /* The mappings mapped_file_read_in has still to read in (the platforms
  * without MAP_POPULATE). The open reads nothing itself: reading a file in
  * takes its pages off these systems' free counts, and start-up sizes the
@@ -174,6 +179,7 @@ typedef struct {
     unsigned char *skip;      /* a bit a chunk: released, not to be read in */
     int            busy;      /* a mapped_file_read_in is reading it */
     int            closing;   /* its close waits: the read stops at the next chunk */
+    long long      in;        /* bytes in memory when first asked; -1 not asked, -2 no answer */
 } Pend;
 static Pend *g_pend;
 static int g_pend_cap;        /* entries in g_pend */
@@ -199,7 +205,7 @@ static int pend_add(const void *base, size_t size) {
     }
     const int ok = i < g_pend_cap;
     if (ok) {
-        g_pend[i] = (Pend){ (const char *)base, size, skip, 0, 0 };
+        g_pend[i] = (Pend){ (const char *)base, size, skip, 0, 0, -1 };
         atomic_fetch_add(&g_pending, 1);
     }
     pthread_mutex_unlock(&g_pend_mu);
@@ -289,6 +295,81 @@ long long mapped_file_pending_bytes(void) {
         sum += (long long)(g_pend[i].size - gone * PEND_CHUNK);
     }
     pthread_mutex_unlock(&g_pend_mu);
+    return sum;
+}
+
+#if defined(__FreeBSD__)
+/* kern.proc.vmmap of this process: a malloc'd run of kinfo_vmentry records
+ * and its length, or NULL. An entry's resident count is its file's pages
+ * in memory, whoever read them (mincore() answers for this process's own
+ * page table only). The kernel counts every mapping's pages at each call,
+ * 4 ms a GiB in memory, so the buffer is not sized by a first call.
+ * DAVROS_TEST_VMMAP_FAIL makes it fail, in tests. */
+static char *vmmap_read(size_t *len) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, (int)getpid() };
+    const char *fail = getenv("DAVROS_TEST_VMMAP_FAIL");
+    if (fail && *fail) return NULL;
+    for (size_t cap = (size_t)1 << 18; cap <= ((size_t)1 << 24); cap *= 8) {
+        char *buf = (char *)malloc(cap);
+        *len = cap;
+        if (!buf) return NULL;
+        if (sysctl(mib, 4, buf, len, NULL, 0) == 0) return buf;
+        free(buf);
+    }
+    return NULL;
+}
+
+/* Sets in for each pending entry that has none: its mapping's pages in
+ * memory by buf, or -2 without a buf. Under g_pend_mu. */
+static void pend_measure(const char *buf, size_t len) {
+    const long long pg = (long long)sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < g_pend_cap; i++) {
+        if (!g_pend[i].base || g_pend[i].in != -1) continue;
+        const uint64_t lo = (uint64_t)(uintptr_t)g_pend[i].base, hi = lo + g_pend[i].size;
+        long long in = buf ? 0 : -2;
+        for (const char *q = buf; q && q < buf + len;) {
+            const struct kinfo_vmentry *kv = (const struct kinfo_vmentry *)(const void *)q;
+            if (kv->kve_structsize <= 0) break;
+            if (kv->kve_start < hi && kv->kve_end > lo) in += (long long)kv->kve_resident * pg;
+            q += kv->kve_structsize;
+        }
+        g_pend[i].in = in;
+    }
+}
+#endif
+
+long long mapped_file_absent_bytes(void) {
+    long long sum = 0;
+#if defined(__FreeBSD__)
+    if (atomic_load(&g_pending) == 0) return 0;
+    int asked = 1;
+    pthread_mutex_lock(&g_pend_mu);
+    for (int i = 0; i < g_pend_cap; i++)
+        if (g_pend[i].base && g_pend[i].in == -1) asked = 0;
+    pthread_mutex_unlock(&g_pend_mu);
+    /* The walk runs with the mutex released, as a read-in does. */
+    size_t len = 0;
+    char *buf = asked ? NULL : vmmap_read(&len);
+    pthread_mutex_lock(&g_pend_mu);
+    if (!asked) pend_measure(buf, len);
+    for (int i = 0; i < g_pend_cap && sum >= 0; i++) {
+        if (!g_pend[i].base) continue;
+        if (g_pend[i].in < 0) { sum = -1; break; }
+        const size_t nc = (g_pend[i].size + PEND_CHUNK - 1) / PEND_CHUNK;
+        size_t gone = 0;   /* released chunks, as mapped_file_pending_bytes */
+        for (size_t c = 0; c < nc; c++) gone += (g_pend[i].skip[c / 8] >> (c % 8)) & 1u;
+        /* Which chunks were in memory is not known: a released chunk may
+         * have been one of them or not, so the bytes still to read and the
+         * bytes that were absent each bound the answer; the smaller is
+         * never under the truth by more than the chunks read in since. */
+        const long long wait = (long long)(g_pend[i].size - gone * PEND_CHUNK);
+        const long long out = (long long)g_pend[i].size - g_pend[i].in;
+        const long long left = wait < out ? wait : out;
+        if (left > 0) sum += left;
+    }
+    pthread_mutex_unlock(&g_pend_mu);
+    free(buf);
+#endif
     return sum;
 }
 

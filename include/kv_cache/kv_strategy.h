@@ -76,6 +76,14 @@ int kv_strategy_counts_mapped(void);
  * MiB on Windows (the step measured there); 0 on macOS.
  * DAVROS_TEST_RECLAIM (bytes) stands in for it in tests. */
 tn_i64 kv_reclaim_reserve(void);
+/* The most of the mapped weights the free count can hold, which bounds the
+ * term the true room takes off for them: on FreeBSD the inactive and
+ * laundry pages (a file's active pages are in no part of its count) and
+ * the bytes of the files still to be read in that are not in memory; -1
+ * (no bound) on other platforms, where DAVROS_TEST_FREE_RAM fakes the
+ * count, and where a counter cannot be read. DAVROS_TEST_MAPPED_CAP
+ * (bytes; -1 no bound) stands in for the inactive and laundry pages. */
+tn_i64 kv_mapped_cap(void);
 /* kv_reclaim_reserve()'s figure from a /proc/zoneinfo stream: the zones'
  * high watermarks less the boost in force, times 1 + boost_factor / 10000,
  * in bytes. -1 for a NULL stream or a page size <= 0. */
