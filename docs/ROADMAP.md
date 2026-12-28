@@ -1176,6 +1176,17 @@ to follow.
    sanitizer builds with ASLR off (proccontrol), which gcc's libasan needs there; the gcc14 build
    still stops at the link on `backtrace_symbols_fd` (libxtc report 65), and davros adds no
    `-lexecinfo`. FreeBSD has no dependable run of today's merges: its one host faults (4-68).)
+   (**2026-12-28**, row 4-69, done: FreeBSD, illumos and Windows load a model that fits in
+   memory as Linux does: the repacked weight forms, and the file read in once start-up has
+   sized its memory. FreeBSD's native `gmake test` passes with clang and with the ports gcc
+   14 (175 runs each), as the AVX2-level build does. A second, independent review ran each
+   fix on the platform where the first had found it failing. Open, and required before the
+   release: off Linux the KV sizer still counts the model's own mapped file as free memory,
+   so a server whose model and KV pool do not fit together pages at start-up (on FreeBSD
+   the first token came after 105-125 s against 63 s before this change; one run a state).
+   Also open: on Windows a repacked load keeps the file's pages beside the copies (peak
+   working set 1620 MiB against 1350 for TinyMixtral); `--rpc-worker` reads no file in; no
+   test fails when start-up's read-in moves ahead of its sizing; macOS is untested.)
    (**2026-12-27**, row 4-74: davros pins libxtc v2026.12.26. Its configure no longer takes
    the execinfo backtrace tier on the BSDs, so FreeBSD's ports gcc 14 links the sanitizer
    builds (libxtc report 65): `gmake test CC=gcc14 CXX=g++14` builds all 174 test binaries,
