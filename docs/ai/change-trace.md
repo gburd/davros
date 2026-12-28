@@ -4,6 +4,37 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-28: off Linux a large zeroed buffer is committed as it is written (row 3-168)
+
+- tn_aligned_calloc() (src/memory/aligned_alloc.c) zeroed lazily on Linux only (MADV_DONTNEED over
+  the heap block); elsewhere it memset the buffer, which commits every page. A `--parallel` server
+  holds the run state's own context of KV (slot 0, read by exclusive requests only) and a pool of
+  at least one more context, so off Linux two contexts were committed before the first request.
+  Now, off Linux, a zeroed buffer of 1 MiB or more with an alignment of at most 4096 is a mapping
+  of its own (mmap MAP_ANON on FreeBSD, illumos and macOS: one POSIX branch; VirtualAlloc on
+  Windows), recorded in a small table so tn_aligned_free() can unmap it. Linux compiles none of it
+  (no object of the gcc release build differs in .text, .rodata, .data or .bss).
+- The lead ruled this option alone, from three probe builds on the FreeBSD case (15.2, c7i.4xlarge,
+  Qwen2.5-7B Q8_0 7723 MiB, 15.3 GiB free, `--parallel 4`, the file in memory): the base ready in
+  100.8 and 61.2 s with 7434 and 7213 MiB read back; slot 0's KV allocated at the first exclusive
+  request: 58.9 s, 7180 MiB, and that request unanswered after 400 s; no one-context floor: 58.7 s,
+  7179 MiB, and a 600-token prompt on a 256-token pool got no reply and no error in 60 s; the
+  lazy zero: 1.6 s, 76 MiB.
+- Measured on the change: FreeBSD ready in 1.6 s (1.1 s without `--serve-model`), first token
+  after 1.8 s (1.3 s), resident 9571 MiB at ready (16264 before); the file never read: one read,
+  first token after 60.7 s (old master c2ec67317: 63.3 s, then no second reply in 180 s). Windows
+  (wini): hard-fault read during start-up 7204 -> 5 MiB, working set 13301 -> 9839 MiB. illumos
+  (lixi): a SmolLM2-135M server's resident size at ready 269 MiB (2069 with the memset back).
+- The pool grows off Linux: its sizing no longer sees a free count that lacks slot 0's context
+  (FreeBSD 32768 -> 45504 tokens, Windows 49744 -> 69072). Windows charges a mapping against the
+  commit limit at the call, as its heap does: under a per-process limit of 12300 MiB the base kept
+  4 slots (11205 MiB private) and the change fell back to 1 (it wants 13353 MiB). Not fixed here:
+  the double count itself (slot 0 beside a full pool, row 3-169) and the Windows sizer's blindness
+  to commit (row 4-78).
+- Tests: test_startup_paths (a buffer dirtied, freed and asked again is zero; a 16 MiB alignment
+  takes the heap; a 64 MiB buffer costs no resident memory until written and gives it back when
+  freed), test_server_procs (parallel_kv_not_committed), tests/test_rss.h. macOS: not run.
+
 ### 2026-12-29: a --ctx-size the room cuts is said; CHANGELOG from repeats (rows 4-75, 3-170)
 
 - An explicit `--ctx-size` larger than the true room came back smaller with nothing but the

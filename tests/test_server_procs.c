@@ -55,10 +55,13 @@
 #include "api/api_server.h"
 #include "api/debug_endpoints.h"
 #include "api/served_model.h"
+#include "cli/model_load.h"
+#include "kv_cache/kv_strategy.h"
 #include "math/simd_dispatch.h"
 #include "memory/mapped_file.h"
 #include "runtime/xtc_rt.h"
 #include "threading/thread_pool.h"
+#include "tokenizer/tokenizer_gguf.h"
 
 #include <xtc.h>
 #include <xtc_app.h>
@@ -86,6 +89,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#include "test_rss.h"
 
 /* The test's client sockets: Winsock calls on Windows (a socket is not a
  * CRT fd there), the POSIX ones elsewhere. */
@@ -1064,6 +1068,59 @@ static void served_model_read_in_order(void) {
     unsetenv("DAVROS_TEST_FREE_RAM");
 }
 
+/* A --parallel server holds two contexts of KV or more at ready (the run
+ * state's own and the pool) and has written none of it: the process's
+ * resident size grows by the model, not by the KV. With a model only, as
+ * served_model_read_in_order. */
+static void parallel_kv_not_committed(void) {
+    const char *path = getenv("DAVROS_TEST_MODEL");
+    if (!path || !*path) path = "models/smollm2-q8_0.gguf";
+    FILE *f = fopen(path, "rb");
+    const long r0 = tn_test_rss_kib();
+    if (!f || r0 < 0) {
+        if (f) fclose(f);
+        printf("  (%s) skipped\n", f ? "no resident size on this platform" : "no model");
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    const long long file_kib = (long long)ftell(f) / 1024;
+    fclose(f);
+    static LoadedModel m;
+    static Tokenizer t;
+    memset(&m, 0, sizeof(m));
+    memset(&t, 0, sizeof(t));
+    tn_simd_init();
+    ThreadPool *tp = threadpool_create(2);
+    kv_strategy_set_slots(4);
+    const int ok = load_gguf_model(&m, path, true, 0, tp, false) == TN_OK &&
+                   tokenizer_load_from_gguf(&t, &m.gguf_hdr) == TN_OK;
+    TEST_ASSERT(ok, "the model loads");
+    if (ok) {
+        api_context_init(&CTX, &m.config, &m.weights, m.state, &m.moe_config, &t, tp);
+        CTX.server_config.web_ui = WEBUI_MODE_OFF;
+        CTX.server_config.parallel = 4;
+        server_listen();
+        const long grown = tn_test_rss_kib() - r0;
+        const long long kv_kib = (m.state->max_seq_len + CTX.parallel_kv_budget) *
+                                 kv_strategy_bytes_per_token(&m.config, &m.moe_config) / 1024;
+        /* The file, its converted copies and the server's own state are
+         * well under four times the file. */
+        if (CTX.parallel_slots != 4 || kv_kib < (1 << 20))
+            printf("  (%d slots, %lld MiB of KV: too little to tell) skipped\n",
+                   CTX.parallel_slots, kv_kib / 1024);
+        else
+            TEST_ASSERT(grown < kv_kib / 2 + 4 * file_kib,
+                        "a --parallel server's KV is not committed at ready");
+        printf("  resident +%ld MiB at ready; KV %lld MiB; file %lld MiB\n", grown / 1024,
+               kv_kib / 1024, file_kib / 1024);
+        api_server_stop(&CTX);
+    }
+    kv_strategy_set_slots(1);
+    if (t.vocab_size) tokenizer_free(&t);
+    if (ok) loaded_model_free(&m);
+    threadpool_destroy(tp);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -1089,6 +1146,7 @@ int main(void) {
     RUN_TEST(request_framing);
     RUN_TEST(keep_alive_state_reset);
     RUN_TEST(served_model_read_in_order);
+    RUN_TEST(parallel_kv_not_committed);
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

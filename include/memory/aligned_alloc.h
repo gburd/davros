@@ -38,13 +38,16 @@ static inline int tn_size_mul4(size_t a, size_t b, size_t c, size_t d, size_t *r
 void *tn_aligned_alloc(size_t size, size_t alignment);
 
 /**
- * Allocate and zero-fill memory aligned to `alignment` bytes.
+ * Allocate and zero-fill memory aligned to `alignment` bytes. A large buffer
+ * is zeroed lazily: its pages are committed as they are first written
+ * (Linux: MADV_DONTNEED over the heap block; elsewhere a zero-filled
+ * anonymous mapping, which Windows charges against the commit limit at once).
  */
 void *tn_aligned_calloc(size_t count, size_t elem_size, size_t alignment);
 
 /**
  * Commit (fault in) the pages of [p, p+n) for writing WITHOUT changing their
- * contents — for lazily committed buffers (tn_aligned_calloc on Linux) whose
+ * contents — for lazily committed buffers (tn_aligned_calloc) whose
  * first-touch faults would otherwise land in a hot loop. Uses
  * MADV_POPULATE_WRITE where available, else touches one byte per page by
  * rewriting its own value (callers must not race with other writers).

@@ -18,11 +18,11 @@ int tn_alloc_too_large(size_t count, size_t elem_size) {
     if (ram <= 0) return 0; /* unknown RAM: defer to the allocator's NULL path */
     return bytes > (size_t)ram * 32;
 #else
-    /* 2026-10-21: elsewhere tn_aligned_calloc memsets the whole buffer, touching
-     * every page, so a buffer larger than physical RAM can never be zeroed --
-     * macOS lets the allocation succeed and the memory killer SIGKILLs the
-     * process (issue #43; CI: test_redbox's INT_MAX-context case). Deterministic
-     * bound: total physical RAM. */
+    /* 2026-10-21: elsewhere a buffer larger than physical RAM can never be
+     * filled -- macOS lets the allocation succeed and the memory killer
+     * SIGKILLs the process once its pages are written (issue #43; CI:
+     * test_redbox's INT_MAX-context case). Deterministic bound: total
+     * physical RAM. */
     tn_i64 total = -1;
 #if TN_POSIX && defined(_SC_PHYS_PAGES)
     long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGESIZE);

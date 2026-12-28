@@ -5,7 +5,8 @@
  *    future / malformed entries rejected, default path from DAVROS_CACHE_DIR;
  *  - core/text_file: size limit is inclusive, empty and missing files fail;
  *  - tn_aligned_calloc: large (lazily zeroed) buffers read back as zero even
- *    when the allocator hands back dirty memory, at odd sizes/alignments;
+ *    when the allocator hands back dirty memory, at odd sizes/alignments, and
+ *    cost no resident memory until they are written;
  *  - tn_mem_commit / mapped_file_release keep contents, and a release drops
  *    the pages from the resident set; run_state_kv_reserve
  *    commits rows once without touching cached K/V;
@@ -29,17 +30,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#if defined(__FreeBSD__)
-#include <sys/types.h>
-#include <sys/sysctl.h>
-#include <sys/user.h>
-#elif defined(__sun)
-#include <procfs.h>
-#elif defined(__linux__)
+#if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/vfs.h>
 #endif
+#include "test_rss.h"
 
 static char g_dir[512];
 
@@ -107,8 +103,9 @@ static void test_text_file(void) {
 
 static void test_aligned_calloc_zero(void) {
     /* Dirty a block, free it, and ask again: the allocator likely reuses it,
-     * so a skipped zeroing would show. Sizes straddle partial pages. */
-    const size_t sizes[] = { 64 * 4096 + 123, 1u << 20, 3 * 4096 - 8, 17 };
+     * so a skipped zeroing would show. Sizes straddle partial pages, and the
+     * size from which a buffer off Linux is a mapping of its own. */
+    const size_t sizes[] = { 64 * 4096 + 123, 1u << 20, 3 * 4096 - 8, 17, (3u << 20) + 123 };
     int ok = 1;
     for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
         unsigned char *p = (unsigned char *)tn_aligned_alloc(sizes[k], 64);
@@ -118,10 +115,53 @@ static void test_aligned_calloc_zero(void) {
         unsigned char *q = (unsigned char *)tn_aligned_calloc(sizes[k], 1, 64);
         if (!q || ((uintptr_t)q & 63) != 0) { ok = 0; tn_aligned_free(q); break; }
         for (size_t i = 0; i < sizes[k]; i++) if (q[i]) { ok = 0; break; }
+        /* A zeroed buffer dirtied and freed: the next one is zero too. */
+        memset(q, 0xCD, sizes[k]);
+        tn_aligned_free(q);
+        q = (unsigned char *)tn_aligned_calloc(sizes[k], 1, 64);
+        if (!q) { ok = 0; break; }
+        for (size_t i = 0; i < sizes[k]; i++) if (q[i]) { ok = 0; break; }
         tn_aligned_free(q);
     }
     TEST_ASSERT(ok, "tn_aligned_calloc returns zeroed, 64-byte aligned memory at all sizes");
     TEST_ASSERT(tn_aligned_calloc((size_t)-1, 16, 64) == NULL, "overflowing count*size -> NULL");
+
+    /* An alignment above a page: the heap's block, zeroed and aligned.
+     * Four at once: one mapping may land on a 16 MiB boundary by chance. */
+    const size_t big = (size_t)2 << 20, al = (size_t)16 << 20;
+    unsigned char *w[4];
+    int wide = 1;
+    for (int k = 0; k < 4; k++) {
+        w[k] = (unsigned char *)tn_aligned_calloc(big, 1, al);
+        if (!w[k] || ((uintptr_t)w[k] & (al - 1)) != 0) wide = 0;
+        for (size_t i = 0; wide && i < big; i++) if (w[k][i]) wide = 0;
+    }
+    for (int k = 0; k < 4; k++) tn_aligned_free(w[k]);
+    TEST_ASSERT(wide, "a 16 MiB alignment is honoured and the buffers are zero");
+}
+
+/* A large zeroed buffer costs no memory until it is written. */
+static void test_aligned_calloc_lazy(void) {
+    const size_t n = (size_t)64 << 20;
+    const long r0 = tn_test_rss_kib();
+    if (r0 < 0) {
+        printf("  (no resident size on this platform) skipped\n");
+        return;
+    }
+    unsigned char *p = (unsigned char *)tn_aligned_calloc(n, 1, 64);
+    TEST_ASSERT(p != NULL, "a 64 MiB zeroed buffer");
+    if (!p) return;
+    const long r1 = tn_test_rss_kib();
+    TEST_ASSERT(r1 - r0 < (long)(n / 1024 / 2), "zeroing it commits less than half of it");
+    memset(p, 1, n);
+    const long r2 = tn_test_rss_kib();
+    TEST_ASSERT(r2 - r1 > (long)(n / 1024 / 2), "writing it commits it");
+    tn_aligned_free(p);
+#if !defined(__linux__)
+    /* The mapping is tn_aligned_free's to unmap; on Linux the block is the
+     * heap's, which may keep it. */
+    TEST_ASSERT(tn_test_rss_kib() - r2 < -(long)(n / 1024 / 2), "freeing it gives the memory back");
+#endif
 }
 
 
@@ -150,39 +190,6 @@ static void test_commit_and_release(void) {
     TEST_ASSERT(before == after && d[4096] == 'a' + (4096 % 26), "released pages refault from the file");
     mapped_file_close(&mf);
 }
-
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
-/* This process's resident set in KiB, file pages included; -1 where the
- * test has no way to read it. */
-static long rss_kib(void) {
-#if defined(__linux__)
-    long size = 0, res = -1;
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f) {
-        if (fscanf(f, "%ld %ld", &size, &res) != 2) res = -1;
-        fclose(f);
-    }
-    return res < 0 ? -1 : res * (sysconf(_SC_PAGESIZE) / 1024);
-#elif defined(__FreeBSD__)
-    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
-    struct kinfo_proc kp;
-    size_t len = sizeof(kp);
-    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0) return -1;
-    return (long)kp.ki_rssize * (sysconf(_SC_PAGESIZE) / 1024);
-#elif defined(__sun)
-    psinfo_t ps;
-    long res = -1;
-    FILE *f = fopen("/proc/self/psinfo", "r");
-    if (f) {
-        if (fread(&ps, sizeof(ps), 1, f) == 1) res = (long)ps.pr_rssize;
-        fclose(f);
-    }
-    return res;
-#else
-    return -1;
-#endif
-}
-#endif
 
 #if defined(__linux__)
 /* KiB of path's pages in the page cache (mincore on a fresh mapping of it),
@@ -236,9 +243,9 @@ static void test_release_drops_rss(void) {
     const volatile unsigned char *d = (const volatile unsigned char *)mf.data;
     unsigned sum0 = 0, sum1 = 0;
     for (size_t i = 0; i < n; i += 4096) sum0 += d[i];
-    const long in = rss_kib();
+    const long in = tn_test_rss_kib();
     mapped_file_release(mf.data, mf.size);
-    const long out = rss_kib();
+    const long out = tn_test_rss_kib();
 #if defined(__linux__)
     /* Before the reads below bring the pages back: the release drops the
      * file's page cache too, not only this process's mapping of it. */
@@ -401,6 +408,7 @@ int main(void) {
     RUN_TEST(test_bw_cache);
     RUN_TEST(test_text_file);
     RUN_TEST(test_aligned_calloc_zero);
+    RUN_TEST(test_aligned_calloc_lazy);
     RUN_TEST(test_commit_and_release);
     RUN_TEST(test_release_drops_rss);
     RUN_TEST(test_kv_reserve);
