@@ -71,8 +71,9 @@ int kv_strategy_counts_mapped(void);
 /* What the OS's reclaim keeps free beside a working set, which the true room
  * leaves out (row 5-177): Linux's zone high watermarks with their largest
  * boost (/proc/zoneinfo, vm.watermark_boost_factor); FreeBSD's
- * vm.stats.vm.v_free_target; 0 elsewhere. DAVROS_TEST_RECLAIM (bytes)
- * stands in for it in tests. */
+ * vm.stats.vm.v_free_target; illumos's lotsfree; 512 MiB on Windows (the
+ * step measured there, kv_strategy.c); 0 on macOS. DAVROS_TEST_RECLAIM
+ * (bytes) stands in for it in tests. */
 tn_i64 kv_reclaim_reserve(void);
 /* kv_reclaim_reserve()'s figure from a /proc/zoneinfo stream: the zones'
  * high watermarks less the boost in force, times 1 + boost_factor / 10000,
@@ -84,7 +85,12 @@ tn_i64 kv_reclaim_reserve_read(FILE *zoneinfo, long page_size, long long boost_f
  * count holds mapped pages (kv_strategy_counts_mapped) the cap bounded by
  * the true room, free_ram - mapped, so a context never takes
  * the room of weight pages the free count holds as free.
- * select_kv_strategy() passes kv_strategy_mapped(). */
+ * select_kv_strategy() passes kv_strategy_mapped().
+ * Where the count drops a file's pages as they are read (Windows, illumos)
+ * `mapped` is not used: the room leaves out the bytes mapped_file_read_in()
+ * has still to read (mapped_file_pending_bytes), and nothing once it has.
+ * DAVROS_TEST_PENDING (bytes) stands in for that platform and figure in
+ * tests, where DAVROS_TEST_COUNTS_MAPPED is 0. */
 KVStrategyResult select_kv_strategy_w(const Config *cfg, tn_i64 free_ram, tn_i64 mapped,
                                       const MoEConfig *mc);
 

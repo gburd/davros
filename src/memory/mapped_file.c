@@ -277,6 +277,21 @@ static size_t pend_run(int i, size_t c, size_t nc, size_t *first) {
     return run;
 }
 
+long long mapped_file_pending_bytes(void) {
+    long long sum = 0;
+    if (atomic_load(&g_pending) == 0) return 0;
+    pthread_mutex_lock(&g_pend_mu);
+    for (int i = 0; i < g_pend_cap; i++) {
+        if (!g_pend[i].base) continue;
+        const size_t nc = (g_pend[i].size + PEND_CHUNK - 1) / PEND_CHUNK;
+        size_t gone = 0;   /* released chunks: pend_skip marks whole ones only */
+        for (size_t c = 0; c < nc; c++) gone += (g_pend[i].skip[c / 8] >> (c % 8)) & 1u;
+        sum += (long long)(g_pend[i].size - gone * PEND_CHUNK);
+    }
+    pthread_mutex_unlock(&g_pend_mu);
+    return sum;
+}
+
 /* Reads one byte of each page of every pending mapping's chunks that were
  * not released: the OS reads the file in and enters the pages in the page
  * table, which is what Linux's MAP_POPULATE does inside mmap. Windows is

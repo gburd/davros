@@ -17,6 +17,7 @@
 #include "kv_cache/kv_strategy.h"
 #include "kv_cache/sliding_window.h"
 #include "memory/aligned_alloc.h"
+#include "memory/mapped_file.h"
 #include "speculative/spec_scratch.h"
 #include "test_harness.h"
 
@@ -780,6 +781,127 @@ static void test_strategy_count_holds_mapped(void) {
   unsetenv("DAVROS_TEST_RECLAIM");
 }
 
+/* 4-75 on Windows and illumos: their free count drops a mapped file's pages
+ * as they are read, and start-up reads the files in only after it has sized
+ * the KV cache, so at the sizing the count still holds what the read-in will
+ * take (mapped_file_pending_bytes; DAVROS_TEST_PENDING stands in for the
+ * platform and the figure). Qwen2.5-7B Q8_0 on a 32 GiB Windows host
+ * (2026-12-28): the server's pool was 60864 positions (6657 MiB), 60% of a
+ * count of 11095 MiB, with the 7723 MiB file less its 552 MiB token table
+ * still to read: past the 3924 MiB those leave, and start-up read 7218 MiB
+ * of a file that was in memory back from disk. */
+static void test_strategy_count_drops_mapped(void) {
+  Config q7 = {.dim = 3584, .hidden_dim = 18944, .n_layers = 28, .n_heads = 28,
+               .n_kv_heads = 4, .vocab_size = 152064, .seq_len = 32768};
+  Config small = {.dim = 576, .hidden_dim = 1536, .n_layers = 30, .n_heads = 9,
+                  .n_kv_heads = 3, .vocab_size = 49152, .seq_len = 8192};
+  const tn_i64 mb = (tn_i64)1 << 20;
+  const tn_i64 F = 11095 * mb, P = 7171 * mb;
+  char pending[32];
+  snprintf(pending, sizeof(pending), "%lld", (long long)P);
+  const tn_i64 per = kv_strategy_bytes_per_token(&q7, NULL);
+  const tn_i64 per_small = kv_strategy_bytes_per_token(&small, NULL);
+  const tn_i64 cap = (tn_i64)((double)F * (double)KV_DEFAULT_RAM_FRACTION) / per;
+  const tn_i64 scratch = (tn_i64)spec_batch_scratch_bytes(&q7, NULL, 128);
+  TEST_ASSERT(kv_strategy_mapped() == 0, "no weights published in this test");
+  setenv("DAVROS_TEST_RECLAIM", "0", 1);
+  setenv("DAVROS_TEST_COUNTS_MAPPED", "0", 1);
+
+  /* Before the read-in: the pool is what the bytes still to read leave,
+   * whatever the loader published. */
+  setenv("DAVROS_TEST_PENDING", pending, 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, 0),
+                 (long long)((F - P - scratch) / per),
+                 "bytes still to read in: the pool is the room they leave");
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, 5000 * mb),
+                 (long long)((F - P - scratch) / per),
+                 "bytes still to read in: the published bytes are not the term");
+  TEST_ASSERT(kv_strategy_budget_tokens_w(&q7, NULL, F, 0) < cap * 2 / 3,
+              "bytes still to read in: well under the 60% share");
+  TEST_ASSERT(select_kv_strategy_w(&q7, 9000 * mb, 0, NULL).max_seq_len ==
+                  (int)((9000 * mb - P - scratch) / per),
+              "bytes still to read in: the context is cut to that room too");
+  /* The same model in a large room, and a small model in this one, are
+   * within the room: the 60% share to the token. */
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, 28000 * mb, 0),
+                 (long long)((tn_i64)((double)(28000 * mb) * (double)KV_DEFAULT_RAM_FRACTION) /
+                             per),
+                 "the 7.7 GiB model in a 28 GiB room: the 60% share");
+  setenv("DAVROS_TEST_PENDING", "144703488", 1);   /* 138 MiB */
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&small, NULL, F, 0),
+                 (long long)((tn_i64)((double)F * (double)KV_DEFAULT_RAM_FRACTION) / per_small),
+                 "a 138 MiB model in that room: the 60% share");
+  TEST_ASSERT(select_kv_strategy_w(&small, F, 0, NULL).max_seq_len ==
+                  select_kv_strategy_ex(&small, F, NULL, NULL).max_seq_len,
+              "a 138 MiB model in that room: its context as before");
+
+  /* What the OS keeps free comes off with them (Windows: 512 MiB). */
+  setenv("DAVROS_TEST_PENDING", pending, 1);
+  setenv("DAVROS_TEST_RECLAIM", "536870912", 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, 0),
+                 (long long)((F - P - scratch - 512 * mb) / per),
+                 "bytes still to read in: the reserve comes off the room too");
+  setenv("DAVROS_TEST_RECLAIM", "0", 1);
+
+  /* Once the files are read in the count has dropped by them: no term. */
+  setenv("DAVROS_TEST_PENDING", "0", 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F - P, P),
+                 (long long)((tn_i64)((double)(F - P) * (double)KV_DEFAULT_RAM_FRACTION) / per),
+                 "read in: the 60% share of the count, which no longer holds the file");
+
+  /* This platform's own rule and reserve. */
+  unsetenv("DAVROS_TEST_COUNTS_MAPPED");
+  unsetenv("DAVROS_TEST_PENDING");
+  unsetenv("DAVROS_TEST_RECLAIM");
+#if defined(_WIN32) || defined(__sun)
+  /* A real mapping left for the read-in comes off the room, and nothing
+   * once it is read in: in a count of twice the file, the scratch and the
+   * reserve, the room is what the three leave. */
+  const size_t n = 8 << 20;
+  static char path[512], block[1 << 16];
+  snprintf(path, sizeof(path), "%s", tn_test_tmp("tn_test_kv_pending.bin"));
+  FILE *f = fopen(path, "wb");
+  int ok = f != NULL;
+  for (size_t o = 0; ok && o < n; o += sizeof(block))
+    ok = fwrite(block, 1, sizeof(block), f) == sizeof(block);
+  if (f) fclose(f);
+  setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);   /* the file fits: left for the read-in */
+  MappedFile mf;
+  ok = ok && mapped_file_open(&mf, path) == TN_OK;
+  unsetenv("DAVROS_TEST_FREE_RAM");
+  TEST_ASSERT(ok && mapped_file_pending_bytes() == (long long)n,
+              "Windows, illumos: a mapped file waits for the read-in");
+  const tn_i64 reserve = kv_reclaim_reserve();
+#if defined(_WIN32)
+  TEST_ASSERT_EQ((long long)reserve, 512LL << 20, "Windows: the reserve is 512 MiB");
+#else
+  TEST_ASSERT(reserve > 0, "illumos: the reserve is lotsfree");
+#endif
+  const tn_i64 others = (tn_i64)spec_batch_scratch_bytes(&small, NULL, 128) + reserve;
+  const tn_i64 X = 2 * ((tn_i64)n + others);
+  const tn_i64 share = (tn_i64)((double)X * (double)KV_DEFAULT_RAM_FRACTION);
+  const tn_i64 after = X - others < share ? X - others : share;
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&small, NULL, X, 0),
+                 (long long)((X - (tn_i64)n - others) / per_small),
+                 "Windows, illumos: the bytes still to read in come off the room");
+  mapped_file_read_in();
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&small, NULL, X, 0),
+                 (long long)(after / per_small),
+                 "Windows, illumos: nothing of the file comes off once it is read in");
+  if (ok) mapped_file_close(&mf);
+  remove(path);
+#elif defined(__linux__) || defined(__FreeBSD__)
+  /* Their counts hold the file: the term is the published bytes, and a
+   * figure of bytes to read in is not used. */
+  setenv("DAVROS_TEST_PENDING", pending, 1);
+  setenv("DAVROS_TEST_RECLAIM", "0", 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, F, 0), (long long)cap,
+                 "Linux, FreeBSD: the bytes to read in are not their term");
+  unsetenv("DAVROS_TEST_PENDING");
+#endif
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
 /* The reclaim reserve from a /proc/zoneinfo text: a zone's "high" line holds
  * the boost in force (arnold, 2026-12-11: Normal boost 43520 of high 92344
  * pages), which comes off before the boost factor scales the watermark.
@@ -840,6 +962,7 @@ int main(void) {
   RUN_TEST(test_strategy_mapped_weights);
   RUN_TEST(test_strategy_true_room_terms);
   RUN_TEST(test_strategy_count_holds_mapped);
+  RUN_TEST(test_strategy_count_drops_mapped);
   RUN_TEST(test_reclaim_reserve_parse);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);

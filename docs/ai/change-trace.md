@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-28: Windows's and illumos's KV sizer leaves out the bytes not read in yet (row 4-75)
+
+- Their free counts drop a mapped file's pages as they are read (the probe of the entry below), and
+  since row 4-69 start-up reads the files in after it has sized the KV cache. So at the sizing the
+  count still held what the read-in was about to take, and no bound applied there.
+- `mapped_file_pending_bytes()` (src/memory/mapped_file.c): the mappings left for
+  `mapped_file_read_in()`, less the 64 KiB chunks released since; 0 on Linux. `true_room()` in
+  src/kv_cache/kv_strategy.c takes that figure as the mapped term where the count does not hold
+  read pages (`pending_mapped()`: Windows and illumos; macOS stays unbounded, not measured), with
+  the scratch term and a reserve. `kv_strategy_counts_mapped()` stays 0 there: the loader publishes
+  nothing, the pending table already says what start-up will read.
+- The reserve is measured, as FreeBSD's was. Windows: `KV_WIN_RESERVE`, 512 MiB, a constant from one
+  32 GiB host (whole re-read with 0 to 128 MiB left over, marginal at 256, clean from 320: twice the
+  marginal step; named as a shortcut). illumos: the kernel's `lotsfree` (kstat
+  unix:0:system_pages), under which the page scanner runs. `DAVROS_TEST_RECLAIM` and the new
+  `DAVROS_TEST_PENDING` stand in for both in tests, on every platform.
+- Tests: `test_strategy_count_drops_mapped` (tests/test_kv_cache.c: fixed counts everywhere, a real
+  mapping on Windows and illumos); three pending-bytes checks in tests/test_mmap.c.
+- Not changed: Linux and FreeBSD (kv_strategy.o is the only object whose code differs on Linux;
+  12 load signatures the same). Row 3-168 (the server's one-context pool floor) still overrides the
+  bound where the default context is the model's whole trained context.
+- Evidence: /scratch/davros/w9-trueroom2/report.md.
+
 ### 2026-12-28: FreeBSD's KV sizer leaves the mapped weights and the free target out (row 4-75)
 
 - true_room() in src/kv_cache/kv_strategy.c (free count less the mapped weights a token reads,

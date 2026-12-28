@@ -174,12 +174,19 @@ static void populated_child(void) {
     MappedFile ma, mb;
     TEST_ASSERT(mapped_file_open(&ma, a) == TN_OK, "populated: mapped");
     TEST_ASSERT(mapped_file_resident(), "populated: a mapping that fits is resident");
+#if !defined(__linux__)
+    TEST_ASSERT(mapped_file_pending_bytes() == (long long)n,
+                "populated: the whole file waits for the read-in");
+#endif
 #if defined(__FreeBSD__) || defined(__sun)
     /* A range the loader gave back before the read-in (a converted tensor)
      * is not read in again: the second megabyte. */
     mapped_file_release((const char *)ma.data + (1 << 20), 1 << 20);
+    TEST_ASSERT(mapped_file_pending_bytes() == (long long)n - (1 << 20),
+                "populated: a released range no longer waits for it");
 #endif
     mapped_file_read_in();
+    TEST_ASSERT(mapped_file_pending_bytes() == 0, "populated: nothing waits once it has run");
 #if defined(__FreeBSD__) || defined(__sun)
     const long gone = touch_faults((const char *)ma.data + (1 << 20), 1 << 20);
 #endif
@@ -589,7 +596,10 @@ static void test_mmap_resident_win(void) {
     TEST_ASSERT(mapped_file_hints_wanted(), "win: the hints are on until it is read in");
     /* The open alone reads nothing in: a page of the mapping faults. */
     TEST_ASSERT(touch_faults_win(ma.data, 4096) >= 1, "win: the open alone read nothing in");
+    TEST_ASSERT(mapped_file_pending_bytes() == (long long)n,
+                "win: the whole file waits for the read-in");
     mapped_file_read_in();
+    TEST_ASSERT(mapped_file_pending_bytes() == 0, "win: nothing waits once it has run");
     TEST_ASSERT(!mapped_file_hints_wanted(), "win: and off once it is");
     const long in = touch_faults_win(ma.data, ma.size);
     /* Any number of mappings is read in: 70 more, the last as the first. */
@@ -610,6 +620,8 @@ static void test_mmap_resident_win(void) {
      * of the last one. */
     const size_t half = sizeof(block) / 2;
     if (many_ok) mapped_file_release((const char *)many[MANY_FILES - 1].data + half, half);
+    TEST_ASSERT(mapped_file_pending_bytes() == (long long)(MANY_FILES * sizeof(block) - half),
+                "win: 70 mappings wait for the read-in, less the released half");
     mapped_file_read_in();
     TEST_ASSERT(!mapped_file_hints_wanted(), "win: and off once they are");
     const long last = many_ok ? touch_faults_win(many[MANY_FILES - 1].data, half) : -1;

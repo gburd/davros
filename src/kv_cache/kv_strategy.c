@@ -1,5 +1,6 @@
 #include "kv_cache/kv_strategy.h"
 #include "memory/file_backed.h"
+#include "memory/mapped_file.h"
 #include "kv_cache/kv_quant_ops.h"
 #include "core/platform.h"
 #include "core/config.h"
@@ -16,6 +17,9 @@
 #if defined(__FreeBSD__)
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#endif
+#if defined(__sun)
+#include <kstat.h>
 #endif
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -37,10 +41,9 @@
  * mapping read in whole took 223 and 273 MiB off it). Windows's available
  * count and illumos's _SC_AVPHYS_PAGES fall by the file as it is read (4098
  * of 4096 MiB, 3080 of 3072), so once mapped_file_read_in() has run they
- * need no term. shortcut: before the read-in those two still hold what it
- * will take and nothing comes off, upgrade when mapped_file reports the
- * bytes of the mappings not read in yet; macOS's count has not been
- * measured with a model mapped, measure it before turning it on there. */
+ * need no term, and before it the term is what it will take
+ * (pending_mapped). shortcut: macOS's count has not been measured with a
+ * model mapped, measure it before turning either rule on there. */
 #if defined(__linux__) || defined(__FreeBSD__)
 #define KV_FREE_COUNTS_MAPPED 1
 #else
@@ -390,6 +393,40 @@ tn_i64 kv_reclaim_reserve_read(FILE *zoneinfo, long page_size, long long boost_f
   return (tn_i64)(pages * (long long)page_size * (10000 + boost_factor) / 10000);
 }
 
+/* What a KV cache must leave of Windows's available count for the mapped
+ * files to stay in memory. A context that fits the count to the megabyte
+ * has the files read from disk again, whole: on a 32 GiB Windows 11 host
+ * (2026-12-28, a 7723 MiB model whose pages stood by) a start read 6847 to
+ * 7878 MiB back with 0, 64 or 128 MiB left over, 28 to 4248 MiB with 256,
+ * and 3 to 132 MiB with 320 to 1024 (a host-wide counter: a 1.7 GiB model
+ * with room to spare read up to 126). shortcut: a constant from that one
+ * host, twice its marginal step; upgrade when a second host's step is
+ * measured or the system figure behind it is found. */
+#define KV_WIN_RESERVE ((tn_i64)512 << 20)
+
+#if defined(__sun)
+/* illumos's page scanner runs while fewer than lotsfree pages are free
+ * (kstat unix:0:system_pages:lotsfree, 1/64 of memory by default), and the
+ * count holds those pages. A KV cache that takes them has the scanner and
+ * the ARC give memory up while the mapped file is read in (2026-12-28, a
+ * 3649 MiB model, 12823 to 12985 MiB free: 71051 and 78826 pages scanned,
+ * 373 and 414 MiB off the ARC, and by the page-reclaim count the read-in
+ * found 1900 and 2170 MiB of the file still in memory, against 3798 and
+ * 3817 with lotsfree left over). 0 when the kstat cannot be read. */
+static tn_i64 sun_lotsfree(void) {
+  tn_i64 bytes = 0;
+  const long pg = sysconf(_SC_PAGESIZE);
+  kstat_ctl_t *kc = pg > 0 ? kstat_open() : NULL;
+  if (!kc) return 0;
+  kstat_t *ks = kstat_lookup(kc, "unix", 0, "system_pages");
+  kstat_named_t *kn = ks && kstat_read(kc, ks, NULL) != -1
+                          ? (kstat_named_t *)kstat_data_lookup(ks, "lotsfree") : NULL;
+  if (kn) bytes = (tn_i64)kn->value.ui64 * (tn_i64)pg;
+  (void)kstat_close(kc);
+  return bytes;
+}
+#endif
+
 tn_i64 kv_reclaim_reserve(void) {
 #if defined(__linux__)
   const tn_i64 r = reclaim_reserve();
@@ -405,8 +442,35 @@ tn_i64 kv_reclaim_reserve(void) {
   if (sysctlbyname("vm.stats.vm.v_free_target", &pages, &len, NULL, 0) != 0) return 0;
   return (tn_i64)pages * (tn_i64)sysconf(_SC_PAGESIZE);
 #else
-  /* illumos, macOS, Windows: not measured. */
+  const char *fake = getenv("DAVROS_TEST_RECLAIM");
+  if (fake && *fake) return (tn_i64)atoll(fake);
+#if TN_WIN32
+  return KV_WIN_RESERVE;
+#elif defined(__sun)
+  return sun_lotsfree();
+#else
+  /* macOS: not measured. */
   return 0;
+#endif
+#endif
+}
+
+/* Where the free count stops counting a mapped file's pages as they are
+ * read (Windows, illumos): the bytes start-up has still to read in, which
+ * the count holds until mapped_file_read_in() takes them. Start-up sizes
+ * the KV cache before that call, so without this term a context could take
+ * the room of the file it is about to read (2026-12-28, Windows, a 7723 MiB
+ * model with 17296 MiB available: a 60864-token pool, and start-up read
+ * 7218 MiB of the file from disk again). -1 where no such count is measured.
+ * DAVROS_TEST_PENDING (bytes) stands in for the platform and the figure in
+ * tests. */
+static tn_i64 pending_mapped(void) {
+  const char *fake = getenv("DAVROS_TEST_PENDING");
+  if (fake && *fake) return (tn_i64)atoll(fake);
+#if TN_WIN32 || defined(__sun)
+  return (tn_i64)mapped_file_pending_bytes();
+#else
+  return -1;
 #endif
 }
 
@@ -414,11 +478,17 @@ tn_i64 kv_reclaim_reserve(void) {
  * token reads (counted free, though the cache could take them only by
  * evicting them; 5-161), the largest forward pass's scratch
  * (spec_batch_scratch_bytes at --parallel-batch rows), and what reclaim
- * keeps free (reclaim_reserve). Only where the free count holds the mapped
- * weights (kv_strategy_counts_mapped): elsewhere the bound is not applied
- * (-1). */
+ * keeps free (reclaim_reserve). Where the free count holds the mapped
+ * weights (kv_strategy_counts_mapped) the weights are `mapped`; where it
+ * drops a file's pages as they are read they are what the read-in has
+ * still to take (pending_mapped), whatever was published; elsewhere the
+ * bound is not applied (-1). */
 static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram, tn_i64 mapped) {
-  if (!kv_strategy_counts_mapped() || free_ram < 0) return -1;
+  if (free_ram < 0) return -1;
+  if (!kv_strategy_counts_mapped()) {
+    mapped = pending_mapped();
+    if (mapped < 0) return -1;
+  }
   const int rows = g_kv_opts.pass_rows > 0 ? g_kv_opts.pass_rows : 128;
   tn_i64 room = free_ram - mapped - (tn_i64)spec_batch_scratch_bytes(cfg, mc, rows) -
                 kv_reclaim_reserve();

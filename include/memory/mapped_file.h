@@ -106,6 +106,20 @@ void mapped_file_read_in(void);
 #endif
 
 /**
+ * The bytes mapped_file_read_in() has still to read: the mappings left for
+ * it, less the 64 KiB chunks mapped_file_release gave back since. Windows's
+ * and illumos's free counts hold these bytes until they are read, so the KV
+ * sizer leaves them out of its room (kv_strategy.c). A mapping a read-in is
+ * reading counts whole until that read ends. 0 on Linux, where the open
+ * reads the file in.
+ */
+#if defined(__linux__)
+static inline long long mapped_file_pending_bytes(void) { return 0; }
+#else
+long long mapped_file_pending_bytes(void);
+#endif
+
+/**
  * Call once per forward pass (the MoE FFN does, at its first MoE layer).
  * While hints are off, 64 or more major page faults (getrusage ru_majflt:
  * pages read from disk) in each of two passes in a row turn them on for
