@@ -2640,7 +2640,20 @@ static void part23_paged(VkCtx *vk, LoadedModel *M) {
         }
         TEST_ASSERT(vk_model_kv_blocks(g[0]) == 0 && vk_model_kv_blocks(g[1]) == 16,
                     "paged KV: the model reports its blocks");
-        int same = 1, ok = 1;
+        int same = 1, finite = 1;
+        int ok = vk_model_test_kv_fill(g[0]) == 0 && vk_model_test_kv_fill(g[1]) == 0;
+        /* The fill is seen: a row at position 3 of a sequence no step wrote reads positions
+         * 0 to 2 of its block as they are. (Slot 1's rows below write those again before a row
+         * reads them.) */
+        {
+            int tk3 = 5, ps3 = 3, sl3 = 1;
+            unsigned char w3 = 1;
+            const int *tb3[1] = { T1 };
+            vk_model_set_tables(g[1], tb3);
+            TEST_ASSERT(ok && vk_model_forward(g[1], &tk3, &ps3, &sl3, &w3, 1, out[1]) == 0 &&
+                            !isfinite(out[1][0]),
+                        "paged KV: a row that reads positions no step wrote gives NaN");
+        }
         for (int s = 0; s < 9 && ok; s++) {
             int tk[48], ps[48], sl[48], n = 0;
             unsigned char wt[48];
@@ -2661,8 +2674,13 @@ static void part23_paged(VkCtx *vk, LoadedModel *M) {
                 ok = vk_model_forward(g[k], tk, ps, sl, wt, n, out[k]) == 0;
             }
             if (ok) same &= memcmp(out[0], out[1], (size_t)2 * V * sizeof(float)) == 0;
+            /* The pools began as NaN: a row that read a position no step wrote shows. */
+            for (size_t i = 0; ok && i < (size_t)2 * V; i++)
+                finite &= isfinite(out[0][i]) && isfinite(out[1][i]);
         }
         TEST_ASSERT(ok, "paged KV: both models ran");
+        TEST_ASSERT(finite, "paged KV: every logit finite on pools that began as NaN (no row "
+                            "read a position that was not written)");
         printf("  paged KV, attention %s: %s\n", kind ? "gqa" : "head",
                same ? "same bits" : "differ");
         TEST_ASSERT(same, "paged KV: logits bit-identical to the fixed table");
@@ -3913,12 +3931,14 @@ int main(void) {
     printf("  prompt tokens: %d %d %d %d %d %d %d %d\n", toks[0], toks[1], toks[2], toks[3],
            toks[4], toks[5], toks[6], toks[7]);
     /* DAVROS_VK_TEST_PART=extras: part 23 alone (llvmpipe takes over 25 minutes for all);
-     * =swa: part 23c alone. */
+     * =swa: part 23c alone; =paged: part 23's paged KV alone. */
     const char *only = getenv("DAVROS_VK_TEST_PART");
-    if (only && (strcmp(only, "extras") == 0 || strcmp(only, "swa") == 0)) {
+    if (only && (strcmp(only, "extras") == 0 || strcmp(only, "swa") == 0 ||
+                 strcmp(only, "paged") == 0)) {
         int seq[24];
         for (int i = 0; i < 24; i++) seq[i] = toks[i % 8];
         if (strcmp(only, "swa") == 0) part23c_paged_swa(vk, &M);
+        else if (strcmp(only, "paged") == 0) part23_paged(vk, &M);
         else part23_extras(vk, &M, tp, seq);
         cpu_weights_free(&M); loaded_model_free(&M); threadpool_destroy(tp); vk_close(vk);
         TEST_SUMMARY();

@@ -171,6 +171,9 @@ void vk_model_free(VkModel *m);
 void vk_model_set_tables(VkModel *m, const int *const *table);
 /* The blocks a model made with kv_blocks > 0 holds; 0 for the fixed table. */
 int vk_model_kv_blocks(const VkModel *m);
+/* Tests: fills every KV buffer with NaN (all bytes 0xff), so that a read of a position no step
+ * wrote shows in the logits. Returns 0, or -1. */
+int vk_model_test_kv_fill(VkModel *m);
 /* The buffers each of the model's KV arrays takes: 1, or more where one would pass the
  * device's largest buffer (vk_max_buffer); 0 for NULL. */
 int vk_model_kv_buffers(const VkModel *m);

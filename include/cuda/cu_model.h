@@ -116,6 +116,9 @@ CuModel *cu_model_create_swa(CuDev *d, const Config *cfg, const TransformerWeigh
 void cu_model_set_tables_swa(CuModel *m, const int *const *table);
 /* The blocks a paged model holds; 0 for the fixed table. */
 int cu_model_kv_blocks(const CuModel *m);
+/* Tests: fills the KV buffers with one byte value, so that a read of a position no step wrote
+ * has a known value. Returns 0, or -1. */
+int cu_model_test_kv_fill(CuModel *m, int byte);
 /* The sliding blocks it holds; 0 when it keeps one kind. */
 int cu_model_kv_blocks_swa(const CuModel *m);
 /* Copies positions [0, n) of block src into block dst of a paged model (DvBackendOps

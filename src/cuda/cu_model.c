@@ -6817,6 +6817,35 @@ static int stage_tables(CuModel *m, int n, const int *pos, const int *slot,
     return 0;
 }
 
+/* Tests: every byte of the KV buffers set to `byte`, so that a read of a position no step wrote
+ * has a known value in place of whatever the allocation held. Returns 0, or -1. */
+int cu_model_test_kv_fill(CuModel *m, int byte) {
+    if (!m) return -1;
+    cudaSetDevice(m->dev->index);
+    cudaStream_t st = m->dev->stream;   /* the steps' stream: the fill is ordered before them */
+    const size_t es = m->kv_q8 ? 1 : 2;
+    const size_t kv = (size_t)m->n_kv_blocks * (size_t)m->pos_elems * CU_KV_BS;
+    const size_t ks = m->swa ? (size_t)m->n_kv_blocks_swa * (size_t)m->pos_elems_swa * CU_KV_BS : 0;
+    int ok = cudaMemsetAsync(m->kc, byte, kv * es, st) == cudaSuccess;
+    if (m->vc) ok = ok && cudaMemsetAsync(m->vc, byte, kv * es, st) == cudaSuccess;
+    if (m->kv_q8)
+        ok = ok && cudaMemsetAsync(m->kv_sc.k, byte, kv / 32 * 2, st) == cudaSuccess &&
+             cudaMemsetAsync(m->kv_sc.v, byte, kv / 32 * 2, st) == cudaSuccess;
+    if (m->swa)
+        ok = ok && cudaMemsetAsync(m->kc_swa, byte, ks * es, st) == cudaSuccess &&
+             cudaMemsetAsync(m->vc_swa, byte, ks * es, st) == cudaSuccess;
+    if (m->swa && m->kv_q8)
+        ok = ok && cudaMemsetAsync(m->kv_sc_swa.k, byte, ks / 32 * 2, st) == cudaSuccess &&
+             cudaMemsetAsync(m->kv_sc_swa.v, byte, ks / 32 * 2, st) == cudaSuccess;
+    /* Read back: the first and the last element of K. */
+    unsigned char got[2] = { 0, 0 };
+    ok = ok && cudaStreamSynchronize(st) == cudaSuccess &&
+         cudaMemcpy(&got[0], m->kc, 1, cudaMemcpyDeviceToHost) == cudaSuccess &&
+         cudaMemcpy(&got[1], (unsigned char *)m->kc + kv * es - 1, 1,
+                    cudaMemcpyDeviceToHost) == cudaSuccess;
+    return ok && got[0] == (unsigned char)byte && got[1] == (unsigned char)byte ? 0 : -1;
+}
+
 void cu_model_set_tables(CuModel *m, const int *const *table) {
     if (m) m->step_table = table;
 }

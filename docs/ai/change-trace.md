@@ -4,6 +4,40 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-28: four small tests around the batch core and the paged device KV (row 1-131)
+
+- `tests/test_batch_core_edges.c` (new, 29 checks with `models/smollm2-q8_0.gguf`). Token-id
+  prompts of 15, 16, 17, 31, 32 and 33 tokens (one block less one, one block, one block plus
+  one, and the same around two) through the block pool give the contiguous slots' text alone,
+  repeated and all six at once, and a repeat reuses every full block before its last prompt
+  row (0 of a 16-token prompt, 16 of a 17-token one). And a request whose first sampled token
+  is its end token (the token biased up), in a step beside two that go on: no token, no
+  text, the two beside it unchanged, the same three afterwards unchanged, every block back.
+  Fails under: the end-token check skipped for a session's first sample (1 check); reuse_limit()
+  one token too generous (2 checks: "16 prompt tokens: a repeat reuses 0 (got 15)").
+- The paged device tests begin on a pool whose bytes are known, so a read of a position no
+  step wrote shows. Vulkan (test_vk_model part 23): `vk_model_test_kv_fill()` makes every KV
+  byte 0xff (NaN as F16 and F32, and as an 8-bit element's scale); a row that reads positions
+  no step wrote must give NaN, and every logit of the part's steps must be finite. CUDA
+  (test_cu_model's paged part): a NaN there does not reach the logits (an A10G: a row read
+  three NaN positions and 0 of its 49152 logits were non-finite), so `cu_model_test_kv_fill()`
+  takes the byte, the fixed-table model's pool begins as 0x00 and the paged model's as 0x3c,
+  and a read of an unwritten position makes the two models differ, which the part's
+  bit-for-bit compare sees; a first row proves the two pools do differ when read unwritten.
+  Planted: decode attention that reads one position past the row's context. Vulkan (llvmpipe
+  and an A10G): the finite check fails, twice (both attention kernels). CUDA (A10G): the
+  compare fails. Without the fills the same plants fail the old compare too on both devices
+  (fresh device memory is not zeros there): what the fills add is a failure that does not
+  depend on what the allocation held, and on Vulkan one that names the cause.
+  `DAVROS_VK_TEST_PART=paged` / `DAVROS_CU_TEST_PART=paged` run that part alone.
+- `tests/e2e_batch_invariance.sh`: a leg that fails now prints, for its first differing
+  request, the first token at which the mixed run differs from the run alone, how far its
+  log-probability moved, and how far the alone run's top token led the runner-up there
+  (requests ask `top_logprobs: 2`; the compared lines are unchanged). Under a plant (a step
+  of three or more rows scales its logits by 1.0001): "request 0: first differs at token 1:
+  logprob -0.00290372 alone, -0.00290102 mixed (moved 2.7e-06); alone, the top token led the
+  runner-up by 7.406": a lead of 7.4 that a 3e-06 move cannot flip, so not a near tie.
+
 ### 2026-12-28: a long-context retrieval check, the gate for attention and KV changes (row 1-130)
 
 - `tests/e2e_long_context.sh <model> [server flags]` (E2E_DEVICE picks the device, as in

@@ -23,7 +23,9 @@
 # E2E_BI_PREFILL_BUDGET: --prefill-budget values, each over every CPU leg (default "default 12":
 # the server's default, then 12 rows, which cuts the mixed rounds' prompt chunks beside the
 # replies; row 3-52). Device legs run with the device's default (none).
-# Each reply is compared as its text and every token's logprob (6 significant digits).
+# Each reply is compared as its text and every token's logprob (6 significant digits). A leg
+# that fails prints, for its first differing request, the first token at which the two runs
+# differ and the alone run's lead of its top token over the runner-up there (first_gap).
 # E2E_BI_DEVICE=vulkan|cuda: the GPU legs instead. Each server holds the whole model on that
 # device (--placement single); no --simd family loop. The GPU promise is narrower than the
 # CPU's: a row's bits hold while every kernel stays the one a smaller step runs
@@ -185,9 +187,10 @@ start_server() {   # model, extra args...
 # ask <mode>: the 8 replies, one per line in prompt order; mode "alone" sends them one after
 # another, "mixed" all at once.
 ask() {
-    python3 - "$PORT" "$1" "$N" <<'PY'
+    python3 - "$PORT" "$1" "$N" "$TMP/gaps.$1" <<'PY'
 import json, sys, threading, urllib.request
 port, mode, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+gaps = [""] * n
 qs = ["What is the capital of France?",
       "Write two sentences about the sea and the ships that cross it in winter.",
       "List three colours.",
@@ -207,7 +210,7 @@ qs = ["What is the capital of France?",
 out = [None] * len(qs)
 def go(i):
     body = json.dumps({"messages": [{"role": "user", "content": qs[i]}], "max_tokens": 40,
-                       "temperature": 0, "logprobs": True}).encode()
+                       "temperature": 0, "logprobs": True, "top_logprobs": 2}).encode()
     rq = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", body,
                                 {"Content-Type": "application/json"})
     try:
@@ -217,6 +220,11 @@ def go(i):
         # printed digits, which text alone shows only when an argmax flips.
         lps = " ".join(str(t["logprob"]) for t in c["logprobs"]["content"])
         out[i] = c["message"]["content"].replace("\n", " ") + " | " + lps
+        # Each token's lead over the runner-up (first_gap reads it when a leg fails); not
+        # compared.
+        tl = "top_logprobs"
+        gaps[i] = " ".join("%.4g" % (t[tl][0]["logprob"] - t[tl][1]["logprob"])
+                           if len(t[tl]) > 1 else "?" for t in c["logprobs"]["content"])
     except Exception as e:
         out[i] = f"<error {e}>"
 if mode == "alone":
@@ -227,6 +235,34 @@ else:
     for t in ts: t.start()
     for t in ts: t.join()
 print("\n".join(o if o is not None else "<no reply>" for o in out))
+open(sys.argv[4], "w").write("\n".join(gaps) + "\n")
+PY
+}
+
+# first_gap <alone> <mixed>: for the first request whose mixed reply differs from its reply
+# alone, the first token at which they differ, how far its log-probability moved, and how far
+# the alone run's top token led its runner-up there (ask's gaps file; a difference of two
+# log-probabilities is the difference of the two logits). A flip where the lead is no more
+# than the move is a near tie; a lead far past the move that still flipped is a kernel error.
+first_gap() {
+    python3 - "$1" "$2" "$TMP/gaps.alone" <<'PY'
+import sys
+alone, mixed = sys.argv[1].split("\n"), sys.argv[2].split("\n")
+gaps = [g.split() for g in open(sys.argv[3]).read().split("\n")]
+for i, (a, m) in enumerate(zip(alone, mixed)):
+    if a == m or " | " not in a or " | " not in m:
+        continue
+    al, ml = a.rsplit(" | ", 1)[1].split(), m.rsplit(" | ", 1)[1].split()
+    k = next((j for j in range(min(len(al), len(ml))) if al[j] != ml[j]), min(len(al), len(ml)))
+    if k >= len(al) or k >= len(ml):
+        print(f"request {i}: one reply is the other's first {k} tokens ({len(al)} alone,"
+              f" {len(ml)} mixed)")
+        break
+    lead = gaps[i][k] if i < len(gaps) and k < len(gaps[i]) else "?"
+    print(f"request {i}: first differs at token {k}: logprob {al[k]} alone, {ml[k]} mixed"
+          f" (moved {abs(float(al[k]) - float(ml[k])):.3g}); alone, the top token led the"
+          f" runner-up by {lead}")
+    break
 PY
 }
 
@@ -311,6 +347,8 @@ for model in "$@"; do
                 known "$name $what: $d and $d2 of $N differ, row $row (blind to all else till then)"
             else
                 fail "$name $what: $d and $d2 of $N replies differ from alone"
+                differs=$mixed1; [ "$d" -gt 0 ] || differs=$mixed2
+                echo "    $(first_gap "$alone" "$differs")"
                 diff <(echo "$alone") <(echo "$mixed1") | head -4 | cut -c1-160
             fi
         fi

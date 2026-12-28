@@ -1480,7 +1480,26 @@ static void paged_kv(CuDev *d, const LoadedModel *M) {
         TEST_ASSERT(cu_model_kv_blocks(g[0]) == 0 && cu_model_kv_blocks(g[1]) == 16,
                     "paged KV: the part reports its blocks");
         TEST_ASSERT(cu_model_kv_info(g[1], &q8, &bpp) != 0, "paged KV: a paged part has no kv_io");
-        int same = 1, ok = 1;
+        int same = 1;
+        /* A read of a position no step wrote must show. A NaN pool would not: on CUDA a NaN
+         * in the KV does not reach the logits (an A10G: after a row read three NaN positions,
+         * none of its logits was). So the two models' pools begin as different bytes, and
+         * such a read gives the two models different logits, which the compare below sees.
+         * The first row proves it: position 3 of a sequence no step wrote reads positions 0
+         * to 2 as they are. (Slot 1's rows below write those again before a row reads them.) */
+        int ok = cu_model_test_kv_fill(g[0], 0x00) == 0 && cu_model_test_kv_fill(g[1], 0x3c) == 0;
+        {
+            int tk3 = 5, ps3 = 3, sl3 = 1;
+            unsigned char w3 = 1;
+            const int *tb3[1] = { T1 };
+            DvStep st3 = { 1, &tk3, NULL, &ps3, &sl3, &w3, NULL, NULL, NULL, NULL };
+            cu_model_set_tables(g[1], tb3);
+            TEST_ASSERT(ok && cu_model_forward(g[0], &st3, out[0]) == 0 &&
+                            cu_model_forward(g[1], &st3, out[1]) == 0 &&
+                            memcmp(out[0], out[1], (size_t)V * sizeof(float)) != 0,
+                        "paged KV: a row that reads positions no step wrote differs between "
+                        "the two pools");
+        }
         for (int s = 0; s < 9 && ok; s++) {
             int tk[48], ps[48], sl[48], n = 0;
             unsigned char wt[48];
@@ -4790,8 +4809,9 @@ int main(void) {
         const char *only = getenv("DAVROS_CU_TEST_PART");
         if (only && strcmp(only, "dflash") == 0) dflash_draft(d, &M, tp);
         if (only && strcmp(only, "swa") == 0) paged_swa(d, &M);
+        if (only && strcmp(only, "paged") == 0) paged_kv(d, &M);
         if (only && (strcmp(only, "extras") == 0 || strcmp(only, "dflash") == 0 ||
-                     strcmp(only, "swa") == 0)) {
+                     strcmp(only, "swa") == 0 || strcmp(only, "paged") == 0)) {
             cu_model_free(gm); loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
             TEST_SUMMARY();
         }

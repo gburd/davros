@@ -6873,6 +6873,29 @@ void vk_model_set_tables(VkModel *m, const int *const *table) {
 }
 
 int vk_model_kv_blocks(const VkModel *m) { return m && m->paged ? m->n_kv_blocks : 0; }
+
+/* Tests: every byte of every KV buffer 0xff, which is a NaN as an F16 or F32 element and as an
+ * 8-bit element's scale: a kernel that reads a position no step wrote then gives NaN, where the
+ * zeros a fresh buffer holds would hide the read. Returns 0, or -1. */
+int vk_model_test_kv_fill(VkModel *m) {
+    if (!m) return -1;
+    VkBuf *const first[8] = { m->kc, m->vc, m->kcs, m->vcs,
+                              m->kc_swa, m->vc_swa, m->kcs_swa, m->vcs_swa };
+    for (int a = 0; a < 8; a++) {
+        const int nb = a >= 4 ? m->kv_nb_swa : m->kv_nb;
+        for (int i = 0; i < nb && first[a]; i++) {
+            VkBuf *b = i ? m->kv_more[a][i - 1] : first[a];
+            const size_t n = vk_buf_size(b);
+            unsigned char *ff = (unsigned char *)malloc(n);
+            if (!ff) return -1;
+            memset(ff, 0xff, n);
+            const int rc = vk_upload(m->vk, b, 0, ff, n);
+            free(ff);
+            if (rc != 0) return -1;
+        }
+    }
+    return 0;
+}
 int vk_model_kv_buffers(const VkModel *m) { return m ? m->kv_nb : 0; }
 
 int vk_model_kv_buffers_swa(const VkModel *m) { return m && m->swa ? m->kv_nb_swa : 0; }
