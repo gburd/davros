@@ -186,6 +186,68 @@ the portable build left at the baseline fails the release.  Give it one model pe
 (F16, Q8_0, Q4_K and, on a host with the memory, GPT-OSS's MXFP4); the workflow gives SmolLM2-135M
 in F16, Q8_0 and Q4_K_M.
 
+## Release-candidate gates
+
+A release candidate passes eight gates (gate 5 in two parts), each run on the candidate's commit.
+A step counts only when its own result line shows it ran: a count (`N passed, 0 failed`, `N/N
+tests passed`) or the device it ran on.  A skipped step is not a pass, and a gate whose host is
+down is "not run", never carried over from an earlier commit.
+
+| Gate | Host | What runs |
+|---|---|---|
+| 1. Tests | x86-64 Linux with AVX-512, 16 cores, gcc and clang | `make release`, `make test` and `make debug` with each compiler at 0 warnings; the golden prompt; `tests/golden_regression.sh`; every `tests/e2e_*.sh` that needs no GPU; `make release VULKAN=1` and `test_vk_ops` on llvmpipe; `make check-dst DST_SEEDS=50` with each compiler; `make check-eval`; the fuzz corpus replay with each compiler; ten minutes of libFuzzer on every target |
+| 2. Packages | Linux with podman; then an x86-64 host with AVX and no AVX2 | `tools/release/build-all.sh` for every format and `tools/release/check-all.sh` on the result, its dist leg on SmolLM2-135M in F16, Q8_0 and Q4_K_M and on GPT-OSS-20B; then the glibc and musl tarballs on the AVX-only host: `--version` reports the baseline model kernels and the golden prompt answers on the three SmolLM2 files |
+| 3. NVIDIA GPU | CUDA and Vulkan with cooperative matrices (an A10G) | `make release CUDA=1`, `test_cu_ops`, `test_cu_model` (the device draft part included) and `test_enc_device`; `make release VULKAN=1` with the test binaries built at the release flags (a sanitized binary cannot load the NVIDIA driver): `test_vk_ops` ten times, `test_vk_model` on six models; every e2e script that takes a device, on `cuda` and on `vulkan` |
+| 4. Mesa and other toolchains | Fedora with podman and an Intel GPU | the HIP module in a ROCm container at 0 warnings with no undefined `cuda*` symbol; `make dist` in a Fedora container and the checks under "Verification"; `tests/e2e_safetensors.sh`, `e2e_fit.sh` and `e2e_mamba_reference.sh`; `test_vk_ops`, `test_vk_model` and the device e2e scripts on llvmpipe and on the Intel GPU |
+| 5. Windows | Windows 11 with an Intel Arc GPU and NPU | MSVC and clang-cl builds at 0 warnings, `ctest` and the golden prompt with each; the same two builds with `-DDAVROS_VULKAN=ON` and the OpenVINO module; `test_vk_ops` and `test_vk_model` on the Arc; the e2e scripts under Git Bash (`tests/windows/e2e_env.sh`) on the CPU, the Arc and the NPU |
+| 5b. Windows, a second toolchain | Windows Server 2022, Visual Studio 2022 Build Tools | MSVC and clang-cl builds at 0 warnings, `ctest` twice in each build directory (the second run takes the tests in ctest's cost order), the golden prompt with each.  It has no GPU and no NPU: a pass here does not stand in for gate 5 |
+| 6. BSD and illumos | FreeBSD (clang), illumos (gcc) | on FreeBSD `gmake release` at 0 warnings, the golden prompt and `gmake test`, once for the host's own CPU and once for the AVX2 code; on illumos `gmake release` |
+| 7. Agent models on a GPU | CUDA and Vulkan, 24 GB | the CUDA tests of gate 3 at the card's architecture; one build with both modules; for GPT-OSS-20B, Gemma 3, Gemma 4, Qwen3.5, Qwen3.6-35B-A3B, Qwen3-Coder-30B and Qwen4-35B-A3B, three greedy chat replies on `--device cuda` and on `--device vulkan` against the CPU's, and llama.cpp's the same way: equal, or for each parting the first token that differs and the two best tokens of both sides.  Facts for a ruling, not a verdict |
+| 8. Agent benchmark | the GPU host of gate 7 | `tools/bench_serve.py --prompt-set agent` against llama.cpp with identical config, the config table written before the run: every turn answered by both servers |
+
+### Running the gates
+
+The scripts are in `tools/release/gates/`.  A driver runs on your machine and takes the host as
+an ssh destination; it launches, leases and tears down nothing.  The tree a gate tests is `git
+archive` of the commit and of its libxtc (`third_party/libxtc` must be initialised), never a
+worktree's files.  Run a driver detached: a gate takes from twenty minutes to four hours.
+
+```bash
+G=tools/release/gates
+setsid nohup bash $G/gate.sh 1 <commit> user@linux-avx512 > /dev/null 2>&1 &
+setsid nohup bash $G/gate.sh 3 <commit> user@nvidia-host  > /dev/null 2>&1 &
+setsid nohup bash $G/gate.sh 6 <commit> user@freebsd-host > /dev/null 2>&1 &
+GATE5B_MODELS=<dir> setsid nohup bash $G/gate5b.sh <commit> Administrator@win-server \
+    > /dev/null 2>&1 &
+```
+
+Each writes `gate-logs/gate<N>-<sha>.out` (`GATE_OUT` names another directory): a line a step
+(`PASS`, `FAIL`, `XFAIL`, `SKIP` or `INFO`), a `WALL` line, then `GATE<N>-END`.  `SKIP` means the
+step did not run.  `XFAIL` is a known failure that names its row.  `floors.txt` keeps the least
+count of tests each platform accepts (result lines of `make test`, binaries run by `gmake test`,
+ctest's total): a run under its floor is a `FAIL`, so a tree that lost a test cannot pass; raise
+a floor in the commit that adds tests.  The leg's logs are fetched into
+`gate-logs/gate<N>-<sha>/`.  `gate.sh`'s
+header lists its environment (`GATE_DIR`, `GATE_MODELS`, `GATE_FILES`, `GATE_ENV`,
+`GATE_SSH_OPTS`, `GATE_MIN`); each leg's header lists its own.
+
+| Gate | Script | What the host needs beyond ssh |
+|---|---|---|
+| 1 | `gate.sh 1` (`gate1-leg.sh`, `matrix.sh`) | Ubuntu 24.04 with sudo for apt; it downloads its models.  `e2e_encoders` wants files no public URL has: `encoders/` (ModernBERT embed and rerank, typed-decisions) and `encoders-api/` in the directory `GATE_MODELS` names; without them it is a `SKIP` line |
+| 2 | `gate.sh 2` (`gate2-leg.sh`), then `gate2-avx.sh` by hand | podman.  A candidate is a tagged commit; a commit without a release tag gets `GATE2_TAG` in the leg's own clone only, since the `.rpm`, `.apk` and Arch recipes take a tag's version and not `git describe`'s.  `gate.sh` fetches the two tarballs; copy them with `gate2-avx.sh` to the AVX-only host and run it there with `GATE2_MODELS` |
+| 3 | `gate.sh 3` (`gate3-leg.sh`, `cuda-leg.sh`) | Ubuntu 24.04 with the NVIDIA driver and sudo for apt.  `GATE_MODELS` brings `mla-tiny.gguf` (`tools/mktiny_mla.py`), `Qwen3-4B-DFlash-bf16.gguf` and `encoders/`.  `GATE3_ARCH` for a card that is not sm_86 |
+| 4 | `gate.sh 4` (`gate4-leg.sh`) | `GATE4_MODELS`, the two container images (`GATE4_HIP_IMAGE`, `GATE4_DIST_IMAGE`), `E2E_PYTHON`; nothing else may use the Intel GPU meanwhile |
+| 5 | `gate5.sh <commit> <windows> <linux>` (`gate5/`) | on Windows: Visual Studio with clang-cl, the OpenVINO runtime (`GATE5_OPENVINO`), Python (`GATE5_PYTHON`), Git for Windows, ssh with PowerShell as its shell, and no sleep during the run.  The Linux host compiles the commit's shaders and packs the Vulkan headers (Windows has no glslc there).  `GATE5_MODELS` |
+| 5b | `gate5b.sh <commit> <windows>` (`gate5b/`) | a fresh Windows Server 2022 started with `gate5b/userdata.ps1` as its user data (put your public key in it); the gate installs the Build Tools itself.  `GATE5B_MODELS` with `smollm2.gguf` and `smollm2-q8_0.gguf`: the run copies both into the tree's `models` directory before ctest, where `test_server_procs` reads them |
+| 6 | `gate.sh 6` (`gate6-leg.sh`, POSIX sh) | FreeBSD: sudo for `pkg`, and name resolution (a cloud image can boot with an empty `/etc/resolv.conf`: `sudo resolvconf -u`).  `GATE6_BUILDS` (default `native avx2`; `avx2` needs an AVX-512 host).  illumos: gcc and gmake |
+| 7 | `gate.sh 7` (`gate7-leg.sh`, `cuda-leg.sh`, `greedy.sh`) | a `gate-env.sh` in `GATE_FILES` (`gate-env.example.sh` says what it sets: the CUDA and Vulkan make variables, the model directory, llama.cpp's `llama-server` built for both devices); libfaketime; the models of `greedy-models.txt` |
+| 8 | `gate.sh 8` (`gate8-leg.sh`) | gate 7's `gate-env.sh`, vLLM's benchmark library (`GATE8_VLLM`) |
+
+`greedy.sh` asks every prompt with the prompt cache off and starts every server at noon UTC of
+`GREEDY_DATE` (libfaketime), because a reply that reuses a cached prefix depends on what was
+asked before it and GPT-OSS's chat template writes the date into the prompt.  It fails a reply
+that reused cached tokens or came from a server on another day.
+
 ## Versioning
 
 - SemVer. A tag with a pre-release part (`v1.0.0-rc1`) publishes as a **prerelease**.

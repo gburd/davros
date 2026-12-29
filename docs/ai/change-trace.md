@@ -4,6 +4,42 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: the release-candidate gates are in the tree (tools/release/gates)
+
+- New in `tools/release/gates/`: `gate.sh` (the driver: `gate.sh <gate> <commit> <ssh
+  destination>` ships `git archive` of the commit and its libxtc, the leg and what it needs,
+  starts the leg detached, polls for its end marker and fetches the result and the logs),
+  `rlib.sh` (the legs' verdict rules), `matrix.sh` and `cuda-leg.sh` (the definition-of-done
+  matrix and its CUDA leg), `gate1-leg.sh` to `gate8-leg.sh` (no 5), `gate2-avx.sh`, `gate5.sh`
+  with `gate5/` (Windows 11, Arc, NPU), `gate5b.sh` with `gate5b/` (a Windows Server builder),
+  `gate-env.example.sh` (what gate 7 and 8's host file sets). `docs/RELEASING.md` gains
+  "Release-candidate gates": the gate table, how to run each and what each host needs.
+- Hosts, ports, model directories, container images and toolchains come from arguments and
+  the environment (`GATE_*`, `MATRIX_*`, `GATE4_*`, `GATE5_*`, `GATE5B_MODELS`, `GATE6_*`). No
+  script launches, leases or tears down a host. `matrix.sh` and `cuda-leg.sh` still print a
+  "skipped" line for a model the host lacks and for a test the tree lacks.
+- `floors.txt`: the least count each platform accepts (Linux `make test` 164 result lines;
+  FreeBSD `gmake test` 176 binaries and 149 result lines, 148 for the AVX2 build, where
+  test_ternary_lut_avx512bw skips; Windows ctest 165). Under the floor, or with no floor,
+  is `FAIL`. Plants on trees never merged (tests/test_progress.c removed): FreeBSD 175
+  binaries, Linux 163 lines, Windows 164 tests, each `FAIL`; a macro redefined in a test
+  turns both of gate 5b's build lines `FAIL`.
+- Changes made on the way: gate 6's leg is POSIX sh (a fresh FreeBSD has no bash) and runs
+  two builds, the host's own CPU and the AVX2 code (`MARCH_NATIVE=-march=skylake` with
+  `TN_CPU_DISABLE=avx512f,avxvnni`); gate 5b's run copies the two models into the tree's
+  `models` directory before ctest and says so (`test_server_procs` 142/142, 133 without);
+  its classifier tells the known MSVC warning (row 4-62) by its text, since its lines moved
+  from 1201-1203 to 1284-1286; a count line with expected failures is `XFAIL`, not `PASS`;
+  `gate.sh` starts a FreeBSD leg with `daemon -f` (without it the ssh that starts the leg
+  stays open until the leg ends: 32 minutes against 3 seconds).
+- Run from these scripts on 35644d4b (EC2): gate 1 on a c7i (Ubuntu): 90 PASS, 1 FAIL (the
+  libFuzzer gbnf target's slow-unit artifact); gate 3 on an A10G: 53 PASS, 3 FAIL (cuda
+  e2e_moe_split 22/3, row 5-353; e2e_engine_process 133/1 on cuda and on vulkan); gate 6 on
+  FreeBSD 15.2: PASS, both builds; gate 5b on Windows Server 2022: ctest 165 of 165 four
+  times, test_server_procs 142/142, MSVC's six C5287 lines (row 4-62). Moved and
+  syntax-checked, not run: gate 2 (packaging), gate 4 (Fedora with an Intel GPU), gate 5
+  (Windows 11 with Arc and NPU), gates 7 and 8 (a 24 GB card), gate 6's illumos half.
+
 ### 2026-12-29: the release gate's greedy check no longer depends on the cache or the day (row 1-116)
 
 - New: `tools/release/gates/greedy.sh`, `greedy.py`, `greedy-models.txt` (gate 7's greedy-text
