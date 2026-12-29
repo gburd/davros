@@ -289,12 +289,14 @@ static void stream_acquire(const TransformerWeights *w, const Config *cfg, const
 }
 
 int moe_fused_enabled(void) {
-    static int cached = -1;
-    if (cached < 0) {
+    static atomic_int cached = -1;
+    int v = atomic_load(&cached);
+    if (v < 0) {
         const char *e = getenv("DAVROS_MOE_FUSED");
-        cached = (e && e[0] == '0') ? 0 : 1;
+        v = (e && e[0] == '0') ? 0 : 1;
+        atomic_store(&cached, v);
     }
-    return cached;
+    return v;
 }
 
 static void moe_fused_try(RunState *s, const TransformerWeights *w,

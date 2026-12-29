@@ -24,6 +24,7 @@
 #include "math/matmul_rvv.h"
 #include "core/gguf_reader.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -118,14 +119,18 @@ static inline float q8a_f16(const uint8_t *p) {
 
 int tn_q8_0_act_vnni_ok(void) {
 #if Q8A_HAS_VNNI
-    /* DAVROS_Q8A_VNNI=0 forces the AVX2 path (A/B aid); main thread only */
-    static int env = -1;
-    if (env < 0) {
+    /* DAVROS_Q8A_VNNI=0 forces the AVX2 path (A/B aid). Every thread that
+     * dispatches asks, so the first call may come from several at once:
+     * each stores the same value. */
+    static atomic_int env = -1;
+    int v = atomic_load(&env);
+    if (v < 0) {
         const char *e = getenv("DAVROS_Q8A_VNNI");
-        env = (e && e[0] == '0') ? 0 : 1;
+        v = (e && e[0] == '0') ? 0 : 1;
+        atomic_store(&env, v);
     }
     const TnCpuFeatures *f = tn_cpu_features_detect();
-    if (!env) return 0;
+    if (!v) return 0;
     if (f->avx512vnni) return Q8A_VNNI_EVEX;
     if (f->avx_vnni) return Q8A_VNNI_VEX;
     return 0;
@@ -1341,14 +1346,16 @@ static void q8a_lane_task_q5_0(void *arg, int thread_id, int start, int end) {
 
 int tn_q8_0_i8mm_ok(void) {
 #if TN_HAS_ARM_I8MM && Q8A_LANE
-    static int ok = -1;
-    if (ok < 0) {
+    static atomic_int ok = -1;
+    int v = atomic_load(&ok);
+    if (v < 0) {
         /* Built with i8mm is not run with it: a binary for armv8.6-a on a Cortex-X1C (no
          * i8mm) would end in SIGILL at the first SMMLA (review w8-cpuk-3 F3). */
         const char *e = getenv("DAVROS_I8MM");
-        ok = tn_cpu_features_detect()->arm_i8mm && !(e && strcmp(e, "0") == 0);
+        v = tn_cpu_features_detect()->arm_i8mm && !(e && strcmp(e, "0") == 0);
+        atomic_store(&ok, v);
     }
-    return ok;
+    return v;
 #else
     return 0;
 #endif

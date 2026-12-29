@@ -4,6 +4,8 @@
 #endif
 #include "math/cpu_features.h"
 #include "core/platform.h"
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -299,12 +301,14 @@ static void detect_riscv_freebsd(TnCpuFeatures *f) {
 #endif /* TN_ARCH_RISCV && __FreeBSD__ */
 
 /* ── Cached result ────────────────────────────────────────────────────────── */
-static TnCpuFeatures g_features;
-static bool          g_detected = false;
+static TnCpuFeatures  g_features;
+static atomic_int     g_detected;
+static pthread_once_t g_detect_once = PTHREAD_ONCE_INIT;
 
-const TnCpuFeatures *tn_cpu_features_detect(void) {
-    if (g_detected) return &g_features;
-
+/* Fills g_features. Under the once: any thread may make the first call (a
+ * test or an embedder that runs no tn_simd_init() first), and a second
+ * caller must not read the struct while the first fills it. */
+static void detect_once(void) {
     memset(&g_features, 0, sizeof(g_features));
 
 #if TN_ARCH_X86
@@ -349,7 +353,12 @@ const TnCpuFeatures *tn_cpu_features_detect(void) {
     strncpy(g_features.best_backend, name, sizeof(g_features.best_backend) - 1);
     g_features.best_backend[sizeof(g_features.best_backend) - 1] = '\0';
 
-    g_detected = true;
+    atomic_store_explicit(&g_detected, 1, memory_order_release);
+}
+
+const TnCpuFeatures *tn_cpu_features_detect(void) {
+    if (!atomic_load_explicit(&g_detected, memory_order_acquire))
+        (void)pthread_once(&g_detect_once, detect_once);
     return &g_features;
 }
 

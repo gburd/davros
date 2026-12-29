@@ -6,6 +6,7 @@
  */
 #include "math/attn_tile.h"
 #include "math/simd_dispatch.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 
 /* The portable dist build compiles this file at the baseline ISA and
@@ -42,14 +43,17 @@ static int at_form(void) {
 }
 
 int tn_attn_tile_ok(int hd) {
-    /* DAVROS_ATTN_TILES=0 keeps the row path, for an A/B (read once, on the
-     * dispatching thread). */
-    static int env = -1;
-    if (env < 0) {
+    /* DAVROS_ATTN_TILES=0 keeps the row path, for an A/B. Every thread that
+     * runs a forward pass asks, so the first call may come from several at
+     * once: each stores the same value. */
+    static atomic_int env = -1;
+    int v = atomic_load(&env);
+    if (v < 0) {
         const char *e = getenv("DAVROS_ATTN_TILES");
-        env = e && e[0] == '0' ? 0 : 1;
+        v = e && e[0] == '0' ? 0 : 1;
+        atomic_store(&env, v);
     }
-    return env && hd > 0 && hd % 16 == 0 && at_form() != AT_NONE;
+    return v && hd > 0 && hd % 16 == 0 && at_form() != AT_NONE;
 }
 
 void tn_attn_tile_scores(float *S, size_t ld, const float *Q, int nq, const float *K, int nk,

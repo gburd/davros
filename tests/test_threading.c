@@ -7,6 +7,16 @@
 #include "math/ternary_matmul_packed.h"
 #include "memory/aligned_alloc.h"
 #include "core/platform.h"
+#include "core/step_timing.h"
+#include "math/attn_tile.h"
+#include "math/cpu_features.h"
+#include "math/matmul_iq23.h"
+#include "math/matmul_q4k.h"
+#include "math/matmul_q4k_x8.h"
+#include "math/q4k_amx.h"
+#include "math/q8_0_act.h"
+#include "transformer/moe_ffn.h"
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <xtc.h>
@@ -16,6 +26,46 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+
+/*
+ * The kernels' switches that are read at the first call and kept in a static
+ * (an environment variable, a CPU flag): the pool's threads and every thread
+ * that runs a forward pass ask, so a first call may come from several threads
+ * at once. Four threads make each switch's first call here and must agree;
+ * under `make test-tsan` a switch kept in a plain int is a data race. NB:
+ * first in main(), before tn_simd_init(): a switch that is already filled
+ * races nobody, and tn_simd_init() fills the CPU's feature record, whose
+ * first call the threads make here too.
+ */
+enum { LAZY_THREADS = 4, LAZY_SWITCHES = 11 };
+typedef struct { long long v[LAZY_SWITCHES]; } LazyCalls;
+
+static void *lazy_first_calls(void *arg) {
+    LazyCalls *c = (LazyCalls *)arg;
+    c->v[0] = tn_q4k_x8_vnni_ok();
+    c->v[1] = tn_q4k_vnni_unit_ok();
+    c->v[2] = tn_q4k_vnni_ok();
+    c->v[3] = tn_q8_0_act_vnni_ok();
+    c->v[4] = tn_attn_tile_ok(64);
+    c->v[5] = (long long)tn_iq23_unit_scratch_bytes(4);
+    c->v[6] = threadpool_chunk_size(NULL, 1000);
+    c->v[7] = moe_fused_enabled();
+    c->v[8] = tn_step_timing_enabled();
+    c->v[9] = tn_q8_0_i8mm_ok();
+    c->v[10] = tn_cpu_features_detect()->avx2;
+    return NULL;
+}
+
+static void test_lazy_switches_first_call_from_threads(void) {
+    static LazyCalls c[LAZY_THREADS];
+    pthread_t th[LAZY_THREADS];
+    for (int t = 0; t < LAZY_THREADS; t++)
+        TEST_ASSERT(pthread_create(&th[t], NULL, lazy_first_calls, &c[t]) == 0, "thread started");
+    for (int t = 0; t < LAZY_THREADS; t++) pthread_join(th[t], NULL);
+    for (int t = 1; t < LAZY_THREADS; t++)
+        TEST_ASSERT(memcmp(c[t].v, c[0].v, sizeof(c[0].v)) == 0,
+                    "every thread read the same switches");
+}
 
 /* ---- CPU Probe ---- */
 
@@ -553,6 +603,7 @@ static void test_parallel_packed_follows_forced_backend(void) {
 
 int main(void) {
     /* Initialize SIMD dispatch (needed for parallel_matmul) */
+    RUN_TEST(test_lazy_switches_first_call_from_threads);
     tn_simd_init();
 
     RUN_TEST(test_cpu_probe_returns_positive);

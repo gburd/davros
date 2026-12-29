@@ -4,6 +4,43 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: `make test-tsan` is green on an AVX-512 VNNI host (row 1-139)
+
+- What: eleven switches that a function read at its first call into a plain `static int` (an
+  environment variable or a CPU flag, -1 = not read yet) are `static atomic_int` with the same
+  lazy fill, the form `src/math/mxfp4_amx.c` already had: `tn_q4k_x8_vnni_ok()`,
+  `tn_q4k_vnni_unit_ok()`, `tn_q4k_vnni_ok()`, `tn_q8_0_act_vnni_ok()`, `tn_q8_0_i8mm_ok()`,
+  `tn_attn_tile_ok()`, `iq_vnni_ok()`, `tp_chunks_per_thread()`, `moe_fused_enabled()`,
+  `tn_step_timing_enabled()` and `transformer_forward()`'s TN_PROFILE flag (now read once a
+  call into a local). Every writer stores the same value, so there is no lock and no once.
+  `tn_cpu_features_detect()` fills a 49-byte record, so its fill runs under `pthread_once`
+  behind an atomic flag (the form of `e8m0_table()` in `src/transformer/mxfp4_dot.c`).
+- Why: on master 9cb2e0c6c whole `make test-tsan` ends with 3 data-race reports on a c7i
+  (Xeon 8488C; clang 18 with either TSan runtime, and gcc 13): test_moe_experts at
+  `matmul_q4k_x8.c:463` and `q4k_amx.c:221`, test_forward_reentrant at `matmul_q4k_x8.c:463`.
+  Both calls sit inside the pool's task (`tn_q4k_x8_unit()` from `x8_task()`), so a pool thread
+  reads the static while the dispatching thread, which runs chunks too, writes it. The
+  comments said "read once, on the dispatching thread". No AVX2-only host takes that path.
+- The test: `tests/test_threading.c` `test_lazy_switches_first_call_from_threads()`, first in
+  `main()` and before `tn_simd_init()` (a switch that is already filled races nobody): four
+  threads make each switch's first call and must read the same values (7 checks; the file is
+  in `TSAN_TESTS` already). With one site put back to the plain static, `make test-tsan
+  TSAN_TESTS=test_threading` reports that site: 10 of 10 sites with clang, 2 of 2 tried with
+  gcc. The TN_PROFILE flag has no failing check: two threads' first `transformer_forward()`
+  calls would have to overlap, and no test makes them.
+- Measured (c7i.4xlarge, 16 tests each run): whole `make test-tsan`, 0 reports in 2 of 2 runs
+  with clang (clang's runtime, 239 s and 221 s) and 2 of 2 with gcc (734 s and 718 s). gcc
+  release objects: 11 of 321 differ, in the switch functions and their direct callers; no row
+  kernel's loop. TinyMixtral Q4_K_M, 8 threads pinned, interleaved against master: pp512 within
+  the A/A spread (0.5%); the same logits hash.
+- Left, each a known site of the same idiom: `include/math/bitunpack2_vnni.h` `s_use_vbmi` (a
+  race under the same test, but it is read inside the Q2_0 and packed-ternary row kernels'
+  loops, where an atomic load changes the loops: row 1-144); `src/engine/engine.c`
+  `g_accel_waits` (one loop thread reaches it today); `include/backend/nt_copy.h`
+  `dv_nt_level()` and `src/cuda/cu_model.c` `tp_launch_serial()` (the CUDA module);
+  `tn_cache_info()` and `tn_hardware_profile_init()` (records `davros_main()` fills before any
+  thread starts).
+
 ### 2026-12-29: /load's kv_used_tokens while requests run (row 3-175)
 
 - `GET /load`'s `kv_used_tokens` and the gauge `davros_parallel_kv_tokens` read 0 for as long

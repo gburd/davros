@@ -21,6 +21,7 @@
 #include "core/gguf_reader.h"
 #include "core/platform.h"
 #include "core/isa_check.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -518,17 +519,20 @@ static void tile_2x4(const IqBlock *w0, int nb, const TnQ8KActBlock *a0, size_t 
 #  define IQV_BLOCK (16 * 4 * 64 + 16 * 16 * 4 + 16 * 4)
 
 /* 1 where the CPU runs the VNNI unit. DAVROS_IQ_VNNI=0 turns it off (an A/B aid against
- * the AVX2 tile). NB: first called from tn_iq23_unit_scratch_bytes on the dispatching
- * thread, so the pool's workers only read it. */
+ * the AVX2 tile). Asked by tn_iq23_unit_scratch_bytes on each dispatching thread and by
+ * the pool's workers, so the first call may come from several at once: each stores the
+ * same value. */
 static int iq_vnni_ok(void) {
-    static int ok = -1;
-    if (ok < 0) {
+    static atomic_int ok = -1;
+    int v = atomic_load(&ok);
+    if (v < 0) {
         const uint32_t need = TN_ISA_AVX2 | TN_ISA_FMA | TN_ISA_F16C | TN_ISA_AVX512F |
                               TN_ISA_AVX512BW | TN_ISA_AVX512VL | TN_ISA_AVX512VNNI;
         const char *e = getenv("DAVROS_IQ_VNNI");
-        ok = !(e && e[0] == '0') && (tn_isa_cpu() & need) == need;
+        v = !(e && e[0] == '0') && (tn_isa_cpu() & need) == need;
+        atomic_store(&ok, v);
     }
-    return ok;
+    return v;
 }
 
 /* The 16 decoded rows (row r's blocks at dec + r * nb) into the VNNI layout at lay. */

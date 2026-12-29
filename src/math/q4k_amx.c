@@ -12,6 +12,7 @@
 #include "math/q8_0_amx.h"
 #include "core/isa_check.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -216,13 +217,16 @@ int tn_q4k_vnni_unit_ok(void) {
     const uint32_t need = TN_ISA_AVX2 | TN_ISA_FMA | TN_ISA_F16C | TN_ISA_AVX512F |
                           TN_ISA_AVX512BW | TN_ISA_AVX512VL | TN_ISA_AVX512VNNI;
     /* DAVROS_Q4K_VNNI=0 turns it off with the VNNI row dot, for an A/B
-     * against the AVX2 kernel (read once, on the dispatching thread). */
-    static int env = -1;
-    if (env < 0) {
+     * against the AVX2 kernel. The pool's threads ask too, so the first
+     * call may come from several at once: each stores the same value. */
+    static atomic_int env = -1;
+    int v = atomic_load(&env);
+    if (v < 0) {
         const char *e = getenv("DAVROS_Q4K_VNNI");
-        env = e && e[0] == '0' ? 0 : 1;
+        v = e && e[0] == '0' ? 0 : 1;
+        atomic_store(&env, v);
     }
-    return env && (tn_isa_cpu() & need) == need;
+    return v && (tn_isa_cpu() & need) == need;
 }
 
 /* Block b's 8 sub-block products for nt <= 16 tokens into C buffer c, in

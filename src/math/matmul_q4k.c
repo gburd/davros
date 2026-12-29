@@ -34,6 +34,7 @@
 #include "math/matmul_rvv.h"
 #include "memory/thread_buf.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -622,13 +623,16 @@ int tn_q4k_vnni_ok(void) {
 #if Q4K_HAS_VNNI
     /* runtime-verified flag: some hypervisors advertise VNNI in CPUID
      * without executing it (mistakes.md 2026-09-24). DAVROS_Q4K_VNNI=0 forces
-     * the AVX2 kernel (A/B aid). Evaluated on the dispatching thread. */
-    static int env = -1;
-    if (env < 0) {
+     * the AVX2 kernel (A/B aid). Every thread that dispatches asks, so the
+     * first call may come from several at once: each stores the same value. */
+    static atomic_int env = -1;
+    int v = atomic_load(&env);
+    if (v < 0) {
         const char *e = getenv("DAVROS_Q4K_VNNI");
-        env = (e && e[0] == '0') ? 0 : 1;
+        v = (e && e[0] == '0') ? 0 : 1;
+        atomic_store(&env, v);
     }
-    return (env && tn_cpu_features_detect()->avx512vnni) ? 1 : 0;
+    return (v && tn_cpu_features_detect()->avx512vnni) ? 1 : 0;
 #elif TN_ARCH_RISCV
     return tn_cpu_use_rvv() ? 1 : 0;   /* 1 = the RVV dot (matmul_rvv.c) */
 #else

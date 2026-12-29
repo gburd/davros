@@ -12,7 +12,7 @@ typedef struct {
     atomic_llong count;
 } TnStepTimingStat;
 
-static int g_step_timing_enabled = -1;
+static atomic_int g_step_timing_enabled = -1;
 static TnStepTimingStat g_step_stats[TN_STEP_COUNT];
 
 static const char *g_step_names[TN_STEP_COUNT] = {
@@ -47,11 +47,13 @@ static const char *g_step_names[TN_STEP_COUNT] = {
 };
 
 int tn_step_timing_enabled(void) {
-    if (g_step_timing_enabled < 0) {
+    int v = atomic_load(&g_step_timing_enabled);
+    if (v < 0) {
         const char *env = getenv("TN_STEP_TIMING");
-        g_step_timing_enabled = (env && env[0] == '1') ? 1 : 0;
+        v = (env && env[0] == '1') ? 1 : 0;
+        atomic_store(&g_step_timing_enabled, v);
     }
-    return g_step_timing_enabled;
+    return v;
 }
 
 int64_t tn_step_timing_now_ns(void) {

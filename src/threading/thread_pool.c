@@ -77,10 +77,12 @@ static int env_int(const char *name, int def) {
 }
 
 static int tp_chunks_per_thread(void) {
-    static int v = -1;
+    static atomic_int s = -1;
+    int v = atomic_load(&s);
     if (v < 0) {
         int c = env_int("DAVROS_POOL_CHUNKS", TP_CHUNKS_PER_THREAD);
         v = c > 0 ? c : 1;
+        atomic_store(&s, v);
     }
     return v;
 }

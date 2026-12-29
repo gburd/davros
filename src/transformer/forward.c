@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <xtc.h>
 #include "transformer/forward.h"
 #include "core/log.h"
@@ -39,7 +40,7 @@
  * Zero cost when disabled (checked once at first call). The sums are per
  * thread: each thread running forward passes prints its own.
  */
-static int g_profile_enabled = -1; /* -1 = unchecked */
+static atomic_int g_profile_enabled = -1; /* -1 = unchecked */
 static TN_THREAD_LOCAL int64_t g_prof_embed_ns, g_prof_attn_ns;
 static TN_THREAD_LOCAL int64_t g_prof_norm_ns, g_prof_cls_ns, g_prof_total_ns;
 static TN_THREAD_LOCAL int64_t g_prof_attn_only_ns, g_prof_ffn_only_ns;
@@ -131,13 +132,15 @@ float *transformer_forward(int token, int pos, const Config *cfg,
   if (s->sw.window_size == 0) sw_init(&s->sw, s->max_seq_len, 0);
 
   /* One-time check for profiling env var */
-  if (g_profile_enabled < 0) {
+  int prof = atomic_load(&g_profile_enabled);
+  if (prof < 0) {
       const char *env = getenv("TN_PROFILE");
-      g_profile_enabled = (env && env[0] == '1') ? 1 : 0;
+      prof = (env && env[0] == '1') ? 1 : 0;
+      atomic_store(&g_profile_enabled, prof);
   }
 
   int64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
-  if (g_profile_enabled) t0 = prof_now();
+  if (prof) t0 = prof_now();
 
     /* Step 1: Embed token → s->x (skip if token < 0, assuming caller injected s->x) */
     if (token >= 0) {
@@ -153,7 +156,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       DBG_MSG("token=%d  pos=%d\n", token, pos);
     }
 
-  if (g_profile_enabled) t1 = prof_now();
+  if (prof) t1 = prof_now();
 
     /* Gemma 4: this token's per-layer embeddings (an injected x takes
      * token 0's rows, as llama.cpp does for image rows). */
@@ -198,11 +201,11 @@ float *transformer_forward(int token, int pos, const Config *cfg,
         continue;
       }
       int64_t la = 0, lb = 0;
-      if (g_profile_enabled) la = prof_now();
+      if (prof) la = prof_now();
       if (mc && mc->is_ssm) {
         /* Phase 22-SSM: a Mamba block replaces attention + FFN. */
         mamba_block_forward(s->x, s->xb, s->xb2, s->mamba, w->mamba, cfg, mc, l, pos, tp);
-        if (g_profile_enabled) lb = prof_now();
+        if (prof) lb = prof_now();
       } else {
       /* Phase 31: disk-backed KV — start reading the next layer's rows now. */
       if (s->kv_offload_base) {
@@ -211,16 +214,20 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       }
       if (w->g3n) {
         if (gemma3n_layer(s, alt, ple, l, pos, cfg, w, mc, tp) != TN_OK) return NULL;
-        if (g_profile_enabled) lb = prof_now();
+        if (prof) lb = prof_now();
       } else {
         attention_forward(s, w, cfg, mc, l, pos, tp);
-        if (g_profile_enabled) lb = prof_now();
+        if (prof) lb = prof_now();
         if (ffn_forward(s, w, cfg, mc, l, tp) != TN_OK) return NULL;
         if (w->g4 && gemma4_layer_tail(s->x, ple, 1, l, cfg, w->g4, tp) != TN_OK) return NULL;
       }
       }
       steer_apply(&s->steer, l, s->x, 1);
-      if (g_profile_enabled) { int64_t lc = prof_now(); g_prof_attn_only_ns += (lb - la); g_prof_ffn_only_ns += (lc - lb); }
+      if (prof) {
+          int64_t lc = prof_now();
+          g_prof_attn_only_ns += (lb - la);
+          g_prof_ffn_only_ns += (lc - lb);
+      }
       DBG_DUMP(l, "l_out", s->x, dim);
       if (g_tn_verbose) {
           char tag[48];
@@ -229,7 +236,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       }
     }
 
-  if (g_profile_enabled) t2 = prof_now();
+  if (prof) t2 = prof_now();
     if (w->g3n && gemma3n_streams_end(s->x, alt, 1, cfg, w, tp) != TN_OK) return NULL;
 
     /* Step 3: Final RMSNorm */
@@ -243,7 +250,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
     }
     DBG_DUMP(-1, "result_norm", s->x, dim);
 
-  if (g_profile_enabled) t3 = prof_now();
+  if (prof) t3 = prof_now();
 
   /* Verbose: logits stats before classifier */
   DBG_VEC("final-norm x", s->x, dim);
@@ -357,7 +364,7 @@ float *transformer_forward(int token, int pos, const Config *cfg,
       DBG_DUMP(-1, "lm_head_top8_idx", idx_f, 8);
   }
 
-  if (g_profile_enabled) {
+  if (prof) {
       t4 = prof_now();
       g_prof_embed_ns += (t1 - t0);
       g_prof_attn_ns  += (t2 - t1);  /* attn + ffn combined (layers) */

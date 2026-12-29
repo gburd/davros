@@ -32,6 +32,7 @@
 #include "core/f16.h"
 #include "core/platform.h"
 #include "math/cpu_features.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -457,14 +458,17 @@ static void gemm8_tokens_group(const MatmulQ4KX8TokensArgs *m, int g) {
 
 int tn_q4k_x8_vnni_ok(void) {
 #if Q4X8_HAS_VNNI
-    /* DAVROS_Q4K_AVXVNNI=0 keeps the AVX2 form (an A/B aid; read once, on
-     * the dispatching thread). */
-    static int env = -1;
-    if (env < 0) {
+    /* DAVROS_Q4K_AVXVNNI=0 keeps the AVX2 form (an A/B aid). The pool's
+     * threads ask too, so the first call may come from several at once:
+     * each stores the same value. */
+    static atomic_int env = -1;
+    int v = atomic_load(&env);
+    if (v < 0) {
         const char *e = getenv("DAVROS_Q4K_AVXVNNI");
-        env = e && e[0] == '0' ? 0 : 1;
+        v = e && e[0] == '0' ? 0 : 1;
+        atomic_store(&env, v);
     }
-    return env && tn_cpu_features_detect()->avx_vnni ? 1 : 0;
+    return v && tn_cpu_features_detect()->avx_vnni ? 1 : 0;
 #else
     return 0;
 #endif
