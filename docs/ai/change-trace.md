@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: /load's KV budget under --isolate-engine (row 3-173)
+
+- `GET /load` printed `kv_budget_tokens` from `ApiContext.parallel_kv_budget`, which
+  `start_parallel()` sets in the process that runs the engines: under `--isolate-engine` that is
+  the engine process, so the server's `/load` said 0 (and `kv_use` 0) where `/v1/config`, which
+  is the engine process's document, said the pool.
+- `src/api/http_server.c` `handle_load()`: under isolation the budget is the engine process's
+  hello's `kv_budget`. `src/api/engine_child.c` `child_hello_fill()`: that field now carries
+  `parallel_kv_budget`, the number `/v1/config` prints, instead of `batch_core_kv_budget()`,
+  which is 0 for a core that does not page on device parts (`--placement data`). Nothing read
+  the field before. The server's own `parallel_kv_budget` stays unset under isolation:
+  `served_reserved()` sizes served models in the server from it.
+- Measured on master, c7i, SmolLM2-135M Q8_0 (and Qwen3.5-0.8B): `/load` 0 against
+  `/v1/config` 16384 (CPU), 2048 (`--engines 2`), 512 (llvmpipe parts), 408738 (`--placement
+  data`); with the change the two are equal in all 10 legs. With only `engine_child.c` put
+  back, the two `--placement data` legs differ again (0 against 408100).
+- Test: `tests/e2e_engine_process.sh`, case `childctx` (the engine process runs `--ctx-size 512`
+  where the server sized 2048): `/load`'s `kv_budget_tokens` equals `/v1/config`'s
+  `kv_budget_tokens_total` and is above 0. On master: "'0', /v1/config's '1024'", 142 passed,
+  1 failed; with the change 143 passed.
+- Stale after this: the comment in `tests/e2e_long_context.sh` that `/load`'s budget is 0 under
+  `--isolate-engine` (the script reads `/v1/config`, which stays right; left for the merge).
+- Areas: `src/api/http_server.c`, `src/api/engine_child.c`, `include/engine/engine_link.h`,
+  `tests/e2e_engine_process.sh`, `CHANGELOG.md`.
+
 ### 2026-12-29: a request alone with no KV block for its next row fails (row 3-171)
 
 - `src/engine/batch_core.c` `plan_blocks()`: when the pool is dry, no other job runs and the

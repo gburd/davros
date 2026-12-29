@@ -112,7 +112,7 @@ typedef struct {
     /* Each engine's context in tokens as the child sized it (0: none):
      * the primary's at 0, the --serve-model models' from EP_FIRST_SERVED. */
     int32_t  seq_len[EP_MAX_ENGINES];
-    int64_t  kv_budget;
+    int64_t  kv_budget;       /* ApiContext.parallel_kv_budget: one engine's KV budget (/load) */
     char     spec_note[96];   /* batch_core_spec_note(), "" for none */
 } EpHello;
 

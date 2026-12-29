@@ -29,7 +29,7 @@
 #   - a served model unloaded while no engine link runs is freed only once
 #     the next link has dropped it (no use-after-free), and loads again;
 #   - the server's contexts (request caps, /v1/models, /v1/config) are the
-#     ones the engine process sized;
+#     ones the engine process sized, and /load's KV budget is its pool;
 #   - /ready is 503 while the engine process is silent (SIGSTOP) and 200
 #     again when it sends (SIGCONT);
 #   - a SIGTERM or SIGINT the server did not send leaves the engine process
@@ -614,6 +614,16 @@ print(json.load(open(sys.argv[1]))["error"].get("param"))' "$TMP/cl.json" 2>/dev
         && pass "childctx: the server takes the engine process's contexts (512)" \
         || fail "childctx: context_length '$lens', max_tokens limit $lim, 600-token prompt\
  $long param $param (want 512 512, 512, 400 prompt)"
+    # /load's KV budget is the engine process's pool, as /v1/config's (row
+    # 3-173): two slots of 512 there, where the server would have sized 2048.
+    kvc=$(curl -s -m 5 "http://127.0.0.1:$PORT/v1/config" | python3 -c 'import json,sys
+print(json.load(sys.stdin)["features"]["parallel"]["kv_budget_tokens_total"])')
+    kvl=$(curl -s -m 5 "http://127.0.0.1:$PORT/load" |
+        python3 -c 'import json,sys; print(json.load(sys.stdin)["kv_budget_tokens"])')
+    [ "$kvl" = "$kvc" ] && [ "${kvl:-0}" -gt 0 ] \
+        && pass "childctx: /load's kv_budget_tokens is the engine process's pool ($kvl)" \
+        || fail "childctx: /load's kv_budget_tokens '$kvl', /v1/config's '$kvc'\
+ (want the same, above 0)"
     chat 'What is the capital of France?' 16 "$TMP/c2" ",\"model\":\"$pid\""
     [ "$(cat "$TMP/c2.code")" = 200 ] && grep -q Paris "$TMP/c2.json" \
         && pass "childctx: a request is answered (Paris)" \

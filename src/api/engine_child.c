@@ -250,7 +250,7 @@ static void child_hello_fill(EpHello *h) {
     h->spec_ngram = ctx->server_config.spec_ngram;
     h->spec_draft = ctx->spec_draft;
     h->pool_rows = bc != NULL && !ctx->n_parts;
-    h->kv_budget = bc ? batch_core_kv_budget(bc) : 0;
+    h->kv_budget = ctx->parallel_kv_budget;
     const char *note = bc ? batch_core_spec_note(bc) : NULL;
     snprintf(h->spec_note, sizeof(h->spec_note), "%s", note ? note : "");
 }
