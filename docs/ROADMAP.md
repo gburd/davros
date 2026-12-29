@@ -1176,6 +1176,24 @@ to follow.
    sanitizer builds with ASLR off (proccontrol), which gcc's libasan needs there; the gcc14 build
    still stops at the link on `backtrace_symbols_fd` (libxtc report 65), and davros adds no
    `-lexecinfo`. FreeBSD has no dependable run of today's merges: its one host faults (4-68).)
+   (**2026-12-29**, row 4-75, done, with the server's two contexts of KV: off Linux the KV
+   sizer no longer counts the model's own mapped file as room. FreeBSD takes the mapped
+   weights off its count as far as the count holds them, and leaves the system's free
+   target and 256 MiB alone; Windows and illumos take off the mapped bytes not read in yet
+   and a reserve. A 7.5 GiB model with 12.6 GiB free on FreeBSD read 11.4 to 18.3 GiB from
+   disk at each start (95 to 151 s); it now reads its file once at a first run and under
+   0.6 GiB at later ones. A `--parallel` server zeroed two whole contexts of KV at start-up
+   off Linux, which pushed such a model out of memory; a zeroed buffer is now committed as
+   it is written, as on Linux (FreeBSD: ready in 1.3 to 1.6 s where it took 59 to 66, ten
+   starts each). A `--ctx-size` the room cuts is said on stderr. Open: on FreeBSD a restart
+   with about 1 GiB free after the earlier server was killed, with other files read since,
+   still reads the whole model again (the page daemon frees the model's unreferenced pages
+   first: ten of ten starts in that state, none otherwise); the Windows sizer does not see
+   a job's commit limit, where a larger pool can now leave a server one slot; a server's KV
+   can still reach twice the room when an exclusive request fills its own context beside a
+   full pool, on every platform; a second server on a model another process holds is sized
+   low on Windows; the Windows reserve is one host's figure. Not measured: the two changes
+   together on Windows with a model that fills most of memory; macOS.)
    (**2026-12-28**, row 4-69, done: FreeBSD, illumos and Windows load a model that fits in
    memory as Linux does: the repacked weight forms, and the file read in once start-up has
    sized its memory. FreeBSD's native `gmake test` passes with clang and with the ports gcc

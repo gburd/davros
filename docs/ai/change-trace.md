@@ -1,8 +1,26 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-29: the cut --ctx-size warning names --kv-ram-fraction only where it helps (row 3-170)
+
+- kv_select() (src/kv_cache/kv_strategy.c) records in KVStrategyResult.ctx_room whether the true
+  room or the --kv-ram-fraction share made the cut of an explicit --ctx-size, and
+  kv_strategy_print()'s stderr line ends "(a larger --kv-ram-fraction, up to 0.95, or more free
+  memory gives more)" only where the share did; where the room did it ends "(more free memory
+  gives more)".
+- Why: the cap is the lesser of the two bounds, and where the room is the lesser a larger fraction
+  gives nothing. Linux, a cgroup memory limit, SmolLM2-135M Q8_0, --ctx-size 8192: under 420 MiB
+  the context is 512 tokens at the default fraction and at 0.95 (the same under 300 and 600 MiB;
+  under 900 MiB 3587 against 3595). The room binds in every cut that row 4-75's bound makes on
+  FreeBSD, Windows and illumos, which is where the line is new.
+- Areas: include/kv_cache/kv_strategy.h, src/kv_cache/kv_strategy.c, tests/test_kv_cache.c.
+- Verified: gcc 16 and clang 22 release, 0 warnings; test_kv_cache with four more checks (a cut by
+  the room: the result says so, the line does not name the fraction; a cut by a 1% share: the
+  result says so, the line names it); with ctx_room forced to 0 exactly the two room checks fail.
+  MSVC and clang-cl: test_kv_cache 206/206, ctest 164/164.
 
 ### 2026-12-28: off Linux a large zeroed buffer is committed as it is written (row 3-168)
 
