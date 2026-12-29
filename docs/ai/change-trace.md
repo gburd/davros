@@ -4,6 +4,35 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: the release gate's greedy check no longer depends on the cache or the day (row 1-116)
+
+- New: `tools/release/gates/greedy.sh`, `greedy.py`, `greedy-models.txt` (gate 7's greedy-text
+  check, until now outside the tree). For each model of the list six servers in turn answer
+  three chat prompts greedily: davros on the CPU, CUDA and Vulkan, and llama.cpp's
+  llama-server (`LLAMA_SERVER`) the same three ways. Each device reply is compared with the
+  same engine's CPU reply: EQUAL, or PARTS with the first token that differs, both sides' two
+  best tokens there and the gap. No verdict; a count line ends the output.
+- The prompt cache is off: every request sends `"cache_prompt": false`, the davros servers run
+  `--prompt-cache off`, and `greedy.py` fails a reply whose usage reports cached prompt tokens.
+  With the cache on the second and third prompts reuse the first's template prefix, and a
+  reply then depends on what was asked before it.
+- The day is fixed: every server starts at noon UTC of `GREEDY_DATE` (default 2026-12-25) under
+  libfaketime, and `greedy.py` fails a reply whose `created` is on another day. GPT-OSS's chat
+  template writes the date into the prompt.
+- A10G (NVIDIA 620.70.10), master 9cb2e0c6c built CUDA=1 VULKAN=1, llama.cpp v1.1.1, on Gemma
+  3 1B Q8_0, Qwen3.5-0.8B Q4_K_M and GPT-OSS-20B MXFP4: two runs give the same 18 reply files
+  (text and every token's top two); both engines render prompts of equal token counts; replies
+  that part from the same engine's CPU reply: davros CUDA 2 of 9, davros Vulkan 5, llama.cpp
+  CUDA 4, llama.cpp Vulkan 5.
+- Plants in a copy of the scripts: the cache switches removed fail "prompt 2 reused 4 cached
+  prompt tokens" (davros) and "reused 1" (llama.cpp); the preload removed fails "the server's
+  date is 2026-12-29, not 2026-12-25" on both. With `GREEDY_DATE=2026-12-26` GPT-OSS's three
+  davros files differ from the 25th's (CUDA parts in 2 of 3 replies where the 25th's are
+  equal) and Gemma 3's are the same. With the cache at its default and the check off,
+  GPT-OSS's Vulkan replies differ from the cache-off ones (1 of 3 parts where 2 do); its CPU
+  and CUDA replies do not.
+- Not run: the four families that need a 24 GB card and their files.
+
 ### 2026-12-29: test_vk_model's near-tie allowance is a quarter of the positions (row 1-103)
 
 - `tests/test_vk_model.c`, `kl_8bit_check()`: a part is judged with at most

@@ -1,0 +1,9 @@
+# greedy-models.txt: gate 7's agent families for greedy.sh: name, GGUF file under GREEDY_MODELS,
+# the davros device servers' flags, and after '|' llama-server's. One family a line.
+gpt-oss-20b      gpt-oss-20b-MXFP4.gguf                        --placement single
+gemma-3-1b       gemma-3-1b-it-Q8_0.gguf                       --placement single
+gemma-4-26b-a4b  gemma-4-26B-A4B-it-UD-Q4_K_M.gguf             --placement single
+qwen3.5-0.8b     Qwen_Qwen3.5-0.8B-Q4_K_M.gguf                 --placement single
+qwen3.6-35b-a3b  Qwen3.6-35B-A3B-UD-Q4_K_M.gguf                --placement single
+qwen3-coder-30b  Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf      --placement single
+qwen4-35b-a3b    Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf      --cpu-moe | -ncmoe 99
