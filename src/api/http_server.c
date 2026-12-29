@@ -899,6 +899,7 @@ typedef struct {
     long long kv_committed, preemptions, spec_proposed, spec_accepted, queued_tokens;
     long long demotes, demotes_abandoned, demotes_wasted, demotes_refused, demotes_lost;
     long long admit_waits;
+    long long kv_waits, kv_peak;   /* --engines N: the sums; each engine's own peak */
 } EngineTotals;
 
 static EngineTotals engine_totals(ApiContext *ctx) {
@@ -915,6 +916,8 @@ static EngineTotals engine_totals(ApiContext *ctx) {
         EpEngineSnap ec;   /* the core's counters, in process or from the child */
         engine_counters(sh, &ec);
         t.preemptions += ec.preemptions;
+        t.kv_waits += ec.kv_waits;
+        t.kv_peak += ec.kv_peak;
         t.demotes += ec.demotes[0];
         t.demotes_abandoned += ec.demotes[1];
         t.demotes_lost += ec.demotes[2];
@@ -1059,6 +1062,11 @@ static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *
     jb_raw(&jb, ",\"queue_size\":"); jb_int(&jb, sh->max_waiting * engines_n(ctx));
     jb_raw(&jb, ",\"max_waiting\":"); jb_int(&jb, max_waiting);
     jb_raw(&jb, ",\"kv_used_tokens\":"); jb_int(&jb, kv_used);
+    /* The peak is the batch core's own; a scrape between two of its notes
+     * may hold a newer current value: never less than that. */
+    jb_raw(&jb, ",\"kv_used_tokens_peak\":");
+    jb_int(&jb, et.kv_peak > kv_used ? et.kv_peak : kv_used);
+    jb_raw(&jb, ",\"kv_admission_waits\":"); jb_int(&jb, et.kv_waits);
     jb_raw(&jb, ",\"kv_budget_tokens\":"); jb_int(&jb, kv_budget);
     jb_raw(&jb, ",\"kv_use\":"); jb_num(&jb, kv_budget > 0 ? (double)kv_used / (double)kv_budget : 0.0);
     if (ctx->models_on) {
@@ -1354,9 +1362,18 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             "# HELP davros_parallel_kv_tokens KV-cache positions held by parallel slots.\n"
             "# TYPE davros_parallel_kv_tokens gauge\n"
             "davros_parallel_kv_tokens %lld\n"
+            "# HELP davros_parallel_kv_tokens_peak The most KV-cache positions parallel slots have "
+            "held at once since the server started.\n"
+            "# TYPE davros_parallel_kv_tokens_peak gauge\n"
+            "davros_parallel_kv_tokens_peak %lld\n"
             "# HELP davros_preemptions_total Running requests whose KV blocks were taken back for another request's next token and recomputed later.\n"
             "# TYPE davros_preemptions_total counter\n"
             "davros_preemptions_total %lld\n"
+            "# HELP davros_kv_admission_waits_total Requests that could not start when they "
+            "reached the head of the queue because the KV pool had no room for them (counted once "
+            "a request; they start when a running request ends).\n"
+            "# TYPE davros_kv_admission_waits_total counter\n"
+            "davros_kv_admission_waits_total %lld\n"
             "# HELP davros_spec_proposed_total Draft tokens speculative decoding added to batched steps (--spec ngram, \"speculative\": true).\n"
             "# TYPE davros_spec_proposed_total counter\n"
             "davros_spec_proposed_total %lld\n"
@@ -1398,8 +1415,9 @@ static void handle_get_metrics(Conn *c, ApiContext *ctx, const char *extra_heade
             " than 10 ms for room in its mailbox.\n"
             "# TYPE davros_engine_admit_waits_total counter\n"
             "davros_engine_admit_waits_total %lld\n",
-            et.slots, et.in_use, et.waiting, et.queued_tokens, et.kv_committed, et.preemptions,
-            et.spec_proposed, et.spec_accepted,
+            et.slots, et.in_use, et.waiting, et.queued_tokens, et.kv_committed,
+            et.kv_peak > et.kv_committed ? et.kv_peak : et.kv_committed, et.preemptions,
+            et.kv_waits, et.spec_proposed, et.spec_accepted,
             (int)(xtc_res_used(&ctx->net_res, XTC_RES_FDS) > 0 ? xtc_res_used(&ctx->net_res, XTC_RES_FDS) - 1 : 0),
             et.pressure_drops,
             ctx->pressure != NULL,

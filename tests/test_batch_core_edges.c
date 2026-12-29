@@ -13,6 +13,12 @@
  * in a step beside two that go on: it ends with no token and no text, the
  * two beside it give their text alone, and its slot serves the next
  * request.
+ *
+ * Pool accounting (ROADMAP 3.3): on a pool that holds two requests to
+ * their ends under --admission reserve, the third of three sent at once
+ * waits for room: batch_core_kv_waits counts it once, however many steps
+ * it waits, none is preempted, the peak is what two held and never the
+ * three's sum, and nothing is held when all have ended.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -30,6 +36,7 @@
 #define N 6
 #define BS 16
 #define MAX_TOK 12
+#define CTX 128   /* 8 blocks: a core's pool holds one context at least */
 
 static LoadedModel M;
 static Tokenizer T;
@@ -39,6 +46,7 @@ static GenerationParams g_gp[N];
 static GenerationStats g_st[N];
 static BatchCoreJob g_jobs[N];
 static atomic_int g_ab[N];
+static int g_use_cache = 1;
 
 /* Runs requests [0, n) of g_ids to the end in bc, one after the other or
  * all at once, their text into text[i] and their stats into g_st[i]. eos:
@@ -62,7 +70,7 @@ static void run(BatchCore *bc, int n, int at_once, int eos, char text[][512]) {
         g_gp[i].stats = &g_st[i];
         atomic_store(&g_ab[i], 0);
         g_jobs[i].gp = &g_gp[i];
-        g_jobs[i].use_cache = 1;
+        g_jobs[i].use_cache = g_use_cache;
         g_jobs[i].abort = &g_ab[i];
         text[i][0] = '\0';
     }
@@ -88,14 +96,20 @@ static void run(BatchCore *bc, int n, int at_once, int eos, char text[][512]) {
     for (int i = 0; i < n; i++) free(g_jobs[i].out);
 }
 
-static BatchCore *core(PrefixCache *pc, int paged) {
+/* budget: the pool's positions (0: what kv_strategy gives); reserve:
+ * --admission reserve. */
+static BatchCore *core_ex(PrefixCache *pc, int paged, long long budget, int reserve) {
     BatchCoreOptions o;
     memset(&o, 0, sizeof(o));
     o.n_slots = 3; o.max_batch_rows = 64; o.groups = 1;
     o.kv_block_size = paged ? BS : -1;
+    o.kv_budget_tokens = budget;
+    o.admission = reserve ? BATCH_CORE_ADMIT_RESERVE : BATCH_CORE_ADMIT_ESTIMATE;
     prefix_cache_init(pc, M.state->max_seq_len);
     return batch_core_create(&M.config, &M.weights, M.state, pc, NULL, &M.moe_config, &T, TP, &o);
 }
+
+static BatchCore *core(PrefixCache *pc, int paged) { return core_ex(pc, paged, 0, 0); }
 
 /* Prompt lengths of k blocks less one, k blocks and k blocks plus one. */
 static void block_edges(void) {
@@ -159,6 +173,43 @@ static void first_token_ends(void) {
     prefix_cache_free(&pc);
 }
 
+/* A request that waits for KV room moves the counter; the peak. */
+static void pool_accounting(void) {
+    static char alone[3][512], mixed[3][512];
+    PrefixCache pc;
+    /* Requests of 33, 32 and 31 prompt tokens and MAX_TOK more each: 3 blocks at their ends
+     * (the last: 2 for its prompt). The pool, one context of 8 blocks, holds two of them to
+     * their ends and not three. No prompt cache: every block a request holds is its own. */
+    for (int i = 0; i < 3; i++) {
+        g_n[i] = g_n[5 - i];
+        memcpy(g_ids[i], g_ids[5 - i], sizeof(g_ids[i]));
+    }
+    g_use_cache = 0;
+    BatchCore *bc = core_ex(&pc, 1, CTX, 1);
+    TEST_ASSERT(bc != NULL && batch_core_kv_budget(bc) == CTX &&
+                    batch_core_admission(bc) == BATCH_CORE_ADMIT_RESERVE,
+                "pool accounting: a pool of 8 blocks under --admission reserve");
+    if (!bc) { prefix_cache_free(&pc); return; }
+    run(bc, 3, 0, -1, alone);
+    TEST_ASSERT_EQ(batch_core_kv_waits(bc), 0, "pool accounting: one at a time, none waits");
+    TEST_ASSERT_EQ(batch_core_kv_peak(bc), 3 * BS,
+                   "pool accounting: one request's peak is its 3 blocks");
+    run(bc, 3, 1, -1, mixed);
+    TEST_ASSERT_EQ(batch_core_kv_waits(bc), 1,
+                   "pool accounting: of three at once the third waited for KV room, counted once");
+    TEST_ASSERT_EQ(batch_core_preemptions(bc), 0, "pool accounting: none was preempted");
+    const long long peak = batch_core_kv_peak(bc);
+    TEST_ASSERT_EQ(peak, 6 * BS, "pool accounting: the peak is two requests' blocks, not three's");
+    int same = 1;
+    for (int i = 0; i < 3; i++) same &= alone[i][0] && strcmp(mixed[i], alone[i]) == 0;
+    TEST_ASSERT(same, "pool accounting: each of the three gives its text alone");
+    TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "pool accounting: nothing held at the end");
+    TEST_ASSERT_EQ(batch_core_kv_peak(bc), peak, "pool accounting: the peak stays when all ended");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+    g_use_cache = 1;
+}
+
 int main(void) {
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -168,7 +219,7 @@ int main(void) {
     fclose(f);
     KVStrategyOptions ko;
     memset(&ko, 0, sizeof(ko));
-    ko.ctx_size = 1024;
+    ko.ctx_size = CTX;
     kv_strategy_set_options(&ko);
     TP = threadpool_create(4);
     memset(&M, 0, sizeof(M));
@@ -216,6 +267,7 @@ int main(void) {
     if (ok) {
         block_edges();
         first_token_ends();
+        pool_accounting();
     }
     tokenizer_free(&T);
     loaded_model_free(&M);

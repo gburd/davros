@@ -496,6 +496,10 @@ less at 4 requests on a 7B model
 budget (5 a minute) covers every engine together. The requests share one pool of 16-token KV blocks sized by `--kv-ram-fraction`; a prompt
 reuses the blocks it shares with any earlier request, and when the pool runs out the most recently
 started request is paused and recomputed later (`davros_preemptions_total` in `/metrics`).
+`davros_kv_admission_waits_total` counts the requests that reached the head of the queue and
+could not start because the pool had no room for them (each once; they start when a running
+request ends), and `davros_parallel_kv_tokens_peak` is the most KV positions the slots have
+held at once since the server started, beside `davros_parallel_kv_tokens`, what they hold now.
 `--admission reserve` starts a request only once the pool also holds its `max_tokens` beside
 what the running requests may still grow to, so none is ever paused, at the cost of starting
 fewer at once (the default, `estimate`, starts one once its prompt fits). `--device` parts
@@ -745,7 +749,9 @@ were generating get `503` with `Retry-After: 1` and an error of type `engine_res
 (`"retryable": true`; streams get it as an SSE error event), queued requests keep their place,
 and `davros_engine_restarts_total` goes up. After five crashes in a minute the server exits
 with code 1. `GET /load` is for a load balancer: it reports the requests running and waiting
-and the KV positions in use, and answers `200` (`"status": "ok"`) or `503` (`"busy"` once more
+and the KV positions in use (`kv_used_tokens`, the most so far in `kv_used_tokens_peak`, and
+in `kv_admission_waits` the requests that had to wait for KV room), and answers `200`
+(`"status": "ok"`) or `503` (`"busy"` once more
 than `?max_waiting=N` requests wait, default the `--parallel` slots, or when the queue is full;
 `"unavailable"` while the engine cannot take work). `GET /ready` answers `200` while generation requests are accepted and `503` while
 the scheduler restarts or the server shuts down; `GET /health` only says the process is up. A

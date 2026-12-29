@@ -633,6 +633,8 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
 long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g].started : 0; }
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
+long long batch_core_kv_waits(const BatchCore *bc) { (void)bc; return 0; }
+long long batch_core_kv_peak(const BatchCore *bc) { (void)bc; return 0; }
 int batch_core_drafts(const BatchCore *bc) { (void)bc; return 0; }   /* never drafts */
 int batch_core_drafts_mtp(const BatchCore *bc) { (void)bc; return 0; }
 int batch_core_drafts_dflash(const BatchCore *bc) { (void)bc; return 0; }

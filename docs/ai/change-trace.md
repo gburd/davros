@@ -1,8 +1,38 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-29: KV pool accounting: a wait counter, a peak, two debug asserts (row 3-165)
+
+- `/metrics`: `davros_kv_admission_waits_total` (requests that reached the head of the queue
+  with a slot free and found no KV room; each once, however many steps it waits) and
+  `davros_parallel_kv_tokens_peak` (the most positions held at once, the peak of what
+  `davros_parallel_kv_tokens` reports). `GET /load`: `kv_admission_waits`,
+  `kv_used_tokens_peak`. `davros_engine_admit_waits_total` stays what it was: a wake that
+  waited for room in the engine's mailbox. The batch core counts both (admit(),
+  note_kv_peak() after an admission and after each plan); they reach the server through the
+  engine's snapshot (EpEngineSnap), so `--isolate-engine` and `--engines N` report them
+  (the peak there is the sum of each engine's own).
+- Debug builds: where jobs end (finish_done() on the CPU core, boundary() with device parts),
+  with nothing running and nothing preempted, no slot holds a block, no copy-on-write source
+  is held and the pool has every block (assert_idle_empty()). And plan_blocks()'s dry-pool
+  branch under `--admission reserve` asserts that at most one job runs: reserve admits a job
+  only with room for every running job's end, so a second job that finds the pool dry was
+  over-admitted (a job alone may start past the pool and stops there).
+- Tests. test_batch_core_edges' pool_accounting: on a pool of one context (8 blocks) under
+  reserve, three requests of 3 blocks each sent at once: the third waits (the counter is 1),
+  none is preempted, the peak is 6 blocks and never 9, nothing is held at the end.
+  test_engine: nothing committed at the end of the copy-on-write and the paged-pipeline
+  tests. tests/e2e_long_context.sh (every device leg): with all requests ended `/load` holds
+  no KV positions, and its peak covers one prompt and stays at an idle scrape.
+- Planted, each failing: a slot's first block never given back (the idle assert aborts
+  test_batch_core_edges, test_batch_core_preempt and test_engine; a release server's
+  e2e_long_context fails "idle: no KV positions held (kv_used_tokens 112)"); the
+  copy-on-write source never given back (the idle assert aborts test_engine); reserve
+  counting a new job's start for its end (plan_blocks()'s assert aborts
+  test_batch_core_edges); the wait not counted; the peak not noted.
 
 ### 2026-12-28: four small tests around the batch core and the paged device KV (row 1-131)
 

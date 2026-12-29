@@ -298,6 +298,12 @@ struct BatchCore {
      * and how often it happened. */
     BatchCoreJob *pre_head, *pre_tail;
     atomic_llong preemptions;
+    /* Pool accounting for /metrics: jobs that reached the head of the
+     * queue and found no KV room (once a job: kv_waited is the one counted
+     * last), and the most positions held at once (batch_core_kv_committed's
+     * quantity, noted by note_kv_peak). */
+    atomic_llong kv_waits, kv_peak;
+    const BatchCoreJob *kv_waited;
     atomic_llong cached_writes;   /* step rows in a registered block (stage_begin): 0 */
     /* Speculative decoding (ROADMAP 3.7): spec_ok when the model's state
      * can step back over rejected rows (not Mamba's recurrence); draft
@@ -614,6 +620,16 @@ long long batch_core_kv_committed(const BatchCore *bc) {
     for (int i = 0; bc && i < bc->opt.n_slots; i++) t += bc->slots[i].s->kv_committed;
     return t;
 }
+
+/* Notes the positions held now when they are the most so far. On the
+ * thread that plans (it alone moves the pool's free count). */
+static void note_kv_peak(BatchCore *bc) {
+    const long long now = batch_core_kv_committed(bc);
+    if (now > atomic_load(&bc->kv_peak)) atomic_store(&bc->kv_peak, now);
+}
+
+long long batch_core_kv_peak(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_peak) : 0; }
+long long batch_core_kv_waits(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_waits) : 0; }
 
 long long batch_core_kv_committed_swa(const BatchCore *bc) {
     if (!bc || !bc->swa) return 0;
@@ -1955,7 +1971,12 @@ static void admit(BatchCore *bc) {
         }
         int match = 0;
         int idx = pick_slot(bc, s0, s1, j, &match);
-        if (idx < 0 || !kv_make_room(bc, idx, match, j)) return;   /* wait for a finish */
+        if (idx >= 0 && !kv_make_room(bc, idx, match, j)) {   /* wait for a finish */
+            if (bc->kv_waited != j) atomic_fetch_add(&bc->kv_waits, 1);
+            bc->kv_waited = j;
+            return;
+        }
+        if (idx < 0) return;
         if (j == bc->pre_head) {
             bc->pre_head = j->next;
             if (!bc->pre_head) bc->pre_tail = NULL;
@@ -2164,6 +2185,11 @@ static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *c
         if (covered >= n) return n;
         /* Prefill may go on with what fits; decode needs its one block. */
         if (covered > 0) return covered;
+        /* The pool is dry. --admission reserve started every running job
+         * only with room for its end, so with more than one running this
+         * cannot be reached: a job that gets here was over-admitted. (A job
+         * alone may start past the pool, and stops below.) */
+        assert(bc->opt.admission != BATCH_CORE_ADMIT_RESERVE || atomic_load(&bc->n_active) <= 1);
         int victim = newest_running(bc, gi, pick);
         if (victim >= 0 && bc->slots[victim].admit_seq > sl->admit_seq) {
             if (count[victim] > 0) {
@@ -3075,7 +3101,9 @@ static void arm_rollbacks(BatchCore *bc, const Group *gr) {
 static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
     Group *gr = &bc->grp[0];
     double t0 = now_s();   /* from planning: a draft model's passes run in plan */
-    if (plan(bc, 0) == 0) return 0;
+    const int planned = plan(bc, 0);
+    note_kv_peak(bc);
+    if (planned == 0) return 0;
     (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(gr->rows, bc->trace_id));
     DvFence f = DV_FENCE_NONE;
     int pf = prefill_begin_step(bc, gr, &bc->pf_run, &bc->pf_n, &bc->pf_want, &f);
@@ -3409,6 +3437,22 @@ static int part_held(const BatchCore *bc, int p, int gi) {
     return h != -1 && h != gi;   /* another group's step, or KV I/O (KVIO_HOLD) */
 }
 
+/* A debug build's check when jobs have ended: with nothing running and
+ * nothing held back, no slot holds a block, no copy-on-write source is
+ * held outside the slots' counts, and the pool has every block. A block
+ * still out here would never come back. (A demote in progress holds none:
+ * its chain's blocks are cached free ones.) */
+static void assert_idle_empty(const BatchCore *bc) {
+#ifndef NDEBUG
+    if (!bc->paged || atomic_load(&bc->n_active) || bc->pre_head) return;
+    for (int i = 0; i < bc->opt.n_slots; i++)
+        assert(bc->slots[i].n_blocks == 0 && bc->slots[i].cow_src < 0);
+    assert(batch_core_kv_committed(bc) == 0);
+#else
+    (void)bc;
+#endif
+}
+
 static void finish_done(BatchCore *bc) {
     for (int i = 0; i < bc->opt.n_slots; i++) {
         Slot *sl = &bc->slots[i];
@@ -3424,6 +3468,7 @@ static void finish_done(BatchCore *bc) {
         atomic_fetch_sub(&bc->n_active, 1);
         push_done(bc, j);
     }
+    assert_idle_empty(bc);
 }
 
 int batch_core_last_rows(const BatchCore *bc, int g) { return bc ? bc->grp[g].last_rows : 0; }
@@ -3523,6 +3568,8 @@ static int boundary(BatchCore *bc, int gi) {
         push_done(bc, j);
     }
     admit(bc);
+    note_kv_peak(bc);
+    assert_idle_empty(bc);
     demote_step(bc);
     rebalance(bc, gi);
     return atomic_load(&bc->grp[gi].n_jobs) > 0;
@@ -3595,6 +3642,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
             int more = boundary(bc, gi);
             double t1 = now_s();
             int go = !(completed && !resumed) && more && plan(bc, gi) > 0;
+            note_kv_peak(bc);
             if (g_st.on && go) {
                 g_st.boundary += t1 - t0;
                 g_st.plan += now_s() - t1;

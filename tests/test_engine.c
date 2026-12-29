@@ -1453,6 +1453,8 @@ static void cow_prefix_test(PrefixCache *pc) {
         TEST_ASSERT(last == 31 && strcmp(t, cold33) == 0,
                     "copy-on-write: the cached block is as its first run left it");
     }
+    TEST_ASSERT(bc && batch_core_kv_committed(bc) == 0,
+                "copy-on-write: every block back in the pool (no copy source held)");
     TEST_ASSERT(bc && batch_core_cached_writes(bc) == 0,
                 "copy-on-write: no step row wrote a cached block");
     batch_core_destroy(bc);
@@ -2110,6 +2112,8 @@ static void paged_pipeline_test(ThreadPool *tp1, PrefixCache *pc, int blocks, co
         printf("  paged pipeline, %s: %s, %lld preempted\n", what,
                same_text ? "same text" : "text differs", pre);
         TEST_ASSERT(same_text, "paged pipeline: greedy text == one group's, every request");
+        TEST_ASSERT_EQ(batch_core_kv_committed(SH.core), 0,
+                       "paged pipeline: every block back in the pool");
     }
     for (int d = 0; d < 2; d++) device_worker_stop_join(SH.device[d]);
     engine_shared_fini(&SH);

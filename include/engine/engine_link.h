@@ -148,6 +148,7 @@ typedef struct {
     int32_t   in_use, waiting, capacity, recovering, hung, lost, shutdown, pressure_drops;
     int64_t   kv_committed, queued_tokens, admit_waits, cancelled_total, fence_waits;
     int64_t   preemptions, spec_proposed, spec_accepted, kv_disk_skips;
+    int64_t   kv_waits, kv_peak;   /* batch_core_kv_waits(), batch_core_kv_peak() */
     int64_t   prefill_rows, prefill_declined, prefill_chunks[2];
     int64_t   demotes[5];   /* BatchCoreDemotes: done, abandoned, lost, wasted, refused */
     int64_t   idle_with_work_ns[ENGINE_MAX_DEVICES];

@@ -194,6 +194,8 @@ void engine_snapshot_fill(const EngineShared *sh, EpEngineSnap *s) {
     s->spec_proposed = batch_core_spec_proposed(sh->core);
     s->spec_accepted = batch_core_spec_accepted(sh->core);
     s->kv_disk_skips = batch_core_kv_disk_skips(sh->core);
+    s->kv_waits = batch_core_kv_waits(sh->core);
+    s->kv_peak = batch_core_kv_peak(sh->core);
     s->prefill_rows = batch_core_prefill_rows(sh->core);
     s->prefill_declined = batch_core_prefill_declined(sh->core);
     s->prefill_chunks[0] = batch_core_prefill_chunks(sh->core, 0);

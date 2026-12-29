@@ -513,6 +513,12 @@ long long batch_core_kv_budget(const BatchCore *bc);
  * running job's next row, so the newest running job gave its blocks back
  * and was recomputed later). Any thread. */
 long long batch_core_preemptions(const BatchCore *bc);
+/* Jobs that reached the head of the queue with a slot free and found no KV
+ * room for them (each counted once; they start when a running job ends),
+ * and the most KV positions held at once (batch_core_kv_committed's
+ * quantity) since the core was made. */
+long long batch_core_kv_waits(const BatchCore *bc);
+long long batch_core_kv_peak(const BatchCore *bc);
 /* Paged: step rows that began in a block the block cache holds (another
  * slot may read it); always 0 unless reuse goes wrong. Any thread. */
 long long batch_core_cached_writes(const BatchCore *bc);
