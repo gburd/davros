@@ -115,9 +115,9 @@ static void top2_margins(const float *x, int n, int V, double *margin) {
 }
 
 /* A position whose f32 reference puts its top two logits closer than this is a near tie for
- * kl_8bit_check (KL_NEAR_TIE_MAX of them at most). */
+ * kl_8bit_check, which judges a part with at most a quarter of its n positions near ties. */
 #define KL_NEAR_TIE 0.05
-#define KL_NEAR_TIE_MAX 2
+#define KL_NEAR_TIE_MAX(n) ((n) / 4)
 
 /* Parts 7 and 7b's comparison of the GPU's 8-bit path with the CPU's: the mean KL divergence
  * from f32 over the n positions, kc[] the CPU's and kg[] the GPU's, without the positions
@@ -151,17 +151,19 @@ static void kl_without_worst(const double *kc, const double *kg, const unsigned 
  * 3.3 2B Q8_0's position 18 (margin 0.040) gives KL 2.9e-2 (one-row steps) and 3.3e-2 (a
  * 24-row step) against the CPU's 2.8e-3, while the other 23 positions match within 1.12x and
  * both paths quantize every attention input to the same codes; fed the same input, layer 9's
- * output there differs 1900x the median position's, from its wo matvec on identical codes. More
- * than KL_NEAR_TIE_MAX near ties fail the part: too many to judge. what names the part. */
+ * output there differs 1900x the median position's, from its wo matvec on identical codes. How
+ * many near ties a part has is the fixture's own (mla-tiny 4 of 24, LFM2-1.2B Q8_0 3, Granite
+ * 1), the same on every device; more than KL_NEAR_TIE_MAX of them fail the part, since the
+ * mean would then judge under 17 of 24 positions. what names the part. */
 static void kl_8bit_check(const char *what, const double *kc, const double *kg,
                           const double *margin, int n) {
     unsigned char tie[96] = { 0 };
     int nt = 0;
     for (int p = 0; p < n && p < 96; p++) nt += tie[p] = margin[p] < KL_NEAR_TIE;
     char msg[192];
-    snprintf(msg, sizeof(msg), "%s: at most %d near ties (f32 top-2 margin under %.2f) to judge",
-             what, KL_NEAR_TIE_MAX, KL_NEAR_TIE);
-    TEST_ASSERT(nt <= KL_NEAR_TIE_MAX, msg);
+    snprintf(msg, sizeof(msg), "%s: at most %d of %d positions near ties (f32 top-2 margin under "
+             "%.2f) to judge", what, KL_NEAR_TIE_MAX(n), n, KL_NEAR_TIE);
+    TEST_ASSERT(nt <= KL_NEAR_TIE_MAX(n), msg);
     double c = 0, g = 0;
     int w = 0;
     kl_without_worst(kc, kg, tie, n, &c, &g, &w);

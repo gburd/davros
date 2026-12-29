@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: test_vk_model's near-tie allowance is a quarter of the positions (row 1-103)
+
+- `tests/test_vk_model.c`, `kl_8bit_check()`: a part is judged with at most
+  `KL_NEAR_TIE_MAX(n)` = n/4 near ties (6 of 24) where it took 2. Every bound is as it was:
+  a near tie within max(5x the others' mean, 0.1), the mean within 2x the CPU's plus 1e-4, the
+  worst other position within 10x plus 1e-3. The line reads "at most 6 of 24 positions near
+  ties (f32 top-2 margin under 0.05) to judge".
+- Why: the count is the fixture's (the CPU's f32 margins), the same on every device.
+  tools/mktiny_mla.py's model has 4 (margins 0.011, 0.041, 0.043, 0.049; four more under
+  0.10), LFM2-1.2B Q8_0 has 3 (0.008, 0.032, 0.047; the next is 0.153), Granite 3.3 2B and
+  SmolLM2-135M 1, Qwen3-0.6B, Qwen3-4B and SmolLM2-1.7B 0. Master failed the cap line three
+  times on mla-tiny (523/526) and on LFM2 (510/513) on an A10G, twice on llvmpipe, with every
+  KL inside its bound. The rule (a quarter, so the mean keeps 17 of 24 positions at least)
+  was written before the counts were measured.
+- Now, A10G (NVIDIA 620.70.10), release flags: mla-tiny 526/526, LFM2-1.2B Q8_0 513/513,
+  SmolLM2-135M Q8_0 with the MLA child 527/527 and 1123/1123, Granite 1020/1020, Qwen3-0.6B
+  1018/1018, SmolLM2-1.7B Q8_0 1116/1116, Qwen3-4B Q8_0 812/812. llvmpipe (LLVM 20.1.2):
+  mla-tiny 521/521, SmolLM2-135M Q8_0 1117/1117.
+- Plants (never committed), A10G, on mla-tiny and LFM2: the first near tie's KL set to 0.15
+  fails that position's line three times on each; the 7 smallest margins counted as near ties
+  fail the cap line three times on each, 6 pass; rms_q8.comp truncating its codes fails the
+  worst-position line on mla-tiny (also with 6 forced) and the mean and worst lines on LFM2.
+- The 8-bit matvec's result 1% too large (matvec_q8.comp) fails the mean line on LFM2
+  (3.54e-3 against the bound 1.57e-3), also with 6 near ties forced, and on Granite (1.30e-3
+  against 7.42e-4). It passes on mla-tiny (1.74e-3 against 2.72e-3; clean 1.13e-3),
+  SmolLM2-135M, Qwen3-0.6B and SmolLM2-1.7B, under master's rule as under this one: the two
+  rules see it on the same two fixtures of six.
+- Not run: llvmpipe on the four larger fixtures (LFM2 takes over an hour there), an Intel
+  GPU, a T4 or an L4.
+
 ### 2026-12-29: test_cu_model's LoRA and steering checks run on a 23 GiB card (row 1-99)
 
 - `tests/test_cu_model.c`, `row_extras()`: the step without extras and the steps with them run
