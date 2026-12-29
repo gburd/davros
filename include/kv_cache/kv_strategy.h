@@ -26,6 +26,7 @@ typedef struct {
   KVStrategy strategy;
   int max_seq_len; /* Effective max sequence length for this strategy */
   int ctx_asked;   /* the --ctx-size the RAM cap cut to max_seq_len; else 0 */
+  int ctx_room;    /* with ctx_asked: the true room made the cut, not --kv-ram-fraction */
 } KVStrategyResult;
 
 /**

@@ -636,10 +636,14 @@ void kv_strategy_print(const KVStrategyResult *r, int max_seq_len) {
          max_seq_len, r ? kv_strategy_name(r->strategy) : "n/a",
          g_kv_opts.ctx_size > 0 ? ", --ctx-size" : "",
          g_kv_opts.offload_dir ? "disk" : "RAM", frac * 100.0f);
+  /* The fraction is named only where it made the cut: where the true room
+   * did, a larger fraction gives nothing (a 420 MiB cgroup, a 135M model,
+   * --ctx-size 8192: 512 tokens at 0.60 and at 0.95). */
   if (r && r->ctx_asked > max_seq_len)
     fprintf(stderr, "Warning: --ctx-size %d: the context is %d tokens, what the free %s holds "
-            "of its KV cache beside the model (a larger --kv-ram-fraction, up to 0.95, or more "
-            "free memory gives more)\n", r->ctx_asked, max_seq_len,
+            "of its KV cache beside the model (%smore free %s gives more)\n", r->ctx_asked,
+            max_seq_len, g_kv_opts.offload_dir ? "disk" : "memory",
+            r->ctx_room ? "" : "a larger --kv-ram-fraction, up to 0.95, or ",
             g_kv_opts.offload_dir ? "disk" : "memory");
 }
 
@@ -672,6 +676,7 @@ static KVStrategyResult kv_select(const Config *cfg, tn_i64 free_ram, tn_i64 roo
   KVStrategyResult result;
   int seq_len = cfg->seq_len;
   result.ctx_asked = 0;
+  result.ctx_room = 0;
 
   if (free_ram > GB_32) {
     /* Server / workstation (>32 GB avail) — full float32 KV cache */
@@ -739,13 +744,17 @@ static KVStrategyResult kv_select(const Config *cfg, tn_i64 free_ram, tn_i64 roo
       tn_i64 budget        = (tn_i64)((double)base * (double)frac);
       /* The true room (5-161) bounds the RAM share; a disk-backed cache
        * holds only its hot pages in RAM, so the bound does not apply. */
-      if (room >= 0 && !on_disk && budget > room) budget = room;
+      const int by_room = room >= 0 && !on_disk && budget > room;
+      if (by_room) budget = room;
       tn_i64 max_safe_ctx  = budget / per_token;
       if (max_safe_ctx < 512) max_safe_ctx = 512;  /* never below 512 */
       if (result.max_seq_len > (int)max_safe_ctx) {
         /* An ask the cap cuts is said where the context is announced
          * (kv_strategy_print): the loader sizes many times. */
-        if (opt && opt->ctx_size > 0) result.ctx_asked = result.max_seq_len;
+        if (opt && opt->ctx_size > 0) {
+          result.ctx_asked = result.max_seq_len;
+          result.ctx_room = by_room;
+        }
         result.max_seq_len = (int)max_safe_ctx;
       }
     }

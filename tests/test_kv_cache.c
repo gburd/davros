@@ -1193,6 +1193,20 @@ static void test_ctx_size_cut_is_said(void) {
            g_print_r.max_seq_len);
   TEST_ASSERT_EQ(stderr_count(print_ctx_line, want), 1,
                  "a cut --ctx-size: one line names the ask and what is given");
+  /* The room made this cut, so the line does not send the user to a knob
+   * that gives nothing here; where the fraction made it, the line names it. */
+  TEST_ASSERT_EQ(g_print_r.ctx_room, 1, "the room cut it: the result says so");
+  TEST_ASSERT_EQ(stderr_count(print_ctx_line, "--kv-ram-fraction"), 0,
+                 "the room cut it: the line does not name --kv-ram-fraction");
+  /* 1% of 9200 MiB is 92 MiB, under the room. */
+  KVStrategyOptions share = {8192, 0.01f, 0, NULL, 0};
+  kv_strategy_set_options(&share);
+  g_print_r = select_kv_strategy_w(&q7, F, 0, NULL);
+  TEST_ASSERT(g_print_r.ctx_asked == 8192 && g_print_r.ctx_room == 0,
+              "the fraction cut it: the result says so");
+  TEST_ASSERT_EQ(stderr_count(print_ctx_line, "a larger --kv-ram-fraction"), 1,
+                 "the fraction cut it: the line names --kv-ram-fraction");
+  kv_strategy_set_options(&ask);
 
   /* The ask fits (no mapped weights in that count): nothing is said. */
   g_print_r = select_kv_strategy_w(&q7, F, 0, NULL);
