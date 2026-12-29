@@ -1161,6 +1161,106 @@ static void tensor_parallel(int i0, int i1, LoadedModel *M, CuModel *gm, const i
     for (int r = 0; r < n; r++) cu_dev_close(dv[r]);
 }
 
+/* Part 13 at a long context (row 1-135): two ranks, one a GPU (d's and
+ * DAVROS_CU_DEVICE2's), against one part on d, at decode rows whose
+ * attention reads block TPL_BLOCK of the KV block table. A rank reads its
+ * own table for its own heads, so a wrong entry in one rank's table moves
+ * only that rank's share of the heads: the other ranks' heads can carry a
+ * reply (tests/e2e_long_context.sh keeps its answer with rank 0's entry
+ * 128 off by one), and only the logits show it. Block TPL_BLOCK holds 16
+ * token ids the prompt has nowhere else and the decode rows feed them
+ * again, so what the model reads there decides its next token. The prompt
+ * goes in steps of at most same_kernel_rows rows (the GEMVs of a one-row
+ * step: the KV carries no cuBLAS rounding). With one GPU it is skipped. */
+#define TPL_BLOCK 128
+/* Bound on the largest |group - one part| over the decode rows' logits, as
+ * a fraction of the one part's logit range. Two T4s, the same value in
+ * three runs: SmolLM2-135M Q8_0 1.52e-3, F16 8.80e-4, Qwen2.5-0.5B Q8_0
+ * 7.83e-4. With entry TPL_BLOCK of one rank's table off by one in decode
+ * steps: rank 0 (one of SmolLM2-135M's 3 KV heads) 7.69e-1 and 7.76e-1,
+ * rank 1 9.88e-1 and 9.90e-1; Qwen2.5-0.5B (2 KV heads, one a rank) 3.91e-1
+ * and 7.27e-1. The bound is the geometric mean of the largest clean value
+ * and the least planted one: 16 times the one, a 16th of the other. The
+ * same entry wrong in both ranks and in the one part passes (5.99e-4,
+ * 1.30e-3: both sides read the same wrong rows); tests/e2e_long_context.sh
+ * sees that one. */
+#define TPL_MAX_DIFF 2.4e-2
+static void tp_long_context(CuDev *d, LoadedModel *M, const CuModel *gm) {
+    enum { CTX = (TPL_BLOCK + 1) * CU_KV_BS, DEC = CU_KV_BS, ROWS = 16 };
+    const char *dv2 = getenv("DAVROS_CU_DEVICE2");
+    const int i0 = cu_dev_index(d), i1 = dv2 ? atoi(dv2) : i0;
+    const int L = M->config.n_layers, V = M->config.vocab_size;
+    const char *why = cu_tp_supported(&M->config, &M->weights, &M->moe_config, 2);
+    if (i0 == i1) why = "one device (DAVROS_CU_DEVICE2 names the second)";
+    else if (!why && M->config.seq_len < CTX + DEC) why = "the model's context is shorter";
+    else if (!why && V <= 2000 + 97 * DEC) why = "the vocabulary is smaller than the test's ids";
+    if (why) {
+        printf("  (tensor parallel at a long context: %s) skipped\n", why);
+        return;
+    }
+    /* The one part is a whole copy of the weights beside gm and rank 0 (room_for_copy
+     * reads the current device, which part 13 may have left on another). */
+    cudaSetDevice(i0);
+    if (!room_for_copy(gm, "tensor parallel at a long context")) return;
+    /* The group on the mapped-host all-reduce (as part 13's first runs), and one part. */
+    char err[256] = "";
+    CuDev *dv[2] = { cu_dev_open(i0, err, sizeof(err)), cu_dev_open(i1, err, sizeof(err)) };
+    setenv("DAVROS_NCCL", "0", 1);
+    CuTp *g = dv[0] && dv[1] ? cu_tp_create(dv, 2, &M->config, &M->weights, &M->moe_config, 0, L,
+                                            1, CTX + DEC, ROWS, err, sizeof(err)) : NULL;
+    unsetenv("DAVROS_NCCL");
+    CuModel *one = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, L, 1, CTX + DEC,
+                                   ROWS, err, sizeof(err));
+    float *a = (float *)malloc((size_t)V * sizeof(float)),
+          *b = (float *)malloc((size_t)V * sizeof(float));
+    int ok = g && one && a && b;
+    TEST_ASSERT(ok, "tensor parallel at a long context: two ranks and one part");
+    if (!ok) printf("  %s\n", err);
+    int S = ok ? cu_tp_same_kernel_rows(g, 1) : 1, tk[ROWS], ps[ROWS], sl[ROWS] = { 0 };
+    unsigned char wt[ROWS] = { 0 };
+    if (ok && S > cu_model_same_kernel_rows(one, 1)) S = cu_model_same_kernel_rows(one, 1);
+    if (S > ROWS) S = ROWS;
+    if (S < 1) S = 1;
+    for (int r = 0; ok && r < 2; r++) cu_model_set_q8_activations(cu_tp_rank(g, r), 0);
+    if (ok) cu_model_set_q8_activations(one, 0);
+    /* The prompt: CTX rows, none wanting logits; its last block is TPL_BLOCK. */
+    for (int p = 0; ok && p < CTX; p += S) {
+        const int n = CTX - p < S ? CTX - p : S;
+        for (int i = 0; i < n; i++) {
+            ps[i] = p + i;
+            tk[i] = ps[i] / CU_KV_BS == TPL_BLOCK ? 2000 + 97 * (ps[i] % CU_KV_BS)
+                                                  : 1 + (53 * ps[i]) % 1000;
+        }
+        DvStep st = { n, tk, NULL, ps, sl, wt, NULL, NULL, NULL, NULL };
+        ok = cu_tp_forward(g, &st, NULL) == 0 && !cu_tp_step_failed(g) &&
+             cu_model_forward(one, &st, NULL) == 0 && !cu_model_step_failed(one);
+    }
+    /* The decode rows: block TPL_BLOCK's tokens again, one row a step. */
+    double worst = 0;
+    for (int j = 0; ok && j < DEC; j++) {
+        int t = 2000 + 97 * j, p = CTX + j, slot = 0;
+        unsigned char w1 = 1;
+        DvStep st = { 1, &t, NULL, &p, &slot, &w1, NULL, NULL, NULL, NULL };
+        ok = cu_tp_forward(g, &st, a) == 0 && cu_model_forward(one, &st, b) == 0;
+        double e = max_diff(a, b, V);
+        if (!isfinite(rel_l2(a, b, V))) e = INFINITY;   /* max_diff passes over a NaN */
+        if (e > worst) worst = e;
+    }
+    printf("  tensor parallel x2 at a long context, cuda:%d (%s) + cuda:%d (%s): %d decode steps "
+           "from position %d, max |logit diff| %.2e of the range against one part (bound %.1e)\n",
+           i0, dv[0] ? cu_dev_name(dv[0]) : "", i1, dv[1] ? cu_dev_name(dv[1]) : "", DEC, CTX,
+           worst, TPL_MAX_DIFF);
+    TEST_ASSERT(ok, "tensor parallel at a long context: the prompt and the decode steps");
+    TEST_ASSERT(ok && worst <= TPL_MAX_DIFF,
+                "tensor parallel at a long context: each rank's block table gives one part's "
+                "logits");
+    free(a);
+    free(b);
+    cu_model_free(one);
+    cu_tp_free(g);
+    for (int r = 0; r < 2; r++) cu_dev_close(dv[r]);
+}
+
 /* Part 7's begin as DvBackendOps.begin, so dv_part_begin takes the step's
  * wait from cu_model_begin as the engine's device thread does. */
 static int part7_begin(DvPart *p, const DvStep *s, int *fence_fd) {
@@ -4805,13 +4905,15 @@ int main(void) {
         int seq24[24];
         for (int i = 0; i < 24; i++) seq24[i] = toks[i % 8];
         row_extras(d, &M, tp, seq24);
-        /* DAVROS_CU_TEST_PART=extras (or dflash, or swa): that case alone. */
+        /* DAVROS_CU_TEST_PART=extras (or dflash, swa, or tplong): that case alone. */
         const char *only = getenv("DAVROS_CU_TEST_PART");
         if (only && strcmp(only, "dflash") == 0) dflash_draft(d, &M, tp);
         if (only && strcmp(only, "swa") == 0) paged_swa(d, &M);
         if (only && strcmp(only, "paged") == 0) paged_kv(d, &M);
+        if (only && strcmp(only, "tplong") == 0) tp_long_context(d, &M, gm);
         if (only && (strcmp(only, "extras") == 0 || strcmp(only, "dflash") == 0 ||
-                     strcmp(only, "swa") == 0 || strcmp(only, "paged") == 0)) {
+                     strcmp(only, "swa") == 0 || strcmp(only, "paged") == 0 ||
+                     strcmp(only, "tplong") == 0)) {
             cu_model_free(gm); loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
             TEST_SUMMARY();
         }
@@ -4891,6 +4993,7 @@ int main(void) {
              * the step's rows. */
             const char *tp4 = getenv("DAVROS_CU_TP4");
             if (tp4 && *tp4 == '1') tp4_nccl(&M, gm, seq);
+            tp_long_context(d, &M, gm);
         }
     }
     free(gl);

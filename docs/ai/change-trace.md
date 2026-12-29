@@ -4,6 +4,40 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: a wrong block table in one tensor-parallel rank is seen (row 1-135)
+
+- `tests/test_cu_model.c`, after part 13: `tp_long_context()`. Two ranks, one a GPU (the test's
+  device and `DAVROS_CU_DEVICE2`), against one part, each with 2080 positions in one slot. A
+  prompt of 2064 token ids goes in as prompt rows, in steps of at most `same_kernel_rows` rows;
+  its last block, block 128 of the table, holds 16 ids the prompt has nowhere else. Then 16
+  decode rows (one a step, logits wanted) feed those ids again, so the next token is read out
+  of block 128. The check: the largest |group - one part| over those steps' logits, as a
+  fraction of the one part's logit range, is at most `TPL_MAX_DIFF`. The line names both
+  devices. With one GPU it prints "(tensor parallel at a long context: one device ...) skipped"
+  and counts nothing. `DAVROS_CU_TEST_PART=tplong` runs it alone.
+- Why: a rank reads its own table for its own heads, so with entry 128 of ONE rank's table off
+  by one the other ranks' heads carry a reply: tests/e2e_long_context.sh (row 1-130) keeps its
+  answer with rank 0's table wrong on SmolLM2-135M (3 KV heads, rank 0 holds one) and with
+  either rank's on Qwen2.5-0.5B (2 KV heads). Part 13 itself stops at position 23.
+- The bound, from measured values (two Tesla T4s, NVIDIA driver 620.70.10; each clean value
+  the same in three runs): clean SmolLM2-135M Q8_0 1.52e-3, F16 8.80e-4, Qwen2.5-0.5B Q8_0
+  7.83e-4. Planted (stage_tables() entry 128 + 1 in decode steps, one rank only; never
+  committed): rank 0 7.69e-1, 7.76e-1 and 3.91e-1 on those three; rank 1 9.88e-1, 9.90e-1 and
+  7.27e-1. `TPL_MAX_DIFF` is 2.4e-2, the geometric mean of the largest clean and the least
+  planted value, 16 times the one and a 16th of the other; the rule was written before the
+  runs (part 13's own 2e-3 only if the clean values stayed under 1e-3, which they did not).
+  Two models the bound was not stated from: SmolLM2-1.7B Q4_K_M clean 9.69e-4, planted 4.34e-1
+  and 3.01e-1; Q8_0 clean 1.30e-3, planted 4.08e-1 and 3.40e-1.
+- What it does not see: the same entry wrong in both ranks AND in the one part (the shared
+  table code) gives 5.99e-4 and 1.30e-3 and passes, since both sides read the same wrong
+  rows. tests/e2e_long_context.sh fails that one (6 passed, 2 failed).
+- The count on one GPU is unchanged but for the skip line: the whole test with the file before
+  and after, SmolLM2-135M Q8_0 744/744 and 744/744, F16 545/545 and 545/545, SmolLM2-1.7B
+  Q4_K_M 682/683 and 682/683 (the one failure is paged_swa's byte count, in the file before
+  too; reported). With two GPUs the new file counts 3 more.
+- Affected: tests/test_cu_model.c only (inside its DAVROS_HAS_CUDA block). The line for
+  cuda-leg.sh went to the lead. Evidence: /scratch/davros/w9-gputests/ev/ (g1, g3, g7, g8).
+
 ### 2026-12-29: a two-turn conversation on a device part, cached against cold (row 3-164)
 
 - `tests/e2e_two_turn_device.sh <model> [server flags]` (E2E_DEVICE as in e2e_long_context.sh).
