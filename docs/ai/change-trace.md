@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-28. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: a --ctx-size the room cuts is said; CHANGELOG from repeats (rows 4-75, 3-170)
+
+- An explicit `--ctx-size` larger than the true room came back smaller with nothing but the
+  smaller number in the "KV cache:" line: on Linux since row 5-161, on FreeBSD, Windows and
+  illumos since this row. `KVStrategyResult.ctx_asked` (src/kv_cache/kv_strategy.c, set where the
+  RAM cap cuts an ask) and one stderr line in `kv_strategy_print()`, the one place the context is
+  announced: "Warning: --ctx-size N: the context is M tokens, what the free memory holds of its
+  KV cache beside the model (...)". The loader's many sizings print nothing. Whether the cap
+  should apply to an explicit ask at all is not changed here.
+- FreeBSD, the 7723 MiB model, `--ctx-size 8192` at 10470 MiB: master 8192 tokens and no line;
+  now 1809 tokens and the line. `--ctx-size 2048` at 12945 MiB: 2048 tokens, no line. Linux: 12
+  load signatures the same as master's and no warning line in any.
+- tests/test_kv_cache.c `test_ctx_size_cut_is_said` (a made-up count): the result names the ask,
+  the line appears once; not for an ask that fits, one past the trained context, or no ask.
+- CHANGELOG: the FreeBSD entry's single-run figures are replaced by repeats (master: five starts,
+  95 to 151 s, 11.7 to 18.7 GB read), with the loader's changed choice in a tight room and the
+  two new stderr lines.
+- Once each, master against this tree, server `--parallel 4` at 12950 MiB: `--engines 2` is
+  refused by both (one whole context an engine does not fit either budget); `--serve-model` starts
+  on both and the served model answers (its context 1024 on master, 512 here). No new refusal.
+
 ### 2026-12-28: a reserve that cannot be read says so; each platform's read has a check (row 4-75)
 
 - `kv_reclaim_reserve()` gave 0 without a word when its read failed, and every test set

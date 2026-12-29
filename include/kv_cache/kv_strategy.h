@@ -25,6 +25,7 @@ typedef enum {
 typedef struct {
   KVStrategy strategy;
   int max_seq_len; /* Effective max sequence length for this strategy */
+  int ctx_asked;   /* the --ctx-size the RAM cap cut to max_seq_len; else 0 */
 } KVStrategyResult;
 
 /**
@@ -176,7 +177,9 @@ void kv_strategy_set_options(const KVStrategyOptions *opt);
 
 /* One honest startup line: the KV cache is stored as F32 on every path today
  * (the int8/int4 kernels in kv_compress.h are not wired into attention), so
- * the tier only determines the context length. */
+ * the tier only determines the context length. Where the RAM cap cut an
+ * explicit --ctx-size (r->ctx_asked) a second line, on stderr, says what
+ * was asked, what is given and why. */
 void kv_strategy_print(const KVStrategyResult *r, int max_seq_len);
 
 /**

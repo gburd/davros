@@ -1159,6 +1159,64 @@ static void test_reclaim_reserve_host(void) {
                  "reserve: nothing is said the second time");
 }
 
+/* What kv_strategy_print() is given by print_ctx_line(). */
+static KVStrategyResult g_print_r;
+static void print_ctx_line(void) {
+  kv_strategy_print(&g_print_r, g_print_r.max_seq_len);
+  fflush(stdout);
+}
+
+/* 3-170: an explicit --ctx-size that the room cuts is said where the
+ * context is announced. Qwen2.5-7B Q8_0 on FreeBSD (2026-12-28) with 10550
+ * MiB to take and 7723 MiB of it the model: --ctx-size 8192 gave "max
+ * context: 5151 tokens (..., --ctx-size" and no other line; on Linux the
+ * same since the true room (row 5-161). */
+static void test_ctx_size_cut_is_said(void) {
+  Config q7 = {.dim = 3584, .hidden_dim = 18944, .n_layers = 28, .n_heads = 28,
+               .n_kv_heads = 4, .vocab_size = 152064, .seq_len = 32768};
+  const tn_i64 mb = (tn_i64)1 << 20;
+  /* 9200 MiB counted: less the model, 926 MiB of reserve and the pass
+   * scratch the room is 524 MiB, 4790 positions of that model. */
+  const tn_i64 F = 9200 * mb, M = 7723 * mb;
+  setenv("DAVROS_TEST_RECLAIM", "970981376", 1);   /* 926 MiB */
+  setenv("DAVROS_TEST_COUNTS_MAPPED", "1", 1);
+  KVStrategyOptions ask = {8192, 0.0f, 0, NULL, 0};
+  kv_strategy_set_options(&ask);
+
+  /* The room cuts the ask: the result names it, and the line is printed. */
+  g_print_r = select_kv_strategy_w(&q7, F, M, NULL);
+  TEST_ASSERT(g_print_r.max_seq_len < 8192 && g_print_r.max_seq_len >= 512,
+              "--ctx-size 8192 in a room for less: the context is cut");
+  TEST_ASSERT_EQ(g_print_r.ctx_asked, 8192, "a cut --ctx-size: the result names the ask");
+  char want[96];
+  snprintf(want, sizeof(want), "Warning: --ctx-size 8192: the context is %d tokens",
+           g_print_r.max_seq_len);
+  TEST_ASSERT_EQ(stderr_count(print_ctx_line, want), 1,
+                 "a cut --ctx-size: one line names the ask and what is given");
+
+  /* The ask fits (no mapped weights in that count): nothing is said. */
+  g_print_r = select_kv_strategy_w(&q7, F, 0, NULL);
+  TEST_ASSERT_EQ(g_print_r.max_seq_len, 8192, "--ctx-size 8192 in a room for it: given whole");
+  TEST_ASSERT_EQ(g_print_r.ctx_asked, 0, "an ask that fits: nothing to say");
+  TEST_ASSERT_EQ(stderr_count(print_ctx_line, "Warning"), 0, "an ask that fits: no line");
+
+  /* An ask past the trained context is the model's limit, not the room's. */
+  KVStrategyOptions past = {100000, 0.0f, 0, NULL, 0};
+  kv_strategy_set_options(&past);
+  g_print_r = select_kv_strategy_w(&q7, 64000 * mb, M, NULL);
+  TEST_ASSERT_EQ(g_print_r.max_seq_len, 32768, "--ctx-size past the trained context: trained");
+  TEST_ASSERT_EQ(g_print_r.ctx_asked, 0, "the trained context is not the room's cut");
+
+  /* No --ctx-size: the tier's context cut by the room is not an ask. */
+  kv_strategy_set_options(NULL);
+  g_print_r = select_kv_strategy_w(&q7, F, M, NULL);
+  TEST_ASSERT(g_print_r.max_seq_len < 32768, "no --ctx-size in that room: the context is cut");
+  TEST_ASSERT_EQ(g_print_r.ctx_asked, 0, "no --ctx-size: nothing was asked");
+  TEST_ASSERT_EQ(stderr_count(print_ctx_line, "Warning"), 0, "no --ctx-size: no line");
+  unsetenv("DAVROS_TEST_COUNTS_MAPPED");
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
 /* The reclaim reserve from a /proc/zoneinfo text: a zone's "high" line holds
  * the boost in force (arnold, 2026-12-11: Normal boost 43520 of high 92344
  * pages), which comes off before the boost factor scales the watermark.
@@ -1227,6 +1285,7 @@ int main(void) {
   RUN_TEST(test_strategy_mapped_term_cap);
   RUN_TEST(test_reclaim_reserve_parse);
   RUN_TEST(test_reclaim_reserve_host);
+  RUN_TEST(test_ctx_size_cut_is_said);
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);
   RUN_TEST(test_cgroup_mem_room);
