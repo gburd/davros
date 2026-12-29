@@ -500,6 +500,9 @@ started request is paused and recomputed later (`davros_preemptions_total` in `/
 could not start because the pool had no room for them (each once; they start when a running
 request ends), and `davros_parallel_kv_tokens_peak` is the most KV positions the slots have
 held at once since the server started, beside `davros_parallel_kv_tokens`, what they hold now.
+With fixed tables (tensor parallel; a model with a recurrent state on a device) every slot's
+whole context is held from start-up, so `davros_parallel_kv_tokens` and `/load`'s
+`kv_used_tokens` are the slots times the context and do not move.
 `--admission reserve` starts a request only once the pool also holds its `max_tokens` beside
 what the running requests may still grow to, so none is ever paused, at the cost of starting
 fewer at once (the default, `estimate`, starts one once its prompt fits). `--device` parts

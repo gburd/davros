@@ -20,7 +20,9 @@
 # Checks:
 #   - the short golden prompt answers Paris (what a short prompt can see);
 #   - with every request ended, /load holds no KV positions and its peak
-#     covers one prompt and stays at an idle scrape (pool accounting);
+#     covers one prompt and stays at an idle scrape (pool accounting); a
+#     device part with fixed tables holds every slot's whole context from
+#     start-up: there both figures are exactly slots x context;
 #   - each long request counted E2E_LONG_TOKENS prompt tokens and its
 #     reply starts with the rest of its code: three alone, two at once
 #     (their blocks interleave in the pool), one at the prompt's end, and
@@ -127,7 +129,8 @@ def tok(text):
 
 # --placement auto may leave the whole model on the CPU (llvmpipe: the CPU
 # alone is faster): then this leg says nothing about the device.
-feat = call("/v1/config")["features"]
+cfg = call("/v1/config")
+feat = cfg["features"]
 dev, par, plc = feat["device"], feat["parallel"], feat["placement"]
 if kind != "cpu" and not (dev["kind"] == kind and dev["gpu_layers"] > 0):
     print(f"  (skipped: placement left no layer on {kind})")
@@ -247,22 +250,38 @@ if par["spec"] != "off":
 # Pool accounting (ROADMAP 3.3), with every request ended: nothing holds KV positions (a
 # block that did not come back would be counted here for good), the peak is at least one
 # request's prompt and no more than the pool, and an idle scrape moves neither.
-ld = {}
+# A device part with fixed tables (kv_block_tokens 0 on a server with GPU layers) holds
+# every slot's whole context from start-up, a request or none: there what is held now and
+# the peak are both exactly the slots' contexts, so "covers one prompt" would say nothing.
+fixed = dev["gpu_layers"] > 0 and not par["kv_block_tokens"]
+ctx_len = cfg["model"]["context_length"]
+ld, held = {}, 0
 for _ in range(50):   # an engine process's counters reach /load within its next snapshot
     ld = call("/load")
-    if ld["running"] == 0 and ld["kv_used_tokens"] == 0:
+    held = ld["slots"] * ctx_len if fixed else 0
+    if ld["running"] == 0 and ld["kv_used_tokens"] == held:
         break
     time.sleep(0.1)
 again = call("/load")
-check(ld["running"] == 0 and ld["kv_used_tokens"] == 0,
-      f"idle: no KV positions held (kv_used_tokens {ld['kv_used_tokens']})")
-# The pool's size from /v1/config: /load's kv_budget_tokens is 0 under --isolate-engine.
-pool = par["kv_budget_tokens"] or ld["kv_budget_tokens"]
-check(n_tok <= ld["kv_used_tokens_peak"] and (not pool or ld["kv_used_tokens_peak"] <= pool) and
-      again["kv_used_tokens_peak"] == ld["kv_used_tokens_peak"] and
-      again["kv_admission_waits"] == ld["kv_admission_waits"],
-      f"the peak of KV positions held ({ld['kv_used_tokens_peak']} of {pool})"
-      f" covers one prompt and stays at an idle scrape")
+if fixed:
+    check(ld["running"] == 0 and ld["kv_used_tokens"] == held,
+          f"idle: the slots' fixed tables are all that is held (kv_used_tokens "
+          f"{ld['kv_used_tokens']}; {ld['slots']} slots x {ctx_len} positions = {held})")
+    check(ld["kv_used_tokens_peak"] == held and again["kv_used_tokens_peak"] == held and
+          again["kv_admission_waits"] == ld["kv_admission_waits"],
+          f"the peak of KV positions held ({ld['kv_used_tokens_peak']}) is the fixed tables'"
+          f" {held} and stays at an idle scrape")
+else:
+    check(ld["running"] == 0 and ld["kv_used_tokens"] == 0,
+          f"idle: no KV positions held (kv_used_tokens {ld['kv_used_tokens']})")
+    # The pool's size from /v1/config: /load's kv_budget_tokens is 0 under --isolate-engine.
+    pool = par["kv_budget_tokens"] or ld["kv_budget_tokens"]
+    check(n_tok <= ld["kv_used_tokens_peak"] and
+          (not pool or ld["kv_used_tokens_peak"] <= pool) and
+          again["kv_used_tokens_peak"] == ld["kv_used_tokens_peak"] and
+          again["kv_admission_waits"] == ld["kv_admission_waits"],
+          f"the peak of KV positions held ({ld['kv_used_tokens_peak']} of {pool})"
+          f" covers one prompt and stays at an idle scrape")
 print(f"=== e2e_long_context: {n_pass} passed, {n_fail} failed ===")
 sys.exit(1 if n_fail else 0)
 PY

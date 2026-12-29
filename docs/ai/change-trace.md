@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: the long-context check's pool accounting under fixed tables (row 3-174)
+
+- `tests/e2e_long_context.sh`: where the server reports fixed tables on a device part
+  (`/v1/config`: `kv_block_tokens` 0 and GPU layers), the two pool-accounting checks are exact
+  equalities with N = `/load`'s `slots` x `model.context_length`: "idle: the slots' fixed
+  tables are all that is held" and "the peak of KV positions held (N) is the fixed tables' N
+  and stays at an idle scrape". A paged pool keeps the two checks of row 3-165 unchanged.
+- Why: with device parts and no paged pool the batch core marks every slot's whole context
+  resident at start-up (`batch_core_create()`: "With parts the KV lives in the parts"), so
+  `kv_used_tokens` and `davros_parallel_kv_tokens` are that constant, idle or busy. Row 3-165's
+  "idle: no KV positions held" then failed on every run of `--tensor-parallel 2` (cuda-leg.sh
+  on 4 x T4: 9 passed, 1 failed, 4 of 4), and its peak check passed there without saying
+  anything. The figure stays as it is for this release; `docs/WEBUI_GUIDE.md` says so beside
+  the gauge.
+- Measured on master (Tesla T4, driver 620.70.10): tensor parallel 2 x 8192 = 16384 and
+  3 x 4096 = 12288; lfm2-tiny on CUDA 2 x 128000 = 256000; one GPU, the CPU and qwen4-tiny
+  (paged) 0 at idle.
+
 ### 2026-12-29: the release-candidate gates are in the tree (tools/release/gates)
 
 - New in `tools/release/gates/`: `gate.sh` (the driver: `gate.sh <gate> <commit> <ssh
