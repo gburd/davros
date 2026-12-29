@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: test_mmap under ThreadSanitizer: the page reader is not instrumented (row 1-133)
+
+- `make test-tsan TSAN_TESTS=test_mmap` failed on Linux since row 4-69: 20/21, 0 reports.
+  `touch_faults()` (tests/test_mmap.c), which counts the page faults of reading a mapping, was
+  `no_sanitize_address` only. Under ThreadSanitizer each read also faults the page's shadow in:
+  1536 faults (clang 18) and 1535 (gcc 13) for the 1024 pages of a populated mapping, against
+  the check's bound of 16. It is now `no_sanitize_thread` too, so the count is the mapping's
+  own under either sanitizer and the checks stay (the row allowed skipping them under TSan; an
+  uninstrumented reader keeps them, and that was tried first by a bar written before the run).
+- Linux (Ubuntu 24.04, c7i): master 20/21 with both compilers; now 21/21 in the make run and in
+  10 of 10 further runs with each compiler, "0 faults after a populated open, 64 after a lazy
+  one" every time, 0 reports. FreeBSD 15.2 (clang 21.1.8) passed before and passes now (19/19,
+  6 of 6), but master's counts there carried the shadow as well: 2047 faults after a lazy open
+  of 1024 pages, 132 in the released half of the 70th mapping and 287 after its lazy open;
+  now 1024, 4 and 32.
+- `Makefile`: test_mmap joins TSAN_TESTS (its close-against-read-in case has a locking protocol
+  worth the run).
+- `rand_read()`'s buffer is 512 bytes, as the line `vm_flags()` copies into it: gcc's TSan
+  build warned (-Wformat-truncation, tests/test_mmap.c:397) on master; 0 warnings now.
+- The whole `make test-tsan` is not clean on a host with AVX-512 VNNI, on master as with this
+  change: 3 data-race reports on Linux (clang and gcc), 2 on FreeBSD, in src/math
+  (tn_q4k_x8_vnni_ok, tn_q4k_vnni_unit_ok), none in test_mmap. Row 1-139.
+- Affected: tests/test_mmap.c, Makefile. Evidence: /scratch/davros/w9-flaky3/ev/first/
+  (cL.out, cS.out, cH.out), ev/tsan-controls.txt.
+
 ### 2026-12-29: comments that still said tn_aligned_calloc's memset commits the buffer (row 1-136)
 
 - Comments only, no code: every object of the gcc release build is the same before and after

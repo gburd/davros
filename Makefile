@@ -1226,7 +1226,7 @@ check-dst-bugs: $(XTC_SIM_LIB)
 	    else echo "planted bug $$b: caught -- $$(grep -m1 -E '^FAIL|^SUMMARY' $(DST_BUILD)/kvbug$$b.log)"; fi; \
 	done
 
-TSAN_TESTS = audit_threadpool_stress test_model_registry test_lora_registry test_threading test_moe_experts test_api_server test_q4k_x8_matmul test_q2_0_matmul test_forward test_forward_reentrant test_tensor_rpc test_update_check test_batch_core_preempt test_metrics test_rt_stats test_log test_startup_paths
+TSAN_TESTS = audit_threadpool_stress test_model_registry test_lora_registry test_threading test_moe_experts test_api_server test_q4k_x8_matmul test_q2_0_matmul test_forward test_forward_reentrant test_tensor_rpc test_update_check test_batch_core_preempt test_metrics test_rt_stats test_log test_startup_paths test_mmap
 
 test-tsan:
 	$(call ensure_variant,tsan)

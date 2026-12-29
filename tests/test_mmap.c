@@ -147,8 +147,9 @@ static void hints_fit_child(void) {
 }
 
 /* The page faults that reading a byte of each page of [p, p + n) takes. Not
- * instrumented: ASan's first look at a new mapping's shadow faults too. */
-__attribute__((no_sanitize_address))
+ * instrumented: a sanitizer's first look at a new mapping's shadow faults
+ * too (ASan's, and ThreadSanitizer's a page and a half for every page). */
+__attribute__((no_sanitize_address, no_sanitize_thread))
 static long touch_faults(const void *p, size_t n) {
     volatile const unsigned char *c = (const unsigned char *)p;
     unsigned sum = 0;
@@ -405,7 +406,7 @@ static int vm_flags(const void *addr, char *flags, size_t cap) {
 
 /* Whether the mapping at addr carries VM_RAND_READ ("rr"): -1 unknown. */
 static int rand_read(const void *addr) {
-    char flags[256], *tok, *save = NULL;
+    char flags[512], *tok, *save = NULL;   /* vm_flags() copies a 512-byte line */
     if (vm_flags(addr, flags, sizeof(flags)) != 0) return -1;
     for (tok = strtok_r(flags, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save))
         if (strcmp(tok, "rr") == 0) return 1;
