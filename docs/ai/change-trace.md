@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: test_cu_model's sliding-blocks byte check without F16 copies (row 5-351)
+
+- `tests/test_cu_model.c` `paged_swa()`: both parts (`cu_model_create_paged`, then
+  `cu_model_create_swa`) are made with `DAVROS_CU_F16_COPIES_MB=0`, saved and restored, as
+  parts 12, 13 and 19 do for their byte counts. The check "the part holds less by the
+  sliding blocks it does not hold" then compares KV blocks alone. Test only.
+- Why: a part takes its F16 copies out of half the memory free when it is made, less
+  512 MiB (`make_f16_copies()`). On a 16 GiB Tesla T4 with SmolLM2-1.7B Q4_K_M the first
+  part found 8.9 GB free and made all 168 copies (3221225472 bytes); the second found
+  4.1 GB, made 81 (1509949440) and took a 32 MiB dequant scratch instead. The difference
+  the check read, 2046820352, is 1711276032 of copies + 369098752 of KV blocks - 33554432
+  of scratch: 1.6 GiB that is not KV. The count misses nothing: for every part printed the
+  device's free memory fell by 2 MiB less than `cu_model_device_bytes()`. An A10G (24 GiB)
+  has room for both sets, so the check passed there; SmolLM2-1.7B Q8_0 failed on the T4
+  too (3120562176).
+- Measured (Tesla T4, driver 620.70.10): 369098752 bytes less held against 371195904
+  within 4194304 on both 1.7B files; the whole test 684/684 (was 683/684). With
+  `alloc_buffers()` sizing the sliding part's full blocks for the sliding layers too, the
+  check fails on three models (-33554432 and -4194304).
+
 ### 2026-12-29: the long-context check's pool accounting under fixed tables (row 3-174)
 
 - `tests/e2e_long_context.sh`: where the server reports fixed tables on a device part

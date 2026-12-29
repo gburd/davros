@@ -1775,11 +1775,21 @@ static void paged_swa(CuDev *d, LoadedModel *M) {
         M->config.swa_pattern = 2;
     const int kb[2] = { SW_FULL, SW_SLIDE };
     char err[256] = "";
+    /* Both parts without F16 copies, as part 12's: a part takes copies out of the memory
+     * free when it is made, so the second holds fewer than the first where the device has
+     * no room for two sets (a K-quant 1.7B model on a 16 GiB card), and the difference
+     * below would be the copies', not the blocks'. */
+    const char *old = getenv("DAVROS_CU_F16_COPIES_MB");
+    char keep[32] = "";
+    if (old) snprintf(keep, sizeof(keep), "%s", old);
+    setenv("DAVROS_CU_F16_COPIES_MB", "0", 1);
     CuModel *one = cu_model_create_paged(d, &M->config, &M->weights, &M->moe_config, 0, L, 2,
                                          SW_POS, 32, SW_FULL, NULL, err, sizeof(err));
     CuModel *two = one ? cu_model_create_swa(d, &M->config, &M->weights, &M->moe_config, 0, L, 2,
                                              SW_POS, 32, kb, err, sizeof(err))
                        : NULL;
+    if (old) setenv("DAVROS_CU_F16_COPIES_MB", keep, 1);
+    else unsetenv("DAVROS_CU_F16_COPIES_MB");
     float *out[2] = { (float *)malloc((size_t)32 * V * sizeof(float)),
                       (float *)malloc((size_t)32 * V * sizeof(float)) };
     if (!one || !two || !out[0] || !out[1]) {
