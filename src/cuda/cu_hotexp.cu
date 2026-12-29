@@ -8,12 +8,12 @@
  *
  * What is reproduced, per pick (x86-64 hosts, the only ones the check at
  * create accepts so far):
- *   - Q4_K row dot on Q8_K (matmul_q4k.c, AVX2 and AVX-512 VNNI alike):
- *     each super-block's integer sums in the 8 lanes of 32 bits the AVX2
- *     kernel forms, acc_i = fma(da * dw, (float)s_i, acc_i) block by
- *     block (a block with da == 0 skipped), the min term in 4 lanes
- *     am_k = fma(-da * dmin, (float)p_k, am_k), then the fixed reduction
- *     ((a0+a4)+(a2+a6))+((a1+a5)+(a3+a7)) + ((m0+m2)+(m1+m3)).
+ *   - Q4_K row dot on Q8_K (matmul_q4k.c q4k_block_acc(), AVX2 and
+ *     AVX-512 VNNI alike; the x8 kernels' float steps): a super-block's
+ *     integer sum and its mins' sum, each whole and converted once, then
+ *     acc = fma((float)sum, dw * da, acc) and am = fma((float)mins,
+ *     dmin * da, am) block by block (a block with da == 0 skipped); the
+ *     row's dot is acc - am.
  *   - Q6_K row dot on Q8_K (matmul_q6k.c AVX2, built without contraction):
  *     dot = dot + (dw * da) * (float)isum, block by block.
  *   - SiLU: AVX-512 hosts (silu_avx512) x * (1 / (1 + e)) with its exp
@@ -60,23 +60,26 @@ static __device__ __forceinline__ void hx_q4k_scales(const uint8_t *blk, int sc[
 }
 
 /* One Q4_K row (nb super-blocks) on the Q8_K row a, by one warp; the
- * result in lane 0. A pass covers 8 blocks: lane L takes block b0 + L / 4
- * and the host's lanes 2q, 2q + 1 (q = L % 4) of it, and its min partial
- * p_q; the partials go through shared memory, then lanes 0..7 run the 8
- * accumulator chains and lanes 8..11 the 4 min chains over the pass's
- * blocks in order. Integer sums are exact, so their own order is free. */
-static __device__ float hx_q4k_row(const uint8_t *row, const HxQ8K *a, int nb, int *sh_s,
-                                   int *sh_m, float *sh_c, float *sh_cm) {
+ * result in lane 0. A pass covers 8 blocks: lane L takes quarter L % 4 of
+ * block b0 + L / 4, its part of the block's integer sum and of its mins'
+ * sum. The 4 lanes' integers meet by shuffles (exact, so their own order
+ * is free), then every lane runs the host's two chains over the pass's
+ * blocks in order.
+ * NB: these are the float steps of q4k_block_acc() in math/matmul_q4k.c;
+ * the two must change together, or the check at create (cu_model.c
+ * hc_check()) refuses the cache. */
+static __device__ float hx_q4k_row(const uint8_t *row, const HxQ8K *a, int nb) {
     const int L = threadIdx.x & 31, q = L & 3;
-    float acc = 0.0f;   /* lanes 0..7: the host's acc_L; lanes 8..11: am_{L-8} */
+    float acc = 0.0f, am = 0.0f;   /* the host's acc[0] and acc[2] */
     for (int b0 = 0; b0 < nb; b0 += 8) {
         const int b = b0 + (L >> 2);
+        int s = 0, mins = 0;
+        float da = 0.0f, c = 0.0f, cm = 0.0f;
         if (b < nb) {
             const uint8_t *blk = row + (size_t)b * 144;
             const HxQ8K *ab = a + b;
             int sc[8], mn[8];
             hx_q4k_scales(blk, sc, mn);
-            int s0 = 0, s1 = 0;
             const uint8_t *qs = blk + 16;
 #pragma unroll
             for (int j = 0; j < 4; j++) {
@@ -87,47 +90,28 @@ static __device__ float hx_q4k_row(const uint8_t *row, const HxQ8K *a, int nb, i
                 const int hi0 = cu_dp4a((int)((wq.x >> 4) & 0x0F0F0F0Fu), (int)ph[0], 0);
                 const int lo1 = cu_dp4a((int)(wq.y & 0x0F0F0F0Fu), (int)pl[1], 0);
                 const int hi1 = cu_dp4a((int)((wq.y >> 4) & 0x0F0F0F0Fu), (int)ph[1], 0);
-                s0 += sc[2 * j] * lo0 + sc[2 * j + 1] * hi0;
-                s1 += sc[2 * j] * lo1 + sc[2 * j + 1] * hi1;
+                s += sc[2 * j] * (lo0 + lo1) + sc[2 * j + 1] * (hi0 + hi1);
             }
-            sh_s[(L >> 2) * 8 + 2 * q] = s0;
-            sh_s[(L >> 2) * 8 + 2 * q + 1] = s1;
             /* _mm_hadd_epi16 of the block sums (int16 wraps), then madd pairs. */
             const int q0 = (int16_t)(ab->bsums[4 * q] + ab->bsums[4 * q + 1]);
             const int q1 = (int16_t)(ab->bsums[4 * q + 2] + ab->bsums[4 * q + 3]);
-            sh_m[(L >> 2) * 4 + q] = mn[2 * q] * q0 + mn[2 * q + 1] * q1;
-            if (q == 0) {
-                const float da = ab->d;
-                const float dw = hx_h2f(*(const uint16_t *)blk);
-                const float dm = hx_h2f(*(const uint16_t *)(blk + 2));
-                sh_c[L >> 2] = __fmul_rn(da, dw);
-                sh_cm[L >> 2] = __fmul_rn(-da, dm);
-                if (da == 0.0f) sh_c[L >> 2] = __int_as_float(0x7fc00001);   /* skipped */
-            }
+            mins = mn[2 * q] * q0 + mn[2 * q + 1] * q1;
+            da = ab->d;
+            c = __fmul_rn(hx_h2f(*(const uint16_t *)blk), da);
+            cm = __fmul_rn(hx_h2f(*(const uint16_t *)(blk + 2)), da);
         }
-        __syncwarp();
+        s += CU_SHFL_XOR(s, 2);   /* exact: every lane of the 4 gets the block's sums */
+        s += CU_SHFL_XOR(s, 1);
+        mins += CU_SHFL_XOR(mins, 2);
+        mins += CU_SHFL_XOR(mins, 1);
         const int kn = min(8, nb - b0);
         for (int t = 0; t < kn; t++) {
-            const float c = sh_c[t];
-            if (__float_as_int(c) == 0x7fc00001) continue;
-            if (L < 8) acc = __fmaf_rn(c, (float)sh_s[t * 8 + L], acc);
-            else if (L < 12) acc = __fmaf_rn(sh_cm[t], (float)sh_m[t * 4 + L - 8], acc);
+            if (CU_SHFL(da, 4 * t) == 0.0f) continue;   /* the host skips such a block */
+            acc = __fmaf_rn(__int2float_rn(CU_SHFL(s, 4 * t)), CU_SHFL(c, 4 * t), acc);
+            am = __fmaf_rn(__int2float_rn(CU_SHFL(mins, 4 * t)), CU_SHFL(cm, 4 * t), am);
         }
-        __syncwarp();
     }
-    /* XOR partners: lanes 0..3 pair with 4..7, then 0..1 with 2..3, then 0
-     * with 1 (and lanes 8, 9 with 10, 11, then 8 with 9), as the host's. */
-    const float a4 = CU_SHFL_XOR(acc, 4);
-    const float l = __fadd_rn(acc, a4);             /* lanes 0..3: a_L + a_{L+4} */
-    const float l2 = CU_SHFL_XOR(l, 2);
-    const float p = __fadd_rn(l, l2);               /* lane 0: l0 + l2; lane 1: l1 + l3 */
-    const float p1 = CU_SHFL_XOR(p, 1);
-    const float main_dot = __fadd_rn(p, p1);
-    const float m2 = CU_SHFL_XOR(acc, 2);          /* lane 8: m2; lane 9: m3 */
-    const float mp = __fadd_rn(acc, m2);
-    const float mp1 = CU_SHFL_XOR(mp, 1);
-    const float mm = CU_SHFL(__fadd_rn(mp, mp1), 8);
-    return __fadd_rn(main_dot, mm);
+    return __fsub_rn(acc, am);
 }
 
 /* One Q6_K row (nb super-blocks of 210 bytes) on a, by one warp; the
@@ -235,16 +219,14 @@ static __device__ float hx_exp_poly16(float x) {
 __global__ void hx_gateup_kernel(const uint8_t *w1, const uint8_t *w3, size_t stride,
                                  const HxQ8K *xa, const int *slot, const int *row, int dim,
                                  int eh, float *g, float *u) {
-    __shared__ int sh_s[HX_WARPS][64], sh_m[HX_WARPS][32];
-    __shared__ float sh_c[HX_WARPS][8], sh_cm[HX_WARPS][8];
     const int w = threadIdx.x >> 5, j = blockIdx.x * HX_WARPS + w, i = blockIdx.y;
     if (j >= eh) return;
     const int nb = dim / 256;
     const size_t rb = (size_t)nb * 144;
     const HxQ8K *a = xa + (size_t)row[i] * nb;
     const size_t base = (size_t)slot[i] * stride + (size_t)j * rb;
-    const float vg = hx_q4k_row(w1 + base, a, nb, sh_s[w], sh_m[w], sh_c[w], sh_cm[w]);
-    const float vu = hx_q4k_row(w3 + base, a, nb, sh_s[w], sh_m[w], sh_c[w], sh_cm[w]);
+    const float vg = hx_q4k_row(w1 + base, a, nb);
+    const float vu = hx_q4k_row(w3 + base, a, nb);
     if ((threadIdx.x & 31) == 0) {
         g[(size_t)i * eh + j] = vg;
         u[(size_t)i * eh + j] = vu;
@@ -293,15 +275,12 @@ __global__ void hx_act_kernel(const float *g, const float *u, HxQ8K *hq, int nbl
 /* Down of every entry into y [entries][dim]. */
 __global__ void hx_down_kernel(const uint8_t *w2, size_t stride, int q6, const HxQ8K *hq,
                                const int *slot, int dim, int eh, float *y) {
-    __shared__ int sh_s[HX_WARPS][64], sh_m[HX_WARPS][32];
-    __shared__ float sh_c[HX_WARPS][8], sh_cm[HX_WARPS][8];
     const int w = threadIdx.x >> 5, o = blockIdx.x * HX_WARPS + w, i = blockIdx.y;
     if (o >= dim) return;
     const int nb = eh / 256;
     const HxQ8K *a = hq + (size_t)i * nb;
     const uint8_t *r = w2 + (size_t)slot[i] * stride + (size_t)o * nb * (q6 ? 210 : 144);
-    const float v = q6 ? hx_q6k_row(r, a, nb)
-                       : hx_q4k_row(r, a, nb, sh_s[w], sh_m[w], sh_c[w], sh_cm[w]);
+    const float v = q6 ? hx_q6k_row(r, a, nb) : hx_q4k_row(r, a, nb);
     if ((threadIdx.x & 31) == 0) y[(size_t)i * dim + o] = v;
 }
 

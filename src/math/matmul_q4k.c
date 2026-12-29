@@ -277,7 +277,9 @@ static inline __m256i q4k_scale_shuffle(int i) {
  * NB: this must stay the x8 kernels' arithmetic. A GGUF row then gives the
  * bits its x8 repack gives, so which form a load keeps (the room for the
  * copies, --expert-stream) changes speed and never a result;
- * test_q4k_x8_matmul and test_moe_experts hold the two forms to each other. */
+ * test_q4k_x8_matmul and test_moe_experts hold the two forms to each other.
+ * The CUDA module's copy of these steps (hx_q4k_row() in cuda/cu_hotexp.cu)
+ * must change with them, or the GPU refuses its expert cache at create. */
 static inline __m128 q4k_block_scales(float d_w, float dmin_w) {
     return _mm_setr_ps(d_w, d_w, dmin_w, dmin_w);
 }

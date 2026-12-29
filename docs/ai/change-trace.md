@@ -4,6 +4,45 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: the GPU's expert cache takes the host's Q4_K steps of today (row 5-353)
+
+- `src/cuda/cu_hotexp.cu` `hx_q4k_row()`: the device's Q4_K row dot now takes the float steps
+  of `q4k_block_acc()` (src/math/matmul_q4k.c): a super-block's integer sum and its mins' sum
+  are each formed whole (the four lanes that share a block add theirs by two shuffles) and
+  converted once (`__int2float_rn`), then `acc = fma(sum, dw * da, acc)` and `am = fma(mins,
+  dmin * da, am)` block by block, a block with `da == 0` skipped; the row is `acc - am`. The
+  eight lane chains, the four min chains, their fixed reduction and the four shared-memory
+  arrays they went through are gone. The file's header describes the host as it is now.
+- Why: row 5-324 (58fbaf45) moved the host's four x86 Q4_K row dots to the x8 kernels' float
+  steps and left the device's copy on the old ones. A split's host keeps GGUF rows (only CPU
+  parts take the x8 repack), so it runs exactly the dots that moved. The check at create
+  (`hc_check()`) then refused every cache: `--moe-cache-mib auto` gave none on CUDA ("the GPU's
+  expert outputs differ from the host's (layer 0, expert 0, Q6_K down, output 1 of 3072: host
+  0.0704550445, GPU 0.0704549998)"). Nothing wrong was computed; the cache (row 5-245) was off
+  on every x86 host. `hc_check()` is unchanged and still compares bits.
+- Found by run, not by reading (one A10G, NVIDIA driver 620.70.10, Qwen3-0.9B-A0.6B Q4_K_M, the
+  command of tests/e2e_moe_split.sh's cache leg, three starts each): 58fbaf45's parent has the
+  cache 3 of 3 (343 MiB, e2e 25 passed), 58fbaf45 and master 9cb2e0c6c refuse it 3 of 3 (e2e
+  22 passed, 3 failed; test_cu_model on that file 296 of 301, all five in part 21).
+- A block's whole sum can pass 2^24 (the old lane sums could not), so the conversion now
+  rounds: `__int2float_rn` is round to nearest even, as `_mm_cvtepi32_ps` is on the host.
+- With the change, same card and file: the cache 7 of 7 starts ("the GPU's expert cache has the
+  host's bits"), e2e_moe_split 25 passed, 0 failed three times (the cached split's text equal
+  to the uncached split's on 8 of 8 prompts), test_cu_model 301 of 301 with gcc and with
+  clang; part 21's plant (`DAVROS_CU_HC_PLANT=1`) is still refused. Both down types are
+  checked at create: Q6_K on that file's layer 0, Q4_K on the Q4_K_S file's layer 3 (its first
+  cache layer; master refuses there too). test_cu_ops 880 and test_cu_model 758 / 559 / 697 on
+  cuda-leg.sh's three files are unchanged.
+- Speed of `cu_hx_experts()` alone, per pick (dim 1024, hidden 3072, six interleaved rounds,
+  one build of each): a Q6_K-down pick 1.0% slower at 2 entries and 2.0% slower at 16 (20.65
+  to 21.07 us); a Q4_K-down pick 1.2% and 5.6% faster. Round-to-round spread under 0.3%.
+- The guard that was missing: no leg of cuda-leg.sh loads a MoE model, so test_cu_model's part
+  21 and e2e_moe_split's cache leg ran only in the release gate. The lines for cuda-leg.sh went
+  to the lead. The comment at `q4k_block_acc()` now names the device's copy.
+- Affected: src/cuda/cu_hotexp.cu; a comment in src/math/matmul_q4k.c (its object is unchanged).
+  No CHANGELOG entry: the regression began and ended inside one [Unreleased] window.
+  Evidence: /scratch/davros/w9-hotbits/ev/ (rb.out, fx.out, finF.out).
+
 ### 2026-12-29: Windows: a released range leaves the working set (row 4-76)
 
 - `src/memory/mapped_file.c`, `_WIN32` branches: `mapped_file_release()` calls `VirtualUnlock`
