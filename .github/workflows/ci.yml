@@ -186,6 +186,9 @@ jobs:
       - name: Long-context retrieval (a code planted in 4704 tokens, on the CPU's block pool)
         run: tests/e2e_long_context.sh models/smollm2-q8_0.gguf
 
+      - name: Two-turn conversation (turn 2 from the prompt cache is turn 2 cold; preempted is alone)
+        run: tests/e2e_two_turn_device.sh models/smollm2-q8_0.gguf
+
   vulkan-llvmpipe:
     name: Vulkan backend on llvmpipe (shaders vs the CPU forward)
     runs-on: ubuntu-24.04

@@ -4,6 +4,65 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: a two-turn conversation on a device part, cached against cold (row 3-164)
+
+- `tests/e2e_two_turn_device.sh <model> [server flags]` (E2E_DEVICE as in e2e_long_context.sh).
+  Four conversations of token ids (turn-1 replies of 40, 56, 72 and 160 tokens, so 2 to 10
+  full KV blocks hold generated rows); turn 2 is turn 1's prompt, its reply and a new message.
+  Turn 2 after turn 1 on one server against turn 2 on a fresh server, greedy, every token's
+  log-probability and its top two. Hard checks on every device: the warm turn took generated
+  rows from the cache (`cached_tokens`), and two cold runs are identical. Then a server of 8
+  slots: each request alone and all at once, preempted where the KV pool is short of them.
+- The row asked a question. The answer, measured (SmolLM2-135M Q8_0; max |log-probability
+  difference| over the tokens both replies share, generated rows from the cache | a hit over
+  rows computed as prompt rows, the control):
+  CPU 0 | 0 in 4 of 4, and 8 of 8 preempted requests are the request alone.
+  CUDA on a Tesla T4 (driver 620.70.10), whole model: 0.252 | 0, 0.256 | 0, 0.181 | 0 with
+  another text, 0.204 | 0. Two-part pipeline (10 GPU layers): 0.194, 0.0998, 0.109 with another
+  text, 0.143; the control 0 in all. Tensor parallel over two T4s: 0.339, 0.0565 and 0.208 each
+  with another text, 0.193; the control 0. Qwen2.5-0.5B Q8_0 on CUDA: 0.162, 0.172, 0.126 with
+  another text, 0.178; SmolLM2-1.7B Q4_K_M: 0.529, 0.442, 0.591 with another text, 0.474; the
+  control 0 in both.
+  Where the text parts on CUDA the cold run's top two tokens were 0.0107 to 0.15 nats apart
+  (whole model, conversation 3, token 10: cold 'What' -1.94484, warm 'Question' -1.80354, gap
+  0.0215): a near tie tipped. A second run gives the same digits, and so does `--spec off`.
+  Vulkan: the T4 0.576 | 0.0767 (another text), 0.495 | 0.359, 0.231 | 0.37, 0.425 | 0.24;
+  llvmpipe 3.57e-3 | 2.28e-3, 1.92e-3 | 1.56e-3, 4.97e-3 | 3.27e-3, 2.03e-3 | 5.9e-4. There
+  the two columns are alike: row 5-296's effect (a prompt step's kernels follow its row
+  count), from which a generated-rows effect cannot be told apart.
+  Preempted on CUDA (another process leaves the T4 1 GiB: a pool of 4336 positions for 8
+  requests of 1016, 3 preemptions): 5 of 8 are the request alone, 3 differ by 0.35 to 0.47
+  nats; at a pool of 3424 one of them parts in text. Unpreempted, 8 of 8 are identical.
+- So on a CUDA part a row computed as a decode row and the same row computed as a prompt row
+  do not hold the same KV bits, and the block cache serves the first where a cold run
+  computes the second. The script marks those pairs `[XFAIL row 3-164]` on cuda and vulkan
+  (and the Vulkan control `[XFAIL row 5-296]`); they do not fail it. The CPU's pairs and
+  CUDA's control are hard checks. Nothing in src/ changes: what to do is an owner decision
+  (ROADMAP 3.18).
+- Measured for that decision, no code changed. With `DAVROS_CU_Q8_F32=1` (the decode GEMVs on
+  F32 activations) the CUDA differences fall to 3.8e-3 .. 1.0e-2 with the same text in 4 of
+  4 (the three conversations whose text was the same before: 32, 47 and 54 times smaller),
+  and on the F16 file they are 6.2e-3 .. 1.5e-2: most of the effect is the decode rows'
+  8-bit activations, which a prompt step's rows do not take; what is left is the two paths'
+  own rounding.
+  A turn 2 that finds only interior prompt rows in the cache gives the cold turn 2's tokens
+  and log-probabilities (4 of 4) and computes 53, 70, 85 and 173 rows where the warm one
+  computes 14 or 15. A
+  prompt's LAST row is computed as a row that wants logits: with it cached, turn 2 differs
+  (0.085 to 0.165, another text in 3 of 4), so "do not register generated rows" has to stop
+  before that row. Time to first token (the server's prompt_ms) on this 135M model does not
+  show the cache at all (5 to 13 ms in every mode). On SmolLM2-1.7B Q8_0: cold 23.4, 35.5,
+  79.7 and 49.7 ms; with the reply's rows from the cache 24.3, 25.0, 25.7 and 25.3 ms; with
+  only interior prompt rows cached 25.8, 24.3, 26.7 and 36.6 ms: recomputing a reply of 40
+  to 72 tokens costs under 2 ms there, one of 160 tokens 11 ms.
+- Each hard check fails under a plant of its own (never committed) and passes clean: a decode
+  row's stored key 0.1% off in attention_forward (warm against cold fails 4 of 4, preempted
+  against alone 8 of 8, the control passes); a prompt row's key depending on its step's row
+  count (the control fails 3 of 4); turn 2 sent uncached (the cache check fails 4 of 4); a
+  decode row's key depending on the rows stored before it (two cold runs differ, 4 of 4).
+- Affected: tests/e2e_two_turn_device.sh (new), .github/workflows/ci.yml (the CPU run).
+  Evidence: /scratch/davros/w9-gputests/ev/ (l1 to l7, g2, g4 to g6, g9).
+
 ### 2026-12-29: KV pool accounting: a wait counter, a peak, two debug asserts (row 3-165)
 
 - `/metrics`: `davros_kv_admission_waits_total` (requests that reached the head of the queue
