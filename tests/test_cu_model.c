@@ -4231,11 +4231,10 @@ static void row_extras(CuDev *dv, LoadedModel *M, ThreadPool *tp, const int *seq
     float *gp = (float *)malloc((size_t)3 * V * sizeof(float));
     float *ref = (float *)malloc((size_t)V * sizeof(float));
     float *base = (float *)malloc((size_t)V * sizeof(float));
-    CuModel *h = g ? cu_model_create(dv, &M->config, &M->weights, &M->moe_config, 0,
-                                     M->config.n_layers, 3, 64, 24, err, sizeof(err)) : NULL;
-    if (h) cu_model_set_q8_activations(h, 0);
-    const int ok = made && gl && gp && ref && base && h && extras_gpu(g, seq, ex, gl) == 0 &&
-                   extras_gpu(h, seq, NULL, gp) == 0;
+    /* Both runs are g's, the one without extras first: a third copy of the weights, beside
+     * main()'s model and g, does not fit a 23 GiB card for Qwen3-4B Q8_0 (part 24's model). */
+    const int ok = made && gl && gp && ref && base && extras_gpu(g, seq, NULL, gp) == 0 &&
+                   extras_gpu(g, seq, ex, gl) == 0;
     TEST_ASSERT(ok, "gpu steps with and without adapters and steering");
     /* The prompt steps run on cuBLAS (F16 inputs), so the bound is theirs. */
     const double bound = GEMM_MAX_REL;
@@ -4263,7 +4262,6 @@ static void row_extras(CuDev *dv, LoadedModel *M, ThreadPool *tp, const int *seq
     TEST_ASSERT(okp && ep < bound && argmax(gl + (size_t)V, V) == argmax(ref, V),
                 "steering's project mode matches the CPU's");
     free(gl); free(gp); free(ref); free(base);
-    cu_model_free(h);
     cu_model_free(g);
     lora_free(&la);
     lora_free(&lb);

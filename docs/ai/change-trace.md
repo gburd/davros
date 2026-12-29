@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: test_cu_model's LoRA and steering checks run on a 23 GiB card (row 1-99)
+
+- `tests/test_cu_model.c`, `row_extras()`: the step without extras and the steps with them run
+  on one model, the plain one first; the second model the plain step had is gone.
+- Why: with part 24's model (Qwen3-4B Q8_0, `DAVROS_TEST_DFLASH`) the test holds main()'s
+  model (12.58 GB with its F16 copies) and row_extras' first (4.27 GB of weights, 2.71 GB of
+  copies); the second's 4.27 GB then met 3563 MiB free on an A10G (23028 MiB) and its create
+  failed with "out of device memory uploading the weights". Three checks failed from that one
+  create ("gpu steps with and without adapters and steering", "a row without extras keeps its
+  bits beside rows with them", "steering's project mode matches the CPU's") and the three
+  slots' five comparisons with the CPU never ran: 98/101 on master, twice. A 24 GB card fits
+  the third copy, which is why thor passed.
+- Now, A10G (driver 620.70.10), three runs: 106/106; slots 2.99e-4, 8.28e-4 and 3.79e-4 from
+  the CPU, project mode 4.60e-4 (bound 1e-2). `DAVROS_CU_TEST_PART=extras`: 98/98 on Qwen3-4B
+  Q8_0 and on SmolLM2-135M Q8_0.
+- Plants in src/cuda/cu_model.c (never committed), `extras` alone on Qwen3-4B, clean 98/98:
+  cu_model_set_extras() refusing a 3-row step 90/93 (the three checks above); a row without
+  extras taking row 0's adapter 96/98 (the slot's CPU match and the bits check); project mode
+  run as add 97/98 (the project check).
+- Not run: thor (its lease), a T4 or an L4.
+
 ### 2026-12-29: a wrong block table in one tensor-parallel rank is seen (row 1-135)
 
 - `tests/test_cu_model.c`, after part 13: `tp_long_context()`. Two ranks, one a GPU (the test's
