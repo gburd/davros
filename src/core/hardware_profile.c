@@ -435,7 +435,7 @@ const TnHardwareProfile *tn_hardware_profile_init(void) {
     }
 #elif TN_WIN32
     {
-        tn_i64 mem_avail = tn_get_free_ram();   /* GlobalMemoryStatusEx ullAvailPhys */
+        tn_i64 mem_avail = tn_get_free_ram();   /* available memory, within the commit left */
         if (mem_avail > 0) g_profile.free_ram_bytes = (size_t)mem_avail;
     }
 #endif

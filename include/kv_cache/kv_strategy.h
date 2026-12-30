@@ -191,7 +191,9 @@ const char *kv_strategy_name(KVStrategy s);
 /**
  * Probe available system RAM: the host's (tn_get_host_free_ram) or, on
  * Linux, the room left under the process's cgroup v2 memory limits when
- * that is less (a container, a systemd scope with MemoryMax=).
+ * that is less (a container, a systemd scope with MemoryMax=); on Windows,
+ * the commit the process may still take (the system's, a job object's)
+ * when that is less.
  * Returns bytes of free RAM, or -1 on failure.
  */
 tn_i64 tn_get_free_ram(void);

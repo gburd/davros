@@ -5,6 +5,21 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-29.
 
+### 2026-12-29: A free-memory count was bent to suit one caller (row 4-78)
+
+- Windows' free count had to be bounded by the commit the process may still take. The KV sizer
+  takes the mapped file still to be read in off the count, and a mapped file takes no commit,
+  so the first form made the count "commit left plus the pending file". The sizer's runs were
+  right: 4 slots where master had 1, plants failing, 216 of 216.
+- `tn_get_free_ram()` has some twenty callers, and most take private memory without taking the
+  file off: the loader's repack decision would have read 17 GB as its to take with 10 GB of
+  commit left. Every run made was of the one caller the change was shaped for. The lead's
+  review asked for the table of callers; it was not made before the first form was run.
+- **Rule:** before changing what a shared count returns, list its callers and what each does
+  with the value; the change is right when the table is, not when the caller that prompted it
+  passes. A term one caller subtracts is corrected at that caller, never by adding it back
+  inside the count.
+
 ### 2026-12-29 — A test gave the disk 4 s, and a whole run is green only because it builds first (row 1-137)
 - tests/test_batch_core_demote.c waited 4 s for a checkpoint's write and failed once in a whole
   FreeBSD `gmake test`. Alone it passed 12 of 12, so it looked like a rare flake. Beside a

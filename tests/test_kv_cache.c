@@ -34,6 +34,9 @@
 #include <sys/stat.h>
 #endif
 #if defined(_WIN32)
+#define PSAPI_VERSION 2   /* GetProcessMemoryInfo from kernel32 */
+#include <windows.h>
+#include <psapi.h>
 #include <io.h>
 #else
 #include <unistd.h>
@@ -504,6 +507,154 @@ static void test_get_free_ram(void) {
 #endif
 }
 
+#if defined(_WIN32)
+/* Sets the limits of job (flags 0: none); 0 when it cannot. */
+static int job_limit(HANDLE job, DWORD flags, tn_i64 bytes) {
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+  memset(&li, 0, sizeof(li));
+  li.BasicLimitInformation.LimitFlags = flags;
+  if (flags == JOB_OBJECT_LIMIT_PROCESS_MEMORY) li.ProcessMemoryLimit = (SIZE_T)bytes;
+  if (flags == JOB_OBJECT_LIMIT_JOB_MEMORY) li.JobMemoryLimit = (SIZE_T)bytes;
+  return SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof(li)) != 0;
+}
+
+static tn_i64 private_bytes(void) {
+  PROCESS_MEMORY_COUNTERS_EX pc;
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pc, sizeof(pc)))
+    return -1;
+  return (tn_i64)pc.PrivateUsage;
+}
+
+/* Whether the free count is the available memory, to the byte (read
+ * between two reads of the host's that agree): no commit limit bounds it. */
+static int count_is_available(void) {
+  tn_i64 h1 = -1, f = -2, h2 = -3;
+  for (int i = 0; i < 1000 && !(h1 == h2 && f == h1); i++) {
+    h1 = tn_get_host_free_ram();
+    f = tn_get_free_ram();
+    h2 = tn_get_host_free_ram();
+  }
+  return h1 == h2 && f == h1;
+}
+
+/* Whether the commit left is 64 MiB or more above the available memory:
+ * the count is still the available memory with that much committed. */
+static int commit_past_available(void) {
+  void *p = VirtualAlloc(NULL, (SIZE_T)64 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  const int yes = p && count_is_available();
+  if (p) VirtualFree(p, 0, MEM_RELEASE);
+  return yes;
+}
+
+/* What the free count falls by while 256 MiB are committed and not
+ * touched; -1 when they cannot be committed. */
+static tn_i64 untouched_commit_takes(void) {
+  const tn_i64 before = tn_get_free_ram();
+  void *p = VirtualAlloc(NULL, (SIZE_T)256 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (!p) return -1;
+  const tn_i64 took = before - tn_get_free_ram();
+  VirtualFree(p, 0, MEM_RELEASE);
+  return took;
+}
+
+/* 4-78: Windows charges every allocation against a commit limit at the
+ * call, touched or not, and the free count was available physical memory
+ * alone. A --parallel 4 server on Qwen2.5-7B Q8_0 in a job object with a
+ * 12300 MiB limit and 27598 MiB available (2026-12-29) sized a 16558 MiB
+ * pool, could not allocate it and ran one request at a time. The count is
+ * now bounded by the commit left (a job's per-process limit, its job-wide
+ * limit, the system's). A mapped file takes no commit, so the bytes still
+ * to be read in come off the room only as far as the available memory
+ * past the commit left does not hold them. This process stays in the job,
+ * with no limit, when the test is over: it is main()'s last test, and
+ * ctest and `make test` run each test binary as a process of its own. */
+static void test_win_commit_room(void) {
+  const tn_i64 mb = (tn_i64)1 << 20, L = 2048 * mb, slack = 16 * mb;
+  if (tn_get_free_ram() < 2 * L) {
+    printf("  (skipped: under 4 GiB free)\n");
+    return;
+  }
+  HANDLE job = CreateJobObjectA(NULL, NULL);
+  const int in_job = job &&
+                     job_limit(job, JOB_OBJECT_LIMIT_PROCESS_MEMORY, private_bytes() + L) &&
+                     AssignProcessToJobObject(job, GetCurrentProcess());
+  TEST_ASSERT(in_job, "Windows: this process is in a job with a per-process commit limit");
+  if (!in_job) return;
+  const tn_i64 f = tn_get_free_ram();
+  TEST_ASSERT(f < L + slack && f > L - slack,
+              "Windows: a job's per-process commit limit bounds the count");
+
+  /* Commit that nothing touched comes off, as it does off the limit. */
+  tn_i64 took = untouched_commit_takes();
+  TEST_ASSERT(took > 256 * mb - slack && took < 256 * mb + slack,
+              "Windows: 256 MiB committed and not touched come off the count");
+
+  /* A mapped file still to be read in takes no commit: with over 2 GiB of
+   * available memory past the commit left, none of its 8 MiB comes off
+   * the room (a 1 GiB reserve makes the room the bound, not the share). */
+  Config small = {.dim = 576, .hidden_dim = 1536, .n_layers = 30, .n_heads = 9,
+                  .n_kv_heads = 3, .vocab_size = 49152, .seq_len = 8192};
+  const size_t n = 8 << 20;
+  static char path[512], block[1 << 16];
+  snprintf(path, sizeof(path), "%s", tn_test_tmp("tn_test_kv_commit.bin"));
+  FILE *fp = fopen(path, "wb");
+  int ok = fp != NULL;
+  for (size_t o = 0; ok && o < n; o += sizeof(block))
+    ok = fwrite(block, 1, sizeof(block), fp) == sizeof(block);
+  if (fp) fclose(fp);
+  setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);   /* the file fits: left for the read-in */
+  MappedFile mf;
+  ok = ok && mapped_file_open(&mf, path) == TN_OK;
+  unsetenv("DAVROS_TEST_FREE_RAM");
+  TEST_ASSERT(ok && mapped_file_pending_bytes() == (long long)n,
+              "Windows: a mapped file waits for the read-in");
+  setenv("DAVROS_TEST_RECLAIM", "1073741824", 1);
+  const tn_i64 others = (tn_i64)spec_batch_scratch_bytes(&small, NULL, 128) + 1024 * mb;
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&small, NULL, f, 0),
+                 (long long)((f - others) / kv_strategy_bytes_per_token(&small, NULL)),
+                 "Windows: a file the available memory past the commit left holds takes no room");
+  unsetenv("DAVROS_TEST_RECLAIM");
+  if (ok) mapped_file_close(&mf);
+  remove(path);
+
+  TEST_ASSERT(job_limit(job, JOB_OBJECT_LIMIT_JOB_MEMORY, private_bytes() + L),
+              "Windows: the job's limit is made job-wide");
+  const tn_i64 fj = tn_get_free_ram();
+  TEST_ASSERT(fj < L + slack && fj > L - slack,
+              "Windows: a job-wide commit limit bounds the count");
+  took = untouched_commit_takes();
+  TEST_ASSERT(took > 256 * mb - slack && took < 256 * mb + slack,
+              "Windows: 256 MiB committed and not touched come off a job-wide limit's count");
+
+  /* No limit: the count is the host's again, to the byte, until the
+   * system's own commit runs short of it. Untouched commit takes the
+   * system's available commit 2 GiB under the available memory. */
+  TEST_ASSERT(job_limit(job, 0, 0), "Windows: the job's limit is lifted");
+  MEMORYSTATUSEX ms;
+  ms.dwLength = sizeof(ms);
+  GlobalMemoryStatusEx(&ms);
+  tn_i64 host = (tn_i64)ms.ullAvailPhys, spare = (tn_i64)ms.ullAvailPageFile - host;
+  if (spare > 1024 * mb) {
+    TEST_ASSERT(count_is_available(),
+                "Windows: without a limit the count is the available memory, to the byte");
+  } else {
+    printf("  (skipped: the system's commit left is within 1 GiB of the available memory)\n");
+  }
+  void *p = NULL;
+  if (spare > -2048 * mb) {
+    p = VirtualAlloc(NULL, (SIZE_T)(spare + 2048 * mb), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!p) {
+      printf("  (skipped: the system's commit cannot be taken down to the available memory)\n");
+      return;
+    }
+  }
+  const tn_i64 fs = tn_get_free_ram();
+  host = tn_get_host_free_ram();
+  TEST_ASSERT(fs < host - 1024 * mb, "Windows: the system's available commit bounds the count");
+  if (p) VirtualFree(p, 0, MEM_RELEASE);
+}
+#endif
+
 #if defined(__linux__)
 /* Writes text to root/rel/name, the directories made. */
 static void put_cg(const char *root, const char *rel, const char *name, const char *text) {
@@ -897,6 +1048,14 @@ static void test_strategy_count_drops_mapped(void) {
   const tn_i64 X = 2 * ((tn_i64)n + others);
   const tn_i64 share = (tn_i64)((double)X * (double)KV_DEFAULT_RAM_FRACTION);
   const tn_i64 after = X - others < share ? X - others : share;
+#if defined(_WIN32)
+  /* Where the commit left is under the available memory (a job's limit, a
+   * host with no page file), the memory past it holds the file
+   * (test_win_commit_room). */
+  if (!commit_past_available())
+    printf("  (skipped: the commit left is under the available memory)\n");
+  else
+#endif
   TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&small, NULL, X, 0),
                  (long long)((X - (tn_i64)n - others) / per_small),
                  "Windows, illumos: the bytes still to read in come off the room");
@@ -1303,6 +1462,9 @@ int main(void) {
   RUN_TEST(test_strategy_options);
   RUN_TEST(test_get_free_ram);
   RUN_TEST(test_cgroup_mem_room);
+#if defined(_WIN32)
+  RUN_TEST(test_win_commit_room);
+#endif
 
   TEST_SUMMARY();
 }

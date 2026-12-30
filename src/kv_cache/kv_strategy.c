@@ -29,7 +29,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#define PSAPI_VERSION 2   /* GetProcessMemoryInfo from kernel32 */
 #include <windows.h>
+#include <psapi.h>
 #endif
 #include <stdatomic.h>
 
@@ -168,11 +170,56 @@ tn_i64 tn_cgroup_mem_room(const char *root, const char *rel) {
 #endif
 }
 
+#if TN_WIN32
+/* The commit Windows still lets the process take: every allocation there
+ * is charged against a commit limit at the call, touched or not, and fails
+ * past it, whatever memory is available. The least of the system's
+ * (ullAvailPageFile, which no job's limit moves), a job object's
+ * per-process limit less this process's private bytes, and its job-wide
+ * limit less what the job has committed: each was the largest commit that
+ * succeeded, to 1 part in 513 (the page tables), on Windows Server 2022
+ * (2026-12-29). From a job nested in another the query answers for the
+ * inner job alone, so an outer job's limit is not seen (measured the same
+ * day). -1 when the system's figure cannot be read. */
+static tn_i64 win_commit_left(void) {
+  MEMORYSTATUSEX ms;
+  PROCESS_MEMORY_COUNTERS_EX pc;
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
+  JOBOBJECT_LIMIT_VIOLATION_INFORMATION vi;
+  ms.dwLength = sizeof(ms);
+  if (!GlobalMemoryStatusEx(&ms)) return -1;
+  tn_i64 room = (tn_i64)ms.ullAvailPageFile;
+  if (QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &li, sizeof(li), NULL)) {
+    const DWORD flags = li.BasicLimitInformation.LimitFlags;
+    if ((flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) &&
+        GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pc, sizeof(pc))) {
+      const tn_i64 left = (tn_i64)li.ProcessMemoryLimit - (tn_i64)pc.PrivateUsage;
+      if (left < room) room = left;
+    }
+    if ((flags & JOB_OBJECT_LIMIT_JOB_MEMORY) &&
+        QueryInformationJobObject(NULL, JobObjectLimitViolationInformation, &vi, sizeof(vi),
+                                  NULL)) {
+      const tn_i64 left = (tn_i64)li.JobMemoryLimit - (tn_i64)vi.JobMemory;
+      if (left < room) room = left;
+    }
+  }
+  return room > 0 ? room : 0;
+}
+#endif
+
 tn_i64 tn_get_free_ram(void) {
 #if defined(__linux__)
   tn_i64 avail = tn_get_host_free_ram();
   tn_i64 room = cgroup_room();
   return room >= 0 && (avail < 0 || room < avail) ? room : avail;
+#elif TN_WIN32
+  /* Available memory the process cannot commit is not its to take: a
+   * --parallel 4 server on Qwen2.5-7B Q8_0 in a job with a 12300 MiB limit
+   * and 27598 MiB available sized a 16558 MiB pool, could not allocate it,
+   * and ran one request at a time (2026-12-29). */
+  tn_i64 avail = tn_get_host_free_ram();
+  tn_i64 left = win_commit_left();
+  return left >= 0 && (avail < 0 || left < avail) ? left : avail;
 #else
   return tn_get_host_free_ram();
 #endif
@@ -507,7 +554,18 @@ tn_i64 kv_reclaim_reserve(void) {
 static tn_i64 pending_mapped(void) {
   const char *fake = getenv("DAVROS_TEST_PENDING");
   if (fake && *fake) return (tn_i64)atoll(fake);
-#if TN_WIN32 || defined(__sun)
+#if TN_WIN32
+  /* The read-in takes available memory and no commit. Where the commit
+   * left is the free count (tn_get_free_ram), the available memory past it
+   * holds that much of the file and only the rest comes off, so the room
+   * is the lesser of the available memory less the file and the commit
+   * left. A 7171 MiB file with 27598 MiB available and 6576 MiB of commit
+   * left takes nothing off; with 12613 MiB available, 1134 MiB. */
+  tn_i64 pending = (tn_i64)mapped_file_pending_bytes();
+  const tn_i64 avail = tn_get_host_free_ram(), left = win_commit_left();
+  if (left >= 0 && avail > left) pending -= avail - left;
+  return pending > 0 ? pending : 0;
+#elif defined(__sun)
   return (tn_i64)mapped_file_pending_bytes();
 #else
   return -1;

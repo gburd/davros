@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: Windows: the free count is bounded by the commit left (row 4-78)
+
+- Measured first (EC2 Windows Server 2022, 32 GiB; a probe that commits by bisection): the
+  largest commit that succeeds is the least of `MEMORYSTATUSEX.ullAvailPageFile` (the system),
+  a job's `ProcessMemoryLimit` less the process's `PrivateUsage`, and its `JobMemoryLimit` less
+  `JOBOBJECT_LIMIT_VIOLATION_INFORMATION.JobMemory`, times 512/513, in 20 of 20 stages. No
+  field of `MEMORYSTATUSEX` shows a job's limit. From a nested job the query answers for the
+  inner job only.
+- `src/kv_cache/kv_strategy.c`, `_WIN32` branches only: `win_commit_left()` is that least;
+  `tn_get_free_ram()` is the lesser of available memory and it; `pending_mapped()` takes off
+  only the part of the file to be read in that the available memory past the commit left does
+  not hold (a mapped file takes no commit). So the KV room is
+  min(available - file, commit left) - scratch - reserve, and the 60% share and the tiers read
+  the commit left, as they read a cgroup's room on Linux.
+- Why two figures and not one sum: a first form added the pending file to the commit left
+  inside the count. Right for the sizer, wrong for every caller that takes private memory and
+  does not take the file off again (the loader's repack decision, `tn_alloc_too_large`, the
+  device set-up). Review caught it before the commit; see `mistakes.md`.
+- Qwen2.5-7B Q8_0, `--parallel 4`, a 12300 MiB job limit, 30 GiB available: master sets up 1
+  slot (3 of 3: a 16.6 GiB pool against 6576 MiB of commit left); now 4 slots, pool 36080
+  tokens, private 9737 MiB (6 of 6; job-wide limit 3 of 3; available pinned at 15300 MiB 3 of
+  3). No job: pools 60352 / 60320 against master's 60256 / 60336 at 17000 MiB available. A
+  system commit of 11.7 GiB free with 30 GiB available: 4 slots (3 of 3), master 1.
+- Behaviour to know: a limit that leaves 5 to 8 GB of commit at load now picks the
+  small-memory tier (a 1024-token window), where master kept 32768 tokens and one slot.
+- `tests/test_kv_cache.c`: `test_win_commit_room()` puts the test process in a job. Six
+  plants, each failing its own assertions; Linux gcc release objects identical by md5.
+- Areas: `src/kv_cache/kv_strategy.c`, `include/kv_cache/kv_strategy.h`,
+  `src/core/hardware_profile.c` (a comment), `tests/test_kv_cache.c`, `CHANGELOG.md`.
+
 ### 2026-12-29: test_batch_core_demote waits for the store, not for 4 s (row 1-137)
 
 - `tests/test_batch_core_demote.c` waited at most 4 s (2000 x 2 ms) for the store to write a
