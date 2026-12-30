@@ -4,6 +4,39 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: test_batch_core_demote waits for the store, not for 4 s (row 1-137)
+
+- `tests/test_batch_core_demote.c` waited at most 4 s (2000 x 2 ms) for the store to write a
+  demoted checkpoint, in five places; four checks sit behind them ((i) "A is written, not
+  lost", (iii) "the chain is demoted and written at last", (iv) "and its checkpoint is
+  written", (vi) "written, and no reservation is left"). (iii) failed once in a whole FreeBSD
+  `gmake test`. The store's writer syncs every checkpoint to disk, and on a disk that is busy
+  or slow one write takes longer than 4 s.
+- Reproduced with the unchanged binary (FreeBSD 15.2 on a c7i.4xlarge, ZFS, AVX2-level build):
+  alone 0 of 6 runs fail; beside 16 spinning shells 0 of 12; beside two `dd` writers of 3 GiB
+  files on the same pool 12 of 12; beside from-scratch `-j16` builds of the test tree 10 of 12.
+  All four checks fail, not only (iii). Timed (a probe build, 162 waits): one checkpoint's
+  write takes 3 to 19.6 s under the write load, up to 9.9 s beside the builds; none was
+  dropped. Linux (ext4 on EBS) does not fail under the same writers (0 of 6, longest wait
+  1.3 s) but does on a slow disk (ext4 on dm-delay, every write 1 s late: 6 of 6, all four).
+- Now `store_wait(puts, inflight)`: waits on the store's own counters (that many checkpoints
+  written or dropped, at most that many bytes in flight) against `xtc_clock_mono()` with a
+  ceiling of 160 s, eight times the worst seen, and prints what the store held when it gives
+  up. All five waits use it. `main()` sets stdout unbuffered: a store cut off with a write
+  pending leaves a leak, LeakSanitizer's exit flushes nothing, and on Linux the failed checks'
+  lines were lost with the buffer (seen under the plant).
+- The file's other wall-clock waits, unchanged: the driver's wait for the store's server and
+  writer to register (10 s; measured 5 ms at most beside the writers, 45 samples) and
+  `xtc_app_shutdown()`'s 5 s + 2 s. `step_until()` and `run_out()` count iterations.
+- With the change: 0 of 60 runs fail beside the writers and 0 of 60 beside the builds
+  (FreeBSD); 0 of 6 on the slow Linux disk. Plant (the ceiling at 1 s): 6 of 6 fail on
+  FreeBSD under the writers and 6 of 6 on Linux on the slow disk, the four checks' lines and
+  six "did not settle" lines in each run.
+- A product wait does depend on that write time: the server's shutdown drain (30 s + 2 s,
+  src/api/http_server.c). Master's server on the slow disk, six conversations then SIGTERM:
+  gone after 32.5 s with 4 of 6 checkpoints on disk and no line, 3 of 3 runs. Row 2-65.
+- Affected: tests/test_batch_core_demote.c. Evidence: /scratch/davros/w9-flaky3/ev/first/.
+
 ### 2026-12-29: test_mmap under ThreadSanitizer: the page reader is not instrumented (row 1-133)
 
 - `make test-tsan TSAN_TESTS=test_mmap` failed on Linux since row 4-69: 20/21, 0 reports.

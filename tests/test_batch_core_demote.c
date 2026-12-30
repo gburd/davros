@@ -124,6 +124,32 @@ static void run_out(BatchCore *bc) {
 
 static void sleep_ms(int ms) { (void)xtc_thrd_sleep_ns((int64_t)ms * 1000000LL); }
 
+/* The most a wait for the store may take. Its writer syncs every checkpoint
+ * to disk, and on a host busy writing (a build beside the test) one took
+ * 20 s on FreeBSD's ZFS. The ceiling is eight times that: a wait that
+ * reaches it met a store that stopped, not a slow disk, and says so. A
+ * run's six waits at the ceiling still end inside `make test`'s
+ * TEST_TIMEOUT, so the checks behind them report. */
+#define STORE_WAIT_S 160
+
+/* Waits until the store has settled puts checkpoints (each written or
+ * dropped: the checks after the wait tell which) and holds at most
+ * inflight bytes in flight, or until STORE_WAIT_S passed. */
+static void store_wait(long long puts, long long inflight) {
+    const int64_t give_up = xtc_clock_mono() + STORE_WAIT_S * 1000000000LL;
+    while (atomic_load(&g_ks.puts) + atomic_load(&g_ks.put_drops) < puts ||
+           atomic_load(&g_ks.inflight) > inflight) {
+        if (xtc_clock_mono() >= give_up) {
+            printf("  (the store did not settle in %d s: %lld written, %lld dropped, %lld bytes "
+                   "in flight)\n", STORE_WAIT_S, (long long)atomic_load(&g_ks.puts),
+                   (long long)atomic_load(&g_ks.put_drops),
+                   (long long)atomic_load(&g_ks.inflight));
+            return;
+        }
+        sleep_ms(2);
+    }
+}
+
 static BatchCore *core(PrefixCache *pc) {
     BatchCoreOptions o;
     memset(&o, 0, sizeof(o));
@@ -178,9 +204,7 @@ static void case_reuse(BatchCore *bc, int slow) {
     Counts c = counts(bc);
     if (!slow) {
         TEST_ASSERT(c.done == 1 && c.missed == 0, "(i) the copy is finished as A is evicted");
-        for (int i = 0;
-             i < 2000 && (atomic_load(&g_ks.inflight) > 0 || atomic_load(&g_ks.puts) < 1); i++)
-            sleep_ms(2);
+        store_wait(1, 0);
         batch_core_iterate(bc);
         c = counts(bc);
         TEST_ASSERT(c.lost == 0 && c.puts == 1 && c.drops == 0 && c.inflight == 0,
@@ -227,9 +251,7 @@ static void case_taken_back(BatchCore *bc) {
                 "(ii) nothing written, its bytes go back");
     run_out(bc);
     batch_core_iterate(bc);
-    for (int i = 0; i < 2000 && (atomic_load(&g_ks.inflight) > 0 || atomic_load(&g_ks.puts) < 1);
-         i++)
-        sleep_ms(2);
+    store_wait(1, 0);
     c = counts(bc);
     TEST_ASSERT(c.done == 1 && c.puts == 1, "(iii) the chain is demoted and written at last");
     TEST_ASSERT_EQ((int)c.drops, 0, "(iii) and nothing is counted dropped");
@@ -269,7 +291,7 @@ static void case_taken_back(BatchCore *bc) {
             TEST_ASSERT(c1.done == c0.done && c2.lost == c0.lost + 1,
                         "(v) at 115 ms it goes in pieces, and E's step takes it: lost");
         run_out(bc);
-        for (int i = 0; i < 2000 && atomic_load(&g_ks.inflight) > 0; i++) sleep_ms(2);
+        store_wait(0, 0);
     }
 }
 
@@ -300,7 +322,7 @@ static void case_gate(BatchCore *bc) {
     batch_core_iterate(bc);
     c = counts(bc);
     TEST_ASSERT(c.done == 1, "(iv) a checkpoint waiting within the share: the demote runs");
-    for (int i = 0; i < 2000 && atomic_load(&g_ks.puts) < 1; i++) sleep_ms(2);
+    store_wait(1, 1 << 20);   /* the megabyte planted above stays in flight */
     atomic_fetch_sub(&g_ks.inflight, 1 << 20);
     c = counts(bc);
     TEST_ASSERT(c.puts == 1 && c.drops == 0, "(iv) and its checkpoint is written");
@@ -333,7 +355,7 @@ static void case_idle_end(BatchCore *bc) {
     TEST_ASSERT(!batch_core_busy(bc), "(vi) C ended, the core holds no job");
     c = counts(bc);
     TEST_ASSERT(c.done == 1, "(vi) the copy under way ended with the last job");
-    for (int i = 0; i < 2000 && atomic_load(&g_ks.inflight) > 0; i++) sleep_ms(2);
+    store_wait(0, 0);
     TEST_ASSERT(atomic_load(&g_ks.inflight) == 0 && atomic_load(&g_ks.puts) == 1,
                 "(vi) written, and no reservation is left");
 }
@@ -391,6 +413,9 @@ static void run_case(int c) {
 }
 
 int main(void) {
+    /* A store cut off with a write pending leaves a leak, and LeakSanitizer's
+     * exit flushes no buffer: the failed checks' lines would go with it. */
+    setvbuf(stdout, NULL, _IONBF, 0);
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
     if (!path) path = "models/smollm2-q8_0.gguf";

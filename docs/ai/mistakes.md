@@ -3,7 +3,20 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-12-26.
+> Last updated: 2026-12-29.
+
+### 2026-12-29 — A test gave the disk 4 s, and a whole run is green only because it builds first (row 1-137)
+- tests/test_batch_core_demote.c waited 4 s for a checkpoint's write and failed once in a whole
+  FreeBSD `gmake test`. Alone it passed 12 of 12, so it looked like a rare flake. Beside a
+  writing load it fails 12 of 12 (two `dd` writers) and 10 of 12 (`-j16` builds): one write
+  takes up to 20 s on a busy ZFS pool. `make test` hides it because it links every test binary
+  before it runs the first one; the one failure came seconds after the links.
+- Prevention: a wait for another proc's disk write waits on that proc's counters with a ceiling
+  far above a measured worst case (here 8x), and says what it saw when it gives up. To judge a
+  "rare" timing failure, rerun the binary beside the load the failing run had (here: writes to
+  the same pool), not alone: CPU load did not fail it, a write load did every time.
+- Also: a test whose failure path can end in LeakSanitizer's exit must not buffer stdout; on
+  Linux the FAIL lines were lost with the buffer and the run showed only a leak report.
 
 ### 2026-12-26 — A kernel shape picked on two cards hung a third driver, and no test runs a kernel for seconds (row 5-329)
 
