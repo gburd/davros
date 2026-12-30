@@ -65,6 +65,14 @@ mx_class() {
         f=$(floor linux-test-result-lines)
         if [ -n "$f" ] && [ "${l##*: }" -ge "$f" ] 2> /dev/null; then echo "PASS $l (floor $f)"
         else echo "FAIL $l: under the floor of ${f:-(none in floors.txt)} (floors.txt)"; fi;;
+      "  model-less skips: 0") echo "PASS $l";;
+      # A gate's host has the models: a binary that skipped its model checks did not run them.
+      "  model-less skips:"*) echo "FAIL $l: test binaries skipped their model checks";;
+      "  test-tsan:"*)   # ThreadSanitizer's count line: no report, no fewer tests than the floor
+        f=$(floor linux-tsan-tests); n=${l#*: }; n=${n%% *}
+        if printf '%s' "$l" | grep -qE ', 0 ThreadSanitizer reports$' && [ -n "$f" ] &&
+           [ "$n" -ge "$f" ] 2> /dev/null; then echo "PASS $l (floor $f)"
+        else echo "FAIL $l: a report, or under the floor of ${f:-(none)} (floors.txt)"; fi;;
       "  kept:"*|"  whole log:"*) echo "INFO $l";;
       *"compiler warnings: 0") echo "PASS $l";;
       *"compiler warnings: "*) echo "FAIL $l";;

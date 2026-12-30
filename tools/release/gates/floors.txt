@@ -3,6 +3,8 @@
 # lower one only with the reason in the commit that does it.
 # gate 1, matrix.sh's "test binaries: N" after make test (the log's lines with "tests passed")
 linux-test-result-lines 164
+# gate 1, matrix.sh's "test-tsan: N tests": the Makefile's TSAN_TESTS, run under ThreadSanitizer
+linux-tsan-tests 18
 # gate 6, FreeBSD gmake test: binaries run ("--- build/tests/<name> ---" lines) and their
 # "N/N tests passed" lines. The AVX2 build has one line fewer: test_ternary_lut_avx512bw runs
 # and skips there (no AVX-512BW at compile time).

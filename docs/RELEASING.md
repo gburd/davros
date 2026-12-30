@@ -224,8 +224,8 @@ GATE5B_MODELS=<dir> setsid nohup bash $G/gate5b.sh <commit> Administrator@win-se
 Each writes `gate-logs/gate<N>-<sha>.out` (`GATE_OUT` names another directory): a line a step
 (`PASS`, `FAIL`, `XFAIL`, `SKIP` or `INFO`), a `WALL` line, then `GATE<N>-END`.  `SKIP` means the
 step did not run.  `XFAIL` is a known failure that names its row.  `floors.txt` keeps the least
-count of tests each platform accepts (result lines of `make test`, binaries run by `gmake test`,
-ctest's total): a run under its floor is a `FAIL`, so a tree that lost a test cannot pass; raise
+count of tests each platform accepts (result lines of `make test`, the tests run under
+ThreadSanitizer, binaries run by `gmake test`, ctest's total): a run under its floor is a `FAIL`, so a tree that lost a test cannot pass; raise
 a floor in the commit that adds tests.  The leg's logs are fetched into
 `gate-logs/gate<N>-<sha>/`.  `gate.sh`'s
 header lists its environment (`GATE_DIR`, `GATE_MODELS`, `GATE_FILES`, `GATE_ENV`,
