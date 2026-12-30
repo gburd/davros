@@ -555,6 +555,7 @@ static void test_kv_strategy_server(void) {
 /* ─── Main ────────────────────────────────────────────────────────────────── */
 
 int main(void) {
+    setenv("DAVROS_TEST_COMMIT_GAP", "0", 1);   /* the made-up counts' commit bounds nothing */
     printf("=== Phase 16-S SIMD / CPU-Detection / KV Strategy Tests ===\n\n");
 
     /* Print detected features for CI log */

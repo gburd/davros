@@ -180,7 +180,8 @@ tn_i64 tn_cgroup_mem_room(const char *root, const char *rel) {
  * succeeded, to 1 part in 513 (the page tables), on Windows Server 2022
  * (2026-12-29). From a job nested in another the query answers for the
  * inner job alone, so an outer job's limit is not seen (measured the same
- * day). -1 when the system's figure cannot be read. */
+ * day). -1 when the system's figure cannot be read, and 1 when nothing is
+ * left: callers read 0 as an unknown count or as no limit. */
 static tn_i64 win_commit_left(void) {
   MEMORYSTATUSEX ms;
   PROCESS_MEMORY_COUNTERS_EX pc;
@@ -188,22 +189,26 @@ static tn_i64 win_commit_left(void) {
   JOBOBJECT_LIMIT_VIOLATION_INFORMATION vi;
   ms.dwLength = sizeof(ms);
   if (!GlobalMemoryStatusEx(&ms)) return -1;
-  tn_i64 room = (tn_i64)ms.ullAvailPageFile;
+  /* Unsigned: "no limit" is a limit of SIZE_MAX (2026-12-30: a negative one
+   * in a tn_i64, which left a 512-token KV pool). */
+  unsigned long long room = ms.ullAvailPageFile;
   if (QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &li, sizeof(li), NULL)) {
     const DWORD flags = li.BasicLimitInformation.LimitFlags;
     if ((flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) &&
         GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pc, sizeof(pc))) {
-      const tn_i64 left = (tn_i64)li.ProcessMemoryLimit - (tn_i64)pc.PrivateUsage;
+      const SIZE_T lim = li.ProcessMemoryLimit;
+      const SIZE_T left = lim > pc.PrivateUsage ? lim - pc.PrivateUsage : 0;
       if (left < room) room = left;
     }
     if ((flags & JOB_OBJECT_LIMIT_JOB_MEMORY) &&
         QueryInformationJobObject(NULL, JobObjectLimitViolationInformation, &vi, sizeof(vi),
                                   NULL)) {
-      const tn_i64 left = (tn_i64)li.JobMemoryLimit - (tn_i64)vi.JobMemory;
+      const SIZE_T lim = li.JobMemoryLimit;
+      const SIZE_T left = lim > vi.JobMemory ? lim - (SIZE_T)vi.JobMemory : 0;
       if (left < room) room = left;
     }
   }
-  return room > 0 ? room : 0;
+  return room > 0 ? (tn_i64)room : 1;
 }
 #endif
 
@@ -223,6 +228,30 @@ tn_i64 tn_get_free_ram(void) {
 #else
   return tn_get_host_free_ram();
 #endif
+}
+
+tn_i64 tn_get_mappable_ram(void) {
+#if TN_WIN32
+  return tn_get_host_free_ram();   /* a mapped file takes no commit */
+#else
+  return tn_get_free_ram();
+#endif
+}
+
+/* The available memory past the commit left (Windows): what
+ * tn_get_free_ram() leaves out of tn_get_host_free_ram(). 0 where the
+ * commit does not bound the count, off Windows, and for a count a test
+ * made up (DAVROS_TEST_FREE_RAM). DAVROS_TEST_COMMIT_GAP (bytes) stands in
+ * for the host's in tests. */
+static tn_i64 commit_gap(void) {
+  const char *fake = getenv("DAVROS_TEST_COMMIT_GAP");
+  if (fake && *fake) return (tn_i64)atoll(fake);
+#if TN_WIN32
+  const tn_i64 left = getenv("DAVROS_TEST_FREE_RAM") ? -1 : win_commit_left();
+  const tn_i64 avail = left >= 0 ? tn_get_host_free_ram() : -1;
+  if (avail > left) return avail - left;
+#endif
+  return 0;
 }
 
 tn_i64 tn_get_host_free_ram(void) {
@@ -558,18 +587,7 @@ tn_i64 kv_reclaim_reserve(void) {
 static tn_i64 pending_mapped(void) {
   const char *fake = getenv("DAVROS_TEST_PENDING");
   if (fake && *fake) return (tn_i64)atoll(fake);
-#if TN_WIN32
-  /* The read-in takes available memory and no commit. Where the commit
-   * left is the free count (tn_get_free_ram), the available memory past it
-   * holds that much of the file and only the rest comes off, so the room
-   * is the lesser of the available memory less the file and the commit
-   * left. A 7171 MiB file with 27598 MiB available and 6576 MiB of commit
-   * left takes nothing off; with 12613 MiB available, 1134 MiB. */
-  tn_i64 pending = (tn_i64)mapped_file_pending_bytes();
-  const tn_i64 avail = tn_get_host_free_ram(), left = win_commit_left();
-  if (left >= 0 && avail > left) pending -= avail - left;
-  return pending > 0 ? pending : 0;
-#elif defined(__sun)
+#if TN_WIN32 || defined(__sun)
   return (tn_i64)mapped_file_pending_bytes();
 #else
   return -1;
@@ -618,18 +636,43 @@ tn_i64 kv_mapped_cap(void) {
   return absent < 0 ? -1 : held + absent;
 }
 
-/* The true room the KV cache may take: free_ram less the mapped weights a
- * token reads (counted free, though the cache could take them only by
- * evicting them; 5-161), the largest forward pass's scratch
- * (spec_batch_scratch_bytes at --parallel-batch rows), and what reclaim
- * keeps free (reclaim_reserve). Where the free count holds the mapped
- * weights (kv_strategy_counts_mapped) the weights are `mapped`, as far as
- * the count can hold them (kv_mapped_cap); where it drops a file's pages as
- * they are read they are what the read-in has still to take
- * (pending_mapped), whatever was published; elsewhere the bound is not
- * applied (-1). */
-static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram, tn_i64 mapped) {
-  if (free_ram < 0) return -1;
+static int g_kv_slots = 1;
+
+/* The gap is read after the caller's count, and is not worked out from it,
+ * so what a caller took off its count stays off both figures. Memory taken
+ * by another process between the two reads falls out of the difference;
+ * commit it took and did not touch leaves both figures that much too
+ * large, as it does any count a moment old. */
+KVRoom kv_strategy_room(tn_i64 free_ram) {
+  const tn_i64 gap = free_ram >= 0 ? commit_gap() : 0;
+  KVRoom rm = { free_ram, -1, g_kv_slots };
+  if (gap > 0) {
+    rm.avail += gap;
+    rm.commit = free_ram;
+  }
+  return rm;
+}
+
+/* What a KV cache leaves free: the largest forward pass's scratch
+ * (spec_batch_scratch_bytes at --parallel-batch rows) and what the system
+ * keeps (kv_reclaim_reserve). */
+static tn_i64 kept_free(const Config *cfg, const MoEConfig *mc) {
+  const int rows = g_kv_opts.pass_rows > 0 ? g_kv_opts.pass_rows : 128;
+  return (tn_i64)spec_batch_scratch_bytes(cfg, mc, rows) + kv_reclaim_reserve();
+}
+
+/* The true room the KV cache may take: the available memory less the mapped
+ * weights a token reads (counted free, though the cache could take them
+ * only by evicting them; 5-161) and what a cache leaves free (kept_free).
+ * Where the free count holds the mapped weights (kv_strategy_counts_mapped)
+ * the weights are `mapped`, as far as the count can hold them
+ * (kv_mapped_cap); where it drops a file's pages as they are read they are
+ * what the read-in has still to take (pending_mapped), whatever was
+ * published; elsewhere the bound is not applied (-1). The mapped weights
+ * come off the available memory alone: they take no commit, and the commit
+ * left, less what a cache leaves free, is the other bound (Windows). */
+static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, KVRoom rm, tn_i64 mapped) {
+  if (rm.avail < 0) return -1;
   if (!kv_strategy_counts_mapped()) {
     mapped = pending_mapped();
     if (mapped < 0) return -1;
@@ -637,21 +680,36 @@ static tn_i64 true_room(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
     const tn_i64 cap = kv_mapped_cap();
     if (cap >= 0 && mapped > cap) mapped = cap;
   }
-  const int rows = g_kv_opts.pass_rows > 0 ? g_kv_opts.pass_rows : 128;
-  tn_i64 room = free_ram - mapped - (tn_i64)spec_batch_scratch_bytes(cfg, mc, rows) -
-                kv_reclaim_reserve();
+  tn_i64 room = rm.avail - mapped;
+  if (rm.commit >= 0 && rm.commit < room) room = rm.commit;
+  room -= kept_free(cfg, mc);
   return room > 0 ? room : 0;
 }
 
-/* The positions the KV budget holds: --kv-ram-fraction of free_ram (or of
- * free disk with --kv-offload), bounded by room bytes (-1: no bound). */
-static tn_i64 budget_tokens_at(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+/* The true room of a context that ctx_size (0: none) asks for. A server's
+ * run state holds one context and its pool another at the least, both
+ * committed when they are made: a context nobody asked for takes at most
+ * half the commit left, so that --parallel does not fall to one request at
+ * a time for want of the second (2026-12-30, Windows, Qwen2.5-7B Q8_0,
+ * --parallel 4 under 6 to 10 GiB: 3584 MiB of context, then no pool). */
+static tn_i64 ctx_room(const Config *cfg, const MoEConfig *mc, KVRoom rm, tn_i64 mapped,
+                       int ctx_size) {
+  tn_i64 room = true_room(cfg, mc, rm, mapped);
+  if (rm.commit < 0 || rm.slots < 2 || ctx_size > 0) return room;
+  tn_i64 half = (rm.commit - kept_free(cfg, mc)) / 2;
+  if (half < 0) half = 0;
+  return room < 0 || half < room ? half : room;
+}
+
+/* The positions the KV budget holds: --kv-ram-fraction of avail bytes (or
+ * of free disk with --kv-offload), bounded by room bytes (-1: no bound). */
+static tn_i64 budget_tokens_at(const Config *cfg, const MoEConfig *mc, tn_i64 avail,
                                tn_i64 room) {
   tn_i64 per_token = kv_strategy_bytes_per_token(cfg, mc);
-  if (per_token <= 0 || free_ram <= 0) return 0;
+  if (per_token <= 0 || avail <= 0) return 0;
   float frac = g_kv_opts.ram_fraction > 0.0f ? g_kv_opts.ram_fraction : KV_DEFAULT_RAM_FRACTION;
   if (frac > 0.95f) frac = 0.95f;
-  tn_i64 base = free_ram;
+  tn_i64 base = avail;
   int on_disk = 0;
   if (g_kv_opts.offload_dir) {
     tn_i64 disk = file_backed_free_space(g_kv_opts.offload_dir);
@@ -669,7 +727,8 @@ tn_i64 kv_strategy_budget_tokens(const Config *cfg, const MoEConfig *mc, tn_i64 
 
 tn_i64 kv_strategy_budget_tokens_w(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
                                    tn_i64 mapped) {
-  return budget_tokens_at(cfg, mc, free_ram, true_room(cfg, mc, free_ram, mapped));
+  const KVRoom rm = kv_strategy_room(free_ram);
+  return budget_tokens_at(cfg, mc, rm.avail, true_room(cfg, mc, rm, mapped));
 }
 
 static KVStrategyResult kv_select(const Config *cfg, tn_i64 free_ram, tn_i64 room,
@@ -679,14 +738,18 @@ KVStrategyResult select_kv_strategy(const Config *cfg, tn_i64 free_ram, const Mo
   return select_kv_strategy_w(cfg, free_ram, atomic_load(&g_w_mapped), mc);
 }
 
-/* The tier and the context cap come from free_ram as the free count reads
- * it, and --kv-ram-fraction stays a share of it. The cap is then bounded
- * by the true room: free_ram less the mapped weight pages the count holds
- * as free, which a KV cache can take only by evicting them (5-161). Where
- * the cap is within the true room nothing changes. */
+/* The tier and the context cap come from the available memory (free_ram as
+ * the free count reads it; more on Windows where the commit left bounds
+ * that count, kv_strategy_room), and --kv-ram-fraction stays a share of it.
+ * The cap is then bounded by the true room: that memory less the mapped
+ * weight pages the count holds as free, which a KV cache can take only by
+ * evicting them (5-161), and the commit left. Where the cap is within the
+ * true room nothing changes. */
 KVStrategyResult select_kv_strategy_w(const Config *cfg, tn_i64 free_ram, tn_i64 mapped,
                                       const MoEConfig *mc) {
-  return kv_select(cfg, free_ram, true_room(cfg, mc, free_ram, mapped), mc, &g_kv_opts);
+  const KVRoom rm = kv_strategy_room(free_ram);
+  const tn_i64 room = ctx_room(cfg, mc, rm, mapped, g_kv_opts.ctx_size);
+  return kv_select(cfg, rm.avail, room, mc, &g_kv_opts);
 }
 
 void kv_strategy_print(const KVStrategyResult *r, int max_seq_len) {
@@ -718,18 +781,26 @@ KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const
   return kv_select(cfg, free_ram, -1, mc, opt);
 }
 
-KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, KVRoom rm,
                                   int ctx_size, tn_i64 *pool_tokens) {
-  const tn_i64 room = true_room(cfg, mc, free_ram, atomic_load(&g_w_mapped));
+  const tn_i64 mapped = atomic_load(&g_w_mapped);
   KVStrategyOptions o = g_kv_opts;
   if (ctx_size > 0) o.ctx_size = ctx_size;
-  if (pool_tokens) *pool_tokens = budget_tokens_at(cfg, mc, free_ram, room);
-  return kv_select(cfg, free_ram, room, mc, &o);
+  /* A served model does not start without its pool, so a context asked for
+   * leaves the pool's commit too. */
+  const tn_i64 room = ctx_room(cfg, mc, rm, mapped, 0);
+  const KVStrategyResult r = kv_select(cfg, rm.avail, room, mc, &o);
+  /* The model's state commits that context before its pool is made. */
+  if (rm.commit >= 0) {
+    rm.commit -= (tn_i64)r.max_seq_len * kv_strategy_bytes_per_token(cfg, mc);
+    if (rm.commit < 0) rm.commit = 0;
+  }
+  if (pool_tokens)
+    *pool_tokens = budget_tokens_at(cfg, mc, rm.avail, true_room(cfg, mc, rm, mapped));
+  return r;
 }
 
 int kv_strategy_ctx_size(void) { return g_kv_opts.ctx_size; }
-
-static int g_kv_slots = 1;
 
 void kv_strategy_set_slots(int n) { g_kv_slots = n > 1 ? n : 1; }
 

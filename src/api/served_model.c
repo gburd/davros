@@ -553,16 +553,37 @@ static int served_ctx(const LoadedModel *lm, void *ud) {
     const Config *cfg = &lm->config;
     const MoEConfig *mc = &lm->moe_config;
     const int trained = cfg->seq_len, ask = served_ctx_ask(z->spec);
-    const tn_i64 free_ram = tn_get_free_ram(), held = served_reserved(z->ctx);
+    const tn_i64 held = served_reserved(z->ctx);
+    KVRoom rm = kv_strategy_room(tn_get_free_ram());
+    const long long left = (long long)rm.commit;
+    rm.slots = z->slots;
+    rm.avail = rm.avail > held ? rm.avail - held : 0;
+    /* The commit left is already without every KV that is made. The
+     * primary's pool, made after the --serve-model models load, takes what
+     * they leave it: one context at the least. */
+    if (rm.commit >= 0 && z->ctx->cfg && z->ctx->run_state && !z->ctx->startup_sized) {
+        rm.commit -= (tn_i64)z->ctx->run_state->max_seq_len *
+                     kv_strategy_bytes_per_token(z->ctx->cfg, z->ctx->moe_cfg);
+        if (rm.commit < 0) rm.commit = 0;
+    }
     tn_i64 tokens = 0;
-    int ctx = kv_strategy_size(cfg, mc, free_ram > held ? free_ram - held : 0, ask, &tokens)
-                  .max_seq_len;
+    int ctx = kv_strategy_size(cfg, mc, rm, ask, &tokens).max_seq_len;
     /* Mamba and Nemotron-H slots each keep a whole context (batch_core_paged). */
     const int each = mc->is_ssm || mc->is_nemotron_h;
     const long long all = (long long)z->slots * ctx;
     long long pool = each || tokens > all ? all : tokens < ctx ? ctx : tokens;
-    /* Step 1: the budget's room, when the KV is in host RAM. */
     const long long per = kv_strategy_bytes_per_token(cfg, mc);
+    /* The state's context and a pool of one, which the commit left must
+     * hold (Windows): the allocations would fail after this. */
+    if (!z->on_device && left >= 0 && 2 * per * ctx > left) {
+        snprintf(z->why, z->why_cap,
+                 "%s: not enough memory for a context of %d tokens: the process may commit "
+                 "%lld MiB more, and that context's KV takes %lld MiB",
+                 z->path, ctx, left >> 20, 2 * per * ctx >> 20);
+        z->no_room = 1;
+        return 0;
+    }
+    /* Step 1: the budget's room, when the KV is in host RAM. */
     size_t room = 0;
     const char *cut = NULL;
     if (!z->on_device && per > 0 &&

@@ -154,6 +154,13 @@ static long long free_ram(void) {
     return fake && *fake ? atoll(fake) : tn_get_free_ram();
 }
 
+/* free_ram() for weights that stay in the mapped file
+ * (tn_get_mappable_ram). */
+static long long mappable_ram(void) {
+    const char *fake = getenv("DAVROS_TEST_FREE_RAM");
+    return fake && *fake ? atoll(fake) : tn_get_mappable_ram();
+}
+
 /* device_part_ctx's grain and floor, as device_multi's MULTI_CTX_STEP. */
 #define DEVICE_CTX_STEP 256
 
@@ -2338,7 +2345,7 @@ static DvPart *moe_host_all_if_faster(ApiContext *ctx, const DvBackendOps *ops, 
     double all_host = 0;
     for (int l = 0; l < n; l++)
         if (moe_layer_is_moe(mc, l)) all_host += expert_bytes(cfg, w, mc, l);
-    long long ram = free_ram();
+    long long ram = mappable_ram();
     if (ram > 0 && all_host > (double)ram * 0.9) {
         printf("[placement] auto: not every layer's experts on the CPU: they need %.2f GB and "
                "%.2f GB of RAM is free\n", all_host / 1e9, (double)ram / 1e9);

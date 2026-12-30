@@ -374,12 +374,13 @@ static void test_strategy_options(void) {
    * pool it reports is the budget's positions at the free RAM given. */
   tn_i64 pool = 0;
   kv_strategy_set_options(&big);
-  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, ram, 0, &pool).max_seq_len, 3000,
+  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, kv_strategy_room(ram), 0, &pool).max_seq_len, 3000,
                  "a served model without ctx_size takes --ctx-size");
   TEST_ASSERT_EQ(pool, kv_strategy_budget_tokens(&cfg, NULL, ram), "its pool is the budget's");
-  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, ram, 2000, NULL).max_seq_len, 2000,
+  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, kv_strategy_room(ram), 2000, NULL).max_seq_len, 2000,
                  "its ctx_size replaces --ctx-size");
-  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, ram, 100000, NULL).max_seq_len, 4096,
+  TEST_ASSERT_EQ(kv_strategy_size(&cfg, NULL, kv_strategy_room(ram), 100000, NULL).max_seq_len,
+                 4096,
                  "ctx_size capped at the model's seq_len");
   TEST_ASSERT_EQ(kv_strategy_ctx_size(), 3000, "--ctx-size as set");
   kv_strategy_set_options(NULL);
@@ -507,6 +508,79 @@ static void test_get_free_ram(void) {
 #endif
 }
 
+/* The commit left below the available memory (Windows; the count is the
+ * commit left, DAVROS_TEST_COMMIT_GAP the rest). A limit under 9 GiB put a
+ * --parallel 4 server on a 135M model at 1024 tokens a request and a 4096
+ * pool where 8192 and 32768 fitted it, and one of 12288 MiB cut Qwen2.5-7B
+ * Q8_0's pool from 51488 positions to 36016 (2026-12-30): the sizing tier
+ * and the share are the available memory's, and the commit bounds the room. */
+static void test_strategy_commit_left(void) {
+  Config q7 = {.dim = 3584, .hidden_dim = 18944, .n_layers = 28, .n_heads = 28,
+               .n_kv_heads = 4, .vocab_size = 152064, .seq_len = 32768};
+  Config small = {.dim = 576, .hidden_dim = 1536, .n_layers = 30, .n_heads = 9,
+                  .n_kv_heads = 3, .vocab_size = 49152, .seq_len = 8192};
+  const tn_i64 mb = (tn_i64)1 << 20, avail = 16000 * mb, kept = 512 * mb;
+  const tn_i64 per = kv_strategy_bytes_per_token(&q7, NULL);
+  const tn_i64 scratch = (tn_i64)spec_batch_scratch_bytes(&q7, NULL, 128);
+  setenv("DAVROS_TEST_RECLAIM", "536870912", 1);
+  setenv("DAVROS_TEST_COUNTS_MAPPED", "0", 1);
+  kv_strategy_set_slots(4);
+
+  /* 3 GiB of commit, 16000 MiB available: the small model whole. */
+  tn_i64 C = 2900 * mb;
+  char gap[32];
+  snprintf(gap, sizeof(gap), "%lld", (long long)(avail - C));
+  setenv("DAVROS_TEST_COMMIT_GAP", gap, 1);
+  setenv("DAVROS_TEST_PENDING", "144703488", 1);    /* 138 MiB */
+  TEST_ASSERT_EQ(select_kv_strategy_w(&small, C, 0, NULL).max_seq_len, 8192,
+                 "a small model under a commit limit: the context the host's memory gives");
+  TEST_ASSERT(kv_strategy_budget_tokens_w(&small, NULL, C - 360 * mb, 0) >= 32768,
+              "a small model under a commit limit: a pool of four whole contexts");
+
+  /* 12288 MiB of limit, the 7B's context made: 6565 MiB of commit left
+   * and 13350 available with its file still to read in. The available
+   * memory is the tighter bound, as with no limit. */
+  setenv("DAVROS_TEST_PENDING", "7519338496", 1);   /* 7171 MiB */
+  snprintf(gap, sizeof(gap), "%lld", (long long)((13350 - 6565) * mb));
+  setenv("DAVROS_TEST_COMMIT_GAP", gap, 1);
+  TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, 6565 * mb, 0),
+                 (long long)(((13350 - 7171) * mb - scratch - kept) / per),
+                 "a commit limit the pool is within takes nothing off it");
+
+  /* 8192 MiB of limit, 6050 left at the load: the context leaves the pool
+   * the commit of one context, and both fit. Asked for, or for one
+   * request at a time, it takes what one context may. */
+  C = 6050 * mb;
+  snprintf(gap, sizeof(gap), "%lld", (long long)(avail - C));
+  setenv("DAVROS_TEST_COMMIT_GAP", gap, 1);
+  const tn_i64 ctx = select_kv_strategy_w(&q7, C, 0, NULL).max_seq_len;
+  const tn_i64 pool = kv_strategy_budget_tokens_w(&q7, NULL, C - ctx * per, 0);
+  TEST_ASSERT(ctx > 20000 && pool >= ctx && (ctx + pool) * per <= C - scratch - kept,
+              "a context and a pool of one context fit the commit left");
+  tn_i64 served = 0;
+  KVRoom rm = kv_strategy_room(C);
+  TEST_ASSERT(rm.avail == avail && rm.commit == C && rm.slots == 4, "the room's two figures");
+  TEST_ASSERT_EQ(kv_strategy_size(&q7, NULL, rm, 0, &served).max_seq_len, (int)ctx,
+                 "a served model's context: the same rule");
+  TEST_ASSERT_EQ((long long)served, (long long)pool, "a served model's pool: beside its context");
+  TEST_ASSERT_EQ(kv_strategy_size(&q7, NULL, rm, 32768, NULL).max_seq_len, (int)ctx,
+                 "a served model's context asked for: cut to leave its pool's commit");
+  kv_strategy_set_slots(1);
+  TEST_ASSERT_EQ(select_kv_strategy_w(&q7, C, 0, NULL).max_seq_len, 32768,
+                 "one request at a time: the whole context");
+  kv_strategy_set_slots(4);
+  KVStrategyOptions ask = {.ctx_size = 32768};
+  kv_strategy_set_options(&ask);
+  TEST_ASSERT_EQ(select_kv_strategy_w(&q7, C, 0, NULL).max_seq_len, 32768,
+                 "--ctx-size: the context asked for");
+  kv_strategy_set_options(NULL);
+  kv_strategy_set_slots(1);
+  setenv("DAVROS_TEST_COMMIT_GAP", "0", 1);
+  unsetenv("DAVROS_TEST_PENDING");
+  unsetenv("DAVROS_TEST_COUNTS_MAPPED");
+  unsetenv("DAVROS_TEST_RECLAIM");
+}
+
 #if defined(_WIN32)
 /* Sets the limits of job (flags 0: none); 0 when it cannot. */
 static int job_limit(HANDLE job, DWORD flags, tn_i64 bytes) {
@@ -569,6 +643,7 @@ static tn_i64 untouched_commit_takes(void) {
  * with no limit, when the test is over: it is main()'s last test, and
  * ctest and `make test` run each test binary as a process of its own. */
 static void test_win_commit_room(void) {
+  unsetenv("DAVROS_TEST_COMMIT_GAP");   /* main()'s: this test reads the host's */
   const tn_i64 mb = (tn_i64)1 << 20, L = 2048 * mb, slack = 16 * mb;
   if (tn_get_free_ram() < 2 * L) {
     printf("  (skipped: under 4 GiB free)\n");
@@ -625,6 +700,20 @@ static void test_win_commit_room(void) {
   took = untouched_commit_takes();
   TEST_ASSERT(took > 256 * mb - slack && took < 256 * mb + slack,
               "Windows: 256 MiB committed and not touched come off a job-wide limit's count");
+
+  /* A limit under what is committed: nothing left, which is not 0, since
+   * --serve-model's budget reads 0 as no limit. */
+  TEST_ASSERT(job_limit(job, JOB_OBJECT_LIMIT_PROCESS_MEMORY, private_bytes() / 2),
+              "Windows: the job's limit is made less than the private bytes");
+  const tn_i64 none = tn_get_free_ram();
+  job_limit(job, 0, 0);
+  TEST_ASSERT_EQ((long long)none, 1, "Windows: no commit left reads as 1 byte, not 0");
+
+  /* "No limit" set as the largest limit there is. */
+  TEST_ASSERT(job_limit(job, JOB_OBJECT_LIMIT_PROCESS_MEMORY, -1) && tn_get_free_ram() > 2 * L,
+              "Windows: a per-process limit of SIZE_MAX takes nothing off the count");
+  TEST_ASSERT(job_limit(job, JOB_OBJECT_LIMIT_JOB_MEMORY, -1) && tn_get_free_ram() > 2 * L,
+              "Windows: a job-wide limit of SIZE_MAX takes nothing off the count");
 
   /* No limit: the count is the host's again, to the byte, until the
    * system's own commit runs short of it. Untouched commit takes the
@@ -1429,8 +1518,9 @@ static void test_reclaim_reserve_parse(void) {
 
 int main(void) {
   /* The counts these cases size from are made up, so this host's inactive
-   * pages say nothing of what is in them: no cap on the mapped term but
-   * the one a case sets itself. */
+   * pages and its commit say nothing of what is in them: no cap on the
+   * mapped term and no commit bound but the one a case sets itself. */
+  setenv("DAVROS_TEST_COMMIT_GAP", "0", 1);
   setenv("DAVROS_TEST_MAPPED_CAP", "-1", 1);
   RUN_TEST(test_kv_i8_roundtrip);
   RUN_TEST(test_kv_i8_zero_vector);
@@ -1465,6 +1555,7 @@ int main(void) {
   RUN_TEST(test_reclaim_reserve_host);
   RUN_TEST(test_ctx_size_cut_is_said);
   RUN_TEST(test_strategy_options);
+  RUN_TEST(test_strategy_commit_left);
   RUN_TEST(test_get_free_ram);
   RUN_TEST(test_cgroup_mem_room);
 #if defined(_WIN32)

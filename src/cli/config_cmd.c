@@ -361,7 +361,7 @@ int davros_config_command(int argc, char **argv) {
         o.catalog = cat;
         o.n_catalog = davros_model_catalog(cat, DAVROS_CATALOG_MAX, &cat_src);
         o.download_dir = data_models[0] ? data_models : NULL;
-        tn_i64 free_b = tn_get_free_ram();
+        tn_i64 free_b = tn_get_mappable_ram();   /* a model is a mapped file */
         o.free_ram_gb = free_b > 0 ? (double)free_b / 1e9 : 0;
         o.offer_chat = 1;
         int w = davros_config_wizard_ex(&c, stdin, stdout, &o);

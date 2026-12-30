@@ -10767,6 +10767,9 @@ static void test_qwen3_reranker(void) {
 }
 
 int main(void) {
+    /* The free counts these cases size from are made up: this host's commit
+     * bounds none of them. */
+    setenv("DAVROS_TEST_COMMIT_GAP", "0", 1);
     tn_simd_init();
     /* First: its cases fork children that must open the process's first
      * mapping (the fit state is measured once), and later tests map files

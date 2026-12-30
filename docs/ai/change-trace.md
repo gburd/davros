@@ -4,6 +4,50 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: Windows: the host's memory sizes the KV cache, the commit left bounds it (row 4-78)
+
+- The first commit for row 4-78 gave the KV sizer one number, the lesser of the available memory
+  and the commit left. Its tier and its 60% share then described the limit and not the host, and
+  master did better in four cases, all reproduced on Windows 11 before this change: SmolLM2-135M
+  under 3 and 6 GiB (a 4096-token pool for 32768), a limit of SIZE_MAX (512), Qwen2.5-7B under
+  12 GiB on a 32 GiB laptop (36016 for 51488), and `--serve-model` with a file larger than the
+  limit (refused at the start).
+- `include/kv_cache/kv_strategy.h`: `KVRoom` holds the two figures and the slot count.
+  `kv_strategy_room(count)` makes one from a caller's count: `avail` is the count plus the
+  available memory past the commit left, `commit` the count itself where the commit is the lesser.
+  The tier and the share read `avail`; the room is min(avail - file still to read in, commit) less
+  the pass scratch and the 512 MiB reserve. Where the commit is not the lesser, and off Windows,
+  the arithmetic is master's.
+- A server's run state holds a context of its own beside its pool. With `--parallel` 2 or more
+  and no `--ctx-size`, the context takes at most half the commit left (`ctx_room()`), so the pool
+  can hold one more. Without that the 7B under 6 to 10 GiB has a 32768-token context and one slot.
+- `win_commit_left()` compares unsigned, and reads 1 when nothing is left: 0 is "no budget" to
+  the model registry. `src/cli/main.c` turns a 0 (a cgroup at its limit) into 1 too.
+- `tn_get_mappable_ram()`, what a mapped file may take: the available memory on Windows. The
+  `--serve-model` budget, "every layer's experts on the CPU" and the setup wizard read it.
+- `src/api/served_model.c` `served_ctx()`: the KV other models hold comes off the available memory
+  only, since the commit left is already without it. A context the commit cannot hold is refused
+  with the numbers (409), where the load failed as "not a model" (422).
+- Pools in tokens, `--parallel 4`, master / the first commit / now. Windows 11 with 16 GiB
+  available, 6 runs each unless said; every "1 slot" below is all runs:
+  - Qwen2.5-7B Q8_0: no limit 51968-52688 / 57104-57760 / 57296-57808; 12 GiB 52352-52688 /
+    36016 / 55104-55120; 10 GiB 1 slot / 4096 / 36384; 8 GiB 1 slot / 4096 / 25344; 6 GiB
+    1 slot / 4096 / 15984; 4 GiB does not start / 2048 / 6624.
+  - SmolLM2-1.7B Q8_0: no limit 24400-24944 / 20544-20672 / 24080-24944; SIZE_MAX
+    24896-24960 / 512 / 24816-24960; 4 GiB 1 slot / 4096 / 4240.
+  - SmolLM2-135M Q8_0: SIZE_MAX, 3, 6 and 9 GiB: 32768 each time, now and on master.
+- Windows Server 2022 with 29 GiB available: the 7B with no limit 131072 on all three, at 12 GiB
+  1 slot / 36016 / 55104, at 16 GiB 1 slot / 58480 / 92560; below 12 GiB as on Windows 11.
+- Smaller than master's by design: a pool within 512 MiB of the limit (the 135M model in 2 GiB:
+  23808 for 32768, where master had 107 MiB of commit left for everything after start-up).
+- Limits that stay: `--engines` 2 or more is not in the sizer (the 1.7B model at 6 and 10 GiB
+  does not start with two engines; nor does master), and a load refused for commit unloads no
+  idle model.
+- Tests: `tests/test_kv_cache.c` `test_strategy_commit_left` (`DAVROS_TEST_COMMIT_GAP` stands in
+  for the platform, so it runs everywhere) and three checks in `test_win_commit_room`: a limit of
+  SIZE_MAX per process and job-wide, and nothing left. Seven plants each fail their own checks;
+  the three Windows checks fail on the first commit.
+
 ### 2026-12-30: FreeBSD: the model loader asks for the recount of held pages (row 4-81)
 
 - Every open of a file of 64 MiB or more counted the pages of every model already in memory again

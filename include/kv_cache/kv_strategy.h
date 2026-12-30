@@ -153,13 +153,28 @@ tn_i64 kv_strategy_budget_tokens_w(const Config *cfg, const MoEConfig *mc, tn_i6
 KVStrategyResult select_kv_strategy_ex(const Config *cfg, tn_i64 free_ram, const MoEConfig *mc,
                                        const KVStrategyOptions *opt);
 
+/* What a KV cache is sized from. avail: the memory its pages, and a mapped
+ * file's, may take: the sizing tier and the --kv-ram-fraction share come
+ * from it. commit: the commit left, which every allocation takes at the
+ * call and a mapped file does not, where it is less than avail (Windows);
+ * -1: no such bound. slots: the requests its pool serves (--parallel). */
+typedef struct {
+  tn_i64 avail;
+  tn_i64 commit;
+  int slots;
+} KVRoom;
+
+/* free_ram (tn_get_free_ram(), or that less memory the caller is about to
+ * take) as a KVRoom, with --parallel's slots. */
+KVRoom kv_strategy_room(tn_i64 free_ram);
+
 /* select_kv_strategy() for a model loaded beside others (a served model,
- * row 3-125): free_ram is the free count less the KV the other models have
- * reserved and not touched, and the tier, the --kv-ram-fraction share and
- * the true room come from it. ctx_size > 0 is asked for instead of
+ * row 3-125): rm is kv_strategy_room() of the free count less what the
+ * other models will still take of each figure, and the tier, the
+ * --kv-ram-fraction share and the true room come from it. ctx_size > 0 is asked for instead of
  * --ctx-size, capped as --ctx-size is. *pool_tokens (may be NULL): the
  * positions that budget holds (kv_strategy_budget_tokens()). */
-KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, tn_i64 free_ram,
+KVStrategyResult kv_strategy_size(const Config *cfg, const MoEConfig *mc, KVRoom rm,
                                   int ctx_size, tn_i64 *pool_tokens);
 
 /* --ctx-size (0: not given). */
@@ -193,10 +208,15 @@ const char *kv_strategy_name(KVStrategy s);
  * Linux, the room left under the process's cgroup v2 memory limits when
  * that is less (a container, a systemd scope with MemoryMax=); on Windows,
  * the commit the process may still take (the system's, a job object's)
- * when that is less.
+ * when that is less (1, never 0, when none is left).
  * Returns bytes of free RAM, or -1 on failure.
  */
 tn_i64 tn_get_free_ram(void);
+
+/* The memory a file's mapped pages may take: tn_get_free_ram(), but on
+ * Windows the available memory whatever commit is left, which a mapped
+ * file does not take. -1 on failure. */
+tn_i64 tn_get_mappable_ram(void);
 
 /* The host's available RAM alone (MemAvailable; GlobalMemoryStatusEx on
  * Windows), or -1. */

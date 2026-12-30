@@ -55,6 +55,21 @@
   changes the state. When writing such a branch, ask what the caller does next with the same
   input.
 
+### 2026-12-30: One number answered two questions (row 4-78, second round)
+
+- The first commit for row 4-78 made Windows' free count the lesser of the available memory and
+  the commit left. Each of its some twenty callers was listed and called right or conservative.
+  Its reviewer then ran small models and other limits, and master did better in four cases: a
+  135M model under a 3 to 6 GiB job limit (1024 tokens a request for 8192), a limit of SIZE_MAX
+  (a 512-token pool), a served model whose file is larger than the limit (refused), and a 7B
+  under 12 GiB on a host with 16 GiB available (a pool 30% smaller).
+- The sizer asks how large the host is (its tier, and its 60% share) and how much it may
+  allocate (the room). One figure cannot answer both once a limit parts them.
+- Every run had been the model and the limit of the row, on one host with 30 GiB available.
+- **Rule:** when a bound is added, sweep it: a small and a large model, limits from below what
+  the process needs to "no limit" as an API spells it, by turns with master, on two hosts with
+  different memory. "Conservative" in a table of callers is a loss until a run says otherwise.
+
 ### 2026-12-29: A free-memory count was bent to suit one caller (row 4-78)
 
 - Windows' free count had to be bounded by the commit the process may still take. The KV sizer

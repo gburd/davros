@@ -299,7 +299,11 @@ static int server_models(ApiContext *ctx, const CliArgs *a) {
                         "runs on a batched CPU engine)\n");
         return -1;
     }
-    size_t budget = a->models_memory_mb > 0 ? (size_t)a->models_memory_mb << 20 : (size_t)tn_get_free_ram();
+    /* The budget counts each model's mapped files with its KV. A cgroup at
+     * its limit leaves 0, which the registry reads as no budget: 1. */
+    const tn_i64 mappable = tn_get_mappable_ram();
+    size_t budget = a->models_memory_mb > 0 ? (size_t)a->models_memory_mb << 20
+                                            : (size_t)(mappable ? mappable : 1);
     /* --isolate-engine: the server's registry holds the budget and evicts;
      * the engine process loads and unloads as the server says. */
     if (engine_child_is()) budget = 0;
