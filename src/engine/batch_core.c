@@ -2175,7 +2175,8 @@ static void unplan(Group *gr, int v, int *count, int *rows, int *n_order) {
  * one newer than pick's (its rows taken out of the step when it has some
  * already), or pick's own when it is the newest and not alone. Returns the
  * rows that fit, or 0 with *replan set when a job was preempted and the
- * step's rows changed: plan picks again. */
+ * step's rows changed: plan picks again; or 0 with pick's job ended in
+ * error, when it is alone and there is no block for it. */
 static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *count,
                        int *rows, int *n_order, int *replan) {
     Slot *sl = &bc->slots[pick];
@@ -2188,7 +2189,7 @@ static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *c
         /* The pool is dry. --admission reserve started every running job
          * only with room for its end, so with more than one running this
          * cannot be reached: a job that gets here was over-admitted. (A job
-         * alone may start past the pool, and stops below.) */
+         * alone may start past the pool, and ends below.) */
         assert(bc->opt.admission != BATCH_CORE_ADMIT_RESERVE || atomic_load(&bc->n_active) <= 1);
         int victim = newest_running(bc, gi, pick);
         if (victim >= 0 && bc->slots[victim].admit_seq > sl->admit_seq) {
@@ -2201,7 +2202,18 @@ static int plan_blocks(BatchCore *bc, int gi, int pick, int first, int n, int *c
             if (*replan) return 0;
             continue;
         }
-        if (victim < 0 && atomic_load(&bc->n_active) == 1) return 0;   /* alone: the budget is one context */
+        if (victim < 0 && atomic_load(&bc->n_active) == 1) {
+            /* Alone with no block for its next row: the pool holds one
+             * context at least, so the job needs more than the core was
+             * made for. It ends here: a job left with no row planned is
+             * picked again at every step, for ever. */
+            DLOG_ERROR("[parallel] no KV block for position {} of the only running request: it "
+                       "holds {} of the pool's {} blocks, {} are free; the request fails",
+                       first, sl->n_blocks, bc->pool.n_blocks, bc->pool.n_free);
+            sl->job->g.finish = GEN_FINISH_ERROR;
+            sl->job->g.done = 1;
+            return 0;
+        }
         preempt(bc, pick);
         *replan = 1;
         return 0;

@@ -4,6 +4,36 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: a request alone with no KV block for its next row fails (row 3-171)
+
+- `src/engine/batch_core.c` `plan_blocks()`: when the pool is dry, no other job runs and the
+  job has no block for its next row, the job ends with `GEN_FINISH_ERROR` and one
+  `[parallel] no KV block for position ...` error line. It returned 0 there, `plan()` then
+  planned no row for the job, and every later `batch_core_iterate()` did the same: the request
+  never ended and got no error. Over HTTP the request now gets the 500 "Generation failed on
+  the server (see its log)", and the engine serves the next one.
+- Why: found by a plant (row 1-131's `slot_grow()` taking one block too few):
+  `tests/test_batch_core_edges` ran into its 900 s timeout instead of failing. The pool holds
+  one context at least and a request asks for no more, so the state needs blocks lost to a
+  defect; a defect there must fail a request and a test, not hang them.
+- Reachable without a plant? Not by anything run: 15 server configurations on a c7i, SmolLM2-135M
+  Q8_0 (a pool of one context through `--kv-ram-fraction`, and with it `--admission reserve`,
+  `--spec ngram`, `--prompt-cache-mb 0`, `--isolate-engine`, `--kv-offload`, `--kv-disk-dir`
+  and a `--serve-model`; `--engines 2`; llvmpipe parts), each with lone prompts at the
+  context's edge and a mixed load at once (240 requests in 12 of them, 480, 120 and 6 in the
+  others): none hung, with up to 690 KV waits and 327 preemptions in a leg. Not run: a tight
+  pool on device parts, CUDA, sliding blocks, data placement, tensor parallel, a prefill
+  device, a draft model.
+- Test: `lone_past_pool()` in `tests/test_batch_core_edges.c` raises the config's context after
+  the core is made, so a prompt of one context and one token is taken on a pool of 8 blocks.
+  Without the change 42 of 44 checks pass ("the request ends", "it ends as failed" fail); with
+  it 44 of 44. The plant now fails the test in 2 s (release objects, 24 of 44 checks fail) or
+  aborts it on the reserve assert (debug build); with the pool planted at half a context, a
+  205-token request alone gets the 500 in 0.03 s and six short requests around it get 200.
+- No assert was added: `make test` is the debug build, where an assert would leave the error
+  path without a test.
+- Areas: `src/engine/batch_core.c`, `tests/test_batch_core_edges.c`.
+
 ### 2026-12-29: the GPU's expert cache takes the host's Q4_K steps of today (row 5-353)
 
 - `src/cuda/cu_hotexp.cu` `hx_q4k_row()`: the device's Q4_K row dot now takes the float steps

@@ -19,6 +19,10 @@
  * waits for room: batch_core_kv_waits counts it once, however many steps
  * it waits, none is preempted, the peak is what two held and never the
  * three's sum, and nothing is held when all have ended.
+ *
+ * A request alone with no block for its next row (row 3-171): it ends as
+ * failed instead of being planned no row at every step, nothing stays
+ * held, and the core serves the next request.
  */
 #include "test_harness.h"
 #include "cli/model_load.h"
@@ -210,6 +214,64 @@ static void pool_accounting(void) {
     g_use_cache = 1;
 }
 
+/* A request alone whose next row has no block. A core's pool holds one
+ * context (here 8 blocks), which is all a request may ask for, so the test
+ * raises the config's context after the core was made: a prompt of one
+ * context and one token more is then taken, and its position CTX would be
+ * in a ninth block. */
+static void lone_past_pool(void) {
+    static char before[1][512], after[1][512];
+    static int ids[CTX + 1];
+    PrefixCache pc;
+    BatchCore *bc = core_ex(&pc, 1, CTX, 0);
+    TEST_ASSERT(bc != NULL && batch_core_kv_budget(bc) == CTX,
+                "lone past the pool: a pool of 8 blocks");
+    if (!bc) { prefix_cache_free(&pc); return; }
+    run(bc, 1, 0, -1, before);
+    for (int k = 0; k <= CTX; k++) ids[k] = g_ids[5][k % g_n[5]];
+    BatchCoreJob job;
+    GenerationParams gp;
+    GenerationStats st;
+    atomic_int ab;
+    atomic_store(&ab, 0);
+    memset(&job, 0, sizeof(job));
+    memset(&st, 0, sizeof(st));
+    gen_params_default(&gp);
+    gp.max_tokens = MAX_TOK;
+    gp.raw_prompt = true;
+    gp.sampler.temperature = 0.0f;
+    gp.prompt_ids = ids;
+    gp.n_prompt_ids = CTX + 1;
+    gp.stats = &st;
+    job.gp = &gp;
+    job.abort = &ab;
+    M.config.seq_len = 2 * CTX;
+    batch_core_add(bc, &job);
+    /* Its 128 rows that have blocks take 2 steps of 64; the step after has none to plan. */
+    int done = 0;
+    for (int it = 0; it < 64 && !done; it++) {
+        batch_core_iterate(bc);
+        done = batch_core_take_done(bc) != NULL;
+    }
+    TEST_ASSERT(done, "lone past the pool: the request ends");
+    TEST_ASSERT(done && st.finish_reason == GEN_FINISH_ERROR,
+                "lone past the pool: it ends as failed");
+    if (!done) {   /* still running: cancelled, so that the core can be freed */
+        atomic_store(&ab, 1);
+        batch_core_iterate(bc);
+        (void)batch_core_take_done(bc);
+    }
+    M.config.seq_len = CTX;
+    free(job.out);
+    TEST_ASSERT_EQ(batch_core_kv_peak(bc), CTX, "lone past the pool: it held the pool's 8 blocks");
+    TEST_ASSERT_EQ(batch_core_kv_committed(bc), 0, "lone past the pool: nothing held after it");
+    run(bc, 1, 0, -1, after);
+    TEST_ASSERT(before[0][0] && strcmp(after[0], before[0]) == 0,
+                "lone past the pool: the next request gives its text");
+    batch_core_destroy(bc);
+    prefix_cache_free(&pc);
+}
+
 int main(void) {
     tn_simd_init();
     const char *path = getenv("DAVROS_TEST_MODEL");
@@ -268,6 +330,7 @@ int main(void) {
         block_edges();
         first_token_ends();
         pool_accounting();
+        lone_past_pool();
     }
     tokenizer_free(&T);
     loaded_model_free(&M);

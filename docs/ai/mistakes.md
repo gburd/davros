@@ -5,6 +5,18 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-29.
 
+### 2026-12-29 — A branch for a state that "cannot happen" left its job running (row 3-171)
+
+- `plan_blocks()` returned 0 rows for a job alone with no KV block ("alone: the budget is one
+  context"), on the reasoning that the pool always holds a lone job. Nothing ended the job, so
+  when a planted defect lost a block the planner picked the same job with no row at every
+  step: the test ran into its 900 s timeout and a server's request hung with no error and no
+  log line. The defect was found only because a plant for another row happened to reach it.
+- Lesson: a branch that handles a state the design rules out must still end the work it holds
+  (fail the request, log once), or assert. "Skip it this step" is a loop when nothing else
+  changes the state. When writing such a branch, ask what the caller does next with the same
+  input.
+
 ### 2026-12-29: A free-memory count was bent to suit one caller (row 4-78)
 
 - Windows' free count had to be bounded by the commit the process may still take. The KV sizer
