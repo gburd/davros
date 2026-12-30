@@ -4,6 +4,42 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: /load's kv_used_tokens while requests run (row 3-175)
+
+- `GET /load`'s `kv_used_tokens` and the gauge `davros_parallel_kv_tokens` read 0 for as long
+  as the engine was busy. `publish()` (`src/engine/engine.c`) stored the count only while no
+  device job ran, because `batch_core_kv_committed()` reads the pool's free count, which the
+  planning thread moves; and every `publish()` follows `kick_device()`, so while jobs run a
+  device is busy. The figure kept its last idle value.
+- `src/engine/batch_core.c`: the planning thread stores the count in an atomic (`kv_held`)
+  where it noted the peak (`note_kv_held()`, was `note_kv_peak()`: after each step's plan, at
+  each boundary, and now when `finish_done()` ended jobs); `batch_core_kv_held()` reads it from
+  any thread. `publish()` takes that while a device job runs and the exact count otherwise.
+  `tests/dst/fake_core.c` has the accessor.
+- Measured, c7i, SmolLM2-135M Q8_0, `--parallel 2`, `/load` every 50 or 100 ms. Master: 0 in
+  511 of 511 and 704 of 704 scrapes with `running` above 0 (CPU, `--isolate-engine`, llvmpipe
+  parts). The change: 0 in 0 of 698. Against one streamed request (9 prompt + 300 tokens, the
+  count compared with prompt + tokens streamed so far, in blocks of 16): in process exact in
+  729 of 731 scrapes, the two others one block low and 2 ms old or less. Under
+  `--isolate-engine` exact in 549 of 634 and 1 to 3 blocks low in the rest, each under 100 ms
+  old: the server reads the engine process's snapshot, sent every 100 ms (`EP_SNAPSHOT_NS`);
+  at 445 tokens a second that is up to 3 blocks. The snapshot period is unchanged.
+- Tests: `test_batch_core_edges` pool accounting (the noted count reaches a running request's
+  3 blocks; 0 when all ended), `test_engine` batched phase (the engine's published count seen
+  as a request's pieces arrive is above 0), `e2e_engine_process` case `childctx` (`/load`
+  polled while a 200-token request runs under `--isolate-engine`). With `publish()` as before:
+  `test_engine` 261 of 262 ("at most 0") and the e2e case "most '0' in '63' scrapes"; with the
+  count not stored: 45 of 46 and 261 of 262; with no note after the jobs' end: 45 of 46.
+- CHANGELOG: one Fixed entry. `/load` is new since v0.2.0, but the same figure is the `/metrics`
+  gauge `davros_parallel_kv_tokens`, which v0.2.0 has; the guard in `publish()` came after it
+  (3b768254), so the gauge reading 0 under load is a regression against the release. By run
+  (FreeBSD 15.2, two requests at once, `/metrics` every 100 ms): master 0 in 62 of 62 reads
+  with `running` above 0; the change 0 in 5 of 63, each a run's first read, taken before a
+  request's first step had ended (10 of 10 such runs in a second pass), up to 608 after it.
+- Areas: `src/engine/batch_core.c`, `src/engine/engine.c`, `include/engine/batch_core.h`,
+  `tests/dst/fake_core.c`, `tests/test_batch_core_edges.c`, `tests/test_engine.c`,
+  `tests/e2e_engine_process.sh`.
+
 ### 2026-12-29: /load's KV budget under --isolate-engine (row 3-173)
 
 - `GET /load` printed `kv_budget_tokens` from `ApiContext.parallel_kv_budget`, which

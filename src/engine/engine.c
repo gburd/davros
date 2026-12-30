@@ -308,8 +308,14 @@ static void publish(Engine *e) {
     atomic_store(&e->sh->in_use, e->in_use);
     atomic_store(&e->sh->waiting, e->n_waiting);
     atomic_store(&e->sh->queued_tokens, e->backlog_tokens);
-    if (e->sh->core && device_quiet(e))
-        atomic_store(&e->sh->kv_committed, batch_core_kv_committed(e->sh->core));
+    /* The positions the core holds: read off it while no device job runs,
+     * else as its planning thread last noted them (a step old at most). A
+     * device runs whenever jobs do, so the first alone would publish the
+     * last idle count, 0, for as long as the engine is busy. */
+    if (e->sh->core)
+        atomic_store(&e->sh->kv_committed,
+                     device_quiet(e) ? batch_core_kv_committed(e->sh->core)
+                                     : batch_core_kv_held(e->sh->core));
 }
 
 /* The engine's piece buffer; released before the job leaves the engine. */

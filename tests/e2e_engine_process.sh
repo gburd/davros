@@ -29,7 +29,8 @@
 #   - a served model unloaded while no engine link runs is freed only once
 #     the next link has dropped it (no use-after-free), and loads again;
 #   - the server's contexts (request caps, /v1/models, /v1/config) are the
-#     ones the engine process sized, and /load's KV budget is its pool;
+#     ones the engine process sized, and /load's KV budget is its pool
+#     and its kv_used_tokens what a running request holds;
 #   - /ready is 503 while the engine process is silent (SIGSTOP) and 200
 #     again when it sends (SIGCONT);
 #   - a SIGTERM or SIGINT the server did not send leaves the engine process
@@ -624,6 +625,37 @@ print(json.load(sys.stdin)["features"]["parallel"]["kv_budget_tokens_total"])')
         && pass "childctx: /load's kv_budget_tokens is the engine process's pool ($kvl)" \
         || fail "childctx: /load's kv_budget_tokens '$kvl', /v1/config's '$kvc'\
  (want the same, above 0)"
+    # /load's kv_used_tokens while a request runs (row 3-175): the positions
+    # it holds (two blocks of 16 or more once it generates, the pool at
+    # most), not the 0 of the engine's last idle moment.
+    chat 'Tell a long story about a lighthouse.' 200 "$TMP/kv" \
+        ",\"model\":\"$pid\",\"ignore_eos\":true" &
+    KV=$!
+    kvu=$(python3 - "$PORT" <<'PY'
+import json, sys, time, urllib.error, urllib.request
+most = seen = 0
+for _ in range(400):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%s/load" % sys.argv[1], timeout=5) as r:
+            l = json.load(r)
+    except urllib.error.HTTPError as e:   # 503 with the document while the queue is full
+        l = json.loads(e.read())
+    if l["running"] >= 1:
+        seen += 1
+        most = max(most, l["kv_used_tokens"])
+    elif seen:
+        break
+    time.sleep(0.02)
+print(most, seen)
+PY
+)
+    wait $KV
+    read -r kv_most kv_seen <<< "$kvu"
+    [ "${kv_seen:-0}" -ge 1 ] && [ "${kv_most:-0}" -ge 32 ] && [ "${kv_most:-0}" -le "$kvl" ] \
+        && pass "childctx: /load shows the KV positions a running request holds\
+ (up to $kv_most in $kv_seen scrapes)" \
+        || fail "childctx: /load's kv_used_tokens while a request ran: most '${kv_most:-}' in\
+ '${kv_seen:-}' scrapes with running >= 1 (want 32 to $kvl)"
     chat 'What is the capital of France?' 16 "$TMP/c2" ",\"model\":\"$pid\""
     [ "$(cat "$TMP/c2.code")" = 200 ] && grep -q Paris "$TMP/c2.json" \
         && pass "childctx: a request is answered (Paris)" \

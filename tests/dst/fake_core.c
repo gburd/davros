@@ -131,6 +131,7 @@ struct BatchCore {
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
     int              pool, pool_free;  /* blocks; pool 0: no paged KV */
+    atomic_llong     kv_held;          /* pool - pool_free as a run left it (batch_core_kv_held) */
     int              reserve;          /* --admission reserve */
     unsigned long long seq;
     long long        preemptions;
@@ -557,6 +558,7 @@ int batch_core_run(BatchCore *bc, int g, int d, int may_fence, DvFence *fence) {
         }
     }
     gr->out_after = out_total(bc, g);
+    atomic_store(&bc->kv_held, bc->pool - bc->pool_free);
     return fenced;
 }
 
@@ -632,6 +634,7 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
 
 long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g].started : 0; }
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
+long long batch_core_kv_held(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_held) : 0; }
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_waits(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_kv_peak(const BatchCore *bc) { (void)bc; return 0; }

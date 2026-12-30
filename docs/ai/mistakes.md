@@ -5,6 +5,17 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-29.
 
+### 2026-12-29 — A gauge refreshed only "while quiet" was never refreshed under load (row 3-175)
+
+- `publish()` stored the KV positions in use only while no device job ran (the count is read
+  off state another thread moves), and it is called right after the next device job is
+  started. So `/load`'s `kv_used_tokens` and `davros_parallel_kv_tokens` said 0 whenever the
+  server was busy, which is when a load balancer reads them. Every test read the figure on an
+  idle server, where 0 is the right answer.
+- Lesson: a figure that describes load needs a test that reads it under load, with a value
+  the test can tell from the idle one. When a guard decides whether a figure is refreshed,
+  check at which moments the guard is true on a busy server, not only that it is safe.
+
 ### 2026-12-29 — A branch for a state that "cannot happen" left its job running (row 3-171)
 
 - `plan_blocks()` returned 0 rows for a job alone with no KV block ("alone: the budget is one

@@ -51,6 +51,7 @@ static GenerationStats g_st[N];
 static BatchCoreJob g_jobs[N];
 static atomic_int g_ab[N];
 static int g_use_cache = 1;
+static long long g_held_max;   /* the most batch_core_kv_held() said after a step of run() */
 
 /* Runs requests [0, n) of g_ids to the end in bc, one after the other or
  * all at once, their text into text[i] and their stats into g_st[i]. eos:
@@ -85,6 +86,7 @@ static void run(BatchCore *bc, int n, int at_once, int eos, char text[][512]) {
             if (!at_once) break;
         }
         batch_core_iterate(bc);
+        if (batch_core_kv_held(bc) > g_held_max) g_held_max = batch_core_kv_held(bc);
         for (int i = 0; i < n; i++) {
             BatchCoreJob *j = &g_jobs[i];
             size_t used = strlen(text[i]);
@@ -194,10 +196,16 @@ static void pool_accounting(void) {
                     batch_core_admission(bc) == BATCH_CORE_ADMIT_RESERVE,
                 "pool accounting: a pool of 8 blocks under --admission reserve");
     if (!bc) { prefix_cache_free(&pc); return; }
+    g_held_max = 0;
     run(bc, 3, 0, -1, alone);
     TEST_ASSERT_EQ(batch_core_kv_waits(bc), 0, "pool accounting: one at a time, none waits");
     TEST_ASSERT_EQ(batch_core_kv_peak(bc), 3 * BS,
                    "pool accounting: one request's peak is its 3 blocks");
+    /* The count other threads read (row 3-175): a running request's blocks, none once it ended. */
+    TEST_ASSERT_EQ(g_held_max, 3 * BS,
+                   "pool accounting: the count noted between steps reaches them");
+    TEST_ASSERT_EQ(batch_core_kv_held(bc), 0,
+                   "pool accounting: the noted count is 0 when all ended");
     run(bc, 3, 1, -1, mixed);
     TEST_ASSERT_EQ(batch_core_kv_waits(bc), 1,
                    "pool accounting: of three at once the third waited for KV room, counted once");

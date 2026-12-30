@@ -300,9 +300,10 @@ struct BatchCore {
     atomic_llong preemptions;
     /* Pool accounting for /metrics: jobs that reached the head of the
      * queue and found no KV room (once a job: kv_waited is the one counted
-     * last), and the most positions held at once (batch_core_kv_committed's
-     * quantity, noted by note_kv_peak). */
-    atomic_llong kv_waits, kv_peak;
+     * last), the positions held as the planning thread last noted them
+     * (batch_core_kv_committed's quantity, noted by note_kv_held, for
+     * readers on other threads) and the most held at once. */
+    atomic_llong kv_waits, kv_held, kv_peak;
     const BatchCoreJob *kv_waited;
     atomic_llong cached_writes;   /* step rows in a registered block (stage_begin): 0 */
     /* Speculative decoding (ROADMAP 3.7): spec_ok when the model's state
@@ -621,13 +622,17 @@ long long batch_core_kv_committed(const BatchCore *bc) {
     return t;
 }
 
-/* Notes the positions held now when they are the most so far. On the
- * thread that plans (it alone moves the pool's free count). */
-static void note_kv_peak(BatchCore *bc) {
+/* Notes the positions held now, for readers on other threads
+ * (batch_core_kv_held), and as the peak when they are the most so far. On
+ * the thread that plans (it alone moves the pool's free count), after
+ * each thing that moves it: a step's plan, a boundary, the jobs' end. */
+static void note_kv_held(BatchCore *bc) {
     const long long now = batch_core_kv_committed(bc);
+    atomic_store(&bc->kv_held, now);
     if (now > atomic_load(&bc->kv_peak)) atomic_store(&bc->kv_peak, now);
 }
 
+long long batch_core_kv_held(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_held) : 0; }
 long long batch_core_kv_peak(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_peak) : 0; }
 long long batch_core_kv_waits(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_waits) : 0; }
 
@@ -3114,7 +3119,7 @@ static int step_cpu(BatchCore *bc, int may_fence, DvFence *fence) {
     Group *gr = &bc->grp[0];
     double t0 = now_s();   /* from planning: a draft model's passes run in plan */
     const int planned = plan(bc, 0);
-    note_kv_peak(bc);
+    note_kv_held(bc);
     if (planned == 0) return 0;
     (void)xtc_tail_app(DV_TAIL_STEP, DV_TAIL_STEP_DETAIL(gr->rows, bc->trace_id));
     DvFence f = DV_FENCE_NONE;
@@ -3480,6 +3485,7 @@ static void finish_done(BatchCore *bc) {
         atomic_fetch_sub(&bc->n_active, 1);
         push_done(bc, j);
     }
+    note_kv_held(bc);   /* the ended jobs' blocks went back */
     assert_idle_empty(bc);
 }
 
@@ -3580,7 +3586,7 @@ static int boundary(BatchCore *bc, int gi) {
         push_done(bc, j);
     }
     admit(bc);
-    note_kv_peak(bc);
+    note_kv_held(bc);
     assert_idle_empty(bc);
     demote_step(bc);
     rebalance(bc, gi);
@@ -3654,7 +3660,7 @@ int batch_core_run(BatchCore *bc, int gi, int d, int may_fence, DvFence *fence) 
             int more = boundary(bc, gi);
             double t1 = now_s();
             int go = !(completed && !resumed) && more && plan(bc, gi) > 0;
-            note_kv_peak(bc);
+            note_kv_held(bc);
             if (g_st.on && go) {
                 g_st.boundary += t1 - t0;
                 g_st.plan += now_s() - t1;

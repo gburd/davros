@@ -502,8 +502,11 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs);
 /* Requests group (route) g has started, since create (any thread). */
 long long batch_core_started(const BatchCore *bc, int g);
 
-/* Positions held by all slots, and the budget. */
+/* Positions held by all slots, and the budget. Boundary thread or idle
+ * core; batch_core_kv_held is the same count as that thread last noted it
+ * (after each step's plan and at each boundary), for any thread. */
 long long batch_core_kv_committed(const BatchCore *bc);
+long long batch_core_kv_held(const BatchCore *bc);
 /* With sliding blocks (batch_core_swa): the positions the sequences' held
  * sliding blocks cover (0 without). Boundary thread or idle core. */
 long long batch_core_kv_committed_swa(const BatchCore *bc);

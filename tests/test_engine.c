@@ -615,6 +615,12 @@ static void sequential(float temp, Out *out) {
     }
 }
 
+/* The most KV positions the engine had published (EngineShared.kv_committed,
+ * what /load and /metrics show) when a request's pieces came: mid-run. A
+ * plain variable: the request procs that write it and the driver that
+ * reads it are procs of the app's one loop thread, which runs one at a time. */
+static long long g_kv_seen;
+
 /* One batched request per proc, so pieces map to their job. */
 typedef struct {
     int i; float temp; int use_cache; int cancel_after;
@@ -640,6 +646,8 @@ static void batch_request(void *arg) {
         if (kind == ENGINE_PIECES) {
             const char *p = (const char *)msg + 1, *end = (const char *)msg + sz;
             while (p < end) { collect(p, &r->out); p += strlen(p) + 1; }
+            const long long kv = atomic_load(&SH.kv_committed);
+            if (kv > g_kv_seen) g_kv_seen = kv;
             if (r->cancel_after && r->out.pieces >= r->cancel_after && !sent_cancel) {
                 EngineCancelMsg m;
                 memset(&m, 0, sizeof(m));
@@ -700,6 +708,7 @@ static int same(const Out *seq, const BatchReq *par, const char *what) {
 static void batched_tests(void) {
     static Out seq[N_REQ];
     static BatchReq par[N_REQ];
+    g_kv_seen = 0;
     for (int t = 0; t < 2; t++) {
         float temp = t == 0 ? 0.0f : 0.8f;
         sequential(temp, seq);
@@ -712,6 +721,13 @@ static void batched_tests(void) {
             if (par[i].t.job.stats.completion_tokens <= 0 || par[i].t.job.stats.prompt_tokens <= 0) stats_ok = 0;
         TEST_ASSERT(stats_ok, "every request reports prompt/completion token counts");
     }
+    /* Row 3-175: a device runs whenever jobs do, and the count was published
+     * only while none ran, so it read 0 for as long as the engine was busy. */
+    printf("  KV positions published while requests ran: at most %lld (budget %lld)\n", g_kv_seen,
+           batch_core_kv_budget(SH.core));
+    TEST_ASSERT(g_kv_seen > 0 && (batch_core_kv_block(SH.core) == 0 ||
+                                  g_kv_seen <= batch_core_kv_budget(SH.core)),
+                "the engine publishes the KV positions held while requests run");
     run_batched(par, 0.0f, 1, -1, 0);
     run_batched(par, 0.0f, 1, -1, 0);
     int cached = 0;
