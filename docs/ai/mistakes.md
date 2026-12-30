@@ -3,7 +3,18 @@
 > Canonical, append-at-top (newest first). Read this at the start of every session.
 > Add an entry **immediately** when a mistake, false assumption, regression, or avoidable
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
-> Last updated: 2026-12-29.
+> Last updated: 2026-12-30.
+
+### 2026-12-30: "The same as /v1/config" was tested in ten shapes, none of them a restart (row 3-173)
+
+- `/load`'s KV budget under `--isolate-engine` was taken from the engine process's first hello,
+  with the reason "a restarted one runs the same configuration". The flags are the same; the pool
+  is not, since each engine process sizes it from the memory free when it starts. The fix was
+  checked in ten server shapes and none restarted the engine, which is what the flag is for. The
+  reviewer's restart with less memory free showed `/load` 880 against `/v1/config` 416.
+- Lesson: a value kept from a process that can be replaced needs a test that replaces it with one
+  whose value differs. For each such value ask what it is computed from: arguments stay, free
+  memory and device state do not.
 
 ### 2026-12-29 — A gauge refreshed only "while quiet" was never refreshed under load (row 3-175)
 

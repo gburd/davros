@@ -381,7 +381,7 @@ static void child_entry(void *arg) {
     uint32_t count;
     memcpy(&count, arg, sizeof(count));
     char *args = (char *)arg + sizeof(count);
-    cp->argv = (char **)calloc((size_t)count + 3, sizeof(char *));
+    cp->argv = (char **)calloc((size_t)count + 5, sizeof(char *));
     if (!cp->argv) _exit(2);
     for (uint32_t i = 0; i < count; i++) {
         cp->argv[i] = args;
@@ -396,6 +396,23 @@ static void child_entry(void *arg) {
     if (ctx_test && atoi(ctx_test) > 0) {
         cp->argv[cp->argc++] = ctx_flag;
         cp->argv[cp->argc++] = ctx_test;
+    }
+    /* DAVROS_TEST_ENGINE_KV_FILE=path: an engine process that finds the
+     * file at its start runs with --kv-ram-fraction <its first word>. An
+     * engine process is not told which start it is, so the test writes the
+     * file between two starts: the restarted one then sizes another KV
+     * pool than the one before it, as when the free memory moved
+     * (tests/e2e_engine_process.sh). */
+    static char kv_flag[] = "--kv-ram-fraction";
+    static char kv_frac[32];
+    const char *kv_path = getenv("DAVROS_TEST_ENGINE_KV_FILE");
+    FILE *kv_file = kv_path && kv_path[0] ? fopen(kv_path, "r") : NULL;
+    if (kv_file) {
+        if (fscanf(kv_file, "%31s", kv_frac) == 1) {
+            cp->argv[cp->argc++] = kv_flag;
+            cp->argv[cp->argc++] = kv_frac;
+        }
+        fclose(kv_file);
     }
     if (xtc_notify_create(NULL, &cp->ready) != XTC_OK) _exit(2);
     pthread_t th;

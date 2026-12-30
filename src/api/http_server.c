@@ -1046,9 +1046,10 @@ static int handle_load(Conn *c, ApiContext *ctx, const char *query, const char *
     EngineTotals et = engine_totals(ctx);   /* --engines N: every engine's */
     int slots = et.slots;
     int running = et.in_use, waiting = et.waiting;
-    /* --isolate-engine: the pool is the engine process's, which sized it. */
+    /* --isolate-engine: the pool is the running engine process's, which
+     * sized it at its start (a restarted one sizes its own). */
     long long kv_used = et.kv_committed, kv_budget = engines_n(ctx) *
-        (isolated_parent(ctx) ? (long long)ctx->elink.hello.kv_budget : ctx->parallel_kv_budget);
+        (isolated_parent(ctx) ? atomic_load(&ctx->elink.child_kv_budget) : ctx->parallel_kv_budget);
     int max_waiting = slots;
     const char *q = query ? strstr(query, "max_waiting=") : NULL;
     if (q) max_waiting = atoi(q + 12);

@@ -753,10 +753,14 @@ were generating get `503` with `Retry-After: 1` and an error of type `engine_res
 and `davros_engine_restarts_total` goes up. After five crashes in a minute the server exits
 with code 1. `GET /load` is for a load balancer: it reports the requests running and waiting
 and the KV positions in use (`kv_used_tokens`, the most so far in `kv_used_tokens_peak`, and
-in `kv_admission_waits` the requests that had to wait for KV room), and answers `200`
+in `kv_admission_waits` the requests that had to wait for KV room) out of the KV pool
+(`kv_budget_tokens`; `kv_use` is the share of it in use), and answers `200`
 (`"status": "ok"`) or `503` (`"busy"` once more
 than `?max_waiting=N` requests wait, default the `--parallel` slots, or when the queue is full;
-`"unavailable"` while the engine cannot take work). `GET /ready` answers `200` while generation requests are accepted and `503` while
+`"unavailable"` while the engine cannot take work). With `--isolate-engine` the pool is the
+running engine process's: each one sizes its own from the memory free at its start, so
+`kv_budget_tokens` can change when it restarts, and until the new one is ready `/load` gives the
+last one's. `GET /ready` answers `200` while generation requests are accepted and `503` while
 the scheduler restarts or the server shuts down; `GET /health` only says the process is up. A
 generation step that runs longer than `--step-timeout` seconds (default 300) means the device
 is hung: the server logs its process state and exits with code 70 for the service manager to

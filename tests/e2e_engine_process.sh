@@ -31,6 +31,8 @@
 #   - the server's contexts (request caps, /v1/models, /v1/config) are the
 #     ones the engine process sized, and /load's KV budget is its pool
 #     and its kv_used_tokens what a running request holds;
+#   - (kvpool) after a restart /load's KV budget is the pool of the engine
+#     process that runs now, which sized its own;
 #   - /ready is 503 while the engine process is silent (SIGSTOP) and 200
 #     again when it sends (SIGCONT);
 #   - a SIGTERM or SIGINT the server did not send leaves the engine process
@@ -661,6 +663,59 @@ PY
         && pass "childctx: a request is answered (Paris)" \
         || fail "childctx: request $(cat "$TMP/c2.code") $(head -c 120 "$TMP/c2.json")"
     stop_server childctx
+fi
+
+# /load's KV budget is the pool of the engine process that runs, not the
+# first one's: each engine process sizes its pool from the memory free at
+# its own start. DAVROS_TEST_ENGINE_KV_FILE stands in for memory that fell
+# meanwhile: the file is written between the two starts, so the restarted
+# engine process alone runs with that --kv-ram-fraction and its pool holds
+# one context where the first one's held two.
+kv_budgets() {  # /load's kv_budget_tokens, then /v1/config's kv_budget_tokens_total
+    python3 - "$PORT" <<'PY'
+import json, sys, urllib.error, urllib.request
+def get(path):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%s%s" % (sys.argv[1], path), timeout=5) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:   # /load: 503 with the document
+        return json.loads(e.read())
+print(get("/load")["kv_budget_tokens"],
+      get("/v1/config")["features"]["parallel"]["kv_budget_tokens_total"])
+PY
+}
+if want kvpool && [ "$DEV" != cpu ]; then
+    echo "  (kvpool: not checked: device parts size their own KV; the CPU run checks it)"
+fi
+if want kvpool && [ "$DEV" = cpu ]; then
+    start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_ENGINE_KV_FILE="$TMP/kvfrac" -- \
+        --ctx-size 256 || fail "kvpool: server did not start"
+fi
+if want kvpool && [ "$DEV" = cpu ] && [ -n "$SERVER_PID" ]; then
+    read -r l0 c0 <<< "$(kv_budgets)"
+    echo 0.000001 > "$TMP/kvfrac"
+    chat 'Hello @@davros-crash-engine@@' 8 "$TMP/kp"
+    wait_ready || fail "kvpool: /ready not 200 after the restart"
+    # The next engine process's /v1/config follows its hello by one record.
+    for _ in $(seq 1 40); do
+        read -r l1 c1 <<< "$(kv_budgets)"
+        [ "${c1:-$c0}" != "$c0" ] && break
+        sleep 0.25
+    done
+    [ "$l0" = "$c0" ] && [ "${c1:-0}" -gt 0 ] && [ "${c1:-0}" -lt "${c0:-0}" ] \
+        && pass "kvpool: the restarted engine process sized a smaller pool ($c0, then $c1 tokens)" \
+        || fail "kvpool: pools by /v1/config: first '$c0' (/load '$l0'), restarted '$c1'\
+ (want the same at first, then a smaller one)"
+    [ "$l1" = "$c1" ] \
+        && pass "kvpool: /load's kv_budget_tokens is the running engine process's pool ($l1)" \
+        || fail "kvpool: /load's kv_budget_tokens '$l1' after the restart, /v1/config's '$c1'\
+ (the first engine process's pool: '$l0')"
+    # A count, so that a grep that fails is a failed check.
+    [ "$(grep -c "the engine process's KV budget is" "$TMP/server.log")" = 1 ] \
+        && pass "kvpool: the log names the restarted engine process's pool once" \
+        || fail "kvpool: log lines naming the new pool:\
+ $(grep -c "the engine process's KV budget is" "$TMP/server.log") (want 1)"
+    stop_server kvpool
 fi
 
 # The engine process gets the server's arguments as prepared at start: the

@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: /load's KV budget is the running engine process's after a restart (row 3-173)
+
+- `/load` read the budget from the stored hello, which is the first engine process's for as long
+  as the server lives. Each engine process sizes its KV pool from the memory free at its own
+  start, so after a restart with less or more free memory `/load` and `/v1/config` disagreed.
+- `include/engine/engine_link.h`: `EngineLink.child_kv_budget`, an atomic beside `child_slots`.
+  `src/engine/engine_link.c` `on_rec()` stores it at every hello, before `child_up`, so no
+  snapshot of the new process is counted against the old budget. A budget that differs from the
+  one before it is an INFO line (a pool that follows free memory is no fault; slots that differ
+  stay a WARN). `src/api/http_server.c` `handle_load()` reads it.
+- The stored hello stays the first one: the listener builds the slots, engines, drafts and
+  contexts from it once, before it accepts a request.
+- While no engine process is up `/load` is `503` with the last one's budget, as before.
+- Measured before the change (arnold, SmolLM2-135M Q8_0, `--parallel 8 --ctx-size 256
+  --kv-ram-fraction 0.02` in a 2 GiB memory scope, 3 of 3 rounds each): memory taken before the
+  restart, `/load` 880 against `/v1/config` 416; memory given back, 416 against 864, and
+  `kv_use` above 1 in 1050 to 1411 of 1322 to 1554 busy reads.
+- With the change (c7i.4xlarge and an AVX-only Xeon E5-2697 v2, 3 rounds each): `/load` equals
+  `/v1/config` after every restart, 832 then 368 and 368 then 816 on the c7i, and no busy read has
+  `kv_use` above 1.
+- Test: `tests/e2e_engine_process.sh`, case `kvpool`, CPU only. `DAVROS_TEST_ENGINE_KV_FILE`
+  (`src/api/engine_child.c`) gives an engine process that finds the file at its start another
+  `--kv-ram-fraction`; the test writes the file between two starts. Without the change 2 of its 6
+  checks fail (`/load` 512 against `/v1/config` 256; no log line), with it 6 pass, 3 of 3 each.
+- `docs/WEBUI_GUIDE.md`: whose pool `/load` gives, and that it can change at a restart.
+- Areas: `include/engine/engine_link.h`, `src/engine/engine_link.c`, `src/api/http_server.c`,
+  `src/api/engine_child.c`, `tests/e2e_engine_process.sh`, `docs/WEBUI_GUIDE.md`.
+
 ### 2026-12-30: a test sees where start-up's read-in sits (row 1-132)
 
 - Off Linux the mapped files are read in after start-up has sized its pools (row 4-69). Moved

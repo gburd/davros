@@ -235,10 +235,15 @@ typedef struct EngineLink {
     atomic_uintptr_t          config_doc;
     struct EpConfigOld       *config_old;
     /* The first child's hello (kept across restarts: a new child runs the
-     * same configuration). */
+     * same configuration). The listener builds the server's slots, engines
+     * and contexts from it once; what a child sizes at its own start and
+     * the server only reports is kept per child, below. */
     EpHello                   hello;
     atomic_int                have_hello;
     atomic_int                child_slots;      /* the current child's hello's slots */
+    /* The last hello's kv_budget (/load): the current child's, and while
+     * none is up the one before it. */
+    atomic_llong              child_kv_budget;
     atomic_int                start_failed;     /* the first child died before its hello */
     /* The current child's last snapshot (snap_seq even: stable; odd: being
      * written), zeroed at each child's death. Read with

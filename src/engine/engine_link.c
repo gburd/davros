@@ -966,9 +966,20 @@ static void on_rec(const EpRec *r, const unsigned char *p, void *ud) {
                        (unsigned)h.protocol, EP_PROTOCOL);
             return;
         }
-        if (!atomic_load(&c->l->have_hello)) {
+        /* Each child sizes its KV pool from the memory free at its own
+         * start, so the budget is stored at every hello, and ahead of
+         * child_up: this child's snapshots, whose KV in use counts against
+         * it, are dropped until then. */
+        const int first = !atomic_load(&c->l->have_hello);
+        const long long pool = (long long)h.kv_budget;
+        const long long pool_was = atomic_load(&c->l->child_kv_budget);
+        atomic_store(&c->l->child_kv_budget, pool);
+        if (first) {
             c->l->hello = h;
             atomic_store(&c->l->have_hello, 1);
+        } else if (pool != pool_was) {
+            DLOG_INFO("[engine-link] the engine process's KV budget is {} tokens per engine, the "
+                      "one before it had {}", pool, pool_was);
         }
         if (h.slots != c->l->hello.slots)
             DLOG_WARN("[engine-link] the engine process runs {} slots, its first ran {}", h.slots,
