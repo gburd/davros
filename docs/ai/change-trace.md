@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: an engine process in its exit is not ended (row 2-66)
+
+- What: `parent_keep()` (`src/api/engine_child.c`, Linux only) asks `engine_child_status_keep()`,
+  which keeps an engine process while its core is written, as before, and for at most 20 s
+  (`ENGINE_EXIT_NS`) once it is past the dump or has no memory map. A status that cannot be read
+  keeps nothing, as before.
+- Why: after its dump an engine process is unreaped while the kernel frees what it held, and its
+  status has no `CoreDumping` line. The server ended it there and logged "has not ended: ending
+  it": the release gate's `dump` check failed on every NVIDIA host. Measured: 8 to 43 ms with a
+  135M model without a device or on Mesa's Vulkan drivers, 190 to 206 ms on CUDA and 128 to 146
+  ms on Vulkan on an A10G; at most 377 ms with a 1.7B model. No core was cut.
+- Tests: `tests/test_server_procs.c` `stopped_engine_process_keep` (status texts and a real
+  zombie); the `dump` leg of `tests/e2e_engine_process.sh` asks every 20 ms, not 400.
+
 ### 2026-12-30: no fence per block in the RISC-V K-quant dots (row 1-139)
 
 - What: `tn_cpu_use_rvv()` (`src/math/cpu_features.c`) keeps the CPU's answer in its own

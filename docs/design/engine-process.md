@@ -911,7 +911,9 @@ Where the implementation departs from the sections above:
   stops in the handler after its banner, with no core and no exit (20 of 20; with glibc's
   default arenas a device thread's fault ended by itself 20 of 20, in 1.3 s). An engine process
   whose core the kernel is writing (`CoreDumping` in `/proc/<pid>/status`) is left to finish and
-  asked about again 10 s later. Other hosts cannot tell a core being written from a stopped
+  asked about again 10 s later, and so, for at most 20 s, is one past its dump and in its exit
+  (no `VmSize` line: unreaped for 8 to 377 ms measured, while the kernel frees what it held).
+  Other hosts cannot tell a core being written from a stopped
   process, so there the link ends nothing and `/ready` stays 503 until an operator kills the
   engine process. Not during a drain, whose own deadline ends the link and its child.
 - **The parent's weights.** The server loads its models lite (`model_load_set_lite()`): it

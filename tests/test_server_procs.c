@@ -54,6 +54,7 @@
 #include "test_harness.h"
 #include "api/api_server.h"
 #include "api/debug_endpoints.h"
+#include "api/engine_child.h"
 #include "api/served_model.h"
 #include "cli/model_load.h"
 #include "kv_cache/kv_strategy.h"
@@ -88,6 +89,9 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/wait.h>
 #endif
 #include "test_rss.h"
 
@@ -1130,6 +1134,54 @@ static void parallel_kv_not_committed(void) {
     threadpool_destroy(tp);
 }
 
+#if defined(__linux__)
+static int status_text_keep(const char *text, int64_t now, int64_t *until) {
+    FILE *f = tmpfile();
+    if (!f) return -1;
+    fputs(text, f);
+    rewind(f);
+    const int keep = engine_child_status_keep(f, now, until);
+    fclose(f);
+    return keep;
+}
+
+/* Which stopped engine processes the link leaves alone, by their status: one
+ * whose core is being written for as long as that takes, one in its exit (a
+ * real zombie's status) for a bounded time, and no other. */
+static void stopped_engine_process_keep(void) {
+    const int64_t s = 1000LL * 1000 * 1000;
+    const char *dump = "State:\tD (disk sleep)\nVmSize:\t  100 kB\nCoreDumping:\t1\n";
+    const char *map = "State:\tT (stopped)\nVmSize:\t  100 kB\nCoreDumping:\t0\n";
+    int64_t until = 0;
+    TEST_ASSERT_EQ(status_text_keep(map, 5 * s, &until), 0, "a stopped process is not kept");
+    TEST_ASSERT_EQ(engine_child_status_keep(NULL, 5 * s, &until), 0,
+                   "nor one whose status cannot be read");
+    TEST_ASSERT_EQ(status_text_keep("", 5 * s, &until), 0, "nor one with an empty status");
+    TEST_ASSERT(status_text_keep(dump, 5 * s, &until) == 1 &&
+                status_text_keep(dump, 500 * s, &until) == 1,
+                "a core being written is kept, however long it takes");
+    TEST_ASSERT_EQ(status_text_keep(map, 501 * s, &until), 1, "kept just after its dump");
+    TEST_ASSERT_EQ(status_text_keep(map, 600 * s, &until), 0, "not for ever after it");
+
+    const pid_t pid = fork();
+    if (pid == 0) _exit(0);
+    siginfo_t si;
+    TEST_ASSERT(pid > 0 && waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) == 0, "a zombie");
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%ld/status", (long)pid);
+    int keep[3] = { -1, -1, -1 };
+    until = 0;
+    for (int i = 0; i < 3; i++) {
+        FILE *f = fopen(path, "r");
+        keep[i] = engine_child_status_keep(f, (5 + 15 * i) * s, &until);
+        if (f) fclose(f);
+    }
+    TEST_ASSERT(keep[0] == 1 && keep[1] == 1, "a process in its exit is kept");
+    TEST_ASSERT_EQ(keep[2], 0, "for a bounded time from the first look");
+    (void)waitpid(pid, NULL, 0);
+}
+#endif
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== server request procs (xtc_gate, xtc_scope) ===\n");
@@ -1156,6 +1208,9 @@ int main(void) {
     RUN_TEST(keep_alive_state_reset);
     RUN_TEST(served_model_read_in_order);
     RUN_TEST(parallel_kv_not_committed);
+#if defined(__linux__)
+    RUN_TEST(stopped_engine_process_keep);
+#endif
     davros_rt_shutdown();
     TEST_SUMMARY();
 }

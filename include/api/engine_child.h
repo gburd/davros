@@ -24,6 +24,9 @@
 
 #include "api/api_server.h"
 
+#include <stdint.h>
+#include <stdio.h>
+
 /* Registers the engine process's entry with libxtc. main() calls it before
  * xtc_xproc_win_child_maybe(), which runs the entry when this process is
  * the child (and then never returns). */
@@ -42,6 +45,14 @@ int engine_child_is(void);
  * monitor; xtc_xproc_send; xtc_xproc_destroy), for http_server.c's
  * app_prepare. */
 const struct engine_link_ops *engine_child_link_ops(ApiContext *ctx);
+
+#if defined(__linux__)
+/* 1 when the process whose /proc/<pid>/status this is must not be ended at
+ * now (xtc_clock_mono()): its core is being written, or it is in its exit,
+ * for a bounded time that *until keeps between calls (0 for a new process).
+ * 0 when status is NULL or empty. */
+int engine_child_status_keep(FILE *status, int64_t now, int64_t *until);
+#endif
 
 /* The child: sets up ctx's engines (api_engine_setup()) and runs them in
  * an app with no listener until the parent's drain or death; ready() runs

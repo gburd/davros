@@ -1243,8 +1243,8 @@ static int64_t stuck_due(EngineLink *l) {
 }
 
 /* Ends a child past that time, unless it must be kept (ops->keep: its core
- * is being written), which is asked again a stuck_ns later. Its DOWN
- * follows, and the restart is the one every death gets. */
+ * is being written, or it is in its exit), which is asked again a stuck_ns
+ * later. Its DOWN follows, and the restart is the one every death gets. */
 static void stuck_check(EngineLink *l) {
     EngineLinkState *s = l->state;
     const int64_t due = stuck_due(l);

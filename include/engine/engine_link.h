@@ -205,8 +205,9 @@ typedef struct engine_link_ops {
     void (*left)(void *ud, EngineShared *sh);
     void  *ud;
     /* 1 while the child, though it stopped sending, must not be ended:
-     * the kernel is writing its core, which the kill would cut. NULL:
-     * never. Asked only by a link with stuck_ns set. Must not park. */
+     * the kernel is writing its core, which the kill would cut, or the
+     * child is in its exit. NULL: never. Asked only by a link with
+     * stuck_ns set. Must not park. */
     int  (*keep)(void *ud);
 } engine_link_ops_t;
 

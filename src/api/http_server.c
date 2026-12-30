@@ -197,7 +197,8 @@
 #define ENGINE_SILENCE_NS    (10LL * 1000 * 1000 * 1000)
 /* --isolate-engine, Linux: an engine process still unreaped this long after
  * the server saw it stop (the end of its channel, or the silence above) is
- * ended (EngineLink.stuck_ns), unless its core is being written. One that
+ * ended (EngineLink.stuck_ns), unless its core is being written or it is in
+ * its exit (engine_child.c's parent_keep(), asked again this often). One that
  * ends by itself is reaped 0.13 s after its channel's end with no core and
  * 1.14 to 1.27 s after it with a core or a core pipe; one that faulted with
  * the allocator's lock held never is (libxtc's crash handler allocates).

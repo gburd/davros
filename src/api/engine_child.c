@@ -76,6 +76,7 @@ int engine_child_args_set(int argc, char **argv) {
 typedef struct {
     ApiContext   *ctx;
     xtc_xproc_t  *child;
+    int64_t       keep_until;   /* engine_child_status_keep()'s, for this child */
 } ParentLink;
 
 static ParentLink g_parent;
@@ -114,6 +115,7 @@ static xtc_pid_t parent_start(void *ud) {
         return XTC_PID_NONE;
     }
     pl->child = child;
+    pl->keep_until = 0;
     DLOG_INFO("[engine-link] engine process started (pid {})", (long long)xtc_xproc_os_pid(child));
     return from;
 }
@@ -157,25 +159,49 @@ static void parent_left(void *ud, EngineShared *sh) {
     served_model_engine_down(pl->ctx, sh, 1);
 }
 
-/* 1 while the kernel writes the engine process's core (CoreDumping in
- * /proc/<pid>/status, Linux 4.15): such a process sends nothing and is not
- * reaped for as long as the write takes (66-126 s measured with
- * systemd-coredump), and a kill would cut the core. Only Linux says, and
- * only there is it asked (http_server.c's elink_prepare). */
+#if defined(__linux__)
+/* How long an engine process on its way out is kept. After its last thread
+ * gave up the memory map it is unreaped while the kernel and the drivers free
+ * what it held: 8 to 43 ms with a 135M model on the CPU, 128 to 206 ms on an
+ * A10G, and at most 377 ms with a 1.7B one. The link asks every ENGINE_STUCK_NS
+ * (10 s), so the dump may have ended just before the next ask: a process still
+ * there at the bound has had at least 10 s to end, 26 times the longest
+ * measured. It is then ended as any other: a main thread that left its other
+ * threads running has no memory map in its status either. */
+#define ENGINE_EXIT_NS (20LL * 1000 * 1000 * 1000)
+
+int engine_child_status_keep(FILE *status, int64_t now, int64_t *until) {
+    int dumping = 0, map = 0, lines = 0;
+    char line[128];
+    for (; status && fgets(line, sizeof(line), status); lines++) {
+        (void)sscanf(line, "CoreDumping: %d", &dumping);
+        map |= !strncmp(line, "VmSize:", 7);
+    }
+    if (!lines) return 0;   /* unreadable: it says nothing */
+    /* Seen dumping, it has its map for a moment after the dump too. */
+    if (dumping == 1 || (!map && !*until)) *until = now + ENGINE_EXIT_NS;
+    return now < *until;
+}
+#endif
+
+/* 1 while the engine process must not be ended: the kernel writes its core
+ * (it sends nothing and is not reaped for as long as that takes, 66-126 s
+ * measured with systemd-coredump, and a kill would cut the core), or it is
+ * past that and in its exit, where a kill does nothing. Only Linux says,
+ * and only there is it asked (http_server.c's elink_prepare). */
 static int parent_keep(void *ud) {
-    int dumping = 0;
+    int keep = 0;
 #if defined(__linux__)
     ParentLink *pl = (ParentLink *)ud;
-    char path[64], line[128];
+    char path[64];
     snprintf(path, sizeof(path), "/proc/%ld/status", pl->child ? xtc_xproc_os_pid(pl->child) : -1L);
     FILE *f = fopen(path, "r");
-    while (f && fgets(line, sizeof(line), f))
-        if (sscanf(line, "CoreDumping: %d", &dumping) == 1) break;
+    keep = engine_child_status_keep(f, xtc_clock_mono(), &pl->keep_until);
     if (f) fclose(f);
 #else
     (void)ud;
 #endif
-    return dumping == 1;
+    return keep;
 }
 
 static const engine_link_ops_t PARENT_OPS = { parent_send, parent_start, parent_stop,

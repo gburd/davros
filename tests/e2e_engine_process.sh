@@ -43,7 +43,8 @@
 #   - (stuck, free, dump; Linux) an engine process that stops for good is
 #     ended and replaced: one stopped with SIGSTOP, and one that faults
 #     inside free() with the allocator's lock held, which libxtc's crash
-#     handler then waits for; one whose core is being written is left alone;
+#     handler then waits for; one whose core is being written, or that is
+#     past that and in its exit, is left alone;
 #   - an engine process that dies at every step: after the restart budget
 #     (5 restarts a minute; the 6th death) the server exits 70;
 #   - (draingap) a request that waits for the next engine process when the
@@ -420,30 +421,31 @@ elif want free; then
 fi
 
 # An engine process whose core the kernel is still writing when the wait
-# runs out is left to finish (the kill would cut the core). Checked where an
-# aborted engine process takes over 800 ms to be reaped (a core file, or a
-# core pipe such as apport's or systemd-coredump's), against a 400 ms wait.
+# runs out is left to finish (the kill would cut the core), and so is one
+# past its dump that the kernel has not finished ending (from 8 ms on the CPU
+# to 206 ms on an A10G), so the server asks every 20 ms here.
 if want dump && [ -z "$LINUX" ]; then
     echo "  (dump: skipped: only on Linux does the server end a stopped engine process)"
 elif want dump; then
-    start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_STUCK_MS=400 -- ||
+    start_server DAVROS_TEST_FAULT=abort DAVROS_TEST_STUCK_MS=20 -- ||
         fail "dump: server did not start"
 fi
 if want dump && [ -n "$LINUX" ] && [ -n "$SERVER_PID" ]; then
     chat 'Say hi. @@davros-crash-engine@@' 16 "$TMP/da"
     wait_ready || fail "dump: /ready not 200 within 30 s"
-    t1=$(sed -n 's/^\[\([0-9.]*\)\].*channel ended.*/\1/p' "$TMP/server.log" | head -1)
-    t2=$(sed -n 's/^\[\([0-9.]*\)\].*the engine process ended (down.*/\1/p' "$TMP/server.log" |
-        head -1)
+    # Not only at a line's start: the crash dump shares the log and may leave a line open.
+    t1=$(sed -n 's/.*\[\([0-9.]*\)\] WARN .*channel ended.*/\1/p' "$TMP/server.log" | head -1)
+    t2=$(sed -n 's/.*\[\([0-9.]*\)\] WARN .*the engine process ended (down.*/\1/p' \
+        "$TMP/server.log" | head -1)
     ms=$(awk -v a="${t1:-0}" -v b="${t2:-0}" 'BEGIN { printf "%d", (b - a) * 1000 }')
-    if [ "$ms" -lt 800 ]; then
+    if [ "$ms" -lt 40 ]; then
         echo "  (dump: not checked: an aborted engine process is reaped in $ms ms on this host)"
     elif ! grep -q 'has not ended: ending it' "$TMP/server.log" &&
          grep -q 'the engine process ended (down kind [0-9]*, exit 0, signal 6)' "$TMP/server.log"
     then
-        pass "dump: an engine process whose core is being written ($ms ms) is not ended"
+        pass "dump: an aborted engine process is left to write its core and end ($ms ms)"
     else
-        fail "dump: the server ended an engine process that was writing its core ($ms ms)"
+        fail "dump: the server ended an engine process that was writing its core or ending ($ms ms)"
     fi
     stop_server dump
 fi
