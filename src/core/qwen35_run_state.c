@@ -42,10 +42,8 @@ TernaryError q35_run_state_alloc_ex(RunState *s, const Config *cfg, const MoECon
      * uses q35_key_cache/q35_value_cache below instead) is never allocated
      * at all for a hybrid model. This free is a defensive no-op if that
      * invariant is ever violated (e.g. a caller uses plain run_state_alloc()
-     * instead of the _ex variant) — see docs/ai/mistakes.md for why a
-     * calloc-then-immediately-free of that buffer is NOT equivalent to
-     * never allocating it (tn_aligned_calloc's memset forces the RSS spike
-     * at allocation time, not at free time). */
+     * instead of the _ex variant) — see run_state_alloc_ex's header comment
+     * for what allocating that buffer and freeing it here would still cost. */
     tn_aligned_free(s->key_cache);   s->key_cache   = NULL;
     tn_aligned_free(s->value_cache); s->value_cache = NULL;
 

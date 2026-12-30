@@ -277,8 +277,8 @@ static TernaryError load_model(LoadedModel *out, const char *model_path, bool is
      * key_cache/value_cache (they use their own correctly-sized
      * q35_key_cache/q35_value_cache or qwen3moe_key_cache/
      * qwen3moe_value_cache, allocated below) — skip_kv_cache=true avoids a
-     * multi-GB calloc+memset for those models' context. See
-     * run_state_alloc_ex's header comment and docs/ai/mistakes.md. */
+     * multi-GB zeroed buffer nobody reads for those models' context. See
+     * run_state_alloc_ex's header comment. */
     if (run_state_alloc_ex(out->state, &out->config, out->config.seq_len,
                             out->moe_config.has_linear_attn || out->moe_config.has_qk_norm ||
                             out->moe_config.is_ssm || out->moe_config.is_nemotron_h ||

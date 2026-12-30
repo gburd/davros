@@ -31,7 +31,9 @@ static int alignment_valid(size_t alignment) {
  * 1.6 s this way). tn_aligned_free() has to unmap such a buffer, so g_lazy
  * records each with its size.
  * NB: Windows charges the whole buffer against the commit limit at the
- * call, written or not, as its heap does for a block of this size. */
+ * call, written or not, as its heap does for a block of this size, and
+ * illumos reserves swap for it at the call (MAP_ANON without
+ * MAP_NORESERVE). */
 #define LAZY_MIN_BYTES ((size_t)1 << 20)
 /* A mapping starts on a page boundary: 4 KiB or more on every platform. */
 #define LAZY_ALIGN ((size_t)4096)

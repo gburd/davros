@@ -41,7 +41,8 @@ void *tn_aligned_alloc(size_t size, size_t alignment);
  * Allocate and zero-fill memory aligned to `alignment` bytes. A large buffer
  * is zeroed lazily: its pages are committed as they are first written
  * (Linux: MADV_DONTNEED over the heap block; elsewhere a zero-filled
- * anonymous mapping, which Windows charges against the commit limit at once).
+ * anonymous mapping, which Windows charges against the commit limit at once
+ * and for which illumos reserves swap at once).
  */
 void *tn_aligned_calloc(size_t count, size_t elem_size, size_t alignment);
 

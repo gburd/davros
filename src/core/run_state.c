@@ -139,9 +139,7 @@ TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
   /* KV Cache — transposed layout: [layer][head][pos][head_dim]
    * FM-002 fix: overflow-checked multiplication for all 4 factors.
    * Skipped entirely (not calloc'd, not calloc'd-then-freed — see
-   * run_state_alloc_ex's header comment) when skip_kv_cache is set: the
-   * calloc's explicit memset would force real RSS commit for the whole
-   * buffer even if freed moments later. */
+   * run_state_alloc_ex's header comment) when skip_kv_cache is set. */
   if (!skip_kv_cache) {
     const char *offload_dir = kv_strategy_offload_dir();
     size_t kv_cache_size;

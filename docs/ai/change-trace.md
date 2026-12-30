@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: comments that still said tn_aligned_calloc's memset commits the buffer (row 1-136)
+
+- Comments only, no code: every object of the gcc release build is the same before and after
+  (320 objects, stripped and compared whole).
+- Since row 3-168 a large zeroed buffer is committed as it is written on every platform. Five
+  comments still gave the old reason for never allocating the generic KV cache of a model that
+  does not read it (include/core/run_state.h run_state_alloc_ex(), src/core/run_state.c,
+  src/core/qwen35_run_state.c, src/cli/main.c, src/cli/model_load.c): they now say what such a
+  buffer still costs (address space; commit charge on Windows; reserved swap on illumos).
+- include/memory/aligned_alloc.h and src/memory/aligned_alloc.c named Windows's commit charge
+  only. illumos reserves swap for the whole mapping at the call: on lixi (SunOS 5.11) a 512 MiB
+  MAP_ANON mapping, nothing written, raises `swap -s` "reserved" by 524288k and the munmap gives
+  it back, 3 of 3 runs; with MAP_NORESERVE it does not rise.
+
 ### 2026-12-29: the allocator's table of mappings past 64 entries, freed by two threads (row 1-136)
 
 - `tests/test_startup_paths.c`: `test_aligned_calloc_table()`. 200 rounds of 65 zeroed buffers

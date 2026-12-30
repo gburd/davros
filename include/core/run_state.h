@@ -258,14 +258,11 @@ TernaryError run_state_alloc(RunState *s, const Config *cfg, int max_seq_len);
  * qwen35 forward path never reads it (it uses its own correctly-sized
  * q35_key_cache/q35_value_cache instead, see q35_run_state_alloc) — but at
  * this arch's native 262144 context the generic sizing alone reaches
- * several GB. Freeing it immediately after allocating (the first fix
- * attempted here) still isn't enough: tn_aligned_calloc's explicit
- * `memset(ptr, 0, total)` forces the OS to commit real physical pages for
- * the *entire* buffer immediately (unlike libc calloc's lazy zero-page
- * optimization for large anonymous allocations), so the RSS spike happens
- * during the allocation itself, not in the (brief) window before freeing —
- * confirmed by a real near-OOM during verification, see docs/ai/mistakes.md.
- * Skipping the calloc entirely is the only way to avoid the spike.
+ * several GB. A zeroed buffer of that size costs no resident memory until
+ * it is written (tn_aligned_calloc), but it is still address space, and on
+ * Windows commit charge and on illumos reserved swap, for which the request
+ * can be refused: so it is not allocated at all, rather than allocated and
+ * freed.
  */
 TernaryError run_state_alloc_ex(RunState *s, const Config *cfg, int max_seq_len,
                                  bool skip_kv_cache);
