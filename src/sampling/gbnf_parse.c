@@ -75,6 +75,7 @@ static int push(Parser *P, ElemVec *v, GbType type, uint32_t value) {
         v->cap = cap;
     }
     v->e[v->n].type = (uint32_t)type;
+    v->e[v->n].len = 1;   /* flatten() sets a class's */
     v->e[v->n].value = value;
     v->n++;
     P->n_elems++;
@@ -355,6 +356,46 @@ static const char *parse_braces(Parser *P, const char *pos, Seq *s, int is_neste
     return parse_space(pos + 1, is_nested);
 }
 
+typedef struct { uint32_t lo, hi; } CharRange;
+
+/* By low end, the longer range first. */
+static int cmp_range(const void *a, const void *b) {
+    const CharRange *x = (const CharRange *)a, *y = (const CharRange *)b;
+    if (x->lo != y->lo) return x->lo < y->lo ? -1 : 1;
+    return x->hi > y->hi ? -1 : x->hi < y->hi;
+}
+
+/* Puts the n elements of a class in GbElem's order and returns how many are
+ * left, or 0 out of memory. What the class matches stays the same, for a
+ * whole character and for the span a partial one can still become. A
+ * reversed range ([z-a]) is kept: it matches no character, but it does
+ * match a span that holds both its ends. */
+static uint32_t sort_class(GbElem *e, uint32_t n) {
+    const uint32_t start = e[0].type;
+    CharRange *r = (CharRange *)malloc(n * sizeof(CharRange));
+    if (!r) return 0;
+    uint32_t n_ranges = 0, last = 0, w = 0;
+    for (uint32_t i = 0; i < n; i++, n_ranges++) {
+        r[n_ranges].lo = r[n_ranges].hi = e[i].value;
+        if (i + 1 < n && e[i + 1].type == GB_CHAR_RNG_UPPER) r[n_ranges].hi = e[++i].value;
+    }
+    qsort(r, n_ranges, sizeof(CharRange), cmp_range);
+    for (uint32_t i = 1; i < n_ranges; i++) {
+        if (r[i].hi <= r[last].hi) continue;   /* an earlier range covers it */
+        if (r[i].lo <= r[last].hi || r[i].lo - r[last].hi == 1) r[last].hi = r[i].hi;
+        else r[++last] = r[i];
+    }
+    for (uint32_t i = 0; i <= last; i++) {
+        e[w].type = i ? (uint32_t)GB_CHAR_ALT : start;
+        e[w++].value = r[i].lo;
+        if (r[i].hi == r[i].lo) continue;
+        e[w].type = GB_CHAR_RNG_UPPER;
+        e[w++].value = r[i].hi;
+    }
+    free(r);
+    return w;
+}
+
 /* "[...]" or "[^...]"; pos is at '['. */
 static const char *parse_class(Parser *P, const char *pos, Seq *s, int is_nested) {
     pos++;
@@ -372,6 +413,13 @@ static const char *parse_class(Parser *P, const char *pos, Seq *s, int is_nested
             if (!(pos = parse_char(P, pos + 1, &cp))) return NULL;
             if (!push(P, s->rule, GB_CHAR_RNG_UPPER, cp)) return NULL;
         }
+    }
+    const uint32_t n = s->rule->n - s->last;
+    if (n > 1) {
+        const uint32_t left = sort_class(s->rule->e + s->last, n);
+        if (!left) return fail(P, NULL, "out of memory");
+        s->rule->n -= n - left;
+        P->n_elems -= n - left;
     }
     return parse_space(pos + 1, is_nested);
 }
@@ -804,7 +852,7 @@ static int resolve_repeats(Parser *P) {
         const int empty_free = pr.nullable[rd->item] && (rd->no_max || rd->max > 0) &&
                                one_char_or_nothing(P, rep, n_rep, rd->item, 4);
         const uint32_t item = empty_free ? prime_of(&pr, rd->item) : rd->item;
-        const GbElem it = { GB_RULE_REF, item };
+        const GbElem it = { .type = GB_RULE_REF, .len = 1, .value = item };
         ElemVec body = {0};
         ok = item != UINT32_MAX &&
              expand_repeat(P, &body, &it, 1, empty_free ? 0 : rd->min, rd->max, rd->no_max) &&
@@ -855,6 +903,10 @@ static GbnfGrammar *flatten(Parser *P, uint32_t root) {
     for (uint32_t r = 0; r < P->n_rules; r++) {
         g->rule_start[r] = n;
         memcpy(g->elems + n, P->rules[r].e, P->rules[r].n * sizeof(GbElem));
+        for (uint32_t i = 0, end; i < P->rules[r].n; i = end) {
+            end = P->rules[r].e[i].type == GB_END ? i + 1 : item_end(P->rules[r].e, i);
+            g->elems[n + i].len = end - i;
+        }
         n += P->rules[r].n;
     }
     g->n_elems = n;

@@ -44,6 +44,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "max_allocation_size_mb=2048"; }
 
+/* A campaign's hang bound (-timeout=10) in the replay too, in CPU seconds
+ * so a busy host does not fail it. */
+#define FUZZ_REPLAY_SECONDS 10.0
+
 /* Reads the whole file at path into a heap buffer (*len its size). NULL
  * when it cannot be read. */
 static uint8_t *fuzz_read_file(const char *path, size_t *len) {
@@ -69,7 +73,7 @@ static uint8_t *fuzz_read_file(const char *path, size_t *len) {
 
 /* Runs one input the way libFuzzer would: in a buffer of exactly its size,
  * so ASan reports a read one past the end. Returns 0, or -1 when the file
- * cannot be read. */
+ * cannot be read or took over FUZZ_REPLAY_SECONDS. */
 static int fuzz_replay_file(const char *path) {
     size_t n = 0;
     uint8_t *buf = fuzz_read_file(path, &n);
@@ -81,13 +85,20 @@ static int fuzz_replay_file(const char *path) {
     if (!exact) { free(buf); return -1; }
     memcpy(exact, buf, n);
     free(buf);
+    clock_t t0 = clock();
     (void)LLVMFuzzerTestOneInput(exact, n);
+    double s = (double)(clock() - t0) / CLOCKS_PER_SEC;
     free(exact);
+    if (s > FUZZ_REPLAY_SECONDS) {
+        fprintf(stderr, "fuzz %s: %s took %.1f s of CPU (at most %.0f)\n", FUZZ_NAME, path, s,
+                FUZZ_REPLAY_SECONDS);
+        return -1;
+    }
     return 0;
 }
 
 /* Replays every regular file of dir, or dir itself when it is a file.
- * Returns the number replayed, or -1 on a read error. */
+ * Returns the number replayed, or -1 when one could not be read or hung. */
 static int fuzz_replay_path(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0) {

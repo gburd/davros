@@ -4,6 +4,34 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: a grammar's character classes are kept in order (row 1-140)
+
+- Gate 1's fuzz run of `fuzz_gbnf` found units of seconds. Time went to work that `GBNF_MAX_WORK`
+  does not count: a mask compared every stack's class with every character, element by element,
+  and the hash of the stack nodes left the nodes of `("a" | "b")?{400}*` in runs (195 slots
+  probed a push).
+- `src/sampling/gbnf_parse.c` `sort_class()`: a `[...]` is sorted and its ranges merged once, at
+  the parse, before a repetition copies it. A reversed range is kept, since a partial character
+  can still meet it. `GbElem` holds the class's length (`type` 8 bits, `len` 24).
+- `src/sampling/gbnf.c`: `class_lists()` answers at once outside the class's span, scans up to 8
+  elements and bisects a longer class. `node_slot()` is a multiplicative hash. `GBNF_MAX_LOOKS`
+  (200M) bounds class lookups and probes a call. `gbnf_state_work()` gives a state's work so far.
+- `tests/fuzz/`: a walk ends after 500000 operations, and the replay fails an input that takes
+  over 10 s of CPU. Four inputs join the gbnf corpus (`crash-slow-*`).
+- Tests (`test_gbnf`): 600 random classes against a scan of the class as written, a long class's
+  cost, the looks limit, the node slots.
+- Worst mask on a Xeon 8488C, one build a side, before and after:
+
+  | grammar | Gemma 3 (262144 tokens) | gpt-oss (201088) |
+  |---|---|---|
+  | `[^...]+` listing 3755 characters | 0.265 s, 0.009 s | 0.150 s, 0.006 s |
+  | `[^...]+` listing 100000 | 9.0 s, 0.010 s | 4.7 s, 0.006 s |
+  | a class of 928 under 10 `+` | 10.6 s, refused in 0.25 s | 2.9 s, 0.073 s |
+
+  Slower: 2048 stacks of a class of 1 to 3 elements (0.063 to 0.074 s, 0.085 to 0.122 s).
+- 860 walks of tool, schema, regex and listed-class grammars on five vocabularies: the largest
+  mask takes 287254 stack operations (7 times under the limit) and 2.8M looks (71 times).
+
 ### 2026-12-30: a CUDA prompt's bits do not depend on its chunks on every card (row 5-355)
 
 - On an RTX PRO 6000 a prompt's logits depended on how it was cut into chunks, and so on the

@@ -25,6 +25,12 @@
 /* At most this many tokens are fed per input: each mask walks the trie. */
 #define FUZZ_GRAMMAR_STEPS 64
 
+/* A walk also ends once its calls have done this much work (stack
+ * operations, GBNF_MAX_WORK's unit): one call is bounded, 64 steps of three
+ * calls are not, and libFuzzer reports a unit over 10 s as a hang. The
+ * seeds' longest walk does 24 thousand. */
+#define FUZZ_GRAMMAR_WORK 500000ull
+
 /* The grammar memory limit of the server's default (--grammar-memory-mb
  * 1024), under the 2 GB out-of-memory bound of a campaign. */
 #define FUZZ_GRAMMAR_MEMORY ((size_t)1024 << 20)
@@ -89,9 +95,11 @@ static void fuzz_grammar_walk(const GbnfGrammar *g, const uint8_t *walk, size_t 
     GbnfState *st = gbnf_state_new(g, err, sizeof(err));
     if (!st) return;
     unsigned char *allowed = (unsigned char *)malloc((size_t)t->vocab_size);
-    for (size_t i = 0; i < n && i < FUZZ_GRAMMAR_STEPS && allowed; i++) {
+    for (size_t i = 0; i < n && i < FUZZ_GRAMMAR_STEPS && allowed &&
+                       gbnf_state_work(st) < FUZZ_GRAMMAR_WORK; i++) {
         memset(allowed, 0, (size_t)t->vocab_size);
         if (gbnf_state_allowed(st, vt, allowed) != 0) break;   /* a limit failed the state */
+        if (gbnf_state_work(st) >= FUZZ_GRAMMAR_WORK) break;
         int id = walk[i] % t->vocab_size;
         const char *piece = tokenizer_decode(t, -1, id);
         size_t len = strlen(piece);

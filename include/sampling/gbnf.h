@@ -34,7 +34,8 @@
  * GBNF_MAX_MASK_BYTES of cached token masks (dropped when full), plus one
  * prefetched mask of a byte per token: about 60 MB at most, and all states
  * together within gbnf_memory_limit_set(). One call does at most
- * GBNF_MAX_WORK stack operations. Past a run-time limit the state fails
+ * GBNF_MAX_WORK stack operations and GBNF_MAX_LOOKS looks at classes and
+ * at its table of stacks. Past a run-time limit the state fails
  * (gbnf_state_error) instead of growing.
  */
 
@@ -50,12 +51,17 @@
 #define GBNF_MAX_STATES  (1u << 14)
 #define GBNF_MAX_POOL    (1u << 22)
 #define GBNF_MAX_TRANS   (1u << 18)
-/* About 200 ns an operation (an i7-8850H, a Xeon E5-2697 v2), so 2M bounds a
- * call near 0.4 s. The worst grammars measured needed 215k (32 tools of 12
- * typed parameters on Qwen3's vocabulary; nested and anyOf schemas, e2e_tools:
- * under 132k): this is 10x that. At 20M, root ::= .?**{2000}+ spent 1.3 s a
- * call (row 3-118). */
+/* A stack operation takes 20 to 200 ns, so 2M of them bound a call near
+ * 0.4 s. The worst grammars measured need 287k: tool calls in the formats
+ * of MiniMax-M2 and Qwen3-Coder on Gemma 3's 262144 tokens (schemas,
+ * regexes and llama.cpp's own grammars need fewer). At 20M, root ::=
+ * .?**{2000}+ spent 1.3 s a call (row 3-118). */
 #define GBNF_MAX_WORK    (2ll * 1000 * 1000)
+/* The steps of finding characters in classes and stacks in the table of
+ * them. A mask can take billions with few stack operations: 4096 stacks
+ * whose class refuses 19 thousand characters. One takes 1 to 3 ns, so this
+ * bounds them at 0.2 to 0.6 s. The grammars above need 2.8M. */
+#define GBNF_MAX_LOOKS   (200ll * 1000 * 1000)
 #define GBNF_MAX_MASK_BYTES (16u << 20)   /* per-state token masks kept (gbnf_state_allowed) */
 
 /* Grammar elements, llama.cpp's llama_gretype. */
@@ -70,8 +76,13 @@ typedef enum {
     GB_CHAR_ANY        /* "." */
 } GbType;
 
+/* A class is a GB_CHAR or GB_CHAR_NOT, then a GB_CHAR_ALT for each further
+ * character, a GB_CHAR_RNG_UPPER after each one that opens a range. Its
+ * characters and ranges ascend at both ends and no two of them touch, so
+ * the matcher finds a character by bisection. */
 typedef struct {
-    uint32_t type;     /* GbType */
+    uint32_t type : 8;    /* GbType */
+    uint32_t len  : 24;   /* elements of the class that starts here, else 1 */
     uint32_t value;
 } GbElem;
 
@@ -151,6 +162,9 @@ int gbnf_state_prefetch(GbnfState *st, const struct TnVocabTrie *vt);
 
 /* Trie walks the state has done (masks not served from a cache). */
 unsigned long long gbnf_state_walks(const GbnfState *st);
+
+/* The work of every call so far, in stack operations (GBNF_MAX_WORK's unit). */
+unsigned long long gbnf_state_work(const GbnfState *st);
 
 /* Why the state failed ("" if it did not). */
 const char *gbnf_state_error(const GbnfState *st);

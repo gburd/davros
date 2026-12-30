@@ -509,6 +509,210 @@ static void test_work_limit(void) {
     free_tokenizer(t);
 }
 
+/* Feeds `piece` up to `steps` times under grammar `text`, a mask over the
+ * 94 printable ASCII characters before each one. Returns the steps done; a
+ * limit's message goes to why, the walk's work to *work. */
+static int walk_piece(const char *text, const char *piece, int steps, char *why, size_t why_size,
+                      unsigned long long *work) {
+    char ascii[94][2];
+    const char *pieces[94];
+    for (int i = 0; i < 94; i++) {
+        ascii[i][0] = (char)('!' + i);
+        ascii[i][1] = '\0';
+        pieces[i] = ascii[i];
+    }
+    Tokenizer *t = make_tokenizer(pieces, 94, -1);
+    GbnfGrammar *g = compile_ok(text);
+    GbnfState *st = g ? gbnf_state_new(g, NULL, 0) : NULL;
+    unsigned char allowed[94];
+    int done = 0;
+    while (st && done < steps && gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) == 0 &&
+           gbnf_state_accept(st, piece, 1) == 0)
+        done++;
+    snprintf(why, why_size, "%s", st ? gbnf_state_error(st) : "no state");
+    *work = st ? gbnf_state_work(st) : 0;
+    gbnf_state_free(st);
+    gbnf_free(g);
+    free_tokenizer(t);
+    return done;
+}
+
+/* A class's cost does not grow with its length (row 1-140): under twelve
+ * '+' it is looked up in 4096 stacks for every character. Scanned from end
+ * to end, a class of 3900 characters took 2.4 s a mask. */
+static void test_long_class_cost(void) {
+    static char text[48000];
+    char why[160];
+    unsigned long long small = 0, big = 0;
+    int a = walk_piece("root ::= [a-z\\U00010000]++++++++++++", "a", 20, why, sizeof(why), &small);
+    int o = snprintf(text, sizeof(text), "root ::= [a-z");
+    for (int i = 0; i < 3900; i++)   /* every other one, so that no two make a range */
+        o += snprintf(text + o, sizeof(text) - (size_t)o, "\\U%08X", 0x10000 + 2 * i);
+    snprintf(text + o, sizeof(text) - (size_t)o, "]++++++++++++");
+    int b = walk_piece(text, "a", 20, why, sizeof(why), &big);
+    printf("    12 '+', 20 steps: work %llu with 2 ranges, %llu with 3901 %s\n", small, big, why);
+    TEST_ASSERT(a == 20 && b == 20, "a class of 3900 characters under 12 '+' walks as a short one does");
+    TEST_ASSERT(big <= 2 * small, "looking a character up costs about the same in a long class");
+}
+
+/* One entry of a class as the grammar's text has it: a character, or a
+ * range (hi < lo for a reversed one). */
+typedef struct { uint32_t lo, hi; int range; } ClassEntry;
+
+/* The two class tests of the matcher before classes were kept in order: a
+ * scan of every entry. */
+static int ref_char(const ClassEntry *c, int n, int negated, uint32_t cp) {
+    int found = 0;
+    for (int i = 0; i < n; i++) found = found || (c[i].lo <= cp && cp <= c[i].hi);
+    return found == !negated;
+}
+
+static int ref_partial(const ClassEntry *c, int n, int negated, uint32_t value, int n_remain) {
+    if (n_remain == 1 && value < 2) return 0;
+    uint32_t low = value << (n_remain * 6), high = low | ((1u << (n_remain * 6)) - 1);
+    if (low == 0) low = n_remain == 2 ? 1u << 11 : n_remain == 3 ? 1u << 16 : low;
+    for (int i = 0; i < n; i++)
+        if (c[i].lo <= high && low <= c[i].hi) return !negated;
+    return negated;
+}
+
+static uint32_t g_class_rng;
+static uint32_t class_rnd(uint32_t n) {
+    g_class_rng = g_class_rng * 1664525u + 1013904223u;
+    return (uint32_t)(((uint64_t)g_class_rng * n) >> 32);
+}
+
+/* cp as UTF-8 in out[4]; returns the length. */
+static int put_utf8(uint32_t cp, char *out) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    int n = cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    for (int i = n - 1; i > 0; i--, cp >>= 6) out[i] = (char)(0x80 | (cp & 0x3F));
+    out[0] = (char)((0xF00 >> n) | cp);
+    return n;
+}
+
+/* Compares the matcher with the reference on cp and on each unfinished
+ * prefix of it. The matcher takes a character byte by byte, so a prefix
+ * that is refused refuses cp too. Returns the answers that differ. */
+static int class_differs(GbnfState *st, const ClassEntry *c, int n, int negated, uint32_t cp) {
+    char b[4];
+    const int len = put_utf8(cp, b);
+    int bad = 0, open = 1;
+    for (int k = 1; k < len; k++) {
+        open = open && ref_partial(c, n, negated, cp >> (6 * (len - k)), len - k);
+        bad += (gbnf_state_test(st, b, (size_t)k) == 1) != open;
+    }
+    return bad + ((gbnf_state_test(st, b, (size_t)len) == 1) != (open && ref_char(c, n, negated, cp)));
+}
+
+/* Compiles the class and compares it at every entry's ends, one past them,
+ * inside it (for a reversed range, between its ends), at 0, at 0x10FFFF and
+ * at random characters. Returns the answers that differ, -1 when it does
+ * not compile. */
+static int check_class(const ClassEntry *c, int n, int negated) {
+    char *text = (char *)malloc((size_t)n * 21 + 32), err[160] = "";
+    int o = sprintf(text, "root ::= [%s", negated ? "^" : "");
+    for (int i = 0; i < n; i++) {
+        o += sprintf(text + o, "\\U%08X", (unsigned)c[i].lo);
+        if (c[i].range) o += sprintf(text + o, "-\\U%08X", (unsigned)c[i].hi);
+    }
+    sprintf(text + o, "]");
+    GbnfGrammar *g = gbnf_compile(text, err, sizeof(err));
+    GbnfState *st = g ? gbnf_state_new(g, err, sizeof(err)) : NULL;
+    int bad = st ? 0 : -1;
+    for (int i = 0; st && i < n + 40; i++) {
+        uint32_t at[6] = { 0, 0x10FFFF, class_rnd(0x110000), class_rnd(0x800), class_rnd(0x80), 0 };
+        if (i < n) {
+            at[0] = c[i].lo; at[1] = c[i].hi; at[2] = c[i].lo ? c[i].lo - 1 : 0;
+            at[3] = c[i].hi + 1; at[4] = c[i].hi ? c[i].hi - 1 : 0;
+            at[5] = c[i].lo / 2 + c[i].hi / 2;
+        }
+        for (int k = 0; k < 6; k++)
+            if (at[k] <= 0x10FFFF) bad += class_differs(st, c, n, negated, at[k]);
+    }
+    if (bad) printf("    %d differ: %.90s\n", bad, st ? text : err);
+    gbnf_state_free(st);
+    gbnf_free(g);
+    free(text);
+    return bad;
+}
+
+/* The parser puts a class in order and merges its ranges, and the matcher
+ * bisects it: every answer is a scan's of the class as it was written. */
+static void test_class_order(void) {
+    static const ClassEntry reversed[] = { { 0x4E10, 0x4E00, 1 } };
+    static const ClassEntry beside[] = { { 'a', 'f', 1 }, { 'k', 'g', 1 }, { 'l', 'p', 1 },
+                                         { 0xE9, 0xC0, 1 }, { 0xEA, 0xEA, 0 } };
+    static const ClassEntry ends[] = { { 0x10FFFF, 0x10FFFF, 0 }, { 1, 5, 1 }, { 0, 0, 0 },
+                                       { 0x10FFF0, 0x10FFFE, 1 } };
+    /* A rule that fills its array: nothing past its end is read. */
+    gbnf_free(compile_ok("root ::= \"abcdefghijklmno\""));
+    for (int neg = 0; neg < 2; neg++) {
+        TEST_ASSERT(check_class(reversed, 1, neg) == 0, "a reversed range alone");
+        TEST_ASSERT(check_class(beside, 5, neg) == 0,
+                    "a reversed range beside others: no character between its ends matches");
+        TEST_ASSERT(check_class(ends, 4, neg) == 0, "U+0000 and U+10FFFF, adjoining ranges");
+    }
+    static ClassEntry c[3000];
+    int bad = 0, classes = 0;
+    for (g_class_rng = 1; classes < 600; classes++) {
+        const int n = classes % 100 == 99 ? 3000 : 1 + (int)class_rnd(12);
+        /* A narrow span makes overlaps and duplicates; a wide one, gaps. */
+        const uint32_t base = class_rnd(0x10FF00), span = class_rnd(3) ? 40 : 0x10FFFF - base;
+        for (int i = 0; i < n; i++) {
+            c[i].lo = c[i].hi = base + class_rnd(span + 1);
+            c[i].range = class_rnd(2) == 0;   /* reversed about half the time */
+            if (c[i].range) c[i].hi = base + class_rnd(span + 1);
+        }
+        bad += check_class(c, n, (int)class_rnd(2)) != 0;
+    }
+    printf("    %d random classes, %d with an answer that differs\n", classes, bad);
+    TEST_ASSERT(bad == 0, "random classes: overlaps, duplicates, reversed ranges, negated");
+}
+
+/* A call that finds a character in no class takes no stack operation, so
+ * its looks have a limit of their own: 2048 stacks of a class with an entry
+ * either side of every character, beside one stack that takes them all. */
+static void test_looks_limit(void) {
+    enum { N = 20000 };
+    static char text[8000], piece[N][5];
+    static const char *pieces[N];
+    static unsigned char allowed[N];
+    for (int i = 0; i < N; i++) {
+        piece[i][put_utf8(0x4E00 + (uint32_t)i, piece[i])] = '\0';
+        pieces[i] = piece[i];
+    }
+    Tokenizer *t = make_tokenizer(pieces, N, -1);
+    t->byte_encode = 0;   /* the pieces are UTF-8 as they stand */
+    int o = snprintf(text, sizeof(text), "root ::= .+ | [a");
+    for (int i = 0; i < 300; i++)
+        o += snprintf(text + o, sizeof(text) - (size_t)o, "\\U%08X", 0x3000 + 2 * i + (i > 9) * 0x20000);
+    snprintf(text + o, sizeof(text) - (size_t)o, "]+++++++++++");
+    GbnfGrammar *g = compile_ok(text);
+    GbnfState *st = g ? gbnf_state_new(g, NULL, 0) : NULL;
+    int rc = st ? gbnf_state_accept(st, "aaaaaaaaaaaa", 12) : -1;
+    TEST_ASSERT(rc == 0, "twelve characters reach 2048 stacks");
+    rc = st ? gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) : 0;
+    TEST_ASSERT(rc != 0 && strstr(gbnf_state_error(st), "too much work per token"),
+                "a mask that looks at every stack for 20000 characters fails on the work limit");
+    gbnf_state_free(st);
+    gbnf_free(g);
+    free_tokenizer(t);
+}
+
+/* The node table's slots are spread (row 1-140): an optional group under
+ * a count and a star holds 2403 stacks whose (parent, element) pairs are
+ * regular. In runs of slots they took 195 probes a push at {400}, 5 s for
+ * 43 steps. Probes count as work, so the walk's work bounds them. */
+static void test_chain_node_slots(void) {
+    char why[160];
+    unsigned long long work = 0;
+    int done = walk_piece("root ::= (\"a\" | \"b\")?{400}*.root \"a\"", "x", 40, why, sizeof(why), &work);
+    printf("    (\"a\" | \"b\")?{400}*: %d steps, work %llu %s\n", done, work, why);
+    TEST_ASSERT(done == 40, "an optional group under {400}* walks 40 steps");
+    TEST_ASSERT(work < 40ull * 1000 * 1000, "its pushes probe a few slots each");
+}
+
 /* Walks for n masks along fill (repeated) under grammar text, prefetch
  * off; -1 when a mask or an accept fails. */
 static long long walks_along(Tokenizer *t, const char *text, const char *fill, int n) {
@@ -643,6 +847,10 @@ int main(void) {
     RUN_TEST(test_runtime_limits);
     RUN_TEST(test_work_limit);
     RUN_TEST(test_long_alternative_cost);
+    RUN_TEST(test_long_class_cost);
+    RUN_TEST(test_class_order);
+    RUN_TEST(test_looks_limit);
+    RUN_TEST(test_chain_node_slots);
     RUN_TEST(test_memory_budget);
     RUN_TEST(test_gbnf_mask);
     RUN_TEST(test_gbnf_mask_bounded);

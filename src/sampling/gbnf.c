@@ -100,6 +100,8 @@ struct GbnfState {
     uint32_t  cap_todo, cap_out, n_out;
 
     long long work;                 /* stack operations in this call */
+    long long looks;                /* class lookups and node slots (GBNF_MAX_LOOKS) */
+    unsigned long long work_done;   /* the earlier calls' (gbnf_state_work) */
     size_t    bytes;                /* heap bytes this state holds (charged to g_gbnf_bytes) */
     unsigned long long mask_trie;   /* vocab_trie_serial of the cached masks and canon */
     unsigned long long walks;       /* trie walks done (gbnf_state_walks) */
@@ -117,6 +119,17 @@ static int set_fail(GbnfState *st, const char *why) {
     if (!st->failed) snprintf(st->error, sizeof(st->error), "%s", why);
     st->failed = 1;
     return ST_FAIL;
+}
+
+/* This call's work in stack operations, its looks by the share of their limit. */
+static unsigned long long call_work(const GbnfState *st) {
+    return (unsigned long long)(st->work + st->looks / (GBNF_MAX_LOOKS / GBNF_MAX_WORK));
+}
+
+/* Starts a call's work count; the earlier calls' stays in work_done. */
+static void call_begin(GbnfState *st) {
+    st->work_done += call_work(st);
+    st->work = st->looks = 0;
 }
 
 /* ── Memory: one budget for every state in the process ──────────────────── */
@@ -196,12 +209,19 @@ static uint32_t mix(uint32_t h, uint32_t v) {
 
 /* ── Stack nodes ────────────────────────────────────────────────────────── */
 
+/* A node's slot hash, the product's high half. The chain of a repetition
+ * has regular (parent, elem) pairs, which mix() leaves in runs of slots:
+ * `("a" | "b")?{400}*` probed 195 slots a push. */
+static uint32_t node_slot(uint32_t parent, uint32_t elem) {
+    return (uint32_t)(((((uint64_t)parent << 32) | elem) * 0x9E3779B97F4A7C15ull) >> 32);
+}
+
 static int node_hash_grow(GbnfState *st) {
     uint32_t cap = st->node_hash_cap ? st->node_hash_cap * 2 : 1024;
     uint32_t *nh = (uint32_t *)st_calloc(st, cap, sizeof(uint32_t));
     if (!nh) return 0;
     for (uint32_t id = 1; id < st->n_nodes; id++) {
-        uint32_t i = mix(st->nodes[id].parent, st->nodes[id].elem) & (cap - 1);
+        uint32_t i = node_slot(st->nodes[id].parent, st->nodes[id].elem) & (cap - 1);
         while (nh[i]) i = (i + 1) & (cap - 1);
         nh[i] = id + 1;
     }
@@ -215,8 +235,9 @@ static int node_hash_grow(GbnfState *st) {
 static int32_t push_node(GbnfState *st, uint32_t parent, uint32_t elem) {
     if ((st->n_nodes + 1) * 2 > st->node_hash_cap && !node_hash_grow(st))
         return set_fail(st, oom_why(st));
-    uint32_t i = mix(parent, elem) & (st->node_hash_cap - 1);
+    uint32_t i = node_slot(parent, elem) & (st->node_hash_cap - 1);
     for (; st->node_hash[i]; i = (i + 1) & (st->node_hash_cap - 1)) {
+        st->looks++;
         const GbNode *nd = &st->nodes[st->node_hash[i] - 1];
         if (nd->parent == parent && nd->elem == elem) return (int32_t)(st->node_hash[i] - 1);
     }
@@ -244,47 +265,61 @@ static int is_end_of_seq(const GbElem *e) {
     return e->type == GB_END || e->type == GB_ALT;
 }
 
-/* Matches code point cp against the character class at e. Sets *after to
- * the element following the class. */
-static int match_char(const GbElem *e, uint32_t cp, const GbElem **after) {
-    int found = 0;
-    int positive = e->type == GB_CHAR || e->type == GB_CHAR_ANY;
-    do {
-        if (e[1].type == GB_CHAR_RNG_UPPER) {
-            found = found || (e->value <= cp && cp <= e[1].value);
-            e += 2;
-        } else if (e->type == GB_CHAR_ANY) {
-            found = 1;
-            e += 1;
-        } else {
-            found = found || e->value == cp;
-            e += 1;
-        }
-    } while (e->type == GB_CHAR_ALT);
-    *after = e;
-    return found == positive;
+/* A class of at most this many elements is scanned in order, which takes
+ * less time than bisecting it. */
+#define CLASS_SHORT 8
+
+/* 1 when a class that spans [low, high] in part lists a character or range
+ * of it; for a long class. */
+static int class_bisect(const GbElem *e, uint32_t low, uint32_t high, long long *looks) {
+    /* The last entry that starts at or before `high` decides: the earlier
+     * ones end earlier. */
+    const GbElem *a = e, *b = e + e->len;
+    while (b - a > 1) {
+        const GbElem *m = a + (b - a) / 2;
+        if (m->type == GB_CHAR_RNG_UPPER) m++;   /* to the next entry's start */
+        if (m == b) break;
+        ++*looks;
+        if (m->value <= high) a = m;
+        else b = m;
+    }
+    ++*looks;
+    return a[a[1].type == GB_CHAR_RNG_UPPER].value >= low;
+}
+
+/* 1 when the class at e lists a character or range that meets
+ * [low, high]. Adds its cost to *looks (GBNF_MAX_LOOKS). */
+static inline int class_lists(const GbElem *e, uint32_t low, uint32_t high, long long *looks) {
+    const uint32_t len = e->len;
+    /* Most characters fall outside most classes. */
+    if (high < e->value || low > e[len - 1].value) { ++*looks; return 0; }
+    if (len > CLASS_SHORT) return class_bisect(e, low, high, looks);
+    *looks += (len + 1) / 2;
+    /* The first entry that reaches `low` decides: the later ones start
+     * later. The last one reaches it. */
+    for (;; e++) {
+        const uint32_t start = e->value;
+        if (e[1].type == GB_CHAR_RNG_UPPER) e++;
+        if (e->value >= low) return start <= high;
+    }
+}
+
+/* 1 when the class at e matches code point cp. */
+static int match_char(const GbElem *e, uint32_t cp, long long *looks) {
+    if (e->type == GB_CHAR_ANY) { ++*looks; return 1; }
+    return class_lists(e, cp, cp, looks) == (e->type == GB_CHAR);
 }
 
 /* 1 when some completion of a partial UTF-8 character (bits `value`,
- * n_remain continuation bytes still to come) could match the class at e. */
-static int match_partial(const GbElem *e, uint32_t value, int n_remain) {
-    int positive = e->type == GB_CHAR || e->type == GB_CHAR_ANY;
+ * n_remain continuation bytes still to come) could match the class at e;
+ * for [^...], when the class lists none of the completions. */
+static int match_partial(const GbElem *e, uint32_t value, int n_remain, long long *looks) {
     if (n_remain < 0 || (n_remain == 1 && value < 2)) return 0;
+    if (e->type == GB_CHAR_ANY) { ++*looks; return 1; }
     uint32_t low = value << (n_remain * 6);
     uint32_t high = low | ((1u << (n_remain * 6)) - 1);
     if (low == 0) low = n_remain == 2 ? 1u << 11 : n_remain == 3 ? 1u << 16 : low;
-    do {
-        if (e[1].type == GB_CHAR_RNG_UPPER) {
-            if (e->value <= high && low <= e[1].value) return positive;
-            e += 2;
-        } else if (e->type == GB_CHAR_ANY) {
-            return 1;
-        } else {
-            if (low <= e->value && e->value <= high) return positive;
-            e += 1;
-        }
-    } while (e->type == GB_CHAR_ALT);
-    return !positive;
+    return class_lists(e, low, high, looks) == (e->type == GB_CHAR);
 }
 
 /* ── Stack sets ─────────────────────────────────────────────────────────── */
@@ -395,15 +430,18 @@ static int32_t compute_step(GbnfState *st, int32_t from, uint32_t cp) {
     const GbElem *E = st->g->elems;
     step_begin(st);
     const GbSet *s = &st->sets[from];
+    long long looks = 0;
     for (uint32_t k = 0; k < s->n; k++) {
         uint32_t node = st->set_pool[s->off + k];
         if (node == 0) continue;
-        const GbElem *after;
-        if (!match_char(&E[st->nodes[node].elem], cp, &after)) continue;
+        const GbElem *top = &E[st->nodes[node].elem], *after = top + top->len;
+        if (!match_char(top, cp, &looks)) continue;
         int32_t ns = (int32_t)st->nodes[node].parent;
         if (!is_end_of_seq(after)) ns = push_node(st, (uint32_t)ns, (uint32_t)(after - E));
         if (ns < 0 || advance(st, (uint32_t)ns) < 0) return ST_FAIL;
     }
+    st->looks += looks;
+    if (st->looks > GBNF_MAX_LOOKS) return set_fail(st, "grammar needs too much work per token");
     return intern_out(st);
 }
 
@@ -452,14 +490,21 @@ static int32_t step_cp(GbnfState *st, int32_t from, uint32_t cp) {
 }
 
 /* 1 when some stack of the state could take a completion of the partial
- * character. */
-static int partial_ok(const GbnfState *st, int32_t state, uint32_t value, int n_remain) {
+ * character, else 0; -1 when the call has looked at too much. */
+static int partial_ok(GbnfState *st, int32_t state, uint32_t value, int n_remain) {
     const GbSet *s = &st->sets[state];
-    for (uint32_t k = 0; k < s->n; k++) {
+    long long looks = 0;
+    int hit = 0;
+    for (uint32_t k = 0; k < s->n && !hit; k++) {
         uint32_t node = st->set_pool[s->off + k];
-        if (node && match_partial(&st->g->elems[st->nodes[node].elem], value, n_remain)) return 1;
+        hit = node && match_partial(&st->g->elems[st->nodes[node].elem], value, n_remain, &looks);
     }
-    return 0;
+    st->looks += looks;
+    if (st->looks > GBNF_MAX_LOOKS) {
+        set_fail(st, "grammar needs too much work per token");
+        return -1;
+    }
+    return hit;
 }
 
 /* One byte: (state, partial, n_remain) -> the next. Returns 1 accepted,
@@ -747,7 +792,7 @@ static int run_bytes(GbnfState *st, const char *bytes, size_t n, ByteState *bs) 
 int gbnf_state_test(GbnfState *st, const char *bytes, size_t n) {
     pf_wait(st);
     if (st->failed || compact(st) < 0) return -1;
-    st->work = 0;
+    call_begin(st);
     ByteState bs;
     return run_bytes(st, bytes, n, &bs);
 }
@@ -755,7 +800,7 @@ int gbnf_state_test(GbnfState *st, const char *bytes, size_t n) {
 int gbnf_state_accept(GbnfState *st, const char *bytes, size_t n) {
     pf_wait(st);
     if (st->failed || compact(st) < 0) return -1;
-    st->work = 0;
+    call_begin(st);
     ByteState bs;
     int rc = run_bytes(st, bytes, n, &bs);
     if (rc <= 0) return -1;
@@ -922,7 +967,7 @@ int gbnf_state_allowed(GbnfState *st, const TnVocabTrie *vt, unsigned char *allo
 /* The mask at the current position, on the calling thread. */
 static int mask_now(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed) {
     if (st->failed || compact(st) < 0) return -1;
-    st->work = 0;
+    call_begin(st);
     /* Between characters the walk starts from the state that keys the
      * cache, so its transitions are shared by every state it serves. */
     int32_t from = st->cur;
@@ -944,6 +989,11 @@ static int mask_now(GbnfState *st, const TnVocabTrie *vt, unsigned char *allowed
     if (w.failed) return -1;
     if (st->n_remain == 0) mask_to_cache(st, from, vt, allowed);
     return 0;
+}
+
+unsigned long long gbnf_state_work(const GbnfState *st) {
+    pf_wait(st);
+    return st->work_done + call_work(st);
 }
 
 unsigned long long gbnf_state_walks(const GbnfState *st) {

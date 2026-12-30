@@ -10,7 +10,8 @@ runs, not in a copy of it. Every harness builds two ways:
   base clang and Fedora's clang ship it).
 - `make test` (gcc or clang) builds `build/tests/fuzz/fuzz_<target>`, a
   replay binary: a `main()` (fuzz_main.h) that runs every file of
-  `corpus/<target>/` once under ASan and UBSan. This is the regression
+  `corpus/<target>/` once under ASan and UBSan, and fails when one takes
+  over 10 s of CPU (a campaign's `-timeout=10`). This is the regression
   test once a campaign is over: each crash a campaign finds is minimized
   into the corpus as `crash-<what>`, beside its fix.
 
