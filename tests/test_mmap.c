@@ -2,6 +2,8 @@
 #include "memory/mapped_file.h"
 #include "core/platform.h"
 #include "kv_cache/kv_strategy.h"
+#include "core/src_tensor.h"
+#include "quant/gguf_write.h"
 #include <string.h>
 #include <stdint.h>
 #if TN_POSIX
@@ -253,6 +255,19 @@ static int read_once(const char *path) {
     return 0;
 }
 
+/* A GGUF of one tensor, for src_model_open. */
+static int write_tiny_gguf(const char *path) {
+    GgufWriter w;
+    const uint64_t dim[1] = { 8 };
+    const float v[8] = { 0 };
+    if (gw_init(&w, path) != 0) return -1;
+    gw_kv_str(&w, "general.architecture", "llama");
+    gw_tensor(&w, "a", 1, dim, GGUF_TYPE_F32, 0);
+    gw_begin(&w);
+    gw_tensor_data(&w, v, sizeof(v));
+    return gw_finish(&w);
+}
+
 /* The open keeps a file's pages that are already in memory in the free
  * count. They are inactive, which FreeBSD's count holds, and the open's
  * WILLNEED advice activates every one (the page daemon frees an inactive
@@ -298,38 +313,51 @@ static void open_keeps_free_count_child(void) {
     TEST_ASSERT_EQ(mapped_file_held_bytes(), hr, "held: the read-in changes nothing held");
     /* The page daemon makes an idle process's active pages inactive in
      * time (DONTNEED does it at once): the kernel's count then holds them
-     * beside the held bytes, until the next open of a file the size of a
-     * model counts the mappings already read in again. A small file's
-     * open (an adapter) does not pay that walk. */
-    const char *e = tn_test_tmp("tn_test_hints_m.bin");
-    TEST_ASSERT(write_file(e, 4096) == 0, "held: a one-page file written");
+     * beside the held bytes, until a model is opened, which counts the
+     * mappings already read in again. No other open pays that walk, however
+     * large its file: a server opens its vision file at every image. */
+    const char *e = tn_test_tmp("tn_test_hints_m.bin"), *g = tn_test_tmp("tn_test_hints_n.gguf");
+    TEST_ASSERT(write_file(e, 64 << 20) == 0 && write_tiny_gguf(g) == 0,
+                "held: a 64 MiB file and a small model written");
     const long long g0 = (long long)tn_get_free_ram();
     (void)posix_madvise((void *)(uintptr_t)ma.data, n, POSIX_MADV_DONTNEED);
     const long long g1 = (long long)tn_get_free_ram();
     MappedFile me;
-    TEST_ASSERT(mapped_file_open(&me, e) == TN_OK, "held: the one-page file mapped");
+    TEST_ASSERT(mapped_file_open(&me, e) == TN_OK, "held: the 64 MiB file mapped");
     const long long g2 = (long long)tn_get_free_ram();
-    mapped_file_close(&me);
-    TEST_ASSERT(write_file(e, 64 << 20) == 0 && mapped_file_open(&me, e) == TN_OK,
-                "held: a 64 MiB file written and mapped");
+    SrcModel *model = NULL;
+    TEST_ASSERT(src_model_open(&model, g) == TN_OK, "held: the small model opened");
     const long long g3 = (long long)tn_get_free_ram();
-    printf("  free memory across DONTNEED on the held file: %+lld MiB; across a small open: "
-           "%+lld MiB; across a 64 MiB one: %+lld MiB\n", (g1 - g0) / (1 << 20),
+    printf("  free memory across DONTNEED on the held file: %+lld MiB; across a 64 MiB file's "
+           "open: %+lld MiB; across a small model's: %+lld MiB\n", (g1 - g0) / (1 << 20),
            (g2 - g1) / (1 << 20), (g3 - g2) / (1 << 20));
     if (g1 - g0 < (long long)(n / 2)) {
         printf("  (skipped: DONTNEED puts nothing back in the free count here)\n");
     } else {
-        TEST_ASSERT(g1 - g2 < (long long)(n / 4), "held: a small file's open counts nothing again");
+        TEST_ASSERT(g1 - g2 < (long long)(n / 4), "held: a plain open counts nothing again");
         TEST_ASSERT(g2 - g3 > (long long)(n / 2),
-                    "held: a model-sized open counts an earlier mapping again");
+                    "held: a model's open counts an earlier mapping again");
     }
+    src_model_close(model);
     mapped_file_close(&me);
     TEST_ASSERT_EQ(mapped_file_held_bytes(), hr,
                    "held: and the earlier mapping holds what it held");
     remove(e);
+    remove(g);
+    /* A second mapping of the file finds the same pages: held once, and
+     * still held when the first mapping is closed before it. */
+    MappedFile m2;
+    TEST_ASSERT(mapped_file_open(&m2, a) == TN_OK, "held: the first file mapped twice");
+    TEST_ASSERT_EQ(mapped_file_held_bytes(), hr, "held: a file mapped twice is held once");
+    mapped_file_release((const char *)m2.data + (4 << 20), 1 << 20);
+    const long long h2 = mapped_file_held_bytes();
+    TEST_ASSERT(h2 < hr && h2 >= hr - (1 << 20), "held: a release through either mapping counts");
+    mapped_file_close(&ma);
+    TEST_ASSERT_EQ(mapped_file_held_bytes(), h2, "held: the other mapping holds the file's pages");
+    ma = m2;
     MappedFile mb;
     TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "held: a second file mapped");
-    const long long hb = mapped_file_held_bytes() - hr;
+    const long long hb = mapped_file_held_bytes() - h2;
     TEST_ASSERT(hb > (long long)(n - n / 8) && hb <= (long long)n,
                 "held: a second mapping holds its own pages");
     mapped_file_close(&ma);

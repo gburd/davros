@@ -156,6 +156,21 @@ long long mapped_file_held_bytes(void);
 #endif
 
 /**
+ * Counts the held bytes (mapped_file_held_bytes) of the mappings already
+ * read in again and makes their pages active: the page daemon makes an idle
+ * server's pages inactive in time, and the free count then has them twice.
+ * NB: call it once for a model, before anything is sized for it from the
+ * free memory (src_model_open does), and on no request's path: it walks
+ * every model in memory (0.2 s for 7.7 GiB) and holds up opens and closes
+ * meanwhile. FreeBSD only; nothing to do elsewhere. Any thread.
+ */
+#if defined(__FreeBSD__)
+void mapped_file_recount_held(void);
+#else
+static inline void mapped_file_recount_held(void) {}
+#endif
+
+/**
  * Call once per forward pass (the MoE FFN does, at its first MoE layer).
  * While hints are off, 64 or more major page faults (getrusage ru_majflt:
  * pages read from disk) in each of two passes in a row turn them on for

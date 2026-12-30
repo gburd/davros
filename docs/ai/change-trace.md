@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: FreeBSD: the model loader asks for the recount of held pages (row 4-81)
+
+- Every open of a file of 64 MiB or more counted the pages of every model already in memory again
+  (`held_recount`), so that a model loaded later is sized right. A server opens its vision file at
+  each image request: beside a 7.7 GiB model that added 0.15 s to every one. A split model paid
+  it once a file.
+- `include/memory/mapped_file.h` `mapped_file_recount_held()` (an inline no-op off FreeBSD):
+  `src/core/src_model.c` `src_model_open()` calls it once, after all of a model's files are open.
+  Nothing else asks; `HELD_RECOUNT_MIN` is gone. A model under 64 MiB loaded at run time now asks
+  too. `served_model.c` opens a draft to read its size, which is one more recount (0.2 s) a load.
+- `src/memory/mapped_file.c` `held_twin()`: a file mapped twice (`--fit-measure`, `--fit-calib`) was
+  held twice, and the free count was over by the file's size. It is held once, by device, inode and
+  size; the mapping left open keeps what the closed one counted.
+- Measured, FreeBSD 15.2, c7i.4xlarge, beside Qwen2.5-7B Q8_0, before and after: an image request
+  0.231-0.242 s and 0.090-0.100 s (master 0.082-0.083 s; the rest is the vision file's own count);
+  opening a 26-file model of 1.8 GiB 6.0 s and 0.27 s; a 1736 MiB file mapped twice held as 3472
+  and 1736 MiB.
+- Tests: `tests/test_mmap.c` `open_keeps_free_count_child`: a 64 MiB file's open counts nothing
+  again, a small model's does; a file mapped twice, a release through it, the first close.
+
 ### 2026-12-30: an engine process in its exit is not ended (row 2-66)
 
 - What: `parent_keep()` (`src/api/engine_child.c`, Linux only) asks `engine_child_status_keep()`,

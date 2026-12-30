@@ -503,6 +503,9 @@ TernaryError src_model_open(SrcModel **out, const char *path) {
         src_model_close(m);
         return e;
     }
+    /* The caller sizes this model from the free memory next. Once for all
+     * of its files, which wait for the read-in and are not counted again. */
+    mapped_file_recount_held();
     *out = m;
     return TN_OK;
 }

@@ -353,6 +353,7 @@ static void pend_measure(const char *buf, size_t len) {
 
 #if defined(__FreeBSD__)
 #include <sys/mman.h>
+#include <sys/stat.h>
 /* The bytes of the mapped files that this process's opens took out of the
  * kernel's free count. A file's pages left in memory by an earlier run are
  * inactive, and when start-up's writes take free memory under the page
@@ -367,21 +368,24 @@ static void pend_measure(const char *buf, size_t len) {
  * idle server's active pages inactive again in time, and then they are in
  * the kernel's count too: a model loaded later was sized from a count over
  * by the first model's size (a 7.7 GiB model, a second model loaded after
- * it: 48% more KV positions than fit). So each later open of a file of
- * HELD_RECOUNT_MIN bytes or more advises and counts the mappings already
- * read in again (held_recount), before the new model is sized. mincore()
- * reports
- * them under either value of vm.mincore_mapped: 1 (the default) answers
+ * it: 48% more KV positions than fit). So the model loader has the
+ * mappings already read in advised and counted again before it sizes a
+ * model (mapped_file_recount_held). A file mapped twice has its pages in
+ * memory once: its first mapping counts them, and the next one takes the
+ * count over when that one is closed. mincore() reports the pages in
+ * memory under either value of vm.mincore_mapped: 1 (the default) answers
  * for this process's page table, which the advice has just filled; 0 for
  * any page of the file in memory, and the advice made all of those active.
  * Under g_pend_mu. */
 typedef struct {
     const char    *base;    /* NULL: a free entry */
     size_t         size;
-    unsigned char *pages;   /* a chunk's pages in memory when last counted; NULL: being counted */
+    dev_t          dev;     /* the file, with ino */
+    ino_t          ino;
+    unsigned char *pages;   /* a chunk's pages in memory when last counted; NULL: being counted,
+                             * or another mapping of the file counts them */
     long long      bytes;   /* their sum */
 } Held;
-#define HELD_RECOUNT_MIN ((size_t)64 << 20)
 static Held *g_held;
 static int g_held_cap;
 static atomic_llong g_held_bytes;
@@ -395,6 +399,19 @@ static Held *held_find(uintptr_t lo, uintptr_t hi) {
         if (b && lo >= b && lo < b + g_held[i].size && hi <= b + g_held[i].size) return &g_held[i];
     }
     return NULL;
+}
+
+/* Another mapping of m's file, the one that counts its pages if one does;
+ * NULL: none. Under g_pend_mu. */
+static Held *held_twin(const Held *m) {
+    Held *twin = NULL;
+    for (int i = 0; i < g_held_cap; i++) {
+        Held *t = &g_held[i];
+        if (t == m || !t->base || t->dev != m->dev || t->ino != m->ino || t->size != m->size)
+            continue;
+        if (!twin || t->pages) twin = t;
+    }
+    return twin;
 }
 
 /* Gives the advice for [base, base + size) and counts its pages in memory
@@ -418,13 +435,12 @@ static long long held_walk(const char *base, size_t size, unsigned char *pages, 
     return bytes;
 }
 
-/* Advises and counts again every mapping that has been read in: its pages
- * in memory are active again and held is what they are now, whatever the
- * page daemon did since. Not a mapping still waiting for the read-in (its
- * open counted it; start-up is sizing). Under g_pend_mu throughout, so no
- * close unmaps one meanwhile (0.3 to 0.9 s for 7.7 GiB, once a later
- * model's load). */
-static void held_recount(size_t pg) {
+/* A mapping still waiting for the read-in is left out: its open counted it
+ * and start-up is sizing. Under g_pend_mu throughout, so no close unmaps
+ * one meanwhile (0.2 to 0.9 s for 7.7 GiB). */
+void mapped_file_recount_held(void) {
+    const long spg = sysconf(_SC_PAGESIZE);
+    const size_t pg = spg > 0 ? (size_t)spg : 4096;
     pthread_mutex_lock(&g_pend_mu);
     for (int k = 0; k < g_held_cap; k++) {
         Held *h = &g_held[k];
@@ -439,23 +455,17 @@ static void held_recount(size_t pg) {
 }
 
 /* Gives the advice for a mapping just made pending and records what it
- * holds, after counting the earlier mappings again (held_recount). NB: no
+ * holds; a file another mapping counts already is not counted twice. NB: no
  * advice is given without memory for the record or where mincore() does
  * not answer (asked for the first page before the advice): the open is
  * then as it was, the pages stay inactive and in the count.
  * DAVROS_TEST_MINCORE_FAIL makes it fail, in tests. */
-static void held_add(const char *base, size_t size) {
+static void held_add(const char *base, size_t size, const struct stat *sb) {
     const long spg = sysconf(_SC_PAGESIZE);
     const size_t pg = spg > 0 ? (size_t)spg : 4096;
     const char *fail = getenv("DAVROS_TEST_MINCORE_FAIL");
     char vec[4096];
     if ((fail && *fail) || mincore(base, pg < size ? pg : size, vec) != 0) return;
-    /* Only a model's file is sized against the count once it is open: an
-     * adapter or a control vector is not, and its load would pay the walk
-     * of every model before it (0.7 s beside a 7.7 GiB model).
-     * shortcut: a model file under 64 MiB loaded at run time is sized
-     * without the recount, ask for it from the model loader if that bites. */
-    if (size >= HELD_RECOUNT_MIN) held_recount(pg);
     unsigned char *pages = (unsigned char *)calloc(size / PEND_CHUNK + 1, 1);
     if (!pages) return;
     pthread_mutex_lock(&g_pend_mu);
@@ -471,28 +481,32 @@ static void held_add(const char *base, size_t size) {
         }
     }
     const int ok = i < g_held_cap;
-    if (ok) g_held[i] = (Held){ base, size, NULL, 0 };   /* no map yet: being counted */
+    if (ok) g_held[i] = (Held){ base, size, sb->st_dev, sb->st_ino, NULL, 0 };   /* no map yet */
+    const int counted = ok && held_twin(&g_held[i]);
     pthread_mutex_unlock(&g_pend_mu);
-    if (!ok) { free(pages); return; }
+    if (!ok || counted) { free(pages); return; }
 
     /* The advice and the walk run with the mutex released, as a read-in
      * does: nothing else knows this mapping until the open returns. */
     const long long bytes = held_walk(base, size, pages, pg);
     pthread_mutex_lock(&g_pend_mu);
-    g_held[i] = (Held){ base, size, pages, bytes };
+    g_held[i].pages = pages;
+    g_held[i].bytes = bytes;
     atomic_fetch_add(&g_held_bytes, bytes);
     pthread_mutex_unlock(&g_pend_mu);
 }
 
 /* The whole chunks inside [lo, hi) were released: their pages are no
- * longer held (the chunks pend_skip marks). */
+ * longer held (the chunks pend_skip marks), whichever mapping of the file
+ * counts them. */
 static void held_skip(uintptr_t lo, uintptr_t hi) {
     const long spg = sysconf(_SC_PAGESIZE);
     const long long pg = spg > 0 ? (long long)spg : 4096;
     pthread_mutex_lock(&g_pend_mu);
-    Held *h = held_find(lo, hi);
+    Held *m = held_find(lo, hi);
+    Held *h = m && !m->pages ? held_twin(m) : m;
     if (h && h->pages) {
-        const uintptr_t b = (uintptr_t)h->base;
+        const uintptr_t b = (uintptr_t)m->base;
         long long gone = 0;
         size_t c = (lo - b + PEND_CHUNK - 1) / PEND_CHUNK;
         for (; (c + 1) * PEND_CHUNK <= hi - b; c++) {
@@ -505,13 +519,20 @@ static void held_skip(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_unlock(&g_pend_mu);
 }
 
-/* The mapping at base is closed: nothing of it is held. */
+/* The mapping at base is closed: nothing of it is held, unless another
+ * mapping of the file is open, which counts its pages from here on. */
 static void held_remove(const void *base) {
     pthread_mutex_lock(&g_pend_mu);
     Held *h = held_find((uintptr_t)base, (uintptr_t)base);
     if (h && h->base == (const char *)base) {
-        atomic_fetch_sub(&g_held_bytes, h->bytes);
-        free(h->pages);
+        Held *twin = h->pages ? held_twin(h) : NULL;
+        if (twin) {
+            twin->pages = h->pages;
+            twin->bytes = h->bytes;
+        } else {
+            atomic_fetch_sub(&g_held_bytes, h->bytes);
+            free(h->pages);
+        }
         memset(h, 0, sizeof(*h));
     }
     pthread_mutex_unlock(&g_pend_mu);
@@ -686,7 +707,7 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path) {
     if (g_populate && !populated && fits && pend_add(data, file_size)) populated = pending = 1;
 #endif
 #if defined(__FreeBSD__)
-    if (pending) held_add((const char *)data, file_size);
+    if (pending) held_add((const char *)data, file_size, &sb);
 #endif
     hints_note_mapping(fits, populated);
 

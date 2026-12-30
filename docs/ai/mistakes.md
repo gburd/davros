@@ -5,6 +5,16 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-30.
 
+### 2026-12-30: A walk of every model was hung on "a large file is opened", and a request opens one (row 4-81)
+
+- The recount of held pages belongs to a model's load. It was put into the file open behind a size
+  limit, on the reading that only models are that large. A vision file is too, and the server opens
+  it at every image request; a split model is many such files. The legs measured model and adapter
+  loads, and no leg sent an image.
+- Lesson: work that belongs to an event is asked for where that event happens, not inferred from a
+  property of an argument lower down. Before a shared helper gets slower, list its callers and mark
+  the ones on a request's path.
+
 ### 2026-12-30: objects were compared on x86 only, and RISC-V got a fence per block (row 1-139)
 
 - 70af1b8dc made the CPU record's flag an acquire load: a `mov` on x86, a fence on RISC-V.
