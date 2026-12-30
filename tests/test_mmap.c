@@ -253,12 +253,15 @@ static int read_once(const char *path) {
     return 0;
 }
 
-/* The open leaves a file's pages that are already in memory where they
- * are. FreeBSD's free count holds them (they are inactive), and WILLNEED
- * advice activates every one: given at the open, start-up would size the KV
- * cache as if the file's size were gone from the host. The second file
- * shows what that advice costs here; where it costs nothing the count
- * shows nothing. */
+/* The open keeps a file's pages that are already in memory in the free
+ * count. They are inactive, which FreeBSD's count holds, and the open's
+ * WILLNEED advice activates every one (the page daemon frees an inactive
+ * page nobody has touched): without the held bytes the count has back,
+ * start-up would size the KV cache as if the file's size were gone from
+ * the host. The second file shows what the advice alone costs here; where
+ * it costs nothing the count shows nothing. Then what is held: the file's
+ * pages in memory, less a released range, each mapping its own, nothing
+ * after the close, and nothing when mincore() gives no answer. */
 static void open_keeps_free_count_child(void) {
     const char *a = tn_test_tmp("tn_test_hints_j.bin"), *b = tn_test_tmp("tn_test_hints_k.bin");
     const size_t n = 32 << 20;
@@ -283,9 +286,72 @@ static void open_keeps_free_count_child(void) {
                     "count: the open leaves the file's pages in the free count");
     if (p != MAP_FAILED) munmap(p, n);
     if (fd >= 0) close(fd);
+    const long long ha = mapped_file_held_bytes();
+    printf("  held after the open: %lld of %zu bytes\n", ha, n);
+    TEST_ASSERT(ha > (long long)(n - n / 8) && ha <= (long long)n,
+                "held: the open holds the file's pages that were in memory");
+    TEST_ASSERT(f1 - f0 < (long long)(n / 2), "held: and the count has them once, not twice");
+    mapped_file_release((const char *)ma.data + (1 << 20), 1 << 20);
+    const long long hr = mapped_file_held_bytes();
+    TEST_ASSERT(hr < ha && hr >= ha - (1 << 20), "held: a released range is no longer held");
+    mapped_file_read_in();
+    TEST_ASSERT_EQ(mapped_file_held_bytes(), hr, "held: the read-in changes nothing held");
+    /* The page daemon makes an idle process's active pages inactive in
+     * time (DONTNEED does it at once): the kernel's count then holds them
+     * beside the held bytes, until the next open of a file the size of a
+     * model counts the mappings already read in again. A small file's
+     * open (an adapter) does not pay that walk. */
+    const char *e = tn_test_tmp("tn_test_hints_m.bin");
+    TEST_ASSERT(write_file(e, 4096) == 0, "held: a one-page file written");
+    const long long g0 = (long long)tn_get_free_ram();
+    (void)posix_madvise((void *)(uintptr_t)ma.data, n, POSIX_MADV_DONTNEED);
+    const long long g1 = (long long)tn_get_free_ram();
+    MappedFile me;
+    TEST_ASSERT(mapped_file_open(&me, e) == TN_OK, "held: the one-page file mapped");
+    const long long g2 = (long long)tn_get_free_ram();
+    mapped_file_close(&me);
+    TEST_ASSERT(write_file(e, 64 << 20) == 0 && mapped_file_open(&me, e) == TN_OK,
+                "held: a 64 MiB file written and mapped");
+    const long long g3 = (long long)tn_get_free_ram();
+    printf("  free memory across DONTNEED on the held file: %+lld MiB; across a small open: "
+           "%+lld MiB; across a 64 MiB one: %+lld MiB\n", (g1 - g0) / (1 << 20),
+           (g2 - g1) / (1 << 20), (g3 - g2) / (1 << 20));
+    if (g1 - g0 < (long long)(n / 2)) {
+        printf("  (skipped: DONTNEED puts nothing back in the free count here)\n");
+    } else {
+        TEST_ASSERT(g1 - g2 < (long long)(n / 4), "held: a small file's open counts nothing again");
+        TEST_ASSERT(g2 - g3 > (long long)(n / 2),
+                    "held: a model-sized open counts an earlier mapping again");
+    }
+    mapped_file_close(&me);
+    TEST_ASSERT_EQ(mapped_file_held_bytes(), hr,
+                   "held: and the earlier mapping holds what it held");
+    remove(e);
+    MappedFile mb;
+    TEST_ASSERT(mapped_file_open(&mb, b) == TN_OK, "held: a second file mapped");
+    const long long hb = mapped_file_held_bytes() - hr;
+    TEST_ASSERT(hb > (long long)(n - n / 8) && hb <= (long long)n,
+                "held: a second mapping holds its own pages");
+    mapped_file_close(&ma);
+    TEST_ASSERT_EQ(mapped_file_held_bytes(), hb, "held: a closed mapping holds nothing");
+    mapped_file_close(&mb);
+    TEST_ASSERT_EQ(mapped_file_held_bytes(), 0LL, "held: nothing once both are closed");
+    /* No answer from mincore(): no advice either, so a third file's pages
+     * stay where they were, in the count, and nothing is held. */
+    const char *c = tn_test_tmp("tn_test_hints_l.bin");
+    TEST_ASSERT(write_file(c, n) == 0 && read_once(c) == 0, "held: a third file read once");
+    setenv("DAVROS_TEST_MINCORE_FAIL", "1", 1);
+    const long long f3 = (long long)tn_get_free_ram();
+    TEST_ASSERT(mapped_file_open(&ma, c) == TN_OK, "held: mapped with mincore() failing");
+    const long long f4 = (long long)tn_get_free_ram();
+    unsetenv("DAVROS_TEST_MINCORE_FAIL");
+    TEST_ASSERT_EQ(mapped_file_held_bytes(), 0LL, "held: no answer from mincore(): nothing held");
+    if (f1 - f2 >= (long long)(n / 2))
+        TEST_ASSERT(f3 - f4 < (long long)(n / 2), "held: and no advice: the count keeps the file");
     mapped_file_close(&ma);
     remove(a);
     remove(b);
+    remove(c);
 }
 #endif
 

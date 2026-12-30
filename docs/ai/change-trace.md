@@ -4,6 +4,48 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: FreeBSD: a restart no longer reads the model again or sizes a 512-token pool (4-81)
+
+- Cause, measured on FreeBSD 15.2 (c7i.4xlarge, Qwen2.5-7B Q8_0, `--parallel 4`): start-up writes
+  the 2079 MiB F32 token table 0.02 s after exec (row 4-86), with about 1 GiB free the page daemon
+  frees 1.8 to 2.6 GiB, and it frees inactive pages nobody has referenced: the model's own, when
+  the earlier server was killed. If it finds them referenced it activates them instead, and they
+  leave free + inactive + laundry: the sizer then took the mapped term off a count that no longer
+  held it (a 512-token pool after a clean stop).
+- `src/memory/mapped_file.c` (FreeBSD only): the open of a mapping left for the read-in gives
+  `POSIX_MADV_WILLNEED` (the pages in memory become active; nothing is read from disk) and keeps,
+  a byte per 64 KiB chunk, how many of its pages were in memory (`held_add`, one `mincore()` pass);
+  `mapped_file_release` takes a released chunk's pages off (`held_skip`), the close all of them
+  (`held_remove`). `mapped_file_held_bytes()` is the sum. No answer from `mincore()`: no advice,
+  nothing held, the open as before (`DAVROS_TEST_MINCORE_FAIL`).
+- The page daemon makes an idle server's active pages inactive again (in the kernel's count and
+  still held: a model loaded later got 48% more KV than fits), so each later open of 64 MiB or
+  more (a model; not an adapter) advises and counts every mapping already read in again
+  (`held_recount`): held is what is in memory now.
+- `src/kv_cache/kv_strategy.c`: `tn_get_host_free_ram()` adds the held bytes to FreeBSD's count
+  and `kv_mapped_cap()` to what the count can hold, so every caller sees the model's bytes once.
+- Tests: `tests/test_mmap.c` `open_keeps_free_count_child` (held after the open, after a release,
+  after the read-in, a second mapping, after each close, with `mincore()` failing);
+  `tests/test_kv_cache.c` `test_strategy_mapped_term_cap` (the cap with held bytes).
+- Linux, Windows, illumos and macOS compile none of it (Linux: 424 objects and the binary the
+  same as master's with gcc 13 and clang 18).
+- Measured, FreeBSD 15.2, Qwen2.5-7B Q8_0 (7723 MiB), `--parallel 4`, about 1 GiB free at exec;
+  starts that read the file again of the starts run, seconds to ready, pool in tokens:
+
+  | the earlier server, then | master | with the change |
+  |---|---|---|
+  | killed; a file read since | 6 of 6, 57.8-58.7 s, 46912-50288 | 0 of 10, 2.1-3.3 s, 46976-48768 |
+  | none; a referenced file | 6 of 6, 57.2-57.5 s, 51712-52464 | 0 of 10, 2.8-3.0 s, 51632-52544 |
+  | stopped cleanly | 0 of 4, 2.8-2.9 s, 512 | 0 of 4, 3.1-3.2 s, 46608-47376 |
+  | none; an unreferenced file | 0 of 6, 2.5-2.6 s, 51824-52592 | 0 of 6, 2.7-2.8 s, 51552-52256 |
+
+  The last two rows are master and the change by turns in one leg; in the first two master ran
+  9 hours before the change on the same instance. A first run (nothing in memory) reads the file
+  once either way (56 s; the probe build). The open's advice and page walk cost 0.1 to 0.4 s of
+  the ready time where the file was already in memory. With 1.7 GiB more of other files in
+  memory the loader takes the 16-row form in both trees (6.9 GB of copies): master still reads
+  the file again (6 of 6, 63-67 s), the change does not (0 of 6, 10.1-10.5 s).
+
 ### 2026-12-30: a forced stop names the KV checkpoints it did not write (row 2-65, part a)
 
 - `src/kv_cache/kvstore.c` `kvstore_fini()`: one WARN line, `[kv-disk] checkpoints waiting for the

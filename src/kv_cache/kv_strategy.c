@@ -258,7 +258,10 @@ tn_i64 tn_get_host_free_ram(void) {
   /* FreeBSD has no /proc/meminfo and no _SC_AVPHYS_PAGES, so the fallback
    * below reported all of RAM as free (2026-11-25, FreeBSD 15.1: 8356000
    * pages, 34 GB). Free, inactive and laundry pages are what the kernel
-   * hands to a new allocation, as MemAvailable counts. */
+   * hands to a new allocation, as MemAvailable counts. The mapped files'
+   * pages that their open made active are in none of the three and are
+   * added back (mapped_file_held_bytes): every caller takes the model's
+   * mapped bytes off this count as if they were in it. */
   {
     static const char *const names[3] = { "vm.stats.vm.v_free_count", "vm.stats.vm.v_inactive_count",
                                           "vm.stats.vm.v_laundry_count" };
@@ -270,7 +273,8 @@ tn_i64 tn_get_host_free_ram(void) {
       if (sysctlbyname(names[i], &v, &len, NULL, 0) == 0) { pages_avail += (tn_i64)v; got++; }
     }
     long page_size = sysconf(_SC_PAGESIZE);
-    if (got > 0 && page_size > 0) return pages_avail * (tn_i64)page_size;
+    if (got > 0 && page_size > 0)
+      return pages_avail * (tn_i64)page_size + (tn_i64)mapped_file_held_bytes();
   }
 #endif
 #if defined(__APPLE__)
@@ -573,8 +577,9 @@ static tn_i64 pending_mapped(void) {
 }
 
 /* What FreeBSD's count can hold of the mapped weights: its inactive and
- * laundry pages, and the bytes of the files still to be read in that were
- * not in memory (the read-in takes those from free pages). A file's
+ * laundry pages, the bytes the open made active and the count has back
+ * (mapped_file_held_bytes), and the bytes of the files still to be read in
+ * that were not in memory (the read-in takes those from free pages). A file's
  * ACTIVE pages are in no part of the count, so taking them off it again
  * cuts the context for nothing: after a checksum of the file, or any
  * read(2) of it, a 7723 MiB model in an 11230 MiB room got 11583 and 12804
@@ -599,6 +604,9 @@ tn_i64 kv_mapped_cap(void) {
       held = ((tn_i64)v[0] + (tn_i64)v[1]) * (tn_i64)sysconf(_SC_PAGESIZE);
 #endif
   }
+#if defined(__FreeBSD__)
+  if (held >= 0) held += (tn_i64)mapped_file_held_bytes();
+#endif
   /* No answer for the waiting files: no cap, the whole term comes off. */
   const tn_i64 absent = held < 0 ? -1 : (tn_i64)mapped_file_absent_bytes();
   if (held >= 0 && absent < 0) {

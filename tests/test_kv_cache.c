@@ -1212,9 +1212,10 @@ static void test_strategy_mapped_term_cap(void) {
    * memory (its pages dropped): the read-in will take its bytes from free
    * pages, so they come off though nothing of it is inactive. In memory
    * (read through a mapping that is gone): nothing is absent, and only
-   * what the count holds comes off. In memory with kern.proc.vmmap
-   * failing (a jail, a hardened sysctl): no answer, no cap, the whole
-   * term. */
+   * what the count holds comes off: the open made the file's pages
+   * active and holds them, and the count has them back
+   * (mapped_file_held_bytes). In memory with kern.proc.vmmap failing (a
+   * jail, a hardened sysctl): no answer, no cap, the whole term. */
   const size_t n = 64 << 20;
   const tn_i64 X = 2 * ((tn_i64)n + others);
   const tn_i64 X_share = (tn_i64)((double)X * (double)KV_DEFAULT_RAM_FRACTION);
@@ -1246,11 +1247,15 @@ static void test_strategy_mapped_term_cap(void) {
                      1, "FreeBSD: no answer from kern.proc.vmmap is said once, on stderr");
       TEST_ASSERT(g_cap[0] == -1 && g_cap[1] == -1, "FreeBSD: no answer: no cap");
     }
-    const tn_i64 off = st == 2 ? (tn_i64)n : (tn_i64)absent;
+    const tn_i64 held = (tn_i64)mapped_file_held_bytes();
+    if (st == 0) TEST_ASSERT(held < (tn_i64)n / 8, "FreeBSD: a file out of memory: nothing held");
+    else TEST_ASSERT(held > (tn_i64)(n - n / 8), "FreeBSD: a file in memory is held by its open");
+    const tn_i64 both = absent + held < (tn_i64)n ? absent + held : (tn_i64)n;
+    const tn_i64 off = st == 2 ? (tn_i64)n : both;
     TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, X, (tn_i64)n),
                    (long long)((X - off - others) / per),
                    st == 2 ? "FreeBSD: no answer from kern.proc.vmmap: the whole term comes off"
-                           : "FreeBSD: the absent bytes come off though nothing is inactive");
+                           : "FreeBSD: the absent and the held bytes come off, nothing inactive");
     /* A megabyte the loader gave back is not read in: it is not absent. */
     mapped_file_release((const char *)mf.data + (1 << 20), 1 << 20);
     if (st == 0 && absent == (long long)n)
@@ -1260,7 +1265,7 @@ static void test_strategy_mapped_term_cap(void) {
     TEST_ASSERT_EQ((long long)mapped_file_absent_bytes(), 0LL,
                    "FreeBSD: nothing is absent once the read-in has run");
     TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&q7, NULL, X, (tn_i64)n),
-                   (long long)((X - others) / per),
+                   (long long)((X - (tn_i64)mapped_file_held_bytes() - others) / per),
                    "FreeBSD: after the read-in only what the count holds comes off");
     mapped_file_close(&mf);
     remove(path);
