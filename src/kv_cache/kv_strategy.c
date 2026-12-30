@@ -171,6 +171,13 @@ tn_i64 tn_cgroup_mem_room(const char *root, const char *rel) {
 }
 
 #if TN_WIN32
+/* The system's commit is every process's, unlike a job's limit: what
+ * davros leaves of it for the others. A server that took it to within 502
+ * MiB had another process's 1 GiB refused (2026-12-30, Windows Server 2022,
+ * no job, 6 of 6). Fixed by the host's commit limit and not a share of
+ * what is left, which each model loaded later would cut further. */
+#define KV_WIN_SYSTEM_KEEP ((unsigned long long)2 << 30)
+
 /* The commit Windows still lets the process take: every allocation there
  * is charged against a commit limit at the call, touched or not, and fails
  * past it, whatever memory is available. The least of the system's
@@ -180,8 +187,10 @@ tn_i64 tn_cgroup_mem_room(const char *root, const char *rel) {
  * succeeded, to 1 part in 513 (the page tables), on Windows Server 2022
  * (2026-12-29). From a job nested in another the query answers for the
  * inner job alone, so an outer job's limit is not seen (measured the same
- * day). -1 when the system's figure cannot be read, and 1 when nothing is
- * left: callers read 0 as an unknown count or as no limit. */
+ * day). The system's is taken less KV_WIN_SYSTEM_KEEP, or a sixteenth of
+ * the commit limit where that is less. -1 when the system's figure cannot
+ * be read, and 1 when nothing is left: callers read 0 as an unknown count
+ * or as no limit. */
 static tn_i64 win_commit_left(void) {
   MEMORYSTATUSEX ms;
   PROCESS_MEMORY_COUNTERS_EX pc;
@@ -191,7 +200,9 @@ static tn_i64 win_commit_left(void) {
   if (!GlobalMemoryStatusEx(&ms)) return -1;
   /* Unsigned: "no limit" is a limit of SIZE_MAX (2026-12-30: a negative one
    * in a tn_i64, which left a 512-token KV pool). */
-  unsigned long long room = ms.ullAvailPageFile;
+  unsigned long long keep = ms.ullTotalPageFile / 16;
+  if (keep > KV_WIN_SYSTEM_KEEP) keep = KV_WIN_SYSTEM_KEEP;
+  unsigned long long room = ms.ullAvailPageFile > keep ? ms.ullAvailPageFile - keep : 0;
   if (QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &li, sizeof(li), NULL)) {
     const DWORD flags = li.BasicLimitInformation.LimitFlags;
     if ((flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY) &&

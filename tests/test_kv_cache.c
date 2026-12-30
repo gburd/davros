@@ -18,6 +18,7 @@
 #include "kv_cache/sliding_window.h"
 #include "memory/aligned_alloc.h"
 #include "memory/mapped_file.h"
+#include "memory/safe_alloc.h"
 #include "speculative/spec_scratch.h"
 #include "test_harness.h"
 
@@ -611,15 +612,6 @@ static int count_is_available(void) {
   return h1 == h2 && f == h1;
 }
 
-/* Whether the commit left is 64 MiB or more above the available memory:
- * the count is still the available memory with that much committed. */
-static int commit_past_available(void) {
-  void *p = VirtualAlloc(NULL, (SIZE_T)64 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-  const int yes = p && count_is_available();
-  if (p) VirtualFree(p, 0, MEM_RELEASE);
-  return yes;
-}
-
 /* What the free count falls by while 256 MiB are committed and not
  * touched; -1 when they cannot be committed. */
 static tn_i64 untouched_commit_takes(void) {
@@ -722,12 +714,16 @@ static void test_win_commit_room(void) {
   MEMORYSTATUSEX ms;
   ms.dwLength = sizeof(ms);
   GlobalMemoryStatusEx(&ms);
-  tn_i64 host = (tn_i64)ms.ullAvailPhys, spare = (tn_i64)ms.ullAvailPageFile - host;
+  /* What is left to other processes: 2 GiB, or a sixteenth of the limit. */
+  tn_i64 keep = (tn_i64)(ms.ullTotalPageFile / 16);
+  if (keep > 2048 * mb) keep = 2048 * mb;
+  tn_i64 host = (tn_i64)ms.ullAvailPhys, spare = (tn_i64)ms.ullAvailPageFile - keep - host;
   if (spare > 1024 * mb) {
     TEST_ASSERT(count_is_available(),
                 "Windows: without a limit the count is the available memory, to the byte");
   } else {
-    printf("  (skipped: the system's commit left is within 1 GiB of the available memory)\n");
+    printf("  (skipped: the system's commit left, less what others keep, is within 1 GiB of the "
+           "available memory)\n");
   }
   void *p = NULL;
   if (spare > -2048 * mb) {
@@ -740,6 +736,12 @@ static void test_win_commit_room(void) {
   const tn_i64 fs = tn_get_free_ram();
   host = tn_get_host_free_ram();
   TEST_ASSERT(fs < host - 1024 * mb, "Windows: the system's available commit bounds the count");
+  GlobalMemoryStatusEx(&ms);
+  const tn_i64 kept = (tn_i64)ms.ullAvailPageFile - fs;
+  TEST_ASSERT(kept > keep - 256 * mb && kept < keep + 256 * mb,
+              "Windows: 2 GiB of the system's commit is left to other processes");
+  TEST_ASSERT(!tn_alloc_too_large((size_t)(fs + 512 * mb), 1),
+              "Windows: what is left to others does not refuse a buffer davros must have");
   if (p) VirtualFree(p, 0, MEM_RELEASE);
 }
 #endif
@@ -1137,14 +1139,6 @@ static void test_strategy_count_drops_mapped(void) {
   const tn_i64 X = 2 * ((tn_i64)n + others);
   const tn_i64 share = (tn_i64)((double)X * (double)KV_DEFAULT_RAM_FRACTION);
   const tn_i64 after = X - others < share ? X - others : share;
-#if defined(_WIN32)
-  /* Where the commit left is under the available memory (a job's limit, a
-   * host with no page file), the memory past it holds the file
-   * (test_win_commit_room). */
-  if (!commit_past_available())
-    printf("  (skipped: the commit left is under the available memory)\n");
-  else
-#endif
   TEST_ASSERT_EQ((long long)kv_strategy_budget_tokens_w(&small, NULL, X, 0),
                  (long long)((X - (tn_i64)n - others) / per_small),
                  "Windows, illumos: the bytes still to read in come off the room");

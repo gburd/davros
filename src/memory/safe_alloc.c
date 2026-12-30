@@ -28,7 +28,9 @@ int tn_alloc_too_large(size_t count, size_t elem_size) {
     long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGESIZE);
     if (pages > 0 && psz > 0) total = (tn_i64)pages * (tn_i64)psz;
 #endif
-    if (total <= 0) total = tn_get_free_ram();
+    /* Windows: not the commit left, of which tn_get_free_ram() leaves some
+     * for other processes; past the commit the allocation fails itself. */
+    if (total <= 0) total = tn_get_host_free_ram();
     if (total <= 0) return 0;
     return bytes > (size_t)total;
 #endif

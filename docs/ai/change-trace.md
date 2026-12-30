@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: Windows: 2 GiB of the system's commit stays with the other processes (row 4-78)
+
+- The change below bounds the KV room by the commit left less 512 MiB, whoever owns that commit.
+  A job's limit is the process's own; the system's is everybody's. On Windows Server 2022 with no
+  job and 20000 or 12000 MiB of system commit left, a `--parallel 4` server on Qwen2.5-7B Q8_0 left
+  443 to 502 MiB, and another process that asked for 1024 MiB was refused, 6 of 6 (master, with
+  one slot, left 6 GiB or more).
+- `src/kv_cache/kv_strategy.c` `win_commit_left()`: `KV_WIN_SYSTEM_KEEP`, 2 GiB or a sixteenth of
+  the commit limit where that is less, comes off the system's figure before a job's limits are
+  compared. Fixed by the host's limit: a share of what is left would shrink at every model loaded
+  later. The 512 MiB reserve stays on top of it.
+- `src/memory/safe_alloc.c` `tn_alloc_too_large()` reads the available memory on Windows, as before
+  row 4-78: a buffer davros must have is not refused for what is left to others.
+- The cost: with the system's commit within about 8 GiB and one request at a time, the context is
+  shorter than master's.
+- Windows 11, no limit, 6 runs each, master / 649667fea / now: the 1.7B 24960-25024 / 24976-25024 /
+  25008-25024, the 7B 52384-52960 / 57456-57760 / 57344-57760; at 12 GiB 55104 as before.
+- Tests: `tests/test_kv_cache.c` `test_win_commit_room` reads what is left to others with the
+  system's commit taken down, and that a buffer above the count is not "too large"; one plant for
+  each fails its check. No Linux object changes (424 of 424 by md5).
+
 ### 2026-12-30: Windows: the host's memory sizes the KV cache, the commit left bounds it (row 4-78)
 
 - The first commit for row 4-78 gave the KV sizer one number, the lesser of the available memory
