@@ -274,7 +274,7 @@ if fixed:
 else:
     check(ld["running"] == 0 and ld["kv_used_tokens"] == 0,
           f"idle: no KV positions held (kv_used_tokens {ld['kv_used_tokens']})")
-    # The pool's size from /v1/config: /load's kv_budget_tokens is 0 under --isolate-engine.
+    # The pool's size from /v1/config, the document /load's kv_budget_tokens is checked against.
     pool = par["kv_budget_tokens"] or ld["kv_budget_tokens"]
     check(n_tok <= ld["kv_used_tokens_peak"] and
           (not pool or ld["kv_used_tokens_peak"] <= pool) and
