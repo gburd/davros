@@ -4,6 +4,38 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: the allocator's table of mappings past 64 entries, freed by two threads (row 1-136)
+
+- `tests/test_startup_paths.c`: `test_aligned_calloc_table()`. 200 rounds of 65 zeroed buffers
+  alive at once (64 of 1 MiB, then one of 64 MiB, which off Linux is the entry that grows the
+  table of mappings past its first 64), each read as zero at both ends, the 65th's resident
+  cost measured; then two threads free them at the same moment, the second half by a second
+  thread. The last round's buffers are written first, so off Linux the frees must give the
+  memory back. Where the resident size cannot be read (macOS) it prints "skipped" for the
+  cost and the frees and still runs the rest.
+- `Makefile`: test_startup_paths joins TSAN_TESTS. A free without the table's lock is seen
+  there, not under ASan.
+- Why: review w9-floorrv found no test that frees a mapping from a second thread or holds
+  more than 64 (row 3-168's table). Shown on FreeBSD 15.2 (clang 21.1.8), plants in
+  src/memory/aligned_alloc.c in a copy, never committed, 6 runs each. Master's test (55
+  checks) fails under none of the first four:
+
+  | plant | master's test | this test (59 checks) |
+  |---|---|---|
+  | the table per thread | 0 of 6 fail | 6 of 6: ASan bad-free in tn_aligned_free |
+  | a full table refuses (no growth) | 0 of 6 | 6 of 6: "the 65th ... costs nothing until written" |
+  | the growth drops the old entries | 0 of 6 | 6 of 6: ASan bad-free |
+  | found but not unmapped | 6 of 6 (1 check) | 6 of 6 (2 checks) |
+  | lazy_free() without the lock | 0 of 6 | ASan: 1 of 6; TSan: 5 data-race reports, rc 2 |
+
+- Not covered, as the row lists them: test_kv_cache gives the allocator no coverage (it passes
+  under every plant of the review); test_server_procs does not see a mapping that is never
+  unmapped; its model checks print "skipped" without models/smollm2-q8_0.gguf.
+- Counts: FreeBSD 55 -> 59 (ASan and TSan, 0 reports), Linux 58 -> 61 (clang 18 and gcc 13,
+  ASan 6 of 6 each, TSan 6 of 6 each, 0 reports, 0 warnings).
+- Affected: tests/test_startup_paths.c, Makefile. Evidence: /scratch/davros/w9-flaky3/ev/first/
+  (a4.out, a5.out, tq.out, ts.out, cT.out).
+
 ### 2026-12-29: test_cu_model's sliding-blocks byte check without F16 copies (row 5-351)
 
 - `tests/test_cu_model.c` `paged_swa()`: both parts (`cu_model_create_paged`, then

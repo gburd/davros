@@ -6,7 +6,8 @@
  *  - core/text_file: size limit is inclusive, empty and missing files fail;
  *  - tn_aligned_calloc: large (lazily zeroed) buffers read back as zero even
  *    when the allocator hands back dirty memory, at odd sizes/alignments, and
- *    cost no resident memory until they are written;
+ *    cost no resident memory until they are written; 65 of them at once
+ *    (the table of mappings off Linux grows past 64), freed by two threads;
  *  - tn_mem_commit / mapped_file_release keep contents, and a release drops
  *    the pages from the resident set; run_state_kv_reserve
  *    commits rows once without touching cached K/V;
@@ -30,6 +31,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -164,6 +167,71 @@ static void test_aligned_calloc_lazy(void) {
 #endif
 }
 
+/* Off Linux a zeroed buffer of 1 MiB or more is a mapping of its own, in a
+ * table that starts at 64 entries and that any thread may free from.
+ * TABLE_BUFS at once: the last, a large one, is past the table's first
+ * size and still costs nothing until it is written. Two threads then free
+ * them at the same moment, round after round: in one round the two are
+ * seldom inside the table together. */
+#define TABLE_BUFS 65
+#define TABLE_ROUNDS 200
+#define TABLE_SMALL ((size_t)1 << 20)
+#define TABLE_LARGE ((size_t)64 << 20)
+
+typedef struct { unsigned char **p; int from, to; } TableFree;
+static atomic_int g_table_go;
+
+static void *table_free(void *arg) {
+    TableFree *f = (TableFree *)arg;
+    while (!atomic_load(&g_table_go)) { }
+    for (int i = f->from; i < f->to; i++) tn_aligned_free(f->p[i]);
+    return NULL;
+}
+
+static void test_aligned_calloc_table(void) {
+    const int rss = tn_test_rss_kib() >= 0;
+    unsigned char *p[TABLE_BUFS];
+    int got = 1, zero = 1, lazy = 1, two = 1;
+    long back = 0;   /* KiB the last round's frees gave back */
+    for (int r = 0; r < TABLE_ROUNDS && got && two; r++) {
+        long r0 = 0;
+        for (int i = 0; i < TABLE_BUFS; i++) {
+            const size_t n = i == TABLE_BUFS - 1 ? TABLE_LARGE : TABLE_SMALL;
+            if (n == TABLE_LARGE) r0 = tn_test_rss_kib();
+            p[i] = (unsigned char *)tn_aligned_calloc(n, 1, 64);
+            if (!p[i]) { got = 0; continue; }
+            if (p[i][0] || p[i][n - 1]) zero = 0;
+            if (n == TABLE_LARGE && tn_test_rss_kib() - r0 >= (long)(n / 1024 / 2)) lazy = 0;
+        }
+        /* The last round's buffers are written: freeing them must show. */
+        const int last = r == TABLE_ROUNDS - 1 && got;
+        for (int i = 0; last && i < TABLE_BUFS; i++)
+            memset(p[i], 1, i == TABLE_BUFS - 1 ? TABLE_LARGE : TABLE_SMALL);
+        const long written = last ? tn_test_rss_kib() : 0;
+        atomic_store(&g_table_go, 0);
+        TableFree f = { p, TABLE_BUFS / 2, TABLE_BUFS };
+        pthread_t th;
+        two = pthread_create(&th, NULL, table_free, &f) == 0;
+        atomic_store(&g_table_go, 1);
+        for (int i = 0; i < (two ? f.from : TABLE_BUFS); i++) tn_aligned_free(p[i]);
+        if (two) pthread_join(th, NULL);
+        if (last) back = written - tn_test_rss_kib();
+    }
+    TEST_ASSERT(got && two, "65 zeroed buffers at once, freed by two threads, round after round");
+    TEST_ASSERT(zero, "each of the 65 reads as zero");
+    if (!rss) {
+        printf("  (no resident size on this platform) the 65th's cost and the frees: skipped\n");
+        return;
+    }
+    TEST_ASSERT(lazy, "the 65th, past the table's first size, costs nothing until written");
+#if !defined(__linux__)
+    /* As test_aligned_calloc_lazy: on Linux the blocks are the heap's. */
+    const size_t total = (TABLE_BUFS - 1) * TABLE_SMALL + TABLE_LARGE;
+    TEST_ASSERT(back > (long)(total / 1024 / 2), "two threads' frees give the memory back");
+#else
+    (void)back;
+#endif
+}
 
 static void test_commit_and_release(void) {
     size_t n = 64 * 4096 + 77;
@@ -409,6 +477,7 @@ int main(void) {
     RUN_TEST(test_text_file);
     RUN_TEST(test_aligned_calloc_zero);
     RUN_TEST(test_aligned_calloc_lazy);
+    RUN_TEST(test_aligned_calloc_table);
     RUN_TEST(test_commit_and_release);
     RUN_TEST(test_release_drops_rss);
     RUN_TEST(test_kv_reserve);
