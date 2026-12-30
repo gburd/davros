@@ -30,9 +30,12 @@
  *     being written leaves the checkpoint it extends readable; a 'D' not
  *     from the writer frees nothing; a pending write counts as held.
  *   - a put built in pieces loads back whole, a cancelled one is not
- *     counted, and a written put's buffer serves the next put.
+ *     counted, and a written put's buffer serves the next put;
+ *   - a store whose server was cut short names, in one WARN line, the
+ *     writes it had prepared whose file is not on disk.
  */
 #include "test_harness.h"
+#include "core/log.h"
 #include "kv_cache/kv_disk.h"
 #include "kv_cache/kvstore.h"
 #include "runtime/xtc_rt.h"
@@ -54,6 +57,7 @@
 #include <string.h>
 #include <time.h>
 #if TN_WIN32
+#include <io.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -1975,6 +1979,79 @@ static void test_put_pieces(void) {
     clear_dir();
 }
 
+/* Runs kvstore_fini(k) with stderr sent to a temporary file and returns how
+ * often `needle` stands in what the log printed there (-1: no temporary
+ * file), with the last line that holds it in line. */
+static int fini_stderr_count(KvStore *k, const char *needle, char *line, size_t cap) {
+    static char buf[4096];
+    FILE *t = tmpfile();
+    if (!t) return -1;
+    davros_log_flush();   /* what earlier tests logged goes to the real stderr */
+    fflush(stderr);
+#if TN_WIN32
+    const int saved = _dup(2);
+    _dup2(_fileno(t), 2);
+#else
+    const int saved = dup(2);
+    dup2(fileno(t), 2);
+#endif
+    kvstore_fini(k);
+    davros_log_flush();
+#if TN_WIN32
+    _dup2(saved, 2);
+    _close(saved);
+#else
+    dup2(saved, 2);
+    close(saved);
+#endif
+    rewind(t);
+    const size_t n = fread(buf, 1, sizeof(buf) - 1, t);
+    fclose(t);
+    buf[n] = '\0';
+    int hits = 0;
+    for (const char *q = buf; (q = strstr(q, needle)) != NULL; q += strlen(needle)) {
+        snprintf(line, cap, "%s", q);
+        hits++;
+    }
+    return hits;
+}
+
+/* A stop that cut the store's server short (row 2-65): the index it left
+ * open still lists the writes it had prepared, and kvstore_fini() names
+ * the ones whose file is not on disk in one WARN line. A write that landed
+ * with no finish is not one of them, and a store with no index left (its
+ * server ended by itself) prints nothing. */
+static void test_stop_unwritten(void) {
+    clear_dir();
+    KvDiskModel m = model(7);
+    KvStore k;
+    kvstore_init(&k, g_dir, 1 << 20, &m, 1);
+    TEST_ASSERT(kv_disk_open(&k.disk, g_dir, 1 << 20, &m) == 0, "the index a cut server leaves");
+    fill(11, 64);
+    RunState s = state(g_k, g_v);
+    int ta[64], tb[64];
+    for (int i = 0; i < 64; i++) { ta[i] = 100 + i; tb[i] = 300 + i; }
+    float *kv = (float *)malloc(64 * kv_disk_bytes_per_pos(&m));
+    kv_disk_gather(&m, &s, 0, 64, kv);
+    KvDiskCkpt a = { ta, 64, kv, KV_DISK_COLD, 0, 0 }, b = { tb, 64, kv, KV_DISK_COLD, 0, 0 };
+    KvDiskWrite wa, wb;
+    TEST_ASSERT(kv_disk_put_prepare(k.disk, &a, 1, &wa) == 0 &&
+                kv_disk_put_prepare(k.disk, &b, 1, &wb) == 0, "two writes prepared");
+    TEST_ASSERT_EQ(kv_disk_unwritten(k.disk), 2, "neither file is on disk");
+    TEST_ASSERT_EQ(kv_disk_write(&wa, &a, 1), 0, "the first lands, with no finish");
+    TEST_ASSERT_EQ(kv_disk_unwritten(k.disk), 1, "a write that landed is not counted");
+    char line[256] = "";
+    TEST_ASSERT_EQ(fini_stderr_count(&k, "not written before the stop", line, sizeof(line)), 1,
+                   "one WARN line for the store that was cut");
+    TEST_ASSERT(strncmp(line, "not written before the stop: 1 (in ", 35) == 0,
+                "it names the one write that is not on disk");
+    kvstore_init(&k, g_dir, 1 << 20, &m, 1);
+    TEST_ASSERT_EQ(fini_stderr_count(&k, "not written before the stop", line, sizeof(line)), 0,
+                   "a store with no index left prints nothing");
+    free(kv);
+    clear_dir();
+}
+
 int main(void) {
     snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("kvdisk-XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("mkdtemp failed\n"); return 1; }
@@ -2002,6 +2079,7 @@ int main(void) {
     test_writer_killed();
     test_writer_protocol();
     test_put_pieces();
+    test_stop_unwritten();
     (void)xtc_fs_rmdir(g_dir);
     TEST_SUMMARY();
 }

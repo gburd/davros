@@ -1,8 +1,35 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-30: a forced stop names the KV checkpoints it did not write (row 2-65, part a)
+
+- `src/kv_cache/kvstore.c` `kvstore_fini()`: one WARN line, `[kv-disk] checkpoints waiting for the
+  disk and not written before the stop: N (in DIR); their conversations' caches will be
+  recomputed`, when N is above 0. The store's index is still open there only when its server was
+  ended without its terminate, which is how the app's forced stop ends it (measured: the server
+  proc is cancelled 30 s after the shutdown message and libxtc calls no terminate for it).
+- `src/kv_cache/kv_disk.c` `kv_disk_unwritten()`: of the index's prepared and unfinished writes
+  (`KvDiskPend`, which now keeps the file's final name), those whose file is not in the directory.
+  The count is taken from the directory, not from the server's `n_pending`: the write in flight
+  when the server is cancelled can still be renamed into place before the loop halts (6
+  conversations with 48-token replies on a disk of 7 s a checkpoint: the server's count was 2,
+  5 of 6 files were on disk, the line says 1).
+- Nothing else changes: the drain's length (30 s + 2 s), what is written and the store's
+  counters are as before. Whether a stop should wait longer for the store is row 2-65's part b.
+- Not covered, measured and left as they are: (1) under `--isolate-engine` the store lives in
+  the engine process, which the server ends by signal when its own drain runs out, so no line
+  can come from it (4 of 6 files and no line, 3 of 3); a stop that fits the drain writes
+  everything in both forms. (2) The engine's shutdown checkpoints (a conversation's reply
+  rows) that were never handed to the store, because the engine was cancelled in the same
+  stop while its shutdown pass waited on the store, are not in the count.
+- The `.tmp-` file such a stop can leave stays until it is an hour old
+  (`KV_DISK_TMP_AGE_S`); a start after that removes it and says so.
+- Test: `tests/test_kv_disk.c` `test_stop_unwritten()` (447 checks, 439 before): two prepared
+  writes, one landed without its finish: `kv_disk_unwritten()` 2 then 1, `kvstore_fini()`
+  prints the line once with 1, and a store with no index prints nothing.
 
 ### 2026-12-29: `make test-tsan` is green on an AVX-512 VNNI host (row 1-139)
 

@@ -92,6 +92,7 @@ typedef struct {
 typedef struct {
     const KvDiskCkpt *c;     /* borrowed: the caller keeps it until the finish */
     char     tmp[32];        /* its temp file's name (KvDiskWrite.tmp) */
+    char     name[32];       /* its file's name once written (KvDiskWrite.name) */
     uint64_t bytes;          /* its file's size */
 } KvDiskPend;
 
@@ -750,6 +751,7 @@ int kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWri
     pd->c = c;
     pd->bytes = bytes;
     snprintf(pd->tmp, sizeof(pd->tmp), "%s", w->tmp);
+    snprintf(pd->name, sizeof(pd->name), "%s", w->name);
     for (int i = 0; i < d->n; i++)   /* the same key: replaced by the rename */
         if (strcmp(d->e[i].name, w->name) == 0) {
             entry_free(&d->e[i]);
@@ -794,6 +796,17 @@ void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, in
         else i++;
     }
     evict_to_budget(d, ok ? w->name : NULL, now_s);
+}
+
+int kv_disk_unwritten(const KvDisk *d) {
+    int n = 0;
+    for (int i = 0; d && i < d->n_pend; i++) {
+        char path[1100];
+        entry_path(d, d->pend[i].name, path, sizeof(path));
+        xtc_fs_stat_t st = XTC_FS_STAT_INIT;
+        if (!path[0] || xtc_fs_stat(path, &st) != XTC_OK) n++;
+    }
+    return n;
 }
 
 void kv_disk_settle(KvDisk *d, int rescan, int64_t now_s) {

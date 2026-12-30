@@ -159,6 +159,10 @@ int  kv_disk_put_prepare(KvDisk *d, const KvDiskCkpt *c, int64_t now_s, KvDiskWr
 int  kv_disk_write(const KvDiskWrite *w, const KvDiskCkpt *c, int64_t now_s);
 void kv_disk_put_finish(KvDisk *d, const KvDiskWrite *w, const KvDiskCkpt *c, int ok,
                         int64_t now_s);
+/* The writes prepared and never finished whose file is not in the
+ * directory: what an index whose owner was cut short did not get onto the
+ * disk. A write that landed without its finish is not one of them. */
+int  kv_disk_unwritten(const KvDisk *d);
 /* Evicts the oldest, least hit checkpoints until the directory fits the
  * budget, as kv_disk_put_finish does after a write; rescan first when
  * rescan is nonzero (a file may have landed with no put_finish: a write

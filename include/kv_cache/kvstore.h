@@ -279,7 +279,10 @@ void kvstore_put_abort(KvStore *k, KvDiskCkpt *c);
 int  kvstore_events(KvStore *k, int block_size, KvPoolEventFn fn, void (*commit)(void *ud),
                     void *ud);
 
-/* After the app is gone: frees what the last incarnation left. */
+/* After the app is gone: frees what the last incarnation left. A server
+ * that was ended without its terminate (the app's forced stop) leaves its
+ * index: the writes it had prepared whose file is not on disk are named,
+ * by their number, in one WARN line. */
 void kvstore_fini(KvStore *k);
 
 #endif /* DAVROS_KV_CACHE_KVSTORE_H */

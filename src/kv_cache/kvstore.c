@@ -994,6 +994,13 @@ int kvstore_events(KvStore *k, int block_size, KvPoolEventFn fn, void (*commit)(
 
 void kvstore_fini(KvStore *k) {
     if (!k) return;
+    /* The index is still open only when the server was ended without its
+     * terminate, as the app's forced stop ends it: the writes it was still
+     * waiting for went with it. */
+    const int lost = kv_disk_unwritten(k->disk);
+    if (lost > 0)
+        DLOG_WARN("[kv-disk] checkpoints waiting for the disk and not written before the stop: "
+                  "{} (in {}); their conversations' caches will be recomputed", lost, k->dir);
     kv_disk_close(k->disk);
     k->disk = NULL;
     kv_records_free(k->events);
