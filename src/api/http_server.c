@@ -6553,6 +6553,9 @@ TernaryError api_engine_setup(ApiContext *ctx) {
     if (pe == TN_OK) pe = engines_plan(ctx);
     if (pe == TN_OK) {
         start_parallel(ctx);
+#if !defined(__linux__)
+        ctx->sized_pending = mapped_file_pending_bytes();
+#endif
         sh->capacity = ctx->parallel_slots > 0 ? ctx->parallel_slots : 1;
         pe = start_devices(ctx) != 0 ? TN_ERR_THREAD_CREATE : start_engines(ctx);
         if (pe == TN_OK) kv_events_setup(ctx);

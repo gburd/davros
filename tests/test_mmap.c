@@ -637,6 +637,61 @@ static long touch_faults_win(const void *p, size_t n) {
     return (long)(m1.PageFaultCount - m0.PageFaultCount);
 }
 
+/* As close_races_read_in_child, in this process: a close while another
+ * thread reads the mapping in waits for that read to stop, so no page is
+ * touched after the unmap (a fault here is a crash). Releases and opens
+ * and closes of another file go on meanwhile. It runs after
+ * test_mmap_resident_win, whose last mapping left the hints on. */
+#define RACE_ROUNDS_WIN 40
+static volatile LONG g_race_go_win;
+
+static DWORD WINAPI race_reader_win(LPVOID arg) {
+    (void)arg;
+    while (InterlockedCompareExchange(&g_race_go_win, 1, 1)) mapped_file_read_in();
+    return 0;
+}
+
+static void test_mmap_close_races_read_in_win(void) {
+    static char a[512], b[512];
+    snprintf(a, sizeof(a), "%s", tn_test_tmp("tn_test_race_a.bin"));
+    snprintf(b, sizeof(b), "%s", tn_test_tmp("tn_test_race_b.bin"));
+    const size_t n = 8 << 20;
+    static char block[1 << 16];
+    FILE *f = fopen(a, "wb"), *g = fopen(b, "wb");
+    int ok = f && g;
+    for (size_t o = 0; ok && o < n; o += sizeof(block))
+        ok = fwrite(block, 1, sizeof(block), f) == sizeof(block);
+    ok = ok && fwrite(block, 1, 4096, g) == 4096;
+    if (f) fclose(f);
+    if (g) fclose(g);
+    TEST_ASSERT(ok, "race: files written");
+    setenv("DAVROS_TEST_FREE_RAM", "1073741824", 1);
+    (void)InterlockedExchange(&g_race_go_win, 1);
+    HANDLE th = CreateThread(NULL, 0, race_reader_win, NULL, 0, NULL);
+    TEST_ASSERT(th != NULL, "race: reader started");
+    for (int r = 0; r < RACE_ROUNDS_WIN; r++) {
+        MappedFile ma, mb;
+        ok = ok && mapped_file_open(&ma, a) == TN_OK;
+        ok = ok && mapped_file_open(&mb, b) == TN_OK;
+        /* Releases all over the file, beside the reader's look at each chunk. */
+        for (size_t o = (size_t)(r % 2) << 16; ok && o + (1 << 16) <= n; o += 2 << 16)
+            mapped_file_release((const char *)ma.data + o, 1 << 16);
+        if (!ok) break;
+        mapped_file_close(&mb);
+        mapped_file_close(&ma);   /* while the reader may be inside ma */
+    }
+    (void)InterlockedExchange(&g_race_go_win, 0);
+    if (th) {
+        (void)WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+    }
+    TEST_ASSERT(ok, "race: 40 opens and closes beside a read-in");
+    TEST_ASSERT_EQ(mapped_file_pending_bytes(), 0LL, "race: nothing waits once all are closed");
+    unsetenv("DAVROS_TEST_FREE_RAM");
+    remove(a);
+    remove(b);
+}
+
 /* Windows has no fork: the cases of test_mmap_hints that fit one process, in
  * the order the state allows. As populated_child: a resident mapping's
  * pages are in the working set when the open returns, a lazy one's are
@@ -763,6 +818,7 @@ int main(void) {
 #endif
 #if TN_WIN32
     RUN_TEST(test_mmap_resident_win);   /* first, for the same reason */
+    RUN_TEST(test_mmap_close_races_read_in_win);
 #endif
     RUN_TEST(test_mmap_make_resident);
     RUN_TEST(test_mmap_roundtrip);

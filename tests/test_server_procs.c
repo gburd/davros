@@ -1057,8 +1057,17 @@ static void served_model_read_in_order(void) {
     TEST_ASSERT(mapped_file_hints_wanted(),
                 "its file is not read in before the primary's pools are sized");
 #endif
+#if !defined(__linux__)
+    const long long waiting = mapped_file_pending_bytes();
+#endif
     server_listen();
     TEST_ASSERT(!mapped_file_hints_wanted(), "start-up's read-in covers its file");
+#if !defined(__linux__)
+    /* Where that read-in sits: after the pools are sized, which the free
+     * count alone cannot show (FreeBSD's holds a file's pages read or not). */
+    TEST_ASSERT(waiting > 0 && CTX.sized_pending == waiting,
+                "the pools are sized before start-up's read-in");
+#endif
     spec.name = "t";
     TEST_ASSERT(model_registry_load(&CTX.models, "t", path, &spec, 0, why, sizeof(why)) ==
                 MODEL_REG_OK, "a second model loads while the server runs");

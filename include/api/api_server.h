@@ -313,6 +313,14 @@ typedef struct {
      * (--serve-model) leaves its files to that read-in; one loaded after
      * reads its own in (served_model_load). */
     int              startup_sized;
+#if !defined(__linux__)
+    /* The mapped bytes that still waited for that read-in when the pools
+     * had been sized (mapped_file_pending_bytes; Linux reads a file in at
+     * its open). Start-up's read-in comes after the sizing: read in first,
+     * the files' bytes are gone from Windows's and illumos's free counts
+     * and every pool is sized short by them. Tests read it. */
+    long long        sized_pending;
+#endif
     char            *models_dir;      /* --models-dir: loads by name read DIR/<name>.gguf */
     atomic_llong     models_kv_bytes; /* the loaded served models' host KV (served_model.c) */
     /* The primary's file and GGUF metadata (main.c; NULL for a Hugging

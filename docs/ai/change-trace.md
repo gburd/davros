@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: a test sees where start-up's read-in sits (row 1-132)
+
+- Off Linux the mapped files are read in after start-up has sized its pools (row 4-69). Moved
+  above the sizing, every test passed, and on Windows every server lost 12% of its KV pool.
+- `include/api/api_server.h`: `ApiContext.sized_pending` (off Linux only): the mapped bytes
+  still waiting for the read-in when `api_engine_setup()` has sized the pools, set right after
+  `start_parallel()` in `src/api/http_server.c`.
+- `tests/test_server_procs.c` `served_model_read_in_order`: after the server starts,
+  `sized_pending` is the file's bytes that waited before it. With the read-in moved above
+  `engines_plan()` (the reviewer's plant Q1) the check fails: FreeBSD 142/143.
+- `tests/test_mmap.c` `test_mmap_close_races_read_in_win`: the close-beside-a-read-in test, which
+  ran only where `fork()` exists, as a thread in the test process on Windows (40 rounds of open,
+  release and close beside a reader thread).
+- Both need `models/smollm2-q8_0.gguf` or neither test's model checks run: `test_server_procs`
+  prints `(no model at ...; set DAVROS_TEST_MODEL) skipped` and passes with fewer checks.
+
 ### 2026-12-29: FreeBSD: a restart no longer reads the model again or sizes a 512-token pool (4-81)
 
 - Cause, measured on FreeBSD 15.2 (c7i.4xlarge, Qwen2.5-7B Q8_0, `--parallel 4`): start-up writes
