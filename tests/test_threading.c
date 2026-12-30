@@ -37,7 +37,7 @@
  * races nobody, and tn_simd_init() fills the CPU's feature record, whose
  * first call the threads make here too.
  */
-enum { LAZY_THREADS = 4, LAZY_SWITCHES = 11 };
+enum { LAZY_THREADS = 4, LAZY_SWITCHES = 12 };
 typedef struct { long long v[LAZY_SWITCHES]; } LazyCalls;
 
 static void *lazy_first_calls(void *arg) {
@@ -53,6 +53,7 @@ static void *lazy_first_calls(void *arg) {
     c->v[8] = tn_step_timing_enabled();
     c->v[9] = tn_q8_0_i8mm_ok();
     c->v[10] = tn_cpu_features_detect()->avx2;
+    c->v[11] = tn_cpu_use_rvv();
     return NULL;
 }
 

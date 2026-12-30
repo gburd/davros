@@ -411,7 +411,20 @@ void tn_cpu_set_force_scalar(bool on) { g_force_scalar = on; }
 
 bool tn_cpu_force_scalar(void) { return g_force_scalar; }
 
-bool tn_cpu_use_rvv(void) { return tn_cpu_features_detect()->rvv && !tn_cpu_force_scalar(); }
+/* The K-quant row dots ask once a block (matmul_kq.c), so the CPU's answer is
+ * kept in a flag of its own: tn_cpu_features_detect()'s acquire load is a
+ * fence on RISC-V. Relaxed is enough, because the flag is the whole answer and
+ * guards no other data. The scalar choice is read at every call: a later
+ * tn_simd_init() may change it. */
+bool tn_cpu_use_rvv(void) {
+    static atomic_int rvv = -1;
+    int v = atomic_load_explicit(&rvv, memory_order_relaxed);
+    if (v < 0) {
+        v = tn_cpu_features_detect()->rvv;
+        atomic_store_explicit(&rvv, v, memory_order_relaxed);
+    }
+    return v && !tn_cpu_force_scalar();
+}
 
 void tn_cpu_features_report(const TnCpuFeatures *f) {
     printf("CPU Feature Detection:\n");

@@ -5,6 +5,12 @@
 > rework is found. Propagate durable lessons into `engineering-rules.md` and the tool adapters.
 > Last updated: 2026-12-30.
 
+### 2026-12-30: objects were compared on x86 only, and RISC-V got a fence per block (row 1-139)
+
+- 70af1b8dc made the CPU record's flag an acquire load: a `mov` on x86, a fence on RISC-V.
+- `tn_cpu_use_rvv()` took it once per Q2_K block, which cost a whole Q2_K model 0.6% on a Ky X1.
+- Lesson: disassemble a hot path's changed atomic on every architecture that compiles it.
+
 ### 2026-12-30: "The same as /v1/config" was tested in ten shapes, none of them a restart (row 3-173)
 
 - `/load`'s KV budget under `--isolate-engine` was taken from the engine process's first hello,

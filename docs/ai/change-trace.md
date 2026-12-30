@@ -4,6 +4,30 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: no fence per block in the RISC-V K-quant dots (row 1-139)
+
+- What: `tn_cpu_use_rvv()` (`src/math/cpu_features.c`) keeps the CPU's answer in its own
+  `atomic_int` (-1 = not asked yet), loads it relaxed and calls `tn_cpu_features_detect()` at -1
+  only. The flag is the whole answer and guards no other data, so relaxed is enough. The forced
+  scalar choice is still read at every call, since `tn_simd_init()` changes it.
+- Why: the first row 1-139 commit made the detect's flag an acquire load, which on RISC-V is a
+  load and a fence, and the Q2_K and Q5_K dots ask `tn_cpu_use_rvv()` once a block, the Q3_K and
+  Q6_K dots once a row. Its objects had been compared on x86 only, where the load is a `mov`.
+- Measured on rv (Ky X1, gcc 13.3), against master 9cb2e0c6c in the same runs. Q2_K block dot over
+  6 link orders: the stack before this commit +1.25%, slower in 6 of 6; with it -0.01% (master's
+  spread 0.09%). SmolLM2-1.7B Q2_K, 6 rounds, prompt / decode: before +0.63% / +0.64%, with it
+  +0.17% / +0.14%, A/A mean 0.11% / 0.02%, one A/A round up to 0.24% / 0.18%.
+- Not cleanly met: the change's intervals against master exclude 0 on both phases. A second run
+  gave +0.10% / +0.29%, and the same objects in reverse link order +0.13% / -0.02%, so link order
+  alone moves decode by about as much as what is left. The cause of the rest is not known.
+- Read: every other caller of `tn_cpu_features_detect()` runs once a matmul, at the first call or
+  at start-up on RISC-V and AArch64 (`tn_f16_row_dot()`, `tn_q8_0_i8mm_ok()`,
+  `kernel_copy_pick()`), so none of them changes.
+- The test: `test_lazy_switches_first_call_from_threads()` in `tests/test_threading.c` makes this
+  first call from its four threads too. With a plain `static int` in place of the atomic, `make
+  test-tsan TSAN_TESTS=test_threading` reports it with clang's and gcc's runtime (one report
+  each); as committed, 0. x86 release objects: `cpu_features.o` alone of 424 differs.
+
 ### 2026-12-30: /load's KV budget is the running engine process's after a restart (row 3-173)
 
 - `/load` read the budget from the stored hello, which is the first engine process's for as long
