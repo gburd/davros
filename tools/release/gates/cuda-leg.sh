@@ -41,7 +41,10 @@ if [ ! -f "$T4" ] && [ -f tools/mktiny_qwen4.py ] && [ -n "${GGUF_PY:-}" ]; then
   python3 tools/mktiny_qwen4.py "$T4" > /dev/null 2>&1 || echo "  mktiny_qwen4.py failed: Qwen4 parts skip"
 fi
 [ -f "$T4" ] && export DAVROS_TEST_QWEN4_MODEL=$T4
-for m in models/smollm2-q8_0.gguf models/smollm2.gguf models/smollm2-1.7b-q4_k_m.gguf; do
+# The last is a MoE file: test_cu_model reaches its MoE parts (the split, the GPU's expert cache)
+# only with one, and prints nothing for them on a dense model.
+for m in models/smollm2-q8_0.gguf models/smollm2.gguf models/smollm2-1.7b-q4_k_m.gguf \
+    models/Qwen3-0.9B-A0.6B.Q4_K_M.gguf; do
   [ -f "$m" ] || { echo "  test_cu_model $m: (no model) skipped"; continue; }
   echo "  test_cu_model $m: $(DAVROS_TEST_MODEL=$m timeout 1500 ./build/tests/test_cu_model 2>&1 |
       grep -E 'tests passed|FAIL' | tail -1)"

@@ -48,7 +48,10 @@ run() {
   printf '%s' "$r" | grep -qE ' 0 failed|(^|[^0-9])([0-9]+)/\2 (tests )?passed( ===)?$|^\(skipped|\) skipped' &&
     rm -f "$lg"
 }
-summ() { grep -cE 'tests passed' /tmp/matrix-$$.log | sed 's/^/  test binaries: /'; }
+# The count is of result lines ("tests passed"), one a binary that reports. A binary that skipped its
+# model checks still counts there, so the skips are named beside it: 0 on a host with the models.
+summ() { grep -cE 'tests passed' /tmp/matrix-$$.log | sed 's/^/  test binaries: /'
+         echo "  model-less skips: $(grep -cE '\(no model[^)]*\) skipped' /tmp/matrix-$$.log)"; }
 for cc in ${MATRIX_CCS:-gcc clang}; do
   cxx=$([ $cc = clang ] && echo clang++ || echo g++)
   make clean >/dev/null 2>&1
@@ -56,6 +59,18 @@ for cc in ${MATRIX_CCS:-gcc clang}; do
   step "$cc test" make test CC=$cc CXX=$cxx -j$J; summ
   step "$cc debug" make debug CC=$cc CXX=$cxx -j$J
 done
+# ThreadSanitizer over the Makefile's TSAN_TESTS, with clang and clang++ (the tests link with $(CXX):
+# with CC=clang alone that is g++, and the binary carries gcc's runtime). `setarch -R`: Ubuntu 24.04's
+# address-space randomisation is too wide for clang 18's runtime. The target fails on any report.
+# About 4 minutes on 16 cores. MATRIX_TSAN=0 skips it.
+if [ "${MATRIX_TSAN:-1}" = 1 ] && grep -q '^test-tsan:' Makefile; then
+  make clean >/dev/null 2>&1
+  step "clang test-tsan" setarch "$(uname -m)" -R make test-tsan CC=clang CXX=clang++ -j$J
+  echo "  test-tsan: $(grep -c '^=== Running .* under TSan' /tmp/matrix-$$.log) tests," \
+       "$(grep -c 'WARNING: ThreadSanitizer' /tmp/matrix-$$.log) ThreadSanitizer reports"
+else
+  echo "  clang test-tsan: skipped (MATRIX_TSAN=0, or a tree without the target)"
+fi
 make clean >/dev/null 2>&1
 step "gcc release (final)" make release CC=gcc -j$J
 ./davros --model models/smollm2.gguf --prompt "What is the capital of France?" --max-tokens 16 --temperature 0 --threads 1 --no-update-check 2>/dev/null | grep -q Paris && echo "PASS golden Paris" || echo "FAIL golden Paris"
