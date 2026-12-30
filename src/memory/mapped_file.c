@@ -268,7 +268,14 @@ static int pend_take(const char **base, size_t *size) {
  * *first is the first one not released and the result how many follow it
  * unreleased, PEND_RUN at most; 0 when none is left or a close waits for
  * the entry. */
+#if TN_WIN32
+/* 256 MiB: the read-in asks PrefetchVirtualMemory once a run, and one
+ * request a megabyte made a cold start of a 1.7 GiB file 0.4 s later. A
+ * close of the mapping waits for one run's read at most. */
+#define PEND_RUN 4096
+#else
 #define PEND_RUN 16
+#endif
 static size_t pend_run(int i, size_t c, size_t nc, size_t *first) {
     size_t run = 0;
     pthread_mutex_lock(&g_pend_mu);
@@ -282,6 +289,12 @@ static size_t pend_run(int i, size_t c, size_t nc, size_t *first) {
     *first = c;
     return run;
 }
+
+#if TN_WIN32
+static atomic_llong g_prefetches;
+
+long long mapped_file_prefetch_calls(void) { return atomic_load(&g_prefetches); }
+#endif
 
 long long mapped_file_pending_bytes(void) {
     long long sum = 0;
@@ -401,6 +414,7 @@ void mapped_file_read_in(void) {
 #if TN_WIN32
             WIN32_MEMORY_RANGE_ENTRY r = { (PVOID)(base + lo), hi - lo };
             (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+            atomic_fetch_add(&g_prefetches, 1);
 #endif
             for (size_t o = lo; o < hi; o += pg) sum += p[o];
         }
@@ -677,7 +691,7 @@ int mapped_file_make_resident(const void *p, size_t n) {
 }
 
 int mapped_file_release_drops(void) {
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun) || TN_WIN32
     return 1;
 #else
     return 0;
@@ -712,11 +726,23 @@ void mapped_file_release(const void *p, size_t n) {
     (void)msync((void *)lo, hi - lo, MS_INVALIDATE);
     pend_skip(lo, hi);
 #endif
+#elif TN_WIN32
+    /* A mapping not read in yet does not read the range in later, and the
+     * pages already read leave the working set: VirtualUnlock on pages that
+     * are not locked removes them from it (and then fails with
+     * ERROR_NOT_LOCKED, as documented). They stay in the system's file
+     * cache, counted as available, and read back the file's bytes. Partial
+     * pages at either end are kept. */
+    if (!p || !n) return;
+    const uintptr_t a = (uintptr_t)p;
+    const uintptr_t lo = (a + 4095) & ~(uintptr_t)4095, hi = (a + n) & ~(uintptr_t)4095;
+    pend_skip(a, a + n);
+    if (hi > lo) (void)VirtualUnlock((LPVOID)lo, hi - lo);
 #else
-    /* shortcut: macOS, OpenBSD, NetBSD and Windows keep the pages, as no host
-     * of ours runs them to measure the call that drops them without changing
-     * the bytes; measure it there before adding it. A mapping not read in
-     * yet does not read the range in later (the loader converted it). */
+    /* shortcut: macOS, OpenBSD and NetBSD keep the pages, as no host of ours
+     * runs them to measure the call that drops them without changing the
+     * bytes; measure it there before adding it. A mapping not read in yet
+     * does not read the range in later (the loader converted it). */
     if (p && n) pend_skip((uintptr_t)p, (uintptr_t)p + n);
 #endif
 }

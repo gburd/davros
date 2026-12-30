@@ -4,6 +4,37 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-29. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-29: Windows: a released range leaves the working set (row 4-76)
+
+- `src/memory/mapped_file.c`, `_WIN32` branches: `mapped_file_release()` calls `VirtualUnlock`
+  on the whole pages of the range. On pages that are not locked the call removes them from
+  the working set (and fails with ERROR_NOT_LOCKED, as documented); they stay in the file
+  cache and read back the file's bytes. `mapped_file_release_drops()` is 1 on Windows again,
+  so the loader's KV rule (`ex8_kv_ok`'s `freed`) counts the sources as given back.
+- N2: the read-in's run is 256 MiB on Windows (`PEND_RUN` 4096; 1 MiB before), one
+  `PrefetchVirtualMemory` a run. `mapped_file_prefetch_calls()` counts them for the test.
+- N4: the comment that no host had measured the call is gone; macOS, OpenBSD and NetBSD keep
+  the `shortcut:`.
+- The row's baseline moved: "1618 MiB against master's 1347" was before row 3-168. Today
+  the tree before row 4-69 peaks at 1347 MiB and the head at 850 (zeroed buffers are
+  committed, not touched). So the change is measured against the head (EC2 Windows Server
+  2022, clang-cl, load + 256 tokens, 3 rounds by turns): TinyMixtral Q4_K_M 850 to 551 MiB,
+  SmolLM2-1.7B Q4_K_M 2335 to 1615; SmolLM2-1.7B Q8_0 2334 = 2334 (no repacked form of Q8_0
+  exists on Windows: `R16_ON` needs `!_WIN32`, so the row's "one Q8_0" model has nothing to
+  release). bench_pp 512/64 by turns: within the head's own spread on all three.
+- N5: `--parallel 64` on TinyMixtral: pool 752608 / 755376 / 758176 at the head, 759632 /
+  763248 / 765504 with the change: +7000 to +7900 tokens, the pool's private bytes up by
+  165 / 185 / 172 MiB, against 179 MiB for 60% of the 299 MiB of source pages that left the
+  working set (853 to 554 MiB). The copies' own share stays off the pool, as `ex8_kv_ok()`
+  predicts. (The commit message's "294 MiB" is a slip for 299.)
+- Not resolved: N2's 0.4 s on a cold start. On the EC2 volume (gp3) one tree's cold load of
+  the 1.7 GiB file spreads 7.7 to 13.5 s; warm loads are equal (1.11 to 1.17 s).
+- Tests: `test_release_drops_rss` runs on Windows (working set 13008 to 4816 KiB for an 8 MiB
+  range) and asserts `mapped_file_release_drops()`; `test_mmap_resident_win` asserts one
+  prefetch request for a 4 MiB mapping. Three plants, each failing its own assertion.
+- Areas: `src/memory/mapped_file.c`, `include/memory/mapped_file.h`, `src/core/gguf_loader.c`
+  (two comments), `tests/test_startup_paths.c`, `tests/test_mmap.c`, `CHANGELOG.md`.
+
 ### 2026-12-29: Windows: the free count is bounded by the commit left (row 4-78)
 
 - Measured first (EC2 Windows Server 2022, 32 GiB; a probe that commits by bisection): the

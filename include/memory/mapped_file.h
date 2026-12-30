@@ -25,14 +25,21 @@ TernaryError mapped_file_open(MappedFile *mf, const char *path);
  * have been converted into an engine-owned buffer (I2_S repack, embedding
  * conversion). The mapping stays valid — a later read refaults from the file —
  * so this only lowers RSS (the file is mapped with MAP_POPULATE). Partial pages
- * at either end are kept. Linux, FreeBSD and illumos; elsewhere (Windows,
- * macOS) the pages stay until the system trims them, and the call only
- * keeps a later mapped_file_read_in from reading the range in.
+ * at either end are kept. Linux, FreeBSD, illumos and Windows (where the
+ * pages leave the working set and stay in the system's file cache);
+ * elsewhere (macOS) the pages stay until the system trims them, and the
+ * call only keeps a later mapped_file_read_in from reading the range in.
  */
 void mapped_file_release(const void *p, size_t n);
 
 /** Whether mapped_file_release gives the pages back here (the list above). */
 int mapped_file_release_drops(void);
+
+#if defined(_WIN32)
+/** The prefetch requests mapped_file_read_in() has made: one for each run
+ * of chunks that were not released, 256 MiB at most (tests). */
+long long mapped_file_prefetch_calls(void);
+#endif
 
 /**
  * The unit in which the OS reads a populated mapping's pages back after an

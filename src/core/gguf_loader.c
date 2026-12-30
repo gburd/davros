@@ -598,8 +598,8 @@ static int ex8_kv_ok(const GGUFWeightStore *s, long long room, double need, doub
  * CPU's layers as the 16-row form (weights_gguf_r16_realize): gate, up and
  * down of a layer that is all Q4_K and repackable, or nothing of it. Each
  * slab's file pages are dropped as its copy is made, so the resident set
- * holds one slab twice at most. Where the release keeps the pages (Windows,
- * macOS: mapped_file_release_drops) the process holds the slabs' file
+ * holds one slab twice at most. Where the release keeps the pages (macOS:
+ * mapped_file_release_drops) the process holds the slabs' file
  * pages and the copies until the system trims the file's, and the KV rule
  * is told that nothing is given back. Returns the slabs repacked. */
 static int ex8_realize(GGUFWeightStore *s, int l0, int l1, long long room) {
@@ -705,8 +705,8 @@ int weights_gguf_r16_realize(GGUFWeightStore *s, int l0, int l1) {
 /* The Q4_K x8 form, at the end of the load (2026-12-06, row 5-149): each
  * repacked projection's file pages are dropped as its copy is made, so
  * the resident set is the file's other tensors plus the copies, never
- * both (on Windows and macOS both, until the system trims the file's
- * pages: mapped_file_release keeps them there). The peak at any moment is
+ * both (on macOS both, until the system trims the file's pages:
+ * mapped_file_release keeps them there). The peak at any moment is
  * one projection of both, and the copies
  * must fit in R16_ROOM_SHARE of the room as the 16-row form's do; past it
  * every projection stays GGUF rows (the row kernel reads them as they

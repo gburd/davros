@@ -599,7 +599,10 @@ static void test_mmap_resident_win(void) {
     TEST_ASSERT(touch_faults_win(ma.data, 4096) >= 1, "win: the open alone read nothing in");
     TEST_ASSERT(mapped_file_pending_bytes() == (long long)n,
                 "win: the whole file waits for the read-in");
+    const long long asked = mapped_file_prefetch_calls();
     mapped_file_read_in();
+    TEST_ASSERT(mapped_file_prefetch_calls() - asked == 1,
+                "win: a 4 MiB mapping with nothing released is prefetched in one request");
     TEST_ASSERT(mapped_file_pending_bytes() == 0, "win: nothing waits once it has run");
     TEST_ASSERT(!mapped_file_hints_wanted(), "win: and off once it is");
     const long in = touch_faults_win(ma.data, ma.size);

@@ -290,11 +290,12 @@ static int on_tmpfs(const char *path) {
 }
 #endif
 
-/* Where mapped_file_release drops pages (Linux, FreeBSD, illumos), a
- * released 8 MiB range leaves the resident set: the pages read in before
- * it are gone after it, and the bytes read the same. */
+/* Where mapped_file_release drops pages (Linux, FreeBSD, illumos, Windows),
+ * a released 8 MiB range leaves the resident set (Windows: the working
+ * set): the pages read in before it are gone after it, and the bytes read
+ * the same. */
 static void test_release_drops_rss(void) {
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__sun) || defined(_WIN32)
     const size_t n = (size_t)8 << 20;
     char path[256];
     path_in_dir(path, sizeof(path), "rss.bin");
@@ -323,6 +324,7 @@ static void test_release_drops_rss(void) {
     printf("  resident %ld KiB with the file read in, %ld KiB after the release\n", in, out);
     TEST_ASSERT(in > 0 && out >= 0 && in - out >= 6 * 1024,
                 "a released mapping's pages leave the resident set");
+    TEST_ASSERT(mapped_file_release_drops(), "and the loader is told so");
 #if defined(__linux__)
     printf("  %ld KiB of the file in the page cache after the release\n", cached);
     if (on_tmpfs(path))
