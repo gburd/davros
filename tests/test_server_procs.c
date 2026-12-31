@@ -1188,6 +1188,7 @@ static void app_that_never_ran_is_no_start(void) {
     api_context_init(&CTX, NULL, NULL, NULL, NULL, NULL, NULL);
     CTX.server_config.web_ui = WEBUI_MODE_OFF;
     TEST_ASSERT_EQ(api_server_start(0, &CTX), TN_ERR_THREAD_CREATE, "the start fails");
+    TEST_ASSERT(g_unrun_sup, "the app was ended before its loop ran");
     TEST_ASSERT(!CTX.app && !CTX.app_thread_started, "and leaves no app to stop");
     (void)xtc_inject_detach("davros.app.before_run");
 }
