@@ -70,11 +70,16 @@ import agent_sessions   # tools/agent_sessions.py; python puts this file's direc
 
 
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    """A free port below 32768: an ephemeral one (bind to port 0) can go to another process's
+    connection before the server binds it. The range is the e2e scripts'."""
+    for port in random.sample(range(23000, 32000), 100):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
+    raise SystemExit("no free port among 100 drawn from 23000-31999")
 
 
 def load_erf(vllm_dir):
