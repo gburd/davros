@@ -7,6 +7,7 @@
  * refused (davros matches grammar text against token text only).
  */
 #include "sampling/gbnf.h"
+#include "core/sort.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -379,7 +380,7 @@ static uint32_t sort_class(GbElem *e, uint32_t n) {
         r[n_ranges].lo = r[n_ranges].hi = e[i].value;
         if (i + 1 < n && e[i + 1].type == GB_CHAR_RNG_UPPER) r[n_ranges].hi = e[++i].value;
     }
-    qsort(r, n_ranges, sizeof(CharRange), cmp_range);
+    tn_sort(r, n_ranges, sizeof(CharRange), cmp_range);
     for (uint32_t i = 1; i < n_ranges; i++) {
         if (r[i].hi <= r[last].hi) continue;   /* an earlier range covers it */
         if (r[i].lo <= r[last].hi || r[i].lo - r[last].hi == 1) r[last].hi = r[i].hi;

@@ -9,6 +9,7 @@
  * mask is also checked on the model's whole vocabulary along a document.
  */
 #include "sampling/gbnf.h"
+#include "core/sort.h"
 #include "sampling/fsm.h"
 #include "tokenizer/vocab_trie.h"
 #include "tokenizer/tokenizer_gguf.h"
@@ -647,6 +648,16 @@ static void test_class_order(void) {
                                        { 0x10FFF0, 0x10FFFE, 1 } };
     /* A rule that fills its array: nothing past its end is read. */
     gbnf_free(compile_ok("root ::= \"abcdefghijklmno\""));
+    /* What is left of a class, in elements. A range and a reversed one that
+     * start alike are one range whichever comes first. */
+    static const struct { const char *text; uint32_t len; } left[] = {
+        { "root ::= [5-25-9]", 2 }, { "root ::= [5-95-2]", 2 }, { "root ::= [a-cd-f]", 2 },
+        { "root ::= [ba]", 2 }, { "root ::= [aca]", 2 }, { "root ::= [a-ce-g]", 4 } };
+    for (size_t i = 0; i < sizeof(left) / sizeof(left[0]); i++) {
+        GbnfGrammar *g = compile_ok(left[i].text);
+        TEST_ASSERT(g && g->elems[g->rule_start[g->root]].len == left[i].len, left[i].text);
+        gbnf_free(g);
+    }
     for (int neg = 0; neg < 2; neg++) {
         TEST_ASSERT(check_class(reversed, 1, neg) == 0, "a reversed range alone");
         TEST_ASSERT(check_class(beside, 5, neg) == 0,
@@ -698,6 +709,91 @@ static void test_looks_limit(void) {
     gbnf_state_free(st);
     gbnf_free(g);
     free_tokenizer(t);
+}
+
+/* The same limit where no character has more than one byte: 2048 stacks
+ * refuse each of 94 characters after every run of up to 120 'a'. */
+static void test_looks_limit_ascii(void) {
+    enum { RUNS = 120, N = RUNS * 94 };
+    static char piece[N][RUNS + 2], text[8000];
+    static const char *pieces[N];
+    static unsigned char allowed[N];
+    for (int i = 0; i < N; i++) {
+        memset(piece[i], 'a', (size_t)(i / 94));
+        piece[i][i / 94] = (char)('!' + i % 94);
+        pieces[i] = piece[i];
+    }
+    Tokenizer *t = make_tokenizer(pieces, N, -1);
+    int o = snprintf(text, sizeof(text), "root ::= .{0,1000} | [a\\x01");
+    for (int i = 0; i < 600; i++)
+        o += snprintf(text + o, sizeof(text) - (size_t)o, "\\U%08X", 0x3000 + 2 * i);
+    snprintf(text + o, sizeof(text) - (size_t)o, "]+++++++++++");
+    GbnfGrammar *g = compile_ok(text);
+    GbnfState *st = g ? gbnf_state_new(g, NULL, 0) : NULL;
+    TEST_ASSERT(st && gbnf_state_accept(st, "aaaaaaaaaaaa", 12) == 0, "2048 stacks");
+    int rc = st ? gbnf_state_allowed(st, tokenizer_vocab_trie(t), allowed) : 0;
+    TEST_ASSERT(rc != 0 && strstr(gbnf_state_error(st), "too much work per token"),
+                "one-byte characters count towards the looks limit");
+    gbnf_state_free(st);
+    gbnf_free(g);
+    free_tokenizer(t);
+}
+
+/* McIlroy's adversary ("A killer adversary for quicksort", 1999): it picks
+ * the order of the elements while they are sorted, to cost a quicksort the
+ * most. */
+static struct { int *val, gas, solid, cand; long long compares; } g_adv;
+
+static int adversary(const void *a, const void *b) {
+    const int x = *(const int *)a, y = *(const int *)b;
+    g_adv.compares++;
+    if (g_adv.val[x] == g_adv.gas && g_adv.val[y] == g_adv.gas)
+        g_adv.val[x == g_adv.cand ? x : y] = g_adv.solid++;
+    if (g_adv.val[x] == g_adv.gas) g_adv.cand = x;
+    else if (g_adv.val[y] == g_adv.gas) g_adv.cand = y;
+    return (g_adv.val[x] > g_adv.val[y]) - (g_adv.val[x] < g_adv.val[y]);
+}
+
+typedef struct { int key, pos, pad; } SortItem;
+static int by_key(const void *a, const void *b) {
+    const int x = ((const SortItem *)a)->key, y = ((const SortItem *)b)->key;
+    return (x > y) - (x < y);
+}
+
+/* tn_sort(): no order of the input makes it slow, and equal elements keep
+ * their order. */
+static void test_sort(void) {
+    enum { N = 50000 };
+    int *v = (int *)malloc(N * sizeof(int));
+    g_adv.val = (int *)malloc(N * sizeof(int));
+    for (int n = 2; n <= N; n *= 5) {
+        int bits = 0;
+        while ((1 << bits) < n) bits++;
+        for (int i = 0; i < n; i++) { v[i] = i; g_adv.val[i] = n; }
+        g_adv.gas = n;
+        g_adv.solid = g_adv.cand = 0;
+        g_adv.compares = 0;
+        tn_sort(v, (size_t)n, sizeof(int), adversary);
+        const long long most = (long long)n * (bits + 2);
+        TEST_ASSERT(g_adv.compares <= most, "n * (log2(n) + 2) compares at most");
+        for (int i = 0; i < n; i++) { v[i] = i; g_adv.val[i] = n - i; }
+        g_adv.gas = -1;   /* the values stay as they are: descending */
+        g_adv.compares = 0;
+        tn_sort(v, (size_t)n, sizeof(int), adversary);
+        TEST_ASSERT(g_adv.compares <= most && v[0] == n - 1, "and for a descending order");
+    }
+    int ok = 1;
+    for (int n = 0; n < 300; n++) {
+        SortItem it[300];
+        for (int i = 0; i < n; i++) { it[i].key = (int)class_rnd(20); it[i].pos = i; it[i].pad = ~i; }
+        tn_sort(it, (size_t)n, sizeof(SortItem), by_key);
+        for (int i = 0; i < n; i++) ok &= it[i].pad == ~it[i].pos;
+        for (int i = 1; i < n; i++)
+            ok &= it[i - 1].key < it[i].key || (it[i - 1].key == it[i].key && it[i - 1].pos < it[i].pos);
+    }
+    TEST_ASSERT(ok, "sorted, equal elements in their order, at every length to 299");
+    free(v);
+    free(g_adv.val);
 }
 
 /* The node table's slots are spread (row 1-140): an optional group under
@@ -850,6 +946,8 @@ int main(void) {
     RUN_TEST(test_long_class_cost);
     RUN_TEST(test_class_order);
     RUN_TEST(test_looks_limit);
+    RUN_TEST(test_looks_limit_ascii);
+    RUN_TEST(test_sort);
     RUN_TEST(test_chain_node_slots);
     RUN_TEST(test_memory_budget);
     RUN_TEST(test_gbnf_mask);

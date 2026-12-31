@@ -20,6 +20,7 @@
  * them from the current state alone (compact()).
  */
 #include "sampling/gbnf.h"
+#include "core/sort.h"
 #include "tokenizer/vocab_trie.h"
 #include <xtc_blocking.h>
 #include <pthread.h>
@@ -209,11 +210,13 @@ static uint32_t mix(uint32_t h, uint32_t v) {
 
 /* ── Stack nodes ────────────────────────────────────────────────────────── */
 
-/* A node's slot hash, the product's high half. The chain of a repetition
- * has regular (parent, elem) pairs, which mix() leaves in runs of slots:
- * `("a" | "b")?{400}*` probed 195 slots a push. */
+/* A node's slot hash. The chain of a repetition has regular (parent, elem)
+ * pairs, which mix() leaves in runs of slots: `("a" | "b")?{400}*` probed
+ * 195 slots a push. Only the block of 16 elements is hashed: a step over an
+ * enum pushes neighbouring elements, which then share a cache line. */
 static uint32_t node_slot(uint32_t parent, uint32_t elem) {
-    return (uint32_t)(((((uint64_t)parent << 32) | elem) * 0x9E3779B97F4A7C15ull) >> 32);
+    const uint64_t block = ((uint64_t)parent << 32) | elem >> 4;
+    return (uint32_t)((block * 0x9E3779B97F4A7C15ull) >> 32) << 4 | (elem & 15);
 }
 
 static int node_hash_grow(GbnfState *st) {
@@ -291,9 +294,23 @@ static int class_bisect(const GbElem *e, uint32_t low, uint32_t high, long long 
  * [low, high]. Adds its cost to *looks (GBNF_MAX_LOOKS). */
 static inline int class_lists(const GbElem *e, uint32_t low, uint32_t high, long long *looks) {
     const uint32_t len = e->len;
+    if (len == 1) { ++*looks; return low <= e->value && e->value <= high; }
+    if (len == 2) {
+        /* A range, or a letter in both cases. An enum puts thousands of
+         * them on the stacks and no branch on them can be predicted. */
+        const uint32_t v = e[0].value, w = e[1].value;
+        ++*looks;
+        if (e[1].type == GB_CHAR_RNG_UPPER) return (v <= high) & (low <= w);
+        return ((v <= high) & (low <= v)) | ((w <= high) & (low <= w));
+    }
     /* Most characters fall outside most classes. */
     if (high < e->value || low > e[len - 1].value) { ++*looks; return 0; }
-    if (len > CLASS_SHORT) return class_bisect(e, low, high, looks);
+    if (len > CLASS_SHORT) {
+        long long n = 0;   /* its own, so that the caller's count can stay in a register */
+        const int hit = class_bisect(e, low, high, &n);
+        *looks += n;
+        return hit;
+    }
     *looks += (len + 1) / 2;
     /* The first entry that reaches `low` decides: the later ones start
      * later. The last one reaches it. */
@@ -307,6 +324,7 @@ static inline int class_lists(const GbElem *e, uint32_t low, uint32_t high, long
 /* 1 when the class at e matches code point cp. */
 static int match_char(const GbElem *e, uint32_t cp, long long *looks) {
     if (e->type == GB_CHAR_ANY) { ++*looks; return 1; }
+    if (e->len == 1) { ++*looks; return (e->value == cp) == (e->type == GB_CHAR); }
     return class_lists(e, cp, cp, looks) == (e->type == GB_CHAR);
 }
 
@@ -386,7 +404,7 @@ static int set_hash_grow(GbnfState *st) {
 /* Interns st->out (sorted, distinct) as a state. ST_DEAD when empty. */
 static int32_t intern_out(GbnfState *st) {
     if (st->n_out == 0) return ST_DEAD;
-    qsort(st->out, st->n_out, sizeof(uint32_t), cmp_u32);
+    tn_sort(st->out, st->n_out, sizeof(uint32_t), cmp_u32);
     uint32_t h = st->n_out;
     for (uint32_t k = 0; k < st->n_out; k++) h = mix(h, st->out[k]);
     if ((st->n_sets + 1) * 2 > st->set_hash_cap && !set_hash_grow(st)) return set_fail(st, oom_why(st));
@@ -429,10 +447,13 @@ static void step_begin(GbnfState *st) {
 static int32_t compute_step(GbnfState *st, int32_t from, uint32_t cp) {
     const GbElem *E = st->g->elems;
     step_begin(st);
-    const GbSet *s = &st->sets[from];
+    /* In locals, which a grammar of thousands of stacks reads that often;
+     * the list stays where it is until intern_out(). */
+    const uint32_t *stacks = st->set_pool + st->sets[from].off;
+    const uint32_t n = st->sets[from].n;
     long long looks = 0;
-    for (uint32_t k = 0; k < s->n; k++) {
-        uint32_t node = st->set_pool[s->off + k];
+    for (uint32_t k = 0; k < n; k++) {
+        const uint32_t node = stacks[k];
         if (node == 0) continue;
         const GbElem *top = &E[st->nodes[node].elem], *after = top + top->len;
         if (!match_char(top, cp, &looks)) continue;
@@ -492,11 +513,12 @@ static int32_t step_cp(GbnfState *st, int32_t from, uint32_t cp) {
 /* 1 when some stack of the state could take a completion of the partial
  * character, else 0; -1 when the call has looked at too much. */
 static int partial_ok(GbnfState *st, int32_t state, uint32_t value, int n_remain) {
-    const GbSet *s = &st->sets[state];
+    const uint32_t *stacks = st->set_pool + st->sets[state].off;
+    const uint32_t n = st->sets[state].n;
     long long looks = 0;
     int hit = 0;
-    for (uint32_t k = 0; k < s->n && !hit; k++) {
-        uint32_t node = st->set_pool[s->off + k];
+    for (uint32_t k = 0; k < n && !hit; k++) {
+        const uint32_t node = stacks[k];
         hit = node && match_partial(&st->g->elems[st->nodes[node].elem], value, n_remain, &looks);
     }
     st->looks += looks;
@@ -892,7 +914,7 @@ static int32_t canon_state(GbnfState *st, int32_t from, uint32_t d) {
     free(path);
     if (rc < 0) return ST_FAIL;
     /* Stacks that differed only above d are now equal: keep one of each. */
-    qsort(st->out, st->n_out, sizeof(uint32_t), cmp_u32);
+    tn_sort(st->out, st->n_out, sizeof(uint32_t), cmp_u32);
     uint32_t u = 0;
     for (uint32_t k = 0; k < st->n_out; k++)
         if (u == 0 || st->out[k] != st->out[u - 1]) st->out[u++] = st->out[k];

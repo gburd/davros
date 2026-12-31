@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: a sort of our own for a class; an enum's mask as fast as before (row 1-140)
+
+- Review of the entry below found two faults. `sort_class()` gave a request's characters to
+  `qsort()`, which is quadratic in Microsoft's C library: one class of 255000 characters in a
+  hostile order took 17.9 s to compile on Windows. And the first mask of an enum of 4000 words
+  took 45% longer.
+- `src/core/sort.c` `tn_sort()`: a merge sort with qsort's signature, at most n * (log2(n) + 2)
+  compares. `sort_class()` and the two sorts of stack ids in `src/sampling/gbnf.c` use it. The
+  same class now takes 15 ms on Windows (an i7 laptop, MSVC) and 22 ms on a Xeon 8488C.
+- `src/sampling/gbnf.c`: a class of one element is one compare, one of two elements has no
+  branch on the character, `node_slot()` keeps neighbouring elements in neighbouring slots, and
+  `compute_step()` and `partial_ok()` hold the list of stacks in locals.
+- First masks, median of four link layouts a side, against the commit before row 1-140: enums of
+  words -4 to 0%, `[aA]` enums -1 to +6% (the parent's own layouts differ by 8 to 12% there),
+  `("a" | "b")?{400}*` -89%, `make bench-grammar` -2 to -4%. Slower: 2048 stacks of a class of
+  three elements (0.128 to 0.174 s).
+- Tests (`test_gbnf`): compares counted against McIlroy's adversary and a descending order,
+  equal elements in order, what is left of a class after the merge, the looks limit for one-byte
+  characters.
+
 ### 2026-12-30: a grammar's character classes are kept in order (row 1-140)
 
 - Gate 1's fuzz run of `fuzz_gbnf` found units of seconds. Time went to work that `GBNF_MAX_WORK`

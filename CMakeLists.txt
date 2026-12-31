@@ -319,6 +319,7 @@ set(CORE_SOURCES
     src/core/hardware_profile.c
     src/core/bw_cache.c
     src/core/sha256.c
+    src/core/sort.c
     src/core/os_random.c
     src/core/text_file.c
     src/core/calibration.c
