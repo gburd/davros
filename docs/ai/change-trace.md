@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: a shorter 2-bit unpack where VBMI is absent (row 4-91)
+
+- `include/math/bitunpack2_vnni.h`: the unpack without VBMI, about 20 SSE operations, is now six
+  AVX-512F ones (`tn_unpack64_to_wenc_u8_avx512f()`).  It runs in the portable build, whose VNNI
+  kernels are compiled without VBMI, and in any build on a CPU with VNNI and no VBMI (Cascade
+  Lake).  The VBMI form of a `-march=native` build is unchanged.
+- Measured on a Xeon 8488C (VBMI), 8 threads on 8 cores, 5 rounds by turns, the portable build as
+  a share of `make release`: BitNet b1.58 2B decode 0.760 -> 0.983; Ternary-Bonsai-27B Q2_0 prompt
+  0.581 -> 0.879, decode 0.581 -> 0.880.  Q2_0's last 12% is probably the VBMI form
+  (not measured).  `make release` against itself before: BitNet decode 1.007, prompt 0.997.
+- Measured on a Xeon 8259CL (Cascade Lake), 6 rounds by turns, decode after as a share of before:
+  BitNet 1.388 in `make release`, 1.390 in the portable build; Q2_0 1.672 and 1.604.  With
+  clang 18 (4 rounds, `make release`) 1.505 and 1.535.
+- Same bits: BitNet's logits, and the kernels' outputs on fixed inputs, in release and portable
+  builds before and after.
+
 ### 2026-12-31: no e2e script draws a port of 32768 or more (row 1-152)
 
 - Twelve scripts and `tools/release/gates/matrix.sh` drew ports up to 39999 (40003 with second

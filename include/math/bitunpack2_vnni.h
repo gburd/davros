@@ -22,9 +22,8 @@
  *
  * 1. VBMI path (Ice Lake+, Sapphire Rapids+): 3 instructions using
  *    vpermb (byte permute) + vpmultishiftqb (per-qword multishift) + AND.
- *    ~2.7x faster than the SSE unpack path in microbenchmarks.
  *
- * 2. SSE path (fallback): 128-bit shifts + masks + byte interleave.
+ * 2. AVX-512F path (fallback): vpmovzxbd, two shift-ORs and an AND.
  *    Works on any AVX-512 VNNI CPU without VBMI (e.g., Cascade Lake).
  *
  * Selection is gated by `tn_cpu_features_detect()->avx512vbmi`, NOT just
@@ -82,45 +81,22 @@ static inline __m512i tn_unpack64_to_wenc_u8_vbmi(const tn_u8 *row_j)
 #endif /* TN_HAS_AVX512VBMI */
 
 /*
- * SSE unpack path: 128-bit shifts + masks + byte interleave. Always compiled
- * (needs only baseline AVX-512F/VNNI, not VBMI) — this is the fallback used
- * whenever the verified runtime check below says VBMI isn't safe to use,
- * and the only path compiled at all on a build without VBMI support.
+ * AVX-512F unpack path: used on a CPU without VBMI, and in the portable
+ * build, whose VNNI kernels are compiled without it. Compiled always.
  *
- * Correctness proof for _mm_srli_epi16 + AND 0x03:
- *   For a 16-bit word (H,L): (HL >> k) & 0x03 yields bits [k+1:k] of L for
- *   k in {0,2,4,6}, since H contamination lands in bits 7:6 which 0x03 masks out.
- *
- * Interleaving order:
- *   m0[i] = w_enc[4i], m1[i] = w_enc[4i+1], m2[i] = w_enc[4i+2], m3[i] = w_enc[4i+3]
- *   unpacklo8/unpackhi8 then unpacklo16/unpackhi16 restores sequential order.
+ * Each packed byte B (codes c0..c3, 2 bits each, low to high) becomes one
+ * 32-bit lane. t = B | B << 12 and then t | t << 6 is the OR of B << 0, 6,
+ * 12 and 18, which puts c0 at bit 0, c1 at bit 8, c2 at bit 16 and c3 at
+ * bit 24. No two of the four shifted copies overlap in those bit pairs
+ * (they fill bits 0-7, 6-13, 12-19 and 18-25), so masking each byte of the
+ * lane to 2 bits leaves the four codes in order.
  */
-static inline __m512i tn_unpack64_to_wenc_u8_sse(const tn_u8 *row_j)
+static inline __m512i tn_unpack64_to_wenc_u8_avx512f(const tn_u8 *row_j)
 {
-    __m128i p = _mm_loadu_si128((const __m128i *)row_j);
-
-    const __m128i mask2 = _mm_set1_epi8(0x03);
-
-    __m128i m0 = _mm_and_si128(p,                      mask2);
-    __m128i m1 = _mm_and_si128(_mm_srli_epi16(p, 2),   mask2);
-    __m128i m2 = _mm_and_si128(_mm_srli_epi16(p, 4),   mask2);
-    __m128i m3 = _mm_and_si128(_mm_srli_epi16(p, 6),   mask2);
-
-    __m128i lo01 = _mm_unpacklo_epi8(m0, m1);
-    __m128i hi01 = _mm_unpackhi_epi8(m0, m1);
-    __m128i lo23 = _mm_unpacklo_epi8(m2, m3);
-    __m128i hi23 = _mm_unpackhi_epi8(m2, m3);
-
-    __m128i q0 = _mm_unpacklo_epi16(lo01, lo23);
-    __m128i q1 = _mm_unpackhi_epi16(lo01, lo23);
-    __m128i q2 = _mm_unpacklo_epi16(hi01, hi23);
-    __m128i q3 = _mm_unpackhi_epi16(hi01, hi23);
-
-    __m512i wenc = _mm512_castsi128_si512(q0);
-    wenc = _mm512_inserti32x4(wenc, q1, 1);
-    wenc = _mm512_inserti32x4(wenc, q2, 2);
-    wenc = _mm512_inserti32x4(wenc, q3, 3);
-    return wenc;
+    __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)row_j));
+    __m512i t = _mm512_or_si512(b, _mm512_slli_epi32(b, 12));
+    return _mm512_and_si512(_mm512_or_si512(t, _mm512_slli_epi32(t, 6)),
+                            _mm512_set1_epi32(0x03030303));
 }
 
 /* Whether this CPU takes the VBMI unpack: only if the CPUID bit was also
@@ -145,7 +121,7 @@ static inline __m512i tn_unpack64_to_wenc_u8(const tn_u8 *row_j, int use_vbmi)
 #else
     (void)use_vbmi;
 #endif
-    return tn_unpack64_to_wenc_u8_sse(row_j);
+    return tn_unpack64_to_wenc_u8_avx512f(row_j);
 }
 
 #endif /* TN_HAS_AVX512VNNI */
