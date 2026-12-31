@@ -127,7 +127,7 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
   into `tests/portable/vnni_reach.c` and, on a CPU with VNNI, fails when the
   Q2_0 or Q4_K row kernels are not the VNNI ones (elsewhere it prints
   "skipped").  It then runs with VNNI turned off, where the public entries must
-  give the other path's results; gate 4 runs both.
+  give the other path's results.  Gate 1 runs both on a host with VNNI.
 - Before `main`, `src/core/isa_check.c` compares the features the build's
   global flags use with the CPU and exits 1 with a message naming any that are
   missing, instead of a `SIGILL` later.
@@ -204,7 +204,7 @@ down is "not run", never carried over from an earlier commit.
 
 | Gate | Host | What runs |
 |---|---|---|
-| 1. Tests | x86-64 Linux with AVX-512, 16 cores, gcc and clang | `make release`, `make test` and `make debug` with each compiler at 0 warnings; the golden prompt; `tests/golden_regression.sh`; every `tests/e2e_*.sh` that needs no GPU; `make release VULKAN=1` and `test_vk_ops` on llvmpipe; `make check-dst DST_SEEDS=50` with each compiler; `make check-eval`; the fuzz corpus replay with each compiler; ten minutes of libFuzzer on every target |
+| 1. Tests | x86-64 Linux with AVX-512, 16 cores, gcc and clang | `make release`, `make test` and `make debug` with each compiler at 0 warnings; the golden prompt; `tests/golden_regression.sh`; every `tests/e2e_*.sh` that needs no GPU; `make release VULKAN=1` and `test_vk_ops` on llvmpipe; `make check-dst DST_SEEDS=50` with each compiler; `make check-eval`; `make check-dist-vnni`; the fuzz corpus replay with each compiler; ten minutes of libFuzzer on every target |
 | 2. Packages | Linux with podman; then an x86-64 host with AVX and no AVX2 | `tools/release/build-all.sh` for every format and `tools/release/check-all.sh` on the result, its dist leg on SmolLM2-135M in F16, Q8_0 and Q4_K_M and on GPT-OSS-20B; then the glibc and musl tarballs on the AVX-only host: `--version` reports the baseline model kernels and the golden prompt answers on SmolLM2-135M F16 and Q8_0 and on SmolLM2-1.7B Q4_K_M |
 | 3. NVIDIA GPU | CUDA and Vulkan with cooperative matrices (an A10G) | `make release CUDA=1`, `test_cu_ops`, `test_cu_model` (the device draft part included) and `test_enc_device`; `make release VULKAN=1` with the test binaries built at the release flags (a sanitized binary cannot load the NVIDIA driver): `test_vk_ops` ten times, `test_vk_model` on six models; every e2e script that takes a device, on `cuda` and on `vulkan` |
 | 4. Mesa and other toolchains | Fedora with podman and an Intel GPU | the HIP module in a ROCm container at 0 warnings with no undefined `cuda*` symbol; `make dist` in a Fedora container and the checks under "Verification"; `tests/e2e_safetensors.sh`, `e2e_fit.sh` and `e2e_mamba_reference.sh`; `test_vk_ops`, `test_vk_model` and the device e2e scripts on llvmpipe and on the Intel GPU |

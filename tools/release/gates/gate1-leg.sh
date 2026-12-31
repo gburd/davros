@@ -70,6 +70,22 @@ for e in e2e_encoders 'e2e_tools (gpt-oss-20b harmony)' e2e_rows_beside_gen 'che
 done
 say "INFO matrix $(( $(date +%s) - t0 )) s"
 
+# ---- the portable build's VNNI kernels: the second of the two runs has VNNI turned off ----
+if grep -qw avx512_vnni /proc/cpuinfo; then
+  make clean > /dev/null 2>&1
+  make check-dist-vnni CC=gcc -j"$J" > "$L/dist-vnni.log" 2>&1; rc=$?
+  r=$(grep -cE '^=== ([0-9]+)/\1 tests passed ===$' "$L/dist-vnni.log")
+  sk=$(grep -c '(no AVX-512 VNNI on this CPU' "$L/dist-vnni.log")
+  if [ $rc = 0 ] && [ "$r" = 2 ] && [ "$sk" = 1 ]; then
+    say "PASS make check-dist-vnni: one run on the VNNI kernels, one with VNNI turned off"
+  else
+    say "FAIL make check-dist-vnni: exit $rc, $r of 2 runs passed, $sk without VNNI" \
+        "(1 expected; log $L/dist-vnni.log)"
+  fi
+else
+  say "SKIP make check-dist-vnni: this CPU has no AVX-512 VNNI"
+fi
+
 # ---- fuzz corpus replay (also inside make test; here one line per target and compiler) ----
 t0=$(date +%s)
 FZ=$(ls tests/fuzz/fuzz_*.c | sed 's|^tests/\(.*\)\.c$|build/tests/\1|')
