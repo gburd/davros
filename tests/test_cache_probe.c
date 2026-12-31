@@ -48,7 +48,7 @@ static void test_cpuid_walk_times_out(void) {
     CacheInfo all, one;
     memset(&all, 0, sizeof(all));
     memset(&one, 0, sizeof(one));
-    TEST_ASSERT(tn_cache_probe_cpuid(&one, 0) == 1, "leaf 4 on this CPU has an L1d");
+    TEST_ASSERT(tn_cache_probe_cpuid(&one, 0) == 1, "this CPU's cache leaf has an L1d");
     TEST_ASSERT(xtc_inject_attach("davros.cache_probe.cpu", stuck_second_cpu, NULL) == XTC_OK,
                 "attach");
     const int64_t t0 = xtc_clock_mono();

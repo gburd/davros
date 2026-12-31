@@ -8,7 +8,7 @@
  * the xgetbv bytes as inline asm. MSVC has neither: it has __cpuidex and
  * _xgetbv in <intrin.h>, and no inline asm on x64. This header gives both the
  * gcc names, with gcc's contract (0 when the leaf is above the CPU's maximum
- * basic leaf), and tn_read_xcr0(). Include only when TN_ARCH_X86.
+ * of its range, basic or extended), and tn_read_xcr0(). Include only when TN_ARCH_X86.
  */
 
 #if defined(_MSC_VER)
@@ -17,7 +17,7 @@
 static __inline int tn__cpuid_count(unsigned leaf, unsigned sub, unsigned *a, unsigned *b,
                                     unsigned *c, unsigned *d) {
     int r[4];
-    __cpuid(r, 0);
+    __cpuid(r, (int)(leaf & 0x80000000u));
     if ((unsigned)r[0] < leaf) return 0;
     __cpuidex(r, (int)leaf, (int)sub);
     *a = (unsigned)r[0]; *b = (unsigned)r[1]; *c = (unsigned)r[2]; *d = (unsigned)r[3];

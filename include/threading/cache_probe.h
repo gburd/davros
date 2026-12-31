@@ -5,14 +5,14 @@
  * cache_probe.h — Phase 27.1: CPU cache geometry.
  *
  * Sources, in order: Linux sysfs (/sys/devices/system/cpu/cpu<N>/cache/index*),
- * x86 CPUID leaf 4 (deterministic cache parameters), then documented
- * fallbacks (L1d 32 KiB, L2 1 MiB, L3 0 = unknown, line 64 B). Each level
+ * x86 CPUID leaf 4, or AMD's 0x8000001D (deterministic cache parameters), then
+ * documented fallbacks (L1d 32 KiB, L2 1 MiB, L3 0 = unknown, line 64 B). Each level
  * is the largest any usable CPU reports: a hybrid CPU's P- and E-cores
  * have different L2s, and the answer must not depend on the core the
  * process started on (the calibration cache is keyed by it). On a hybrid
  * x86 part (CPUID's hybrid flag) leaf 4 is read on each CPU in turn, at
  * most CACHE_PROBE_CPU_TIMEOUT_MS per CPU: a CPU that never runs the probe
- * is logged and the CPUs read before it stand.  Elsewhere leaf 4 is read
+ * is logged and the CPUs read before it stand.  Elsewhere the leaf is read
  * once, on the calling CPU. Results are probed once and cached. Used to
  * size cache-blocked kernels (tiled attention) and reported by GET
  * /v1/config.
@@ -51,8 +51,8 @@ void tn_cache_merge_max(CacheInfo *acc, const CacheInfo *one);
  * out as sysfs. */
 int tn_cache_probe_sysfs(const char *cpu_root, CacheInfo *ci);
 
-/* The CPUID probe into ci (x86; returns 0 elsewhere): with every_cpu, leaf
- * 4 on each usable CPU, CACHE_PROBE_CPU_TIMEOUT_MS at most per CPU;
+/* The CPUID probe into ci (x86; returns 0 elsewhere): with every_cpu, the
+ * cache leaf on each usable CPU, CACHE_PROBE_CPU_TIMEOUT_MS at most per CPU;
  * otherwise on the calling CPU.  Returns 1 when ci has an L1d.  For tests:
  * the davros.cache_probe.cpu injection point runs before each pin. */
 int tn_cache_probe_cpuid(CacheInfo *ci, int every_cpu);

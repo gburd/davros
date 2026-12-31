@@ -4,6 +4,20 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: the CPUID cache probe reads AMD's cache leaf (row 1-151)
+
+- `cpuid_this_cpu()` (`src/threading/cache_probe.c`) asked CPUID leaf 4 only, which an AMD CPU leaves
+  empty, so `test_cache_probe` failed 2 of its 35 checks there and `make test` stopped at it. With
+  leaf 4 empty it now reads 0x8000001D, where 0x80000001 ECX bit 22 (topology extensions) says the
+  leaf exists: the same registers, as Linux's `cacheinfo.c` reads them.
+- `include/core/x86_cpuid.h`: the MSVC wrapper compared an extended leaf with the CPU's largest basic
+  one and refused it. It asks for the maximum of the leaf's own range, as gcc's does.
+- On an AMD EPYC 7R32 the probe's L1d, L2, L3 and line size are sysfs's: 32 KiB, 512 KiB, 16 MiB, 64.
+  The L3 is one core complex's.
+- Linux takes sysfs first and Windows its own API, so this reaches FreeBSD, illumos, and a Linux
+  without the sysfs files, on AMD. They had 32 KiB, 1 MiB, and an unknown L3. No such host was run.
+- An AMD CPU without topology extensions keeps those fallback sizes.
+
 ### 2026-12-31: the loader copies the elements of metadata arrays (row 1-150)
 
 - GGUF does not align its metadata, and `gguf_meta_array_data()` returns a pointer into the file.

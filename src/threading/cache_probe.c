@@ -101,16 +101,21 @@ int tn_cache_probe_sysfs(const char *cpu_root, CacheInfo *ci) {
 }
 
 #if TN_ARCH_X86
-/* CPUID leaf 4 (deterministic cache parameters) of the CPU the calling
- * thread runs on, merged into ci level by level as the larger size.
+/* The CPUID cache leaf (deterministic cache parameters) of the CPU the
+ * calling thread runs on, merged into ci level by level as the larger size.
  * Returns 1 when it reported any data or unified cache. */
 static int cpuid_this_cpu(CacheInfo *ci) {
-    unsigned eax, ebx, ecx, edx;
+    unsigned eax, ebx, ecx, edx, leaf = 4;
     int found = 0;
     CacheInfo one;
     memset(&one, 0, sizeof(one));
+    /* AMD leaves leaf 4 empty and has 0x8000001D, with the same registers, where
+     * 0x80000001 ECX[22] (topology extensions) is set. */
+    if ((!__get_cpuid_count(4, 0, &eax, &ebx, &ecx, &edx) || (eax & 0x1f) == 0) &&
+        __get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) && ((ecx >> 22) & 1))
+        leaf = 0x8000001Du;
     for (unsigned sub = 0; sub < 8; sub++) {
-        if (!__get_cpuid_count(4, sub, &eax, &ebx, &ecx, &edx)) break;
+        if (!__get_cpuid_count(leaf, sub, &eax, &ebx, &ecx, &edx)) break;
         unsigned type = eax & 0x1f;          /* 0 = no more caches, 2 = instruction */
         if (type == 0) break;
         if (type == 2) continue;
@@ -131,7 +136,9 @@ static int cpuid_this_cpu(CacheInfo *ci) {
 /* CPUID.07H:EDX[15], Intel's hybrid flag: the cores do not all report the
  * same caches (an i9-12900H's P-cores 1280 KiB of L2, its E-cores 2048
  * KiB).  Off a hybrid part every core answers leaf 4 the same, so one read
- * on the calling CPU is the answer. */
+ * on the calling CPU is the answer.
+ * shortcut: an AMD part whose core complexes have L3s of unlike size gets the
+ * calling CPU's; walk every CPU there if a host without sysfs needs the largest. */
 static int x86_hybrid(void) {
     unsigned eax, ebx, ecx, edx;
     if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7) return 0;
@@ -163,7 +170,7 @@ static void walk_release(CpuidWalk *w) {
     free(w);
 }
 
-/* One CPU's leaf 4 into the walk, under its lock. */
+/* One CPU's caches into the walk, under its lock. */
 static void walk_add(CpuidWalk *w, const CacheInfo *one, int found, int next_cpu) {
     pthread_mutex_lock(&w->mu);
     tn_cache_merge_max(&w->ci, one);
@@ -174,8 +181,8 @@ static void walk_add(CpuidWalk *w, const CacheInfo *one, int found, int next_cpu
     (void)xtc_notify_signal(w->tick);
 }
 
-/* The walk's thread: leaf 4 on every usable CPU in turn (xtc_topology lists
- * them, xtc_thread_set_cpus pins), so each level is the largest any core
+/* The walk's thread: the cache leaf on every usable CPU in turn (xtc_topology
+ * lists them, xtc_thread_set_cpus pins), so each level is the largest any core
  * reports whichever core the process started on.  Where the platform cannot
  * list or pin (macOS has no hard affinity), one read on whatever CPU this
  * thread is on.  Pinning on a thread of its own leaves the caller's
