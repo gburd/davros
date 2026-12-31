@@ -3364,7 +3364,7 @@ static void taps_check(CuDev *d, LoadedModel *M, ThreadPool *tp) {
  * rows within F16's rounding and the GPU-CPU distance. A planted BF16 weight past F16's range
  * saturates and is counted. */
 static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
-    enum { R = 8, NK = 3 };
+    enum { R = 8, NK = 3, NS = 2 };
     const char *path = getenv("DAVROS_TEST_DFLASH");
     if (!path) {
         printf("  (no DAVROS_TEST_DFLASH) the device's DFlash draft skipped\n");
@@ -3382,7 +3382,7 @@ static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     const int hd = D.moe_config.attn_head_dim > 0 ? D.moe_config.attn_head_dim
                                                   : D.config.dim / D.config.n_heads;
     char err[256] = "";
-    CuModel *g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, 2, 64,
+    CuModel *g = cu_model_create_draft(d, c, &M->weights, &M->moe_config, 0, c->n_layers, NS, 64,
                                        R, NULL, NULL, &D.config, &bw, &D.moe_config, err,
                                        sizeof(err));
     ok = g != NULL;
@@ -3402,8 +3402,20 @@ static void dflash_draft(CuDev *d, LoadedModel *M, ThreadPool *tp) {
     ok = ok && gl && fwd(g, tok, ps, sl, wt, R, gl) == 0;
     const int keep[NK] = { 1, 3, 4 }, kp[NK] = { 0, 1, 2 }, ks[NK] = { 1, 1, 1 };
     ok = ok && cu_model_draft_ctx(g, keep, kp, ks, NK) == 0;
-    TEST_ASSERT(cu_model_draft_ctx(g, keep, kp, ks, R + 1) == -1 || !ok,
-                "draft context: more rows than the draft holds are refused");
+    /* The draft holds NS blocks' rows, or R if more (draft_rows()).  Lists of one row more, each
+     * entry valid, into slot 0, which nothing below reads: all but the last row are taken, so
+     * only the count can refuse the whole. */
+    const int most = NS * df->block_size > R ? NS * df->block_size : R, N = most + 1;
+    int *cx = (int *)malloc(3 * (size_t)N * sizeof(int));
+    for (int k = 0; cx && k < N; k++) {
+        cx[k] = k % R; cx[N + k] = k % 64; cx[2 * N + k] = 0;
+    }
+    ok = ok && cx;
+    TEST_ASSERT(ok && cu_model_draft_ctx(g, cx, cx + N, cx + 2 * N, most) == 0,
+                "draft context: as many rows as the draft holds are taken");
+    TEST_ASSERT(ok && cu_model_draft_ctx(g, cx, cx + N, cx + 2 * N, N) == -1,
+                "draft context: one row more than the draft holds is refused");
+    free(cx);
     /* The CPU: the same rows' taps (transformer_forward_multi_ex), then dflash_inject of the
      * kept rows into a draft state. */
     RunState s, ds;

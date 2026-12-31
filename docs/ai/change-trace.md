@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: part 24 of test_cu_model asks for the refusal at the draft's own limit (row 5-360)
+
+- `tests/test_cu_model.c` `dflash_draft()` asked `cu_model_draft_ctx()` to refuse 9 rows and gave it
+  lists of 3. The draft holds `draft_rows()` rows (2 slots of 16: 32), so the count was legal, the
+  call read past the lists, and a stray slot number refused it (entry 4, slot 12, on an A10G).
+  AddressSanitizer: stack-buffer-overflow in `cu_model_draft_ctx()`.
+- Now the lists hold one row more than the limit, every entry valid: 32 rows are taken (a new
+  check), 33 are refused. With the count check taken out of `cu_model_draft_ctx()` the new test
+  fails and the old one passes; the same with the limit one row low.
+- Part 24 with Qwen3-4B Q8_0 and its DFlash draft: 107 checks (106 before), the same distances from
+  the CPU. The other refusals of the file pass no list, or one as long as its count.
+
 ### 2026-12-31: the portable build runs the Q2_0 and Q4_K VNNI row kernels (row 4-90)
 
 - Cause: `src/math/matmul_q2_0.c` and `src/math/matmul_q4k.c` are kernel-copy files, and no copy
