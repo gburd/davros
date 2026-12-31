@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: test_update_svr waits a minute for its check's result, not 6 seconds (row 1-142)
+
+- The test failed 22 of 27 once in 8 Windows ctest runs. Its stub answers after 2 s and the test
+  waited 6 s; the checks after that wait assume the answer is in.
+- With the stub's sleep set to 6.5 or 8.5 s the test fails on Linux with the same five checks and
+  takes the same 12.6 s; at 4 s it passes, and at 10 s a sixth check fails. So the answer came 6 to
+  9 s after the check began in that run. What held it up there is not known: 50 runs beside a
+  `ctest -j 4` loop on Windows Server 2022 all passed, one of them in 12.2 s.
+- The wait now ends when the answer lands, or after 60 s. All five delays pass, a run without one
+  takes 5.7 s as before, and an answer that never lands still fails.
+
 ### 2026-12-31: test_cu_model and test_vk_model name the MoE parts a dense model skips (row 1-145)
 
 - `tests/test_cu_model.c` prints one line on a model that is not a MoE: parts 14, 18, 20, 21 and

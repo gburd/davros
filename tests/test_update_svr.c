@@ -111,11 +111,13 @@ static void driver(void *arg) {
     TEST_ASSERT(s.done && s.rc == 0 && s.checking, "concurrent GET answered while the check runs");
     TEST_ASSERT(s.took_ms < 100, "concurrent GET answered from the server's copy, without waiting");
 
+    /* The bound only ends a run whose result never lands: on a busy host it
+     * can land seconds after the stub's 2 s. */
     int64_t t0 = xtc_clock_mono();
     do {
         (void)xtc_proc_sleep(50LL * 1000000LL);
         (void)get(0, &ui, &checking, NULL);
-    } while (checking && ms_since(t0) < 6000);
+    } while (checking && ms_since(t0) < 60000);
     TEST_ASSERT(!checking && ui.status == UPDATE_STATUS_AVAILABLE, "result landed: update available");
     TEST_ASSERT(strcmp(ui.latest, "v0.2.0") == 0, "latest tag");
     TEST_ASSERT_EQ(atomic_load(&g_fetches), 1, "one fetch");
