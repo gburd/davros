@@ -6,6 +6,9 @@ RLIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 floor() { awk -v n="$1" '$1 == n { print $2 }' "$RLIB_DIR/floors.txt" 2> /dev/null; }
 # say <text>: a line of the result file.
 say() { echo "$*" >> "$O"; }
+# timing <what>: the next part is timed. gate.sh polls once a minute: the wait lets it read this
+# line first, and it then stays away for five minutes at a time.
+timing() { say "INFO timing: $*"; sleep 90; }
 # step <label> <cmd...>: PASS or FAIL by the exit status; the output in $L/<label>.log, kept on
 # a failure; the count of compiler warnings (file:line:col: warning:) fails the step too.
 slog() { echo "$L/$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_').log"; }

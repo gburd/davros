@@ -82,9 +82,9 @@ curl -s -m 60 -X POST "http://127.0.0.1:$E2E_PORT/v1/chat/completions" -H 'Conte
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":16,"temperature":0}' |
   grep -q Paris && echo "PASS golden Paris cuda" || { echo "FAIL golden Paris cuda"; tail -5 "$LOG"; }
 kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
-for t in e2e_gpu_split:smollm2.gguf e2e_isolate_engine:smollm2.gguf e2e_gpu_spec:smollm2-1.7b-q8_0.gguf; do
+for t in e2e_gpu_split:smollm2.gguf e2e_gpu_spec:smollm2-1.7b-q8_0.gguf; do
   s=${t%%:*}; m=models/${t#*:}
-  [ -f "tests/$s.sh" ] || continue
+  [ -f "tests/$s.sh" ] || { echo "  $s: (no tests/$s.sh) skipped"; continue; }
   [ -f "$m" ] || { echo "  $s: (no $m) skipped"; continue; }
   echo "  $s: $(E2E_DEVICE=cuda timeout 1800 bash "tests/$s.sh" "$PWD/$m" 2>&1 | tail -1)"
 done

@@ -28,7 +28,7 @@ case " ${GATE7_PARTS:-cudaleg greedy} " in *" cudaleg "*)
   pin "$J" env CUDA_ARCH_FLAGS="$ARCH" DFLASH_MODEL="$M/Qwen3-4B-Q8_0.gguf" \
     DFLASH_DRAFT="$M/Qwen3-4B-DFlash-bf16.gguf" ENC="$M/encoders" E2E_PORT="$PORT" J="$J" \
     timeout 4200 bash "$RD/cuda-leg.sh" 2>&1 | tee "$L/cuda-leg.out" | mx_class |
-    sed 's/^\([A-Z]*\) \( *\)/\1 cuda-leg: /' >> "$O"
+    sed -u 's/^\([A-Z]*\) \( *\)/\1 cuda-leg: /' >> "$O"
   grep -q '^DONE' "$L/cuda-leg.out" ||
     say "FAIL cuda-leg.sh did not reach DONE (log $L/cuda-leg.out)"
   say "INFO cuda-leg $(( $(date +%s) - t0 )) s";;

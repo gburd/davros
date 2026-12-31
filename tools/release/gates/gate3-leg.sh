@@ -74,7 +74,7 @@ t0=$(date +%s)
 export CUDA_ARCH_FLAGS="${GATE3_ARCH:--gencode arch=compute_86,code=sm_86}"
 DFLASH_MODEL=$M/Qwen3-4B-Q8_0.gguf DFLASH_DRAFT=$M/Qwen3-4B-DFlash-bf16.gguf ENC=$ENC J=$J \
   timeout 7200 bash "$W/cuda-leg.sh" 2>&1 | tee "$L/cuda-leg.out" |
-  mx_class | sed 's/^\([A-Z]*\) \( *\)/\1 cuda-leg: /' >> "$O"
+  mx_class | sed -u 's/^\([A-Z]*\) \( *\)/\1 cuda-leg: /' >> "$O"
 grep -q '^DONE' "$L/cuda-leg.out" || say "FAIL cuda-leg.sh did not reach DONE (log $L/cuda-leg.out)"
 say "INFO cuda-leg $(( $(date +%s) - t0 )) s"
 t0=$(date +%s)
@@ -111,8 +111,8 @@ fi
 tvm() { local m=$1; shift
   run "test_vk_model $m" env "$@" DAVROS_TEST_MODEL="$M/$m" timeout 3600 ./build/tests/test_vk_model; }
 tvm smollm2-q8_0.gguf DAVROS_TEST_MLA_MODEL="$M/mla-tiny.gguf"
-grep -aqE 'MLA.*tests passed|tests passed.*MLA' "$(slog 'test_vk_model smollm2-q8_0.gguf')" ||
-  say "INFO test_vk_model smollm2-q8_0.gguf: no MLA child line in its log"
+grep -aqF "MLA model's run ended (wait status 0)" "$(slog 'test_vk_model smollm2-q8_0.gguf')" ||
+  say "INFO test_vk_model smollm2-q8_0.gguf: no MLA child run that passed in its log"
 tvm Qwen3-4B-Q8_0.gguf
 tvm Qwen3-0.9B-A0.6B.Q4_K_M.gguf
 tvm mla-tiny.gguf

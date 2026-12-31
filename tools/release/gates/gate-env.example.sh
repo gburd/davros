@@ -13,6 +13,7 @@ J=$(nproc)                                      # make -j
 GATE_MODELS_DIR=$RD/models                      # the GGUF files of greedy-models.txt, cuda-leg.sh's
                                                 # models, mla-tiny.gguf
 LLAMA_SERVER=$HOME/llama.cpp/build/bin/llama-server   # llama.cpp built for CUDA and Vulkan
+LLAMA_BUILD="v1.1.1, commit <sha>, CUDA 13.0"   # what that is, for gate 8's config table
 GATE8_MODEL=$GATE_MODELS_DIR/Qwen3-4B-Q8_0.gguf       # the agent benchmark's model
 GATE8_VLLM=$RD/vllm                             # vLLM's benchmark library (bench_serve.py --vllm)
 # pin <cpus> <command...>: run a part on that many CPUs with nothing else on them (taskset,

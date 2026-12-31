@@ -8,6 +8,8 @@
 # round a level is not a measurement (no A/A, no repeats).
 # The config table is written before the run. PASS: both servers answer every turn and the
 # summary has a row for each server and level.
+# Environment: GATE_COMMIT, the commit under test (gate.sh sets it). gate-env.sh's LLAMA_BUILD names
+# llama.cpp's build: a binary built from a tarball answers "commit unknown".
 # Result lines in gate8.out, the run in logs/agent/ (results.json, summary.md, meta.json, the
 # servers' logs); ends GATE8-LEG-END.
 set -u
@@ -34,7 +36,9 @@ if [ "${1:-all}" = all ]; then
   fi
   say "INFO config, the same for both servers (written before the run):"
   say "INFO | setting | davros | llama-server |"
-  say "INFO | build | $(cat V/VERSION 2> /dev/null || echo "commit of this gate"), make release CUDA=1 $ARCH | $($LL --version 2>&1 | grep -m1 version | cut -c1-60) |"
+  lv=$($LL --version 2>&1 | grep -m1 version | cut -c1-60)
+  say "INFO | build | commit ${GATE_COMMIT:-not given (GATE_COMMIT)}, make release CUDA=1 $ARCH" \
+      "| ${LLAMA_BUILD:-not named (LLAMA_BUILD in gate-env.sh)}; $lv |"
   say "INFO | weights | $(basename "$M") ($(( $(stat -Lc %s "$M") / 1000000 )) MB), one file for both | same file |"
   say "INFO | device | --device cuda --placement single (every layer on the card) | -ngl 99 -dev CUDA0 |"
   say "INFO | threads, pinning | --threads $THR, 16 CPUs (gate-env.sh's pin) | -t $THR, the same CPUs |"
@@ -44,6 +48,7 @@ if [ "${1:-all}" = all ]; then
   say "INFO | speculation, graphs | --spec off | none |"
   say "INFO | client | agent_turn(): streamed, temperature 0, seed 7, max_tokens $OUTLEN, enable_thinking false, levels $LEVELS | same |"
   say "INFO | sessions | $SESS sessions x $TURNS returning turns, first requests $PREFIX tokens, 1 round | same |"
+  timing "the agent benchmark"
   t0=$(date +%s)
   pin 20 timeout 3600 bash "$RD/gate8-leg.sh" run > "$L/part-run.log" 2>&1 ||
     say "FAIL the bench run ended $? (log $L/part-run.log)"

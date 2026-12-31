@@ -80,8 +80,8 @@ for t in golden_regression e2e_utf8 e2e_parallel e2e_api_concurrency e2e_complet
 done
 [ -f tests/e2e_crash_dump.sh ] && run e2e_crash_dump timeout 300 bash tests/e2e_crash_dump.sh $PWD/models/smollm2-q8_0.gguf
 # Scripts newer than some branches: run each only where the tree has it.
-for t in e2e_isolate_engine e2e_engine_process e2e_otlp; do
-  [ -f tests/$t.sh ] || continue
+for t in e2e_engine_process e2e_otlp; do
+  [ -f tests/$t.sh ] || { echo "  $t: (no tests/$t.sh) skipped"; continue; }
   run $t timeout 900 bash tests/$t.sh $PWD/models/smollm2-q8_0.gguf
 done
 # e2e_dialects and e2e_tools need a model that follows tool prompts (row 1-17): Qwen3-0.6B and

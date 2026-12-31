@@ -6,8 +6,9 @@
 # The tree a gate tests is `git archive` of the commit and of its libxtc (third_party/libxtc
 # must be initialised and hold the commit's libxtc), never a worktree's files. The driver copies
 # the tree, rlib.sh and gate<N>-leg.sh to <ssh destination>:$GATE_DIR, starts the leg detached,
-# polls its result file for GATE<N>-LEG-END and fetches the result and the logs. It launches,
-# leases and tears down nothing: the host is the caller's.
+# polls its result file for GATE<N>-LEG-END (once a minute; every five while the leg says it is
+# timing) and fetches the result and the logs. It launches, leases and tears down nothing: the
+# host is the caller's.
 #
 # Result: $GATE_OUT/gate<N>-<sha>.out, one PASS / FAIL / XFAIL / SKIP / INFO line a step, a WALL
 # line, then GATE<N>-END. SKIP means the step did not run: it is not a pass. Evidence (the
@@ -80,18 +81,26 @@ if [ -n "${GATE_MODELS:-}" ]; then
 fi
 # A leg is a bash script, or a sh script where a fresh host has no bash (gate 6). FreeBSD has
 # no setsid (daemon(8) there); illumos has neither.
+ge="GATE_COMMIT=$SHA ${GATE_ENV:-}"
 sh="bash"; [ "$(head -n 1 "$G/gate$N-leg.sh")" = "#!/bin/sh" ] && sh="sh"
 rs "cd $RD && rm -f gate$N.out
     if command -v setsid > /dev/null 2>&1; then
-      setsid nohup env ${GATE_ENV:-} $sh ./gate$N-leg.sh > gate$N-leg.log 2>&1 < /dev/null &
+      setsid nohup env $ge $sh ./gate$N-leg.sh > gate$N-leg.log 2>&1 < /dev/null &
     elif command -v daemon > /dev/null 2>&1; then
-      daemon -f -o gate$N-leg.log env ${GATE_ENV:-} $sh ./gate$N-leg.sh
-    else (nohup env ${GATE_ENV:-} $sh ./gate$N-leg.sh > gate$N-leg.log 2>&1 < /dev/null &); fi" ||
+      daemon -f -o gate$N-leg.log env $ge $sh ./gate$N-leg.sh
+    else (nohup env $ge $sh ./gate$N-leg.sh > gate$N-leg.log 2>&1 < /dev/null &); fi" ||
   { say "FAIL $H: the leg did not start"; end 1; }
 echo "$(date -u +%T) leg started in $H:$ARD"
-for _ in $(seq 1 "$MIN"); do
-  sleep 60
-  rs "grep -q GATE$N-LEG-END $RD/gate$N.out" 2> /dev/null && break
+# A login is work on the host, so a timed part (rlib.sh's timing) gets few of them.
+nap=60; SECONDS=0
+while [ "$SECONDS" -lt $((MIN * 60)) ]; do
+  sleep "$nap"
+  case $(rs "grep GATE$N-LEG-END $RD/gate$N.out || tail -n 1 $RD/gate$N.out" 2> /dev/null) in
+    *"GATE$N-LEG-END"*) break;;
+    "") ;;   # no answer: as before
+    "INFO timing"*) nap=300;;
+    *) nap=60;;
+  esac
 done
 rs "cat $RD/gate$N.out" > "$EV/leg.out"
 rs "cd $RD && tar cf - logs gate$N-leg.log" | tar xf - -C "$EV"

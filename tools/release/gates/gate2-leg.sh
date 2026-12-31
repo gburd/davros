@@ -72,6 +72,7 @@ say "INFO artefacts: $(find "$OUTD" -maxdepth 1 -type f ! -name '*.log' -printf 
   say "FAIL SHA256SUMS (log $L/sha256sums.log)"
 
 # ---- check-all.sh ----
+timing "check-all.sh (its dist leg compares decode rates)"
 t0=$(date +%s)
 sh tools/release/check-all.sh "$OUTD" "$M/smollm2.gguf" "$M/smollm2-q8_0.gguf" \
     "$M/smollm2-q4_k_m.gguf" "$M/gpt-oss-20b-MXFP4.gguf" > "$L/check-all.out" 2>&1; rc=$?

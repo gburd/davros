@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: small faults of the release-gate scripts (row 1-159)
+
+- `gate.sh` polled once a minute, also while a gate timed something.  A leg now says so
+  (`rlib.sh`'s `timing()`: gate 2's `check-all.sh`, gate 8's benchmark), waits 90 s for the driver
+  to read it, and the driver then polls every five minutes.
+- `gate.sh` hands the leg `GATE_COMMIT`; gate 8's config table names it, and llama.cpp's build from
+  `LLAMA_BUILD` in `gate-env.sh`.
+- Gate 3 looks for the MLA child's own end line, so a run that passed is no longer "no MLA child".
+  Gates 3 and 7 write `cuda-leg.sh`'s lines as they come (`sed -u`).
+- `cuda-leg.sh` and `matrix.sh` no longer name `e2e_isolate_engine`; a script of those lists that
+  is absent prints a line that reads as `SKIP`.
+- `gate2-avx.sh`'s header names the Q4_K_M file its loop reads (SmolLM2-1.7B).
+- `tools/bench_serve.py` draws its ports from 23000-31999, not from the ephemeral range.
+- The saved outputs of a run of gates 1, 3 and 7 get the same verdicts as before.
+
 ### 2026-12-31: a server has started once its app runs (row 3-181)
 
 - `api_server_start()` returned before the app's thread was inside `xtc_app_run()`. libxtc refuses

@@ -1,13 +1,13 @@
 #!/bin/bash
 # gate2-avx.sh (run by hand on an x86-64 host with AVX and F16C and no AVX2, in a directory that
 # holds the two tarballs gate.sh 2 fetched; GATE2_MODELS = a directory with smollm2.gguf,
-# smollm2-q8_0.gguf and smollm2-q4_k_m.gguf): the release's glibc and musl tarballs on a CPU
-# below every SIMD copy but the baseline. For each:
+# smollm2-q8_0.gguf (SmolLM2-135M) and smollm2-1.7b-q4_k_m.gguf (SmolLM2-1.7B)): the release's
+# glibc and musl tarballs on a CPU below every SIMD copy but the baseline. For each:
 # --version exits 0 and its model kernels are the baseline's, and the golden prompt answers
 # Paris on an F16, a Q8_0 and a Q4_K_M model. Prints PASS / FAIL lines, then GATE2-AVX-END.
 set -u
 cd "$(dirname "$0")" || exit 1
-A=${GATE2_MODELS:?the directory of the three SmolLM2-135M files}
+A=${GATE2_MODELS:?the directory of the three SmolLM2 files}
 grep -m1 -qw avx2 /proc/cpuinfo && echo "FAIL avx: this host has AVX2 (not the AVX-only host the gate wants)"
 echo "INFO avx $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | cut -c2-50), glibc $(ldd --version | head -1 | awk '{print $NF}')"
 for t in gnu musl; do
