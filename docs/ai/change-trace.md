@@ -24,8 +24,8 @@
   as a host without its models and `rlib.sh`'s `mx_class()` then fails.
 - On an A10G the counts are the parent's: 758 and 301 (CUDA), 1122 and 602 (Vulkan) on
   SmolLM2-135M Q8_0 and Qwen3-0.9B-A0.6B Q4_K_M. The line prints on the first model alone.
-- `tools/release/gates/cuda-leg.sh` keeps only each run's count line, so the new line shows in a
-  run of the program and not in that leg's output.
+- `tools/release/gates/cuda-leg.sh` kept only each run's count line; it now prints this line after
+  it. The line has no indent: `mx_class()` gives it INFO, and would fail it as an indented result.
 
 ### 2026-12-31: a test for the mapped bytes the loader publishes with Q4_K x8 experts (row 1-134)
 

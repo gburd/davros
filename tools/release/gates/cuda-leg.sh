@@ -42,12 +42,14 @@ if [ ! -f "$T4" ] && [ -f tools/mktiny_qwen4.py ] && [ -n "${GGUF_PY:-}" ]; then
 fi
 [ -f "$T4" ] && export DAVROS_TEST_QWEN4_MODEL=$T4
 # The last is a MoE file: test_cu_model reaches its MoE parts (the split, the GPU's expert cache)
-# only with one, and prints nothing for them on a dense model.
+# only with one. On a dense model it names them in one line, printed here without the indent of a
+# result: rlib.sh's mx_class() reads an indented line with neither a count nor a skip as a failure.
 for m in models/smollm2-q8_0.gguf models/smollm2.gguf models/smollm2-1.7b-q4_k_m.gguf \
     models/Qwen3-0.9B-A0.6B.Q4_K_M.gguf; do
   [ -f "$m" ] || { echo "  test_cu_model $m: (no model) skipped"; continue; }
-  echo "  test_cu_model $m: $(DAVROS_TEST_MODEL=$m timeout 1500 ./build/tests/test_cu_model 2>&1 |
-      grep -E 'tests passed|FAIL' | tail -1)"
+  DAVROS_TEST_MODEL=$m timeout 1500 ./build/tests/test_cu_model > "$LOG" 2>&1
+  echo "  test_cu_model $m: $(grep -E 'tests passed|FAIL' "$LOG" | tail -1)"
+  grep -F '(not a MoE model)' "$LOG" | sed "s|^ *|test_cu_model $m: |"
 done
 # The device DFlash draft (row 3-134, test_cu_model part 24) needs a target and its draft; it
 # skips without DAVROS_TEST_DFLASH, which hid a paged-KV bug in the draft's context rows
