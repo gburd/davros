@@ -552,7 +552,8 @@ static void test_long_class_cost(void) {
     snprintf(text + o, sizeof(text) - (size_t)o, "]++++++++++++");
     int b = walk_piece(text, "a", 20, why, sizeof(why), &big);
     printf("    12 '+', 20 steps: work %llu with 2 ranges, %llu with 3901 %s\n", small, big, why);
-    TEST_ASSERT(a == 20 && b == 20, "a class of 3900 characters under 12 '+' walks as a short one does");
+    TEST_ASSERT(a == 20 && b == 20,
+                "a class of 3900 characters under 12 '+' walks as a short one does");
     TEST_ASSERT(big <= 2 * small, "looking a character up costs about the same in a long class");
 }
 
@@ -603,7 +604,8 @@ static int class_differs(GbnfState *st, const ClassEntry *c, int n, int negated,
         open = open && ref_partial(c, n, negated, cp >> (6 * (len - k)), len - k);
         bad += (gbnf_state_test(st, b, (size_t)k) == 1) != open;
     }
-    return bad + ((gbnf_state_test(st, b, (size_t)len) == 1) != (open && ref_char(c, n, negated, cp)));
+    return bad + ((gbnf_state_test(st, b, (size_t)len) == 1) !=
+                  (open && ref_char(c, n, negated, cp)));
 }
 
 /* Compiles the class and compares it at every entry's ends, one past them,
@@ -697,7 +699,8 @@ static void test_looks_limit(void) {
     t->byte_encode = 0;   /* the pieces are UTF-8 as they stand */
     int o = snprintf(text, sizeof(text), "root ::= .+ | [a");
     for (int i = 0; i < 300; i++)
-        o += snprintf(text + o, sizeof(text) - (size_t)o, "\\U%08X", 0x3000 + 2 * i + (i > 9) * 0x20000);
+        o += snprintf(text + o, sizeof(text) - (size_t)o, "\\U%08X",
+                      0x3000 + 2 * i + (i > 9) * 0x20000);
     snprintf(text + o, sizeof(text) - (size_t)o, "]+++++++++++");
     GbnfGrammar *g = compile_ok(text);
     GbnfState *st = g ? gbnf_state_new(g, NULL, 0) : NULL;
@@ -785,11 +788,16 @@ static void test_sort(void) {
     int ok = 1;
     for (int n = 0; n < 300; n++) {
         SortItem it[300];
-        for (int i = 0; i < n; i++) { it[i].key = (int)class_rnd(20); it[i].pos = i; it[i].pad = ~i; }
+        for (int i = 0; i < n; i++) {
+            it[i].key = (int)class_rnd(20);
+            it[i].pos = i;
+            it[i].pad = ~i;
+        }
         tn_sort(it, (size_t)n, sizeof(SortItem), by_key);
         for (int i = 0; i < n; i++) ok &= it[i].pad == ~it[i].pos;
         for (int i = 1; i < n; i++)
-            ok &= it[i - 1].key < it[i].key || (it[i - 1].key == it[i].key && it[i - 1].pos < it[i].pos);
+            ok &= it[i - 1].key < it[i].key ||
+                  (it[i - 1].key == it[i].key && it[i - 1].pos < it[i].pos);
     }
     TEST_ASSERT(ok, "sorted, equal elements in their order, at every length to 299");
     free(v);
@@ -803,7 +811,8 @@ static void test_sort(void) {
 static void test_chain_node_slots(void) {
     char why[160];
     unsigned long long work = 0;
-    int done = walk_piece("root ::= (\"a\" | \"b\")?{400}*.root \"a\"", "x", 40, why, sizeof(why), &work);
+    int done = walk_piece("root ::= (\"a\" | \"b\")?{400}*.root \"a\"", "x", 40, why, sizeof(why),
+                          &work);
     printf("    (\"a\" | \"b\")?{400}*: %d steps, work %llu %s\n", done, work, why);
     TEST_ASSERT(done == 40, "an optional group under {400}* walks 40 steps");
     TEST_ASSERT(work < 40ull * 1000 * 1000, "its pushes probe a few slots each");
