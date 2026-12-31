@@ -829,11 +829,13 @@ check-dist-isa:
 	 [ $$bad = 0 ] && echo "check-dist-isa: $$n files ok"
 
 # The portable build's own answer, on the CPU this runs on: tests/portable/vnni_reach.c linked with
-# make dist's objects.  Run it after `make dist`, with the same CC and CXX (CI does).
+# make dist's objects.  Run it after `make dist`, with the same CC and CXX (CI does).  The second
+# run has VNNI turned off, so a VNNI host also checks that the kernels ask the CPU.
 check-dist-vnni: dist
 	$(MAKE) CFLAGS="$(CFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" TLS=$(DIST_TLS) \
 	        $(DIST_ISA) KERNEL_COPIES=$(DIST_KERNEL_COPIES) build/tests/dist_vnni_reach
 	build/tests/dist_vnni_reach
+	TN_CPU_DISABLE=avx512vnni build/tests/dist_vnni_reach
 
 build/tests/dist_vnni_reach: tests/portable/vnni_reach.c $(LIB_OBJS) $(XTC_LIB)
 	@mkdir -p $(dir $@)

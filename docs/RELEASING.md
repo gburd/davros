@@ -126,7 +126,8 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
   macro. `make check-dist-vnni` builds the portable binary, links its objects
   into `tests/portable/vnni_reach.c` and, on a CPU with VNNI, fails when the
   Q2_0 or Q4_K row kernels are not the VNNI ones (elsewhere it prints
-  "skipped").
+  "skipped").  It then runs with VNNI turned off, where the public entries must
+  give the other path's results; gate 4 runs both.
 - Before `main`, `src/core/isa_check.c` compares the features the build's
   global flags use with the CPU and exits 1 with a message naming any that are
   missing, instead of a `SIGILL` later.

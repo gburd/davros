@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: check-dist-vnni calls the kernels' entries without VNNI too (row 1-153)
+
+- `tests/portable/vnni_reach.c` printed "skipped" on a CPU without VNNI and called nothing, so a
+  Q2_0 entry that lost its run-time check passed everywhere.  It now calls both Q2_0 entries there
+  and the Q4_K row entries on every CPU, against the dequantized weights times the activations.
+- `make check-dist-vnni` runs it twice, the second time with `TN_CPU_DISABLE=avx512vnni`; gate 4
+  runs the target in its `make dist` image and prints a PASS or FAIL line.
+- Plants, each alone: `matmul_q2_0_uses_vnni()`, the Q2_0 batch entry, or `tn_q4k_vnni_ok()`
+  without the run-time check fails the target on a VNNI host.  Q4_K entries that ignore `vnni` do
+  not (the two kernels give the same bits).  On an emulated Haswell all four end in SIGILL.
+
 ### 2026-12-31: a shorter 2-bit unpack where VBMI is absent (row 4-91)
 
 - `include/math/bitunpack2_vnni.h`: the unpack without VBMI, about 20 SSE operations, is now six

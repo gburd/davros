@@ -104,12 +104,22 @@ cpu)
   t0=$(date +%s)
   make clean > /dev/null 2>&1
   nice -n 10 podman run --rm --userns=keep-id "${MNT[@]}" -w "$PWD" \
-      "$DISTI" bash -c 'make dist CC=gcc -j6; echo "dist rc=$?"' > "$L/dist.log" 2>&1
+      "$DISTI" bash -c '
+        make dist CC=gcc -j6; echo "dist rc=$?"
+        make check-dist-vnni CC=gcc -j6; echo "dist-vnni rc=$?"' > "$L/dist.log" 2>&1
   w=$(grep -cE "$W" "$L/dist.log")
   if grep -q '^dist rc=0' "$L/dist.log" && [ "$w" = 0 ] && [ -x davros ]; then
     say "PASS make dist (podman davros-dist:f44): 0 warnings"
   else
     say "FAIL make dist: $(grep -o '^dist rc=[0-9]*' "$L/dist.log"), $w warnings (log $L/dist.log)"
+  fi
+  # Two runs of the program, the second with VNNI turned off; a CPU without VNNI skips the kernels.
+  r=$(grep -cE '^=== ([0-9]+)/\1 tests passed ===$' "$L/dist.log")
+  sk=$(grep -c '(no AVX-512 VNNI on this CPU' "$L/dist.log")
+  if grep -q '^dist-vnni rc=0' "$L/dist.log" && [ "$r" = 2 ]; then
+    say "PASS make check-dist-vnni: $r runs passed, $sk of them without VNNI"
+  else
+    say "FAIL make check-dist-vnni: $r of 2 runs passed (log $L/dist.log)"
   fi
   if [ -x davros ]; then
     d=$(ldd ./davros | grep -vE 'libc\.so|libm\.so|ld-linux|linux-vdso|libdl|libpthread|librt' |
