@@ -2125,6 +2125,7 @@ their state on the commit that carries this note:
 | 5-245 | 5.4 | The GPU's cache of hot experts for a MoE model larger than its memory: with the host's bits on CUDA | Done; rows 5-353 and 5-354 are about its check |
 | 5-354 | 5.4 | The expert cache's bits check compares the first cache layer only | After the release |
 | 5-355 | 5.2 | CUDA on some GPUs (an RTX PRO 6000): a prompt's logits depend on how it is cut into chunks | Before the release |
+| 5-356 | 5.2 | CUDA on some GPUs (an RTX PRO 6000): two servers started with different `--parallel-batch` values can answer differently, because the setting decides which cuBLASLt algorithm runs (512 against 256: 11 of 20 greedy replies equal on SmolLM2-1.7B Q4_K_M, 15 of 20 on Granite 3.1 2B) | Before the release |
 | 5-351 | 5.x | A CUDA test's byte bound counted F16 copies the second part could not buy | Done (the test) |
 | 5-352 | 5.x | CUDA `device_bytes` over-counts small F16 copies | After the release |
 | 1-139 | 1.x | `make test-tsan` reported three races on a VNNI host: switches read at a first call from several threads | Done: atomic switches, CPU detection once; the matrix runs ThreadSanitizer. On RISC-V the K-quant dots keep 0.1 to 0.3% of a 0.6% cost, about what link order moves |
@@ -2149,6 +2150,7 @@ their state on the commit that carries this note:
 | 2-69 | 2.14 | No test covers the reset of the exit bound for each new engine process | After the release |
 | 2-66 | 2.14 | `e2e_engine_process`'s core-dump check failed on a GPU host: the server ended the engine process once its dump was over and it was still exiting | Done: a process in its exit is left alone for up to 20 s |
 | 1-140 | 1.x | A grammar whose class lists many characters is slow: one mask took 9 s for 100,000 listed characters, and the gate's fuzz run ends on two smaller inputs of that kind | Before the release |
+| 1-148 | 1.x | The CPU server is slightly slower than before this wave: SmolLM2-1.7B Q8_0 with 16 clients on a Xeon 8488C VM gives 0.7% fewer tokens a second (16 rounds, 95% interval 0.3 to 1.1%).  It runs the same number of instructions a token and takes about 0.8% more cycles; the order of linking moves the difference between 0.2 and 0.6%, and none of three suspected changes explains it alone.  The 135M model shows no loss | Open: cause not found |
 | 3-176 | 3.5 | A `guided_grammar` the server refuses costs the requests beside it one gap of up to 0.2 s first, and some are refused only after 10 to 20 tokens of the reply | After the release |
 | 3-178 | 3.5 | A negated grammar class refuses characters that share a UTF-8 prefix with a listed one | After the release |
 | 3-179, 3-180 | 3.x | Windows: `qsort()` is quadratic there, and a request can order what it sorts (a rerank body's keys, a long penalty window) | Before the release |
