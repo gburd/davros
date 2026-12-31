@@ -12,6 +12,7 @@
 #include "api/chat_request.h"
 #include "sampling/gbnf.h"
 #include "test_harness.h"
+#include "hostile_order.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -89,6 +90,35 @@ static void test_json_value(void) {
     TEST_ASSERT(d && strcmp(d, "[{\"k\":2},{\"q\":{\"z\":[{\"m\":1}]}}]") == 0, "inside arrays too");
     free(d);
     json_value_free(w);
+}
+
+/* An object of 40000 members whose keys come in the order that makes
+ * Microsoft's qsort() quadratic (2 s there), or in a mixed one: neither
+ * takes long, and every member is kept. */
+static void test_keep_last_hostile_keys(void) {
+    enum { N = 40000 };
+    int *rank = (int *)malloc(N * sizeof(int));
+    char *text = (char *)malloc(N * 10 + 2), err[128];
+    hostile_order(rank, N);
+    double s[2] = { 0, 0 };
+    for (int mixed = 0; mixed < 2; mixed++) {
+        size_t o = 0;
+        for (int i = 0; i < N; i++) {
+            const int r = mixed ? (int)((long long)i * 7919 % N) : rank[i];
+            o += (size_t)sprintf(text + o, "%c\"%05d\":1", i ? ',' : '{', r);
+        }
+        text[o++] = '}';
+        JsonValue *v = json_value_parse(text, o, NULL, err, sizeof(err));
+        const clock_t t0 = clock();
+        json_value_keep_last(v);
+        s[mixed] = cpu_since(t0);
+        TEST_ASSERT(v && v->n == N, "distinct keys all stay");
+        json_value_free(v);
+    }
+    printf("    keep_last of %d keys: hostile order %.3f s, mixed %.3f s\n", N, s[0], s[1]);
+    TEST_ASSERT(s[0] <= 10.0 * s[1] + 0.2, "the order of an object's keys does not make it slow");
+    free(text);
+    free(rank);
 }
 
 static void test_types(void) {
@@ -225,6 +255,7 @@ static void test_request_parse(void) {
 int main(void) {
     printf("=== JSON schema to GBNF ===\n");
     RUN_TEST(test_json_value);
+    RUN_TEST(test_keep_last_hostile_keys);
     RUN_TEST(test_types);
     RUN_TEST(test_objects);
     RUN_TEST(test_arrays_strings);

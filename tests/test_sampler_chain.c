@@ -2,6 +2,7 @@
  * tests/test_sampler_chain.c — configurable sampling pipeline.
  */
 #include "test_harness.h"
+#include "hostile_order.h"
 #include "sampling/sampler_chain.h"
 #include "sampling/logprob.h"
 #include "sampling/sampling.h"
@@ -110,6 +111,34 @@ static void test_penalties(void) {
     TEST_ASSERT_FLOAT_EQ(m[9], 1.0f, 1e-6, "outside window untouched");
 }
 
+/* The penalties count each token of the history whatever its order, and the
+ * order that makes Microsoft's qsort() quadratic is no slower. */
+static void test_penalties_hostile_history(void) {
+    enum { N = 32768 };
+    int *hist = (int *)malloc(N * sizeof(int));
+    float *l = (float *)calloc(N, sizeof(float));
+    SamplerSettings ss;
+    sampler_settings_default(&ss);
+    ss.frequency_penalty = 1.0f;
+    ss.penalty_last_n = -1;
+    hostile_order(hist, N);
+    clock_t t0 = clock();
+    for (int i = 0; i < 8; i++) sampler_apply_penalties(l, N, &ss, hist, N);
+    const double hostile = cpu_since(t0) / 8;
+    int once = 1;
+    for (int i = 0; i < N; i++) once &= l[i] == -8.0f;
+    for (int i = 0; i < N; i++) hist[i] = (int)((long long)i * 7919 % N);
+    t0 = clock();
+    for (int i = 0; i < 8; i++) sampler_apply_penalties(l, N, &ss, hist, N);
+    const double mixed = cpu_since(t0) / 8;
+    printf("    penalties over %d tokens: hostile order %.4f s, mixed %.4f s\n", N, hostile, mixed);
+    TEST_ASSERT(once, "each token of the history is penalised once");
+    TEST_ASSERT(hostile <= 10.0 * mixed + 0.05,
+                "the order of the history does not make a step slow");
+    free(hist);
+    free(l);
+}
+
 static void test_seed_reproducible(void) {
     SamplerSettings ss;
     sampler_settings_default(&ss);
@@ -210,6 +239,7 @@ int main(void) {
     RUN_TEST(test_top_k_restricts);
     RUN_TEST(test_min_p_restricts);
     RUN_TEST(test_penalties);
+    RUN_TEST(test_penalties_hostile_history);
     RUN_TEST(test_seed_reproducible);
     RUN_TEST(test_logsumexp);
     RUN_TEST(test_logprob_top_k);

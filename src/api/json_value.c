@@ -4,6 +4,7 @@
 #include "api/json_value.h"
 #include "api/json_write.h"
 #include "core/platform.h"
+#include "core/sort.h"
 #include "tokenizer/unicode.h"
 #include <stdarg.h>
 #include <stdint.h>
@@ -249,7 +250,7 @@ void json_value_free(JsonValue *v) {
     free(v);
 }
 
-/* qsort context for json_value_keep_last: one object's keys. */
+/* Sort context for json_value_keep_last: one object's keys. */
 static TN_THREAD_LOCAL char **s_sort_keys;
 
 /* By key, then by position, so each key's members are adjacent and in order. */
@@ -267,7 +268,7 @@ static void keep_last_here(JsonValue *v) {
     if (!ord || !dead) { free(ord); free(dead); return; }   /* shortcut: out of memory keeps the duplicates */
     for (int i = 0; i < v->n; i++) ord[i] = i;
     s_sort_keys = v->keys;
-    qsort(ord, (size_t)v->n, sizeof(int), by_key_then_pos);
+    tn_sort(ord, (size_t)v->n, sizeof(int), by_key_then_pos);
     s_sort_keys = NULL;
     /* Step 1: in each run of one key, the first member takes the last
      * value; the others are freed and marked. */

@@ -1,6 +1,7 @@
 #include "sampling/sampler_chain.h"
 #include "sampling/sampling.h"
 #include "sampling/rng.h"
+#include "core/sort.h"
 #include "math/simd_dispatch.h"
 #include <math.h>
 #include <stdlib.h>
@@ -56,7 +57,7 @@ void sampler_apply_penalties(float *logits, int vocab_size, const SamplerSetting
     int *sorted = (int *)malloc((size_t)n * sizeof(int));
     if (!sorted) return;
     memcpy(sorted, window, (size_t)n * sizeof(int));
-    qsort(sorted, (size_t)n, sizeof(int), cmp_int);
+    tn_sort(sorted, (size_t)n, sizeof(int), cmp_int);
 
     for (int i = 0; i < n;) {
         int tok = sorted[i];

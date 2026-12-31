@@ -1,4 +1,5 @@
 #include "sampling/watermark.h"
+#include "core/sort.h"
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -92,7 +93,7 @@ void watermark_detect(const WatermarkConfig *wm, const int *tokens, int n_tokens
     if (!pairs) return;
     for (int i = 0; i < n_pairs; i++)
         pairs[i] = ((uint64_t)(uint32_t)tokens[i] << 32) | (uint32_t)tokens[i + 1];
-    qsort(pairs, (size_t)n_pairs, sizeof(uint64_t), cmp_u64);
+    tn_sort(pairs, (size_t)n_pairs, sizeof(uint64_t), cmp_u64);
 
     uint64_t thr = gamma_threshold(wm->gamma);
     for (int i = 0; i < n_pairs; i++) {

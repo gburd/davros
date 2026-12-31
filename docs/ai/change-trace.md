@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: a request's data no longer reaches the C library's qsort() (rows 3-179, 3-180)
+
+- Microsoft's `qsort()` is quadratic, so a request that orders its elements against it holds a
+  thread. Three sorts took such data: `keep_last_here()` in `src/api/json_value.c` (an object's
+  keys: `/v1/rerank`, SystemOne), `sampler_apply_penalties()` in `src/sampling/sampler_chain.c`
+  (the token history, once a token, with `penalty_last_n` -1 or large) and `watermark_detect()`
+  in `src/sampling/watermark.c` (`/v1/watermark/detect`). They use `tn_sort()` now.
+- Windows (an i7 laptop, MSVC), the worst order, before and after:
+
+  | what | before | after |
+  |---|---|---|
+  | penalties over 32768 tokens, a step | 293 ms | 0.9 ms |
+  | watermark check of 32768 tokens | 294 ms | 1.2 ms |
+  | an object of 240000 keys (2.4 MB) | 105.8 s | 0.045 s |
+
+  The largest object a body can hold (838000 keys) takes 0.8 s in a mixed order.
+- Left: `sample_top_p()`'s sort. A request places at most 300 of its values (`logit_bias`).
+- Tests: `tests/hostile_order.h` makes the order that costs this platform's `qsort()` the most;
+  `test_json_schema` and `test_sampler_chain` time it against a mixed one. It is only quadratic
+  where `qsort()` is, so on Linux `test_gbnf`'s count of compares is the check.
+
 ### 2026-12-31: a sort of our own for a class; an enum's mask as fast as before (row 1-140)
 
 - Review of the entry below found two faults. `sort_class()` gave a request's characters to
