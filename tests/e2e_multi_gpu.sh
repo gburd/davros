@@ -23,7 +23,8 @@
 #     jobs; /v1/config features.placement.groups is the device count;
 #   - tensor parallel (--tensor-parallel, ROADMAP 5.6): on CUDA, the list
 #     as one group gives the golden reply equal to the first device's
-#     alone, /v1/config's one part names the group's size and lists its
+#     alone, or parts from it at a near tie, which is printed (near_tie()
+#     below); /v1/config's one part names the group's size and lists its
 #     devices, and /metrics has a busy line for each of its GPUs; on a
 #     backend without it (Vulkan), the flag is refused with the reason;
 #     without a list it is refused too;
@@ -106,6 +107,47 @@ ask() {
         -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":24,"temperature":0}' |
         python3 -c 'import json,sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"], end="")' 2>/dev/null
 }
+# ask_top: ask's prompt with ignore_eos and the raw log-probabilities of 20
+# tokens a position (JSON). A reply that stops lists no entry for its stop
+# token; ignore_eos keeps the position where the other reply went on.
+ask_top() {
+    curl -s -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H "Content-Type: application/json" \
+        -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],
+             "max_tokens":24,"temperature":0,"ignore_eos":true,"logprobs":true,
+             "top_logprobs":20}'
+}
+# near_tie <one> <group> (ask_top files): finds the first position where the
+# two sides' most likely tokens differ and prints both tokens and how far one
+# GPU puts its own above the group's. Succeeds when that is at most TIE nats:
+# a decode step rounds its activations to 8 bits, a group's ranks each their
+# own slice. 0.65 is the 99.9th percentile (0.639) of how far two GPUs moved
+# one GPU's top two over 10200 decode rows of SmolLM2-135M Q8_0; one GPU's own
+# decode steps against its prompt steps: 0.592 (row 1-161).
+# This check is a weak one. Of 84 wrong weight slices planted in rank 1 it
+# fails 31: all 14 that hit every layer, 17 of 70 that hit one. The limit lets
+# 21 through as near ties, and 32 give one GPU's reply. test_cu_model's
+# tensor_parallel(), which compares logits, is the check for a wrong slice.
+TIE=0.65
+near_tie() {
+    python3 - "$1" "$2" "$TIE" <<'PY'
+import json, sys
+one, group = (json.load(open(p))["choices"][0]["logprobs"]["content"] for p in sys.argv[1:3])
+for i, (a, b) in enumerate(zip(one, group)):
+    top = {t["token"]: t["logprob"] for t in a["top_logprobs"]}
+    x, y = (max(e["top_logprobs"], key=lambda t: t["logprob"])["token"] for e in (a, b))
+    if x == y:
+        continue
+    if y not in top:
+        print(f"token {i}: one GPU {x!r}, the group {y!r}, not among one GPU's 20")
+        sys.exit(1)
+    lead = top[x] - top[y]
+    print(f"token {i}: one GPU puts {x!r} {lead:.3f} nats above the group's {y!r}")
+    sys.exit(lead > float(sys.argv[3]))
+print("no token at which the two sides' most likely tokens differ")
+sys.exit(1)
+PY
+}
 placement() {
     curl -s "http://127.0.0.1:$PORT/v1/config" | python3 -c '
 import json, sys
@@ -165,6 +207,7 @@ GPUS=$(seq 0 $((ND - 1)) | sed 's/^/gpu/' | paste -sd, -)
 # Reference: the first device alone.
 start_server --device "$FIRST" --gpu-layers all --placement single || exit 1
 ref=$(ask)
+[ "$DEV" = cuda ] && ask_top > "$TMP/one.json"
 stop_server
 
 start_server --device "$E2E_DEVICES" --gpu-layers "$SPLIT" || exit 1
@@ -300,6 +343,7 @@ fi
 if [ "$DEV" = cuda ]; then
     start_server --device "$E2E_DEVICES" --tensor-parallel "$ND" --parallel 2 || exit 1
     tp_reply=$(ask)
+    ask_top > "$TMP/group.json"
     parts_py='import json,sys
 p = json.load(sys.stdin)["features"]["placement"].get("parts", [])
 print(len(p), p[0]["tensor_parallel"] if p else 0, len(p[0].get("devices", [])) if p else 0)'
@@ -309,8 +353,12 @@ print(len(p), p[0]["tensor_parallel"] if p else 0, len(p[0].get("devices", [])) 
     stop_server
     if [ "$tp_reply" = "$ref" ] && [ "$tp_parts" = "1 $ND $ND" ]; then
         pass "tensor parallel over $ND GPUs: one part of $ND devices, the reply equals $FIRST's"
+    elif [ "$tp_parts" = "1 $ND $ND" ] && tie=$(near_tie "$TMP/one.json" "$TMP/group.json"); then
+        pass "tensor parallel over $ND GPUs: one part of $ND devices, the replies part at a near\
+ tie ($tie; limit $TIE)"
     else
-        fail "tensor parallel: parts '$tp_parts', reply '$tp_reply' against '$ref'"
+        fail "tensor parallel: parts '$tp_parts', reply '$tp_reply' against '$ref'\
+ ($(near_tie "$TMP/one.json" "$TMP/group.json" 2>&1 | tail -1); limit $TIE)"
     fi
     all_pos='import sys; sys.exit(0 if all(float(x) > 0 for x in sys.argv[1:]) else 1)'
     # shellcheck disable=SC2086 # one argument per busy line
