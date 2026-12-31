@@ -1194,6 +1194,17 @@ to follow.
    full pool, on every platform; a second server on a model another process holds is sized
    low on Windows; the Windows reserve is one host's figure. Not measured: the two changes
    together on Windows with a model that fills most of memory; macOS.)
+   (**2026-12-30**, rows 4-81, 4-78, 4-76: three of the 2026-12-29 note's open points are done.
+   FreeBSD: a restart with about 1 GiB free no longer reads the whole model again (0 of 6
+   starts, 106 to 706 MiB, ready in 2 to 5 s, where it read 7.1 to 7.4 GiB in 57 to 59 s in 6 of
+   6), and a clean stop no longer leaves a 512-token pool; a first run on a cold file is
+   unchanged. Windows: under a 12 GiB job limit a `--parallel 4` server on a 7.7 GiB model, with
+   29 GiB available, serves four slots where it served one; with the system's commit short it
+   leaves 2 GiB for other processes; a limit on an outer job is not seen from a job nested in
+   it. The two changes of 2026-12-29 together on Windows, with a model that fills most of
+   memory, are now measured: no second read of the file, ready in 6.4 to 7.6 s where it took 81
+   to 83. Still open from that note: twice the room beside a full pool (row 3-169), a second
+   server on a model another process holds (row 4-79), the Windows reserve (row 4-80), macOS.)
    (**2026-12-28**, row 4-69, done: FreeBSD, illumos and Windows load a model that fits in
    memory as Linux does: the repacked weight forms, and the file read in once start-up has
    sized its memory. FreeBSD's native `gmake test` passes with clang and with the ports gcc
@@ -1202,9 +1213,9 @@ to follow.
    release: off Linux the KV sizer still counts the model's own mapped file as free memory,
    so a server whose model and KV pool do not fit together pages at start-up (on FreeBSD
    the first token came after 105-125 s against 63 s before this change; one run a state).
-   Also open: on Windows a repacked load keeps the file's pages beside the copies (peak
-   working set 1620 MiB against 1350 for TinyMixtral); `--rpc-worker` reads no file in; no
-   test fails when start-up's read-in moves ahead of its sizing; macOS is untested.)
+   Also open: `--rpc-worker` reads no file in; macOS is untested. Since closed: on Windows a
+   repacked load gives the file's pages back (row 4-76), and a test fails when start-up's
+   read-in moves ahead of its sizing (row 1-132).)
    (**2026-12-27**, row 4-74: davros pins libxtc v2026.12.26. Its configure no longer takes
    the execinfo backtrace tier on the BSDs, so FreeBSD's ports gcc 14 links the sanitizer
    builds (libxtc report 65): `gmake test CC=gcc14 CXX=g++14` builds all 174 test binaries,
@@ -2095,6 +2106,65 @@ are within 6% of its size), the Hopper-only kernels, peer-mapped all-reduce and 
 (they need peer access; revisit with multi-host tensor parallel, 5.6), sampling wholly on the
 device (it gives up logprobs and grammar), two steps in flight, kernels compiled at run time,
 and reserve as the default admission.
+
+## From the pre-release wave (2026-12-29 and 2026-12-30)
+
+Before the release candidate, tests and gates were run in places no leg had run them: a host
+with AVX-512 VNNI under ThreadSanitizer, a tensor-parallel pair, a MoE model on CUDA, a Windows
+job with a memory limit, a FreeBSD restart with little free memory, a slow disk at a stop, a busy
+server's `/load`. Each first run found a defect or a test that could not see one. The rows, with
+their state on the commit that carries this note:
+
+| Row | Stage | What | State |
+|---|---|---|---|
+| 3-175 | 3.3 | `/load`'s `kv_used_tokens` and the gauge `davros_parallel_kv_tokens` read 0 whenever the server was busy | Done: the positions held, one step old (100 ms under `--isolate-engine`) |
+| 3-171 | 3.2 | A request alone with no KV block was planned with no row at every step and never ended | Done: it ends with an error and a 500; no real request was found that reaches it |
+| 3-173 | 3.3 | `/load`'s `kv_budget_tokens` was 0 under `--isolate-engine`, then the first engine process's figure after a restart | Done: the running engine process's pool |
+| 3-174 | 3.3 | Where a device part holds fixed KV tables, `kv_used_tokens` and the gauge are a constant (every slot's context) | (a) Done: the test and the guide say so. (b) After the release: the device's real figures |
+| 5-353 | 5.4 | CUDA: no GPU expert cache since the host's Q4_K row dot changed its steps; the device's copy no longer matched bit for bit and was refused | Done: the copy takes the host's steps; the CUDA leg now runs a MoE file |
+| 5-245 | 5.4 | The GPU's cache of hot experts for a MoE model larger than its memory: with the host's bits on CUDA | Done; rows 5-353 and 5-354 are about its check |
+| 5-354 | 5.4 | The expert cache's bits check compares the first cache layer only | After the release |
+| 5-355 | 5.2 | CUDA on some GPUs (an RTX PRO 6000): a prompt's logits depend on how it is cut into chunks | Before the release |
+| 5-351 | 5.x | A CUDA test's byte bound counted F16 copies the second part could not buy | Done (the test) |
+| 5-352 | 5.x | CUDA `device_bytes` over-counts small F16 copies | After the release |
+| 1-139 | 1.x | `make test-tsan` reported three races on a VNNI host: switches read at a first call from several threads | Done: atomic switches, CPU detection once; the matrix runs ThreadSanitizer. On RISC-V the K-quant dots keep 0.1 to 0.3% of a 0.6% cost, about what link order moves |
+| 1-144 | 1.x | The same kind of race in the ternary and Q2_0 VNNI kernels' unpack, inside their inner loops | Before the release |
+| 1-147 | 1.x | More lazily filled process-wide state of that kind, outside the kernels | After the release |
+| 4-78 | 4.x | Windows: start-up sized itself by available memory alone; under a job's commit limit, or with the system's commit short, its allocations failed and a `--parallel` server fell to one slot | Done: the KV cache is sized by the available memory and kept within the commit left, of which 2 GiB of the system's stays for other processes. A job nested in another sees its own limit only |
+| 4-76 | 4.x | Windows: a weight range given back after a repack stayed in the working set | Done |
+| 4-84 | 4.x | Windows under a commit limit: two budgets counted mapped bytes against the commit; one refused a start | Done with 4-78 |
+| 4-62 | 4.x | Visual Studio 2022's compiler warns (C5287) where an enum of the disk store is compared with one of the backend interface | After the release |
+| 4-85 | 4.x | The loader's x8 repack stops without a line when an allocation fails | After the release |
+| 4-81 | 4.x | FreeBSD: a restart with about 1 GiB free read the whole model again after the earlier server was killed, and sized a 512-token pool after a clean stop | Done: the bytes of its file the process holds count as room; the model loader has them counted again, once a model |
+| 4-87 | 4.x | Windows under a commit limit: the sizer does not know `--engines`, and a served model that cannot be committed is refused where an idle one could be unloaded | After the release |
+| 4-88 | 4.x | Windows: a stop while a model is still being read in takes up to 2 s | After the release |
+| 4-89 | 4.x | FreeBSD: a release of part of a 64 KiB chunk leaves the chunk in the free count, up to 56 KiB each | After the release |
+| 4-83 | 4.x | illumos reserves swap at the call for a lazily zeroed pool | After the release unless a start is refused |
+| 4-86 | 4.x | The loader dequantises a quantised token table to F32 at every load (2079 MiB for a 7B model) | After the release |
+| 4-80 | 4.x | The Windows reserve beside the mapped bytes is one host's figure | After the release |
+| 3-169 | 3.2 | A server's KV can reach twice the room when an exclusive request fills its own context beside a full pool | After the release |
+| 2-65 | 2.14 | A server stopped on a slow disk loses KV checkpoints that were waiting for it, and said nothing | (a) Done: one warning with the count. (b) With the owner: should a stop wait for the store |
+| 2-67 | 2.14 | The same under `--isolate-engine`, where the store is in the engine process | Before the release |
+| 2-68 | 2.14 | The engine's own shutdown checkpoints do not reach the store in a forced stop | With 2-65 (b) |
+| 2-69 | 2.14 | No test covers the reset of the exit bound for each new engine process | After the release |
+| 2-66 | 2.14 | `e2e_engine_process`'s core-dump check failed on a GPU host: the server ended the engine process once its dump was over and it was still exiting | Done: a process in its exit is left alone for up to 20 s |
+| 1-140 | 1.x | A grammar whose class lists many characters is slow: one mask took 9 s for 100,000 listed characters, and the gate's fuzz run ends on two smaller inputs of that kind | Before the release |
+| 3-176 | 3.5 | A `guided_grammar` the server refuses costs the requests beside it one gap of up to 0.2 s first, and some are refused only after 10 to 20 tokens of the reply | After the release |
+| 3-178 | 3.5 | A negated grammar class refuses characters that share a UTF-8 prefix with a listed one | After the release |
+| 3-179, 3-180 | 3.x | Windows: `qsort()` is quadratic there, and a request can order what it sorts (a rerank body's keys, a long penalty window) | Before the release |
+| 1-146 | 1.x | A timing-bound thread-pool test fails about one Windows test run in twenty | Before the release |
+| 1-145 | 1.x | `test_cu_model` and `test_vk_model` print nothing when their MoE parts are skipped | Before the release if it rides with a test change |
+| 1-142 | 1.x | `test_update_svr` failed once in eight Windows runs, not reproduced | If it shows again |
+| 1-134 | 1.x | Two tests that pass with the thing they check switched off | Before the release |
+| 1-99, 1-103, 1-116 | 1.9 | Three device tests that failed for the test's reasons: a third copy of the weights on a 23 GiB card; a near-tie allowance of 2 whatever the number of positions; a greedy comparison that moved with the prompt cache and the day | Done |
+| 1-132, 1-133, 1-136, 1-137 | 1.x | Tests for row 4-69's and 3-168's changes: where start-up's read-in sits; a mapping's own faults under ThreadSanitizer; lazily zeroed buffers freed by two threads; a wait on the store's write where the test slept 4 s | Done |
+| 1-138, 1-141, 1-143 | 1.x | An 8-bit KL bound that misses a planted 1% error; test temp files with fixed names; fixed sleeps in the disk store's tests | After the release |
+
+The release-candidate gates are in the tree (`tools/release/gates/`, [RELEASING.md](RELEASING.md)):
+the Linux matrix with ThreadSanitizer and fuzzing, CUDA and Vulkan on a GPU host, FreeBSD in two
+builds, Windows with MSVC and clang-cl, each with a floor on the number of tests it must run. On
+this commit gate 1 fails only by row 1-140 and gate 3 only by row 2-66; the FreeBSD and Windows
+gates pass. Not run on it: macOS, the Intel Arc and NPU host, a 24 GB card, the packaging gate.
 
 ## Points where the reports changed the brief
 
