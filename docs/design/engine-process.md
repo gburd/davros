@@ -587,6 +587,8 @@ is 503 (section 4).
 **Shutdown** (SIGTERM, the drain): the app's shutdown message reaches the link, which
 forwards it to the child; the child's engine drains as now (every admitted job finishes,
 `on_drained` writes the KV checkpoints) and exits cleanly, and the link exits with it.
+Its snapshots go on until those checkpoints are on disk, with the number still waiting, which
+the link logs when the drain's deadline ends the child first.
 The parent's drain timeout bounds the whole, and `xtc_xproc_destroy`'s SIGTERM and SIGKILL
 end a child that overstays it. A stop signal reaches the child too when it is sent to the
 server's process group or control group (a terminal's Ctrl-C, `timeout`, a service
@@ -915,7 +917,9 @@ Where the implementation departs from the sections above:
   (no `VmSize` line: unreaped for 8 to 377 ms measured, while the kernel frees what it held).
   Other hosts cannot tell a core being written from a stopped
   process, so there the link ends nothing and `/ready` stays 503 until an operator kills the
-  engine process. Not during a drain, whose own deadline ends the link and its child.
+  engine process. Not during a drain, whose own deadline ends the link and its child; the
+  snapshots go on until the child's last checkpoints are on disk, so a child that drains is
+  never called silent and one that stopped is, at `ENGINE_SILENCE_NS`, as at any other time.
 - **The parent's weights.** The server loads its models lite (`model_load_set_lite()`): it
   maps each file without reading it in, and keeps the header, `Config`, `MoEConfig`,
   tokenizer, template and the context the KV sizer gives (until the engine process's hello

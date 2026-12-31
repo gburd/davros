@@ -993,6 +993,7 @@ static void test_index_order(void) {
 static KvStore g_ls;
 static xtc_app_t *g_lapp;
 static atomic_int g_ldone;
+static atomic_int g_unwritten_max;   /* the most another thread read (ThreadSanitizer) */
 static uint64_t g_lbudget;   /* run_store_app's --kv-disk-mb; 0: 1 MiB */
 static size_t g_lcap;        /* run_store_app's server mailbox cap; 0: libxtc's default */
 static int g_lno_writer;      /* run_store_app starts the server without its writer */
@@ -1026,12 +1027,23 @@ static void lookup_driver(void *arg) {
     for (int i = 0; i < 400 && atomic_load(&g_ls.puts) + atomic_load(&g_ls.put_drops) < 4; i++)
         (void)xtc_proc_sleep(10LL * 1000000LL);
     TEST_ASSERT_EQ((int)atomic_load(&g_ls.puts), 4, "the four are written after it");
+    TEST_ASSERT_EQ(atomic_load(&g_unwritten_max), 4, "another thread counted the four waiting");
+    int busy = 1;
+    for (int i = 0; i < 100 && busy; i++) {
+        (void)xtc_proc_sleep(10LL * 1000000LL);
+        (void)kvstore_unwritten(&g_ls, &busy);
+    }
+    TEST_ASSERT(!busy && kvstore_unwritten(&g_ls, NULL) == 0, "and none once they are on disk");
     atomic_store(&g_ldone, 1);
 }
 
 static void *lookup_stopper(void *arg) {
     (void)arg;
-    for (int i = 0; i < 1200 && !atomic_load(&g_ldone); i++) (void)xtc_thrd_sleep_ns(10000000LL);
+    for (int i = 0; i < 1200 && !atomic_load(&g_ldone); i++) {
+        const int n = kvstore_unwritten(&g_ls, NULL);
+        if (n > atomic_load(&g_unwritten_max)) atomic_store(&g_unwritten_max, n);
+        (void)xtc_thrd_sleep_ns(10000000LL);
+    }
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
     (void)xtc_app_shutdown(g_lapp, 5LL * 1000000000LL, 2LL * 1000000000LL, &rep);
     return NULL;

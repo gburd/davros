@@ -3520,6 +3520,16 @@ static void test_kv_load_cb(const char *name, void *user) {
     (void)xtc_proc_sleep((int64_t)g_kv_load_ms * 1000000LL);
 }
 
+/* DAVROS_TEST_KV_WRITE_MS=N: the disk KV store's every checkpoint write
+ * takes N ms more (the writer parks inside its masked write), as a slow
+ * disk would. For tests/e2e_engine_process.sh. */
+static int g_kv_write_ms;
+
+static void test_kv_write_cb(const char *name, void *user) {
+    (void)name; (void)user;
+    (void)xtc_proc_sleep((int64_t)g_kv_write_ms * 1000000LL);
+}
+
 /* DAVROS_TEST_RETIRE_MS=N: an unloaded served model's parts are freed N ms
  * after its engine stops (the collector, on the blocking pool, sleeps), as
  * a slow driver teardown would. For tests/e2e_models.sh section 8. */
@@ -5623,6 +5633,12 @@ static void guard_main(void *arg) {
         DLOG_INFO("[API] DAVROS_TEST_KV_LOAD_MS={}: every disk KV read takes that much longer",
                   g_kv_load_ms);
     }
+    if (getenv("DAVROS_TEST_KV_WRITE_MS") && atoi(getenv("DAVROS_TEST_KV_WRITE_MS")) > 0 &&
+        xtc_inject_attach("davros.kvstore.write", test_kv_write_cb, NULL) == XTC_OK) {
+        g_kv_write_ms = atoi(getenv("DAVROS_TEST_KV_WRITE_MS"));
+        DLOG_INFO("[API] DAVROS_TEST_KV_WRITE_MS={}: every disk KV write takes that much longer",
+                  g_kv_write_ms);
+    }
     if (getenv("DAVROS_TEST_RETIRE_MS") && atoi(getenv("DAVROS_TEST_RETIRE_MS")) > 0 &&
         xtc_inject_attach("davros.models.retire", test_retire_cb, NULL) == XTC_OK) {
         g_retire_ms = atoi(getenv("DAVROS_TEST_RETIRE_MS"));
@@ -5920,6 +5936,7 @@ static void elink_prepare(ApiContext *ctx, xtc_reg_t *reg) {
     }
     l->ops = engine_child_link_ops(ctx);
     l->reg = reg;
+    l->kv_dir = ctx->server_config.kv_disk_dir;
     /* DAVROS_TEST_SILENCE_MS=N: the silence deadline, for tests. */
     const char *quiet = getenv("DAVROS_TEST_SILENCE_MS");
     l->silence_ns = quiet && atoi(quiet) > 0 ? (int64_t)atoi(quiet) * 1000000LL
@@ -6802,8 +6819,12 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
     /* SIGINT/SIGTERM drain the app (libxtc's self-pipe handler and watcher
      * proc), so no thread waits for signals. */
     xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    /* DAVROS_TEST_DRAIN_MS=N: the drain's deadline, for tests. */
+    const char *drain = getenv("DAVROS_TEST_DRAIN_MS");
+    const int64_t drain_ns = drain && atoi(drain) > 0 ? (int64_t)atoi(drain) * 1000000LL
+                                                      : SHUTDOWN_DRAIN_NS;
     if (!app_prepare(ctx) ||
-        xtc_app_drain_on_signal(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep) != XTC_OK) {
+        xtc_app_drain_on_signal(ctx->app, drain_ns, SHUTDOWN_FORCE_NS, &rep) != XTC_OK) {
         set_devices_loop(ctx, NULL);
         if (ctx->app) xtc_app_destroy(ctx->app);
         ctx->app = NULL;
@@ -6843,6 +6864,7 @@ static xtc_app_t *g_child_app;
 static ApiContext *g_child_ctx;   /* the engine process's, for its snapshot's restarts */
 
 static int child_restarts(void) { return g_child_ctx ? engine_restarts(g_child_ctx) : 0; }
+static int child_unwritten(int *busy) { return kvstore_unwritten(&g_child_ctx->kv_store, busy); }
 static pthread_mutex_t g_child_app_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int api_engine_child_run(ApiContext *ctx, void (*ready)(ApiContext *ctx)) {
@@ -6861,6 +6883,7 @@ int api_engine_child_run(ApiContext *ctx, void (*ready)(ApiContext *ctx)) {
     pthread_mutex_unlock(&g_child_app_mu);
     g_child_ctx = ctx;
     engine_child_restarts = child_restarts;
+    engine_child_unwritten = child_unwritten;
     ready(ctx);
     (void)xtc_app_run(ctx->app);
     pthread_mutex_lock(&g_child_app_mu);

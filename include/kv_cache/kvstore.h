@@ -70,7 +70,7 @@ typedef struct KvStore {
     xtc_pid_t       writer;
     uint64_t        writer_ref;
     struct KvPending *pending;    /* writes handed to the writer, not done */
-    int             n_pending;
+    atomic_int      n_pending;    /* read by any thread (kvstore_unwritten) */
     int             draining;     /* the engine is gone: stop once idle (pending_settled) */
     struct KvAsk   *asks;         /* deferred 'C' replies, sent when n_pending is 0 */
     uint64_t        write_seq;    /* the last pending write's number (never reused) */
@@ -148,6 +148,13 @@ typedef char kvstore_drops_per_cause[sizeof(((KvStore *)0)->drops) /
 int  kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDiskModel *m,
                   int min_tokens);
 int  kvstore_enabled(const KvStore *k);
+/* The checkpoints handed to the writer and not known to be on disk (any
+ * thread). The write in progress is one of them until the server hears of
+ * its end. *busy, when given: 1 while those or a put on its way to the
+ * server remain. */
+int  kvstore_unwritten(const KvStore *k, int *busy);
+/* The log's one line for n > 0 checkpoints a stop cut off. */
+void kvstore_warn_unwritten(int n, const char *dir);
 
 /* In the app thread before xtc_app_start; then add the store's two
  * children (kvstore_child_specs) under a supervisor whose registry is reg.

@@ -52,6 +52,10 @@
 #   - no drain frees a proc that had not unwound (libxtc's debug line, in
 #     every leg's SIGTERM and with a request in flight), and the give-up
 #     with a request parked does, which shows the check can see the line;
+#   - (kvcut, kvslow, kvstop) checkpoints a slow disk holds up at the stop:
+#     the server names how many the drain's deadline cut off; a drain they
+#     fit in writes them all, with no such line and no word of a silent
+#     engine process; one stopped in the drain is still found and ended;
 #   - an engine process that fails before its hello fails the start (exit 1);
 #   - requests past the channel's socket buffer and 1 MiB cap cross whole;
 #   - --spec auto follows the engine process's parts (no drafts on the CPU),
@@ -883,6 +887,64 @@ if want parked && [ -z "$WIN" ] && [ -n "$SERVER_PID" ]; then
             || fail "parked: no 'had not unwound' line after a give-up with a request parked\
  ($deaths deaths before it, request [$(cat "$TMP/pk.code" 2>/dev/null)])"
     fi
+fi
+
+# Checkpoints the disk has not taken when the server is told to stop. Every
+# write takes DAVROS_TEST_KV_WRITE_MS more here, and DAVROS_TEST_DRAIN_MS
+# is the drain's deadline (30 s without it).
+kv_server() {  # kv_server <leg> [env assignments...]: a server whose disk store is KVD
+    local leg=$1; shift
+    KVD=$TMP/$leg-kv; mkdir -p "$KVD"
+    PARALLEL_ARGS='' start_server "$@" -- --kv-disk-dir "$KVD" ||
+        { fail "$leg: server did not start"; return 1; }
+}
+kv_chat() {  # kv_chat <name>: one conversation, whose checkpoint then waits for the disk
+    chat "Note for $1. Explain where the build logs are kept, who to ask about the test \
+machines, when the weekly review takes place, how to request access to the shared drive, and \
+why the release checklist is signed before a tag is pushed. Keep it short." 4 "$TMP/kv"
+}
+kv_stop() {  # kv_stop: waits for the stopped server; MS its time since T0, CUT lines, N, FILES
+    for _ in $(seq 1 160); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 0.25; done
+    wait "$SERVER_PID"; SERVER_PID=
+    MS=$(( $(date +%s%N) / 1000000 - T0 ))
+    CUT=$(grep -c 'not written before the stop' "$TMP/server.log")
+    N=$(sed -n 's/.*not written before the stop: \([0-9]*\) .*/\1/p' "$TMP/server.log" | head -1)
+    FILES=$(find "$KVD" -name '*.dvkv' | wc -l | tr -d ' ')
+}
+# Two waiting, and the first lands in the drain: a count from before it says 2,
+# once a snapshot (every 100 ms) has had the time to carry it.
+if want kvcut && kv_server kvcut DAVROS_TEST_KV_WRITE_MS=4000 DAVROS_TEST_DRAIN_MS=6000; then
+    kv_chat Ann; kv_chat Bob; sleep 0.5
+    T0=$(( $(date +%s%N) / 1000000 )); kill -TERM "$SERVER_PID"; kv_stop
+    [ "$CUT" = 1 ] && [ "$N" = 1 ] && [ "$FILES" = 1 ] \
+        && pass "kvcut: the server names the one checkpoint the stop cut off ($MS ms)" \
+        || fail "kvcut: $CUT lines, N '$N', $FILES files on disk ($MS ms)"
+fi
+if want kvslow && kv_server kvslow DAVROS_TEST_KV_WRITE_MS=4000 DAVROS_TEST_SILENCE_MS=2000; then
+    kv_chat Ann
+    T0=$(( $(date +%s%N) / 1000000 )); kill -TERM "$SERVER_PID"; kv_stop
+    [ "$CUT" = 0 ] && [ "$FILES" -ge 1 ] && [ "$MS" -gt 2500 ] \
+        && pass "kvslow: a slow disk's checkpoint is written in the drain ($MS ms)" \
+        || fail "kvslow: $CUT lines, $FILES files on disk ($MS ms)"
+    [ "$(grep -c 'the engine process sent nothing' "$TMP/server.log")" = 0 ] \
+        && pass "kvslow: a draining engine process is not called silent" \
+        || fail "kvslow: the server called a draining engine process silent"
+fi
+# Ended by the drain's deadline (5 s) and the 2 s its SIGTERM waits, not by the
+# watch that ends a stopped engine process at other times (1 s here).
+if want kvstop && [ -n "$WIN" ]; then
+    echo "  (kvstop: skipped: Windows has no SIGSTOP to stop the engine process with)"
+elif want kvstop && kv_server kvstop DAVROS_TEST_KV_WRITE_MS=60000 DAVROS_TEST_DRAIN_MS=5000 \
+        DAVROS_TEST_SILENCE_MS=2000 DAVROS_TEST_STUCK_MS=1000; then
+    kv_chat Ann
+    kid=$(engine_kid)
+    T0=$(( $(date +%s%N) / 1000000 )); kill -TERM "$SERVER_PID"; sleep 0.5; kill -STOP "$kid"
+    kv_stop
+    [ "$(grep -c 'the engine process sent nothing' "$TMP/server.log")" = 1 ] &&
+        [ "$MS" -ge 7000 ] && [ "$MS" -lt 12000 ] && ! kill -0 "$kid" 2>/dev/null \
+        && pass "kvstop: an engine process stopped in the drain is found and ended ($MS ms)" \
+        || fail "kvstop: $(grep -c 'sent nothing' "$TMP/server.log") silence lines after $MS ms"
+    kill -KILL "$kid" 2>/dev/null
 fi
 
 # An engine process that fails before its hello (here a device the server

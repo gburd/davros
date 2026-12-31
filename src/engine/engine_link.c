@@ -6,6 +6,7 @@
 #include "engine/engine_link.h"
 
 #include "core/log.h"
+#include "kv_cache/kvstore.h"
 #include "runtime/rt_stats.h"
 
 #include <xtc_app.h>
@@ -1235,9 +1236,8 @@ static void silence_check(EngineLink *l) {
  * and libxtc's crash handler, which allocates, waits for that lock. */
 static int64_t stuck_due(EngineLink *l) {
     const EngineLinkState *s = l->state;
-    /* Not in a drain: the child's root ends its snapshots before it waits
-     * for its engines' last checkpoints, and the app's drain deadline ends
-     * the link, and with it the child, anyway. */
+    /* Not in a drain: the app's drain deadline ends the link, and with it
+     * the child, anyway. */
     if (!l->stuck_ns || !s->stopped_ns || !s->child_live || s->shutdown) return 0;
     return s->stopped_ns + l->stuck_ns;
 }
@@ -1379,10 +1379,16 @@ static void recover(EngineLink *l) {
 }
 
 /* Any end of an incarnation ends its sender and its child, so a killed
- * link never leaves a child running beside its successor's. */
+ * link never leaves a child running beside its successor's. A child still
+ * there when the drain's deadline ends the link takes the checkpoints it
+ * was writing with it, and says nothing itself: its last snapshot has their
+ * number, at most EP_SNAPSHOT_NS old from a child that runs. It can be one
+ * too many: the write in progress may land before the child ends. */
 static void link_at_exit(void *arg) {
     EngineLink *l = (EngineLink *)arg;
     EngineLinkState *s = l->state;
+    if (s->shutdown && s->child_live && l->kv_dir)
+        kvstore_warn_unwritten(l->snap.kv_unwritten, l->kv_dir);
     if (!xtc_pid_is_none(s->sender)) (void)xtc_exit_pid(s->sender, 1);
     s->sender = XTC_PID_NONE;
     l->ops->stop(l->ops->ud);
@@ -1485,6 +1491,7 @@ void engine_link_fini(EngineLink *l) {
 
 void (*engine_child_hello_fill)(EpHello *h);
 int (*engine_child_restarts)(void);
+int (*engine_child_unwritten)(int *busy);
 char *(*engine_child_config_json)(void);
 
 /* A job the child holds, in its own table: the builder's job, the spec's
@@ -1645,6 +1652,7 @@ static void child_snap_fill(const EngineChild *ch, EpSnapshot *s) {
     memset(s, 0, sizeof(*s));
     s->n_engines = ch->n_eng;
     s->restarts = engine_child_restarts ? engine_child_restarts() : 0;
+    s->kv_unwritten = engine_child_unwritten ? engine_child_unwritten(NULL) : 0;
     for (int k = 0; k < ch->n_eng; k++)
         if (ch->eng[k]) engine_snapshot_fill(ch->eng[k], &s->eng[k]);
 }
@@ -1903,7 +1911,7 @@ static int snap_busy(const EpSnapshot *s) {
 }
 
 static int snap_flags_differ(const EpSnapshot *a, const EpSnapshot *b) {
-    if (a->restarts != b->restarts) return 1;
+    if (a->restarts != b->restarts || a->kv_unwritten != b->kv_unwritten) return 1;
     for (int k = 0; k < a->n_engines; k++) {
         const EpEngineSnap *x = &a->eng[k], *y = &b->eng[k];
         if (x->recovering != y->recovering || x->hung != y->hung || x->lost != y->lost ||
@@ -1933,6 +1941,16 @@ static void child_snap_main(void *arg) {
         }
         (void)xtc_proc_sleep(EP_SNAPSHOT_NS);
     }
+}
+
+/* 1 while an engine of the primary's has not returned from its drain or
+ * the disk KV store has a checkpoint to write. */
+static int child_draining(const EngineChild *ch) {
+    for (int k = 0; k < ch->n_eng && k < EP_FIRST_SERVED; k++)
+        if (ch->eng[k] && !xtc_pid_is_none(xtc_atomic_pid_load(&ch->eng[k]->pid))) return 1;
+    int busy = 0;
+    if (engine_child_unwritten) (void)engine_child_unwritten(&busy);
+    return busy;
 }
 
 void engine_child_root(void *arg) {
@@ -2014,17 +2032,17 @@ void engine_child_root(void *arg) {
             (void)xtc_send_wait(ch->link_pid, &poke, 1, -1);
         }
     }
+    /* The engines drained: wait (bounded, and the server's drain ends the
+     * child sooner) for them to return and for the last checkpoints to be on
+     * disk, so their app's stop finds nothing to cut. The snapshots go on
+     * meanwhile: the server sees that the child runs, and how many
+     * checkpoints it would lose. */
+    for (int i = 0; i < 3000 && child_draining(ch); i++)
+        (void)xtc_proc_sleep(10LL * 1000 * 1000);
     if (!xtc_pid_is_none(snap)) {
         (void)xtc_unlink(snap);
         (void)xtc_exit_pid(snap, 0);
     }
-    /* The engines drained: wait (bounded) for them to return, so their
-     * app's stop finds them gone. Then the parent link sends what is left
-     * and returns; the child ends after it. */
-    for (int k = 0; shutdown && k < ch->n_eng && k < EP_FIRST_SERVED; k++)
-        for (int i = 0; i < 3000 && ch->eng[k] &&
-                        !xtc_pid_is_none(xtc_atomic_pid_load(&ch->eng[k]->pid)); i++)
-            (void)xtc_proc_sleep(10LL * 1000 * 1000);
     /* Every job has been answered: the parent link sends what is left and
      * returns; the child ends after it. */
     uint64_t ref = 0;

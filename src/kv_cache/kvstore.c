@@ -252,7 +252,7 @@ static int on_init(void *state) {
     /* A dead predecessor's pending writes are the writer's to free
      * (write_one). The writer is found again at the next put. */
     k->pending = NULL;
-    k->n_pending = 0;
+    atomic_store(&k->n_pending, 0);
     /* Its deferred asks: a saved call outlives its server, and the reply
      * frees it. The caller either has left its call on the server's DOWN
      * (held_prefix then reads 0, and libxtc drops this late reply at the
@@ -496,7 +496,7 @@ static void pending_end(KvStore *k, KvPending *p, int ok, int cause) {
     server_release(k, (uint64_t)p->c->n_tokens * kv_disk_bytes_per_pos(&k->model));
     ckpt_done(k, p->c);
     free(p);
-    k->n_pending--;
+    atomic_fetch_sub(&k->n_pending, 1);
 }
 
 /* 1 when the server's mailbox holds nothing (queued or saved). Server proc. */
@@ -510,7 +510,7 @@ static int mailbox_empty(void) {
  * stops once the writes are done and the mailbox is empty, so every put
  * the engine sent before it went is handled first. */
 static int pending_settled(KvStore *k) {
-    if (k->n_pending > 0) return XTC_SVR_CONTINUE;
+    if (atomic_load(&k->n_pending) > 0) return XTC_SVR_CONTINUE;
     while (k->asks) {
         KvAsk *a = k->asks;
         k->asks = a->next;
@@ -554,7 +554,7 @@ static void put_cast(KvStore *k, KvDiskCkpt *c, KvKey key) {
         p->seq = ++k->write_seq;
         p->next = k->pending;
         k->pending = p;
-        k->n_pending++;
+        atomic_fetch_add(&k->n_pending, 1);
         KvWriteMsg w = { 'W', p, xtc_self() };
         if (xtc_send(k->writer, &w, sizeof(w)) == XTC_OK) return;
         k->pending = p->next;   /* the writer is gone (its DOWN follows) or full */
@@ -639,7 +639,7 @@ static int on_call(void *state, const void *req, size_t sz, xtc_svr_call_t *call
         memcpy(&r, req, sizeof(r));
         /* Answered once the writes before it are done (pending_settled):
          * the caller waits in its call, so r's tokens outlive the wait. */
-        KvAsk *a = k->n_pending > 0 ? (KvAsk *)calloc(1, sizeof(*a)) : NULL;
+        KvAsk *a = atomic_load(&k->n_pending) > 0 ? (KvAsk *)calloc(1, sizeof(*a)) : NULL;
         if (a && (a->call = xtc_svr_call_save(call)) != NULL) {
             a->key = r.key;
             a->tokens = r.tokens;
@@ -680,7 +680,7 @@ static int info_step(KvStore *k, const void *msg, size_t sz) {
         /* The writer died: its writes are lost (a temp file it left is
          * removed at the next scan); a new one takes the next put. */
         DLOG_WARN("[kv-disk] the checkpoint writer exited ({}): {} writes dropped", di.reason,
-                  k->n_pending);
+                  atomic_load(&k->n_pending));
         k->writer = XTC_PID_NONE;
         k->writer_ref = 0;
         while (k->pending && !DAVROS_DST_BUG(DST_BUG_DOWN_KEEPS)) {
@@ -732,6 +732,21 @@ int kvstore_init(KvStore *k, const char *dir, uint64_t budget_bytes, const KvDis
 }
 
 int kvstore_enabled(const KvStore *k) { return k && k->dir[0] && k->budget > 0; }
+
+int kvstore_unwritten(const KvStore *k, int *busy) {
+    /* A put's bytes are in flight from before its cast until its write is
+     * finished, so they are read first. */
+    const int put = atomic_load(&k->inflight) != 0;
+    const int n = atomic_load(&k->n_pending);
+    if (busy) *busy = put || n > 0;
+    return n;
+}
+
+void kvstore_warn_unwritten(int n, const char *dir) {
+    if (n > 0)
+        DLOG_WARN("[kv-disk] checkpoints waiting for the disk and not written before the stop: "
+                  "{} (in {}); their conversations' caches will be recomputed", n, dir);
+}
 
 void kvstore_prepare(KvStore *k, xtc_reg_t *reg) { k->reg = reg; }
 
@@ -997,10 +1012,7 @@ void kvstore_fini(KvStore *k) {
     /* The index is still open only when the server was ended without its
      * terminate, as the app's forced stop ends it: the writes it was still
      * waiting for went with it. */
-    const int lost = kv_disk_unwritten(k->disk);
-    if (lost > 0)
-        DLOG_WARN("[kv-disk] checkpoints waiting for the disk and not written before the stop: "
-                  "{} (in {}); their conversations' caches will be recomputed", lost, k->dir);
+    kvstore_warn_unwritten(kv_disk_unwritten(k->disk), k->dir);
     kv_disk_close(k->disk);
     k->disk = NULL;
     kv_records_free(k->events);

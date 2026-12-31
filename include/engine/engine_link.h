@@ -160,7 +160,7 @@ typedef struct {
     int64_t       sent_ns;   /* the child's xtc_clock_mono at the send */
     int32_t       n_engines, seq;
     int32_t       restarts;  /* engine procs the child's supervisor restarted */
-    int32_t       pad;
+    int32_t       kv_unwritten;   /* kvstore_unwritten(); 0 from a build without it */
     EpEngineSnap  eng[EP_MAX_ENGINES];
 } EpSnapshot;
 
@@ -263,6 +263,7 @@ typedef struct EngineLink {
      * end of its channel, or child_silent) before the link ends it with
      * ops->stop (0: never); the server sets it. */
     int64_t                   stuck_ns;
+    const char               *kv_dir;   /* --kv-disk-dir, for link_at_exit()'s line; or NULL */
 } EngineLink;
 
 /* A consistent copy of the link's last snapshot (any thread); 0, or -1 when
@@ -352,6 +353,9 @@ extern void (*engine_child_hello_fill)(EpHello *h);
 /* The child's count of engine-proc restarts within it (each snapshot's
  * restarts); NULL: 0. Set before the root runs. */
 extern int (*engine_child_restarts)(void);
+/* The child's kvstore_unwritten() (each snapshot's kv_unwritten); NULL: 0,
+ * never busy. Set before the root runs. */
+extern int (*engine_child_unwritten)(int *busy);
 
 /* The child's root: receives the parent's frames (as xtc_recv messages:
  * one frame each) and admits, cancels and calls. arg is the EngineChild;

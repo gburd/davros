@@ -4,6 +4,24 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: --isolate-engine: a forced stop names the checkpoints it cut off (row 2-67)
+
+- What: when the drain's deadline ends an engine process that still had checkpoints to write,
+  the server logs the line `kvstore_fini()` logs in process: `[kv-disk] checkpoints waiting for
+  the disk and not written before the stop: N (in DIR)`. N is the child's last snapshot's
+  (`EpSnapshot.kv_unwritten`, in what was padding), printed by `link_at_exit()`
+  (`src/engine/engine_link.c`). It can be one too many: the write in progress may still land.
+- `engine_child_root()` ended its snapshots before it waited for its engines' last checkpoints,
+  so the server heard nothing in a drain (measured, 3 of 3) and logged "the engine process sent
+  nothing for 10000 ms" about a healthy child. The snapshots now go on until the engines have
+  returned and the store has nothing to write, for at most 30 s in all (it was 30 s an engine).
+- `kvstore_unwritten()`: the store's count for any thread; `KvStore.n_pending` is atomic now.
+- Test hooks: `DAVROS_TEST_KV_WRITE_MS` and `DAVROS_TEST_DRAIN_MS`. Tests: the legs `kvcut`,
+  `kvslow` and `kvstop` of `tests/e2e_engine_process.sh`; `tests/test_kv_disk.c` reads the count
+  from another thread.
+- A parent and a child of different builds: an older child sends 0 and no line is logged; an
+  older parent ignores the field. The size and every offset are as before.
+
 ### 2026-12-31: a block no part has filled is not kept as a slot's tail (row 3-184)
 
 - A prompt whose cached prefix ends inside a block gets a fresh block, which each device part fills
