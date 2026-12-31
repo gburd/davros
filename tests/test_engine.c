@@ -1386,6 +1386,7 @@ static int cow_run(BatchCore *bc, const int *ids, int n, int use_cache, int max_
         job[j].use_cache = use_cache;
         gp[j].prompt_ids = j ? ids : other;
         gp[j].n_prompt_ids = j ? n : 20;
+        gp[j].ignore_eos = 1;   /* a whole reply to compare, not its first token */
     }
     memset(&st, 0, sizeof(st));
     gp[1].stats = &st;
@@ -1399,6 +1400,73 @@ static int cow_run(BatchCore *bc, const int *ids, int n, int use_cache, int max_
     return st.cached_tokens;
 }
 
+/* cow_prefix_test's parts: the CPU's, with their copies of 15 rows counted (what a repeat of
+ * its 33 ids needs; the filler's repeat copies fewer); the next step fails to begin when
+ * g_cow.fail is set, and g_cow.cancel's flag is set as a step begins. */
+static struct { int copies, fail; atomic_int *cancel; } g_cow;
+
+static int cow_fake_copy(DvPart *p, int src, int dst, int n) {
+    g_cow.copies += n == 15;
+    return dv_backend_cpu()->kv_block_copy(p, src, dst, n);
+}
+
+static int cow_fake_begin(DvPart *p, const DvStep *s, int *fence_fd) {
+    if (g_cow.cancel) atomic_store(g_cow.cancel, 1);
+    if (g_cow.fail) {
+        g_cow.fail = 0;
+        return -1;
+    }
+    return dv_backend_cpu()->begin(p, s, fence_fd);
+}
+
+/* Row 3-184: a job that ends before every part has made its copy leaves no block for the slot's
+ * next job to take back, since that block still holds another request's rows. ids (33 of
+ * them, cached, cold their cold text) run twice on one slot, the first time cut short:
+ * cancelled while it waits behind a prompt that fills the step (behind 1, so on slot 1), or
+ * failed by part 0's step, so that part 1 never makes its copy. The second makes its own copy
+ * on each part and gives the cold text. */
+static void cow_unfilled(BatchCore *bc, const int *ids, const char *cold, int behind) {
+    static BatchCoreJob job[2];
+    static GenerationParams gp[2];
+    static GenerationStats st;
+    static atomic_int ab[2];
+    static int other[150];
+    char t[256];
+    for (int i = 0; i < 150; i++) other[i] = 5200 + 13 * i;
+    /* Never cached: its blocks are the next ones handed out, with its rows in them. */
+    (void)cow_run(bc, other, 40, 0, 1, 0, t, sizeof(t));
+    memset(&st, 0, sizeof(st));
+    memset(&g_cow, 0, sizeof(g_cow));
+    for (int j = behind ? 0 : 1; j < 2; j++) {
+        core_job(&job[j], &gp[j], &ab[j], 0);
+        job[j].prompt = NULL;
+        job[j].use_cache = j;
+        gp[j].prompt_ids = j ? ids : other;
+        gp[j].n_prompt_ids = j ? 33 : 150;
+        gp[j].max_tokens = 1;
+        batch_core_add(bc, &job[j]);
+    }
+    gp[1].stats = &st;
+    if (behind) g_cow.cancel = &ab[1];
+    else g_cow.fail = 1;
+    (void)drive(bc, -1, 4000);
+    while (batch_core_take_done(bc)) {}
+    for (int j = behind ? 0 : 1; j < 2; j++) free(job[j].out);
+    const int made = g_cow.copies;
+    TEST_ASSERT(st.finish_reason == (behind ? GEN_FINISH_CANCELLED : GEN_FINISH_ERROR) &&
+                    made == !behind,
+                "copy-on-write: a job ends before every part has made its copy");
+    memset(&g_cow, 0, sizeof(g_cow));
+    const int again = cow_run(bc, ids, 33, 1, MAX_TOK, behind, t, sizeof(t));
+    printf("  copy-on-write, after a job %s: reused %d, %d copies, the %s text\n",
+           behind ? "cancelled before its first step" : "that failed on part 0", again,
+           g_cow.copies, strcmp(t, cold) == 0 ? "cold" : "WRONG");
+    if (strcmp(t, cold) != 0) printf("    \"%.60s\" for \"%.60s\"\n", t, cold);
+    TEST_ASSERT(again == 31 && g_cow.copies == 2,
+                "copy-on-write: the slot's next job takes no block that was never filled");
+    TEST_ASSERT(strcmp(t, cold) == 0, "copy-on-write: and gives the cold text");
+}
+
 /* Row 3-13, copy-on-write: one route over two paged CPU parts (kv_block_copy), three
  * slots; a paged core puts a job on the lowest free slot. A prompt of 33 ids leaves its
  * last two rows, so a repeat's match ends inside cached block 1: on another slot (behind a
@@ -1409,7 +1477,10 @@ static int cow_run(BatchCore *bc, const int *ids, int n, int use_cache, int max_
  * ids still gives the cold text: no copy wrote the cached block. */
 static void cow_prefix_test(PrefixCache *pc) {
     const DvBackendOps *cpu = dv_backend_cpu();
-    const DvBackendOps *ops[2] = { cpu, cpu };
+    DvBackendOps fake = *cpu;
+    fake.kv_block_copy = cow_fake_copy;
+    fake.begin = cow_fake_begin;
+    const DvBackendOps *ops[2] = { &fake, &fake };
     static const int device[2] = { 0, 0 };
     DvDevice *dev[2] = { NULL, NULL };
     DvPart *part[2] = { NULL, NULL };
@@ -1468,6 +1539,9 @@ static void cow_prefix_test(PrefixCache *pc) {
         const int last = cow_run(bc, ids[0], 33, 1, MAX_TOK, 1, t, sizeof(t));
         TEST_ASSERT(last == 31 && strcmp(t, cold33) == 0,
                     "copy-on-write: the cached block is as its first run left it");
+        cow_unfilled(bc, ids[0], cold33, 1);
+        cow_unfilled(bc, ids[0], cold33, 0);
+        memset(&g_cow, 0, sizeof(g_cow));
     }
     TEST_ASSERT(bc && batch_core_kv_committed(bc) == 0,
                 "copy-on-write: every block back in the pool (no copy source held)");

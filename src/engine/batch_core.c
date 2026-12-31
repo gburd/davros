@@ -935,11 +935,14 @@ static void slot_register_blocks(BatchCore *bc, Slot *sl) {
  * inside a block, which is the slot's own (a partial block is never
  * registered, so never shared), the slot remembers it (Slot.tail_*) and
  * gives it back to the pool last, after every other plain free block, so
- * the slot's next job may take it back as it is. */
+ * the slot's next job may take it back as it is. Not a block some part has
+ * still to copy (Slot.cow_*: the job ended before its first step, or that
+ * step failed): its rows are not there. */
 static void slot_keep_tail(BatchCore *bc, Slot *sl) {
     const int bs = bc->pool.block_size, i = sl->pc->n / bs, n = sl->pc->n % bs;
     sl->tail_blk = -1;
     if (!bc->cow || n == 0 || i >= sl->n_blocks || i < sl->n_hashed) return;
+    if (sl->cow_src >= 0 && atomic_load(&sl->cow_left) != 0) return;
     const int parent = i ? sl->table[i - 1] : -1;
     sl->tail_gen = bc->pool.gen[sl->table[i]];
     sl->tail_parent = parent;

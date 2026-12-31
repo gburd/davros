@@ -378,7 +378,8 @@ on inside the next block (`slot_match_partial`):
 
 - The slot's own last partial block: a job that ends mid-block leaves that block private and
   unregistered (a partial block is never registered), at the back of the free list
-  (`kv_pool_unref_last`), and the slot records it (`Slot.tail_*`). The slot's next job takes
+  (`kv_pool_unref_last`), and the slot records it (`Slot.tail_*`), unless some part has still
+  to make its copy of it (below; row 3-184). The slot's next job takes
   it back (`kv_pool_reclaim`) when its chain still ends at the same parent generation and its
   tokens still begin the same way: no copy, the rows are as the old job left them.
 - Else copy-on-write: the registered child of the chain that shares the most of the next

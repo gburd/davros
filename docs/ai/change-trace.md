@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: a block no part has filled is not kept as a slot's tail (row 3-184)
+
+- A prompt whose cached prefix ends inside a block gets a fresh block, which each device part fills
+  from the cached one before the job's first step there. A job that ended before that (cancelled
+  while it waited behind a long prompt, or its first step failed on an earlier part) left the
+  unfilled block recorded as the slot's own tail, and the slot's next job with the same tokens took
+  it back and read what the block last held. `slot_keep_tail()` now keeps no tail while a part has
+  still to copy.
+- Tests: `cow_unfilled()` in `tests/test_engine.c`, both ways a job can end so, over two CPU parts.
+
 ### 2026-12-30: Windows: 2 GiB of the system's commit stays with the other processes (row 4-78)
 
 - The change below bounds the KV room by the commit left less 512 MiB, whoever owns that commit.
