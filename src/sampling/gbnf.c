@@ -888,8 +888,9 @@ static int32_t canon_state(GbnfState *st, int32_t from, uint32_t d) {
     uint32_t n_stacks = s->n, total = 0;
     for (uint32_t k = 0; k < n_stacks; k++)
         for (uint32_t nd = st->set_pool[s->off + k]; nd; nd = st->nodes[nd].parent) total++;
-    /* The stacks' elements first (pushing nodes may move set_pool), then
-     * each stack rebuilt bottom first with its elements clamped. */
+    /* The stacks' elements first, since the nodes link from the top down and
+     * a stack is rebuilt from the bottom up; then each stack rebuilt with
+     * its elements clamped. */
     uint32_t *path = (uint32_t *)malloc((total + n_stacks + 1) * sizeof(uint32_t));
     if (!path) return set_fail(st, oom_why(st));
     uint32_t w = 0;
