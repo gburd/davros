@@ -87,6 +87,14 @@ static void free_bufs(void) {
     g_nbufs = 0;
 }
 
+/* A copy of an array's bytes, one byte off alignment, as a GGUF file may place them. */
+static const void *meta_array_copy(const void *v, size_t bytes) {
+    char *buf = (char *)malloc(bytes + 1);
+    memcpy(buf + 1, v, bytes);
+    g_bufs[g_nbufs++] = buf;
+    return buf + 1;
+}
+
 static void meta_u32(GGUFHeader *h, const char *key, uint32_t v) {
     GGUFMeta *m = &h->meta[h->n_meta++];
     memset(m, 0, sizeof(*m));
@@ -4011,9 +4019,7 @@ enum { Q4HC = 4, Q4LR = 4, Q4NG = 3, Q4PG = 2, Q4NH = (Q4NG - 1) * Q4PG, Q4RD = 
 enum { QSAH = 2, QSAD = 16, QSAK = 4, QSAR = 2 };
 
 static void meta_arch_u64_array(GGUFHeader *h, const char *suffix, const uint64_t *v, int n) {
-    uint64_t *buf = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
-    memcpy(buf, v, (size_t)n * sizeof(uint64_t));
-    g_bufs[g_nbufs++] = buf;
+    const void *buf = meta_array_copy(v, (size_t)n * sizeof(uint64_t));
     GGUFMeta *m = &h->meta[h->n_meta++];
     memset(m, 0, sizeof(*m));
     snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);
@@ -4416,7 +4422,7 @@ static void test_qwen4_mtp_sidecar(void) {
     snprintf(n, sizeof(n), "%s.attention.compress_ratios", h->arch);
     GGUFMeta *cr = (GGUFMeta *)gguf_meta_find(h, n);
     if (cr) {
-        cr->val.array.data = (const int32_t *)cr->val.array.data + (QL - 1);
+        cr->val.array.data = (const char *)cr->val.array.data + (QL - 1) * sizeof(int32_t);
         cr->val.array.count = 1;
     }
     snprintf(n, sizeof(n), "blk.%d.nextn.eh_proj.weight", QL);
@@ -5695,9 +5701,7 @@ static void test_deepseek3_split_mla_bf16(void) {
 
 /* An int32 array metadata entry; data in g_bufs. */
 static void meta_arch_i32_array(GGUFHeader *h, const char *suffix, const int32_t *v, int n) {
-    int32_t *buf = (int32_t *)malloc((size_t)n * sizeof(int32_t));
-    memcpy(buf, v, (size_t)n * sizeof(int32_t));
-    g_bufs[g_nbufs++] = buf;
+    const void *buf = meta_array_copy(v, (size_t)n * sizeof(int32_t));
     GGUFMeta *m = &h->meta[h->n_meta++];
     memset(m, 0, sizeof(*m));
     snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);
@@ -8237,9 +8241,7 @@ static void test_gemma_matches_reference(void) {
 enum { G4L = 4, G4S = 4, G4G = 8, G4F0 = 8, G4F1 = 16, G4P = 2 };
 
 static void meta_arch_f32_array(GGUFHeader *h, const char *suffix, const float *v, int n) {
-    float *buf = (float *)malloc((size_t)n * sizeof(float));
-    memcpy(buf, v, (size_t)n * sizeof(float));
-    g_bufs[g_nbufs++] = buf;
+    const void *buf = meta_array_copy(v, (size_t)n * sizeof(float));
     GGUFMeta *m = &h->meta[h->n_meta++];
     memset(m, 0, sizeof(*m));
     snprintf(m->key, sizeof(m->key), "%s.%s", h->arch, suffix);

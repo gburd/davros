@@ -2146,7 +2146,7 @@ static TernaryError qwen4_qsa_config(const GGUFHeader *hdr, MoEConfig *mc, int n
     }
     int ratio = 0;
     for (int l = 0; cr && l < n_layers; l++) {
-        const int r = ((const int32_t *)cr)[l];
+        const int r = meta_array_at(hdr, k, l);
         if (r == 0) continue;
         if (r < 2 || (ratio && r != ratio) || !q35_layer_is_full_attn(mc, l)) {
             fprintf(stderr, "[gguf_loader] qwen4exp: compress ratio %d at layer %d: the "
@@ -3810,7 +3810,7 @@ static TernaryError q4_ple(Qwen4Weights *q, const Config *cfg, const MoEConfig *
                         "embedding layer is supported\n", (unsigned long long)n_ple);
         return TN_ERR_UNSUPPORTED;
     }
-    const int layer = *(const int32_t *)lp;
+    const int layer = meta_array_at(hdr, k, 0);
     q->ngram    = (int)gguf_meta_u32(hdr, MK("ple.ngram_size"), 0);
     q->per_gram = (int)gguf_meta_u32(hdr, MK("ple.heads_per_ngram"), 0);
     q->conv_k   = (int)gguf_meta_u32(hdr, MK("ple.conv_kernel"), 0);
@@ -6061,14 +6061,14 @@ static TernaryError gemma3n_weights_alloc(TransformerWeights *w, const Config *c
     char k[128];
     snprintf(k, sizeof(k), "%s.activation_sparsity_scale", hdr->arch);
     GGUFValType et;
-    const float *sp = (const float *)gguf_meta_array_data(hdr, k, &et);
+    const char *sp = (const char *)gguf_meta_array_data(hdr, k, &et);
     if (sp && (et != GGUF_VAL_FLOAT32 || gguf_meta_array_count(hdr, k) != (uint64_t)nl)) {
         fprintf(stderr, "[gguf_loader] gemma3n: %s must be %d F32 values\n", k, nl);
         return TN_ERR_INVALID_CONFIG;
     }
     for (int l = 0; sp && l < nl; l++) {
         float v;
-        memcpy(&v, sp + l, sizeof(v));
+        memcpy(&v, sp + 4 * (size_t)l, sizeof(v));
         if (isinf(v) && v < 0.0f) continue;
         if (!isfinite(v)) return TN_ERR_INVALID_CONFIG;
         if (!w->ffn_sparsity) {
@@ -6134,7 +6134,7 @@ static TernaryError dflash_weights_load(TransformerWeights *w, const Config *cfg
     }
     d->n_taps = (int)nt;
     for (int j = 0; j < d->n_taps; j++) {
-        d->tap_layer[j] = ((const int32_t *)taps)[j];
+        d->tap_layer[j] = meta_array_at(hdr, "dflash.target_layers", j);
         if (d->tap_layer[j] < 0) return TN_ERR_INVALID_CONFIG;
     }
     d->block_size = (int)gguf_meta_u32(hdr, "dflash.block_size", 16);

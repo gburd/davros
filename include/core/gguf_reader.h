@@ -125,7 +125,9 @@ typedef struct {
         struct { char *str; uint64_t len; } string; /* heap-allocated, NUL-terminated */
         /* Array: zero-copy pointer into mmap pointing at first element.
          * For string arrays, elements are variable-length [len:u64][bytes].
-         * For numeric arrays, elements are packed scalars (direct cast). */
+         * For numeric arrays, elements are packed scalars at any alignment:
+         * keep the pointer void * or char * and memcpy each element. A memcpy from a
+         * typed pointer is not enough: the cast already promises its alignment. */
         struct {
             GGUFValType elem_type;
             uint64_t    count;
@@ -226,7 +228,9 @@ uint64_t gguf_meta_array_count(const GGUFHeader *hdr, const char *key);
 /**
  * Return pointer to first element of an array metadata key (zero-copy into mmap).
  * For string arrays, elements are variable-length [len:u64][bytes].
- * For numeric arrays, elements are packed scalars (direct cast).
+ * For numeric arrays, elements are packed scalars at any alignment: keep the
+ * pointer void * or char * and memcpy each element. A memcpy from a typed pointer is
+ * not enough: the cast already promises its alignment.
  * Optionally writes element type to *elem_type_out.
  * Returns NULL if key not found or not an array.
  */

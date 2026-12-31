@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: the loader copies the elements of metadata arrays (row 1-150)
+
+- GGUF does not align its metadata, and `gguf_meta_array_data()` returns a pointer into the file.
+  Four places in `src/core/gguf_loader.c` read such an array through a typed pointer:
+  `dflash.target_layers`, qwen4exp's `attention.compress_ratios` and `ple.layers`, and gemma3n's
+  `activation_sparsity_scale`. A debug build stopped at the first when it loaded
+  Qwen3-4B-DFlash-bf16.gguf.
+- The three int32 arrays go through `meta_array_at()`, which copies. The fourth copied already, but
+  from a `const float *`: clang 18.1 gave that load an alignment of 4. It now copies from a
+  `const char *`. `include/core/gguf_reader.h` said "direct cast"; it now says to copy, and from what.
+- `tests/test_gguf_loader_checks.c`: the array helpers place their data one byte off alignment.
+  With one old read put back at a time, the debug build stops at that read: the int32 ones with gcc
+  13.3 and clang 18.1, the F32 one with clang only (gcc passes 587 of 587).
+- No strict-alignment host was run.
+
 ### 2026-12-31: part 24 of test_cu_model asks for the refusal at the draft's own limit (row 5-360)
 
 - `tests/test_cu_model.c` `dflash_draft()` asked `cu_model_draft_ctx()` to refuse 9 rows and gave it
