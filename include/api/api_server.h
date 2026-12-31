@@ -373,9 +373,9 @@ void api_context_init(ApiContext *ctx,
                       ThreadPool *tp);
 
 
-/* Start the HTTP listener on the given port.
- * Spawns a background thread; returns immediately.
- * Returns TN_OK on success or an error code. */
+/* Starts the HTTP server on the given port, on a thread of its own, and
+ * returns TN_OK once its app runs (api_server_stop() may follow at once),
+ * or an error code when it did not start. */
 TernaryError api_server_start(int port, ApiContext *ctx);
 
 /* What computes ctx's --device parts' KV, as KvKey.dev: each part's
@@ -433,8 +433,9 @@ EngineJob *api_job_from_spec(ApiContext *ctx, int eng, const EngineJob *spec,
 void api_job_output(const ApiContext *ctx, const EngineJob *job, void **out, size_t *len);
 void api_job_take_output(ApiContext *ctx, EngineJob *job, const void *out, size_t len);
 
-/* Signal the server to stop accepting new connections and
- * wait for the listener thread to exit. */
+/* Stops a server that api_server_start() started: it accepts no more
+ * connections, its requests are drained, its thread is joined, and what it
+ * holds is freed. Nothing when none is started. */
 void api_server_stop(ApiContext *ctx);
 
 #endif /* TN_API_SERVER_H */

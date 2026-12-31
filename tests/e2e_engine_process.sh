@@ -49,6 +49,8 @@
 #     (5 restarts a minute; the 6th death) the server exits 70;
 #   - (draingap) a request that waits for the next engine process when the
 #     server is told to stop gets its 503 at once, not after its whole wait;
+#   - (earlystop) a server stopped while its engine process is only about to
+#     run its engines ends at once, not at the drain's deadline;
 #   - no drain frees a proc that had not unwound (libxtc's debug line, in
 #     every leg's SIGTERM and with a request in flight), and the give-up
 #     with a request parked does, which shows the check can see the line;
@@ -827,6 +829,27 @@ if want draingap && [ -n "$SERVER_PID" ]; then
         pass "draingap: the server stops"
         drained draingap
     fi
+fi
+
+# A stop while the engine process is about to run its engines' app
+# (DAVROS_TEST_APP_RUN_MS holds it there 3 s): the engine process says hello
+# only once a stop can reach that app, so the server ends in seconds. One
+# whose stop had come before would have stayed to the drain's deadline (30 s).
+if want earlystop; then
+    env DAVROS_TEST_APP_RUN_MS=3000 "$BIN" --model "$MODEL" --port "$PORT" --server --web-ui off \
+        --no-update-check --threads 2 --parallel 2 --device "$DEV" --isolate-engine \
+        --log-level debug > "$TMP/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 480); do
+        grep -q 'engine process started' "$TMP/server.log" && break
+        kill -0 "$SERVER_PID" 2>/dev/null || break
+        sleep 0.25
+    done
+    t0=$(date +%s%N)
+    stop_server earlystop
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    [ "$ms" -lt 15000 ] && pass "earlystop: the server ended ${ms} ms after SIGTERM" \
+        || fail "earlystop: the server ended ${ms} ms after SIGTERM (limit 15000)"
 fi
 
 # A drain with a request in flight: it is answered, and stop_server's checks

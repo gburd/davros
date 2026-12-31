@@ -4,6 +4,26 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: a server has started once its app runs (row 3-181)
+
+- `api_server_start()` returned before the app's thread was inside `xtc_app_run()`. libxtc refuses
+  a drain until then (`XTC_E_INVAL`), and `api_server_stop()` ignored that and joined the thread:
+  a stop right after the start could wait forever. `davros batch` and the tests use these two;
+  `davros --server` does not (libxtc's signal watcher, a proc of the running app, drains it).
+- `src/api/http_server.c`: a proc on the app's loop reports the start (`app_prepare()`'s `on_run`).
+  An app that ends before its loop ran anything is a failed start. `app_shutdown()` logs a refused
+  drain and asks the supervisor to stop instead, so the join that follows ends. `app_undo()` is the
+  three failed starts' cleanup in one place, and also ends the memory-pressure listener.
+- `--isolate-engine`: the engine process likewise says hello from a proc of its app. A server
+  stopped in that window ended at its drain deadline, 30 s later.
+- Tests: `test_server_procs` (150 checks to 161): `stop_at_once_after_start`,
+  `app_that_never_ran_is_no_start` (5 s: `xtc_app_destroy()` waits that long for a supervisor that
+  never ran, and does not free it), `stop_after_a_give_up`; injection point
+  `davros.app.before_run`. `tests/e2e_engine_process.sh` leg `earlystop` (4 checks),
+  `DAVROS_TEST_APP_RUN_MS`.
+- Run on a Xeon 8124M, 48 processes at once that each start and stop a `--parallel 4` server up to
+  100 times: 453 of 1708 processes hung before, 0 of 1688 after, by turns under one load.
+
 ### 2026-12-31: check-dist-vnni calls the kernels' entries without VNNI too (row 1-153)
 
 - `tests/portable/vnni_reach.c` printed "skipped" on a CPU without VNNI and called nothing, so a

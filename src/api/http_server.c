@@ -5500,6 +5500,8 @@ static void on_engine_hang(EngineShared *sh, int64_t ran_ns) {
 
 /* ── App thread and lifecycle ────────────────────────────────────────────── */
 
+/* api_server_start()'s wait for its app, on that caller's stack: gone once
+ * the caller has seen ready. */
 typedef struct {
     ApiContext     *ctx;
     pthread_mutex_t mu;
@@ -5920,8 +5922,6 @@ static xtc_child_spec_t services_spec(ApiContext *ctx, xtc_loop_t *loop) {
     return spec;
 }
 
-/* Creates and starts the server's app on the calling thread, which then
- * runs its loop (xtc_app_run). Returns 1, or 0 when it could not start. */
 /* The link in the engines' place: each EngineShared request procs admit
  * to (engine 0 and the shells of --engines N) is one of its engines. */
 static void elink_prepare(ApiContext *ctx, xtc_reg_t *reg) {
@@ -5953,7 +5953,14 @@ static void elink_prepare(ApiContext *ctx, xtc_reg_t *reg) {
     (void)served_models_link(ctx, l);   /* the --serve-model shells, at their indices */
 }
 
-static int app_prepare(ApiContext *ctx) {
+/* Creates and starts the server's app on the calling thread, which then
+ * runs its loop (xtc_app_run). on_run (NULL: none) is called with arg on a
+ * proc of that loop, before the engine and the listener run: a stop reaches
+ * the app from then on, and not before, since xtc_app_shutdown() refuses an
+ * app that is not inside xtc_app_run(). An app that ends before its loop
+ * runs never calls it. Returns 1, or 0 when it could not start (app_undo()
+ * frees what there is). */
+static int app_prepare(ApiContext *ctx, void (*on_run)(void *arg), void *arg) {
     xtc_app_opts_t ao = XTC_APP_OPTS_INIT;
     xtc_sup_opts_t so = XTC_SUP_OPTS_INIT;
     ao.name = "davros";
@@ -6011,6 +6018,7 @@ static int app_prepare(ApiContext *ctx) {
         ctx->engine.loop = loop;   /* the engine spawns its GPU fence waiter here */
         set_devices_loop(ctx, loop);   /* completion fibers run here */
         ok = ok && xtc_proc_spawn(loop, guard_main, ctx, NULL, &gp) == XTC_OK;
+        ok = ok && (!on_run || xtc_proc_spawn(loop, on_run, arg, NULL, NULL) == XTC_OK);
         if (ctx->models_on) {   /* keep-alive and reclaim: in the server, the shells' */
             xtc_child_spec_t k = XTC_CHILD_SPEC_INIT;
             k.name = k.reg_name = SERVED_MODELS_KEEPER;
@@ -6077,17 +6085,49 @@ static int app_prepare(ApiContext *ctx) {
     return ok;
 }
 
+/* Frees an app that did not start, or that ended before it ran. No thread
+ * runs it. */
+static void app_undo(ApiContext *ctx) {
+    if (ctx->pressure) { xtc_slab_pressure_destroy(ctx->pressure); ctx->pressure = NULL; }
+    set_devices_loop(ctx, NULL);
+    if (ctx->app) xtc_app_destroy(ctx->app);
+    ctx->app = NULL;
+    engines_reg_clear(ctx);
+}
+
+/* Drains the app, so that xtc_app_run() returns. An app that is not inside
+ * xtc_app_run() refuses the drain: its supervisor is then asked to stop
+ * instead, which one that ended ignores and one that has not run yet obeys
+ * once it does. A caller may join the app's thread after either. */
+static void app_shutdown(xtc_app_t *app, int64_t drain_ns) {
+    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
+    const int rc = xtc_app_shutdown(app, drain_ns, SHUTDOWN_FORCE_NS, &rep);
+    if (rc == XTC_OK || rc == XTC_E_AGAIN) return;   /* it stopped, with every child or not */
+    DLOG_WARN("[API] shutdown: no drain, the server's app is not running ({})", xtc_strerror(rc));
+    (void)xtc_app_stop(app);
+}
+
+/* Tells api_server_start() how its app came up, once: *slot is the app
+ * thread's pointer to the caller's AppStart, which may be gone after this. */
+static void app_start_report(AppStart **slot, int ready) {
+    AppStart *as = *slot;
+    if (!as) return;
+    *slot = NULL;
+    pthread_mutex_lock(&as->mu);
+    as->ready = ready;
+    pthread_cond_broadcast(&as->cv);
+    pthread_mutex_unlock(&as->mu);
+}
+
+static void app_start_running(void *arg) { app_start_report((AppStart **)arg, 1); }
+
 static void *app_thread_main(void *arg) {
     AppStart *as = (AppStart *)arg;
     ApiContext *ctx = as->ctx;
-    int ok = app_prepare(ctx);
-    pthread_mutex_lock(&as->mu);
-    as->ready = ok ? 1 : -1;
-    pthread_cond_broadcast(&as->cv);
-    pthread_mutex_unlock(&as->mu);
-    if (ok) {
+    if (app_prepare(ctx, app_start_running, &as)) {
+        XTC_INJECTION_POINT("davros.app.before_run");   /* tests: a stop that comes early */
         (void)xtc_app_run(ctx->app);   /* until api_server_stop drains it */
-        if (atomic_load(&ctx->running)) {
+        if (!as && atomic_load(&ctx->running)) {
             /* Not a drain: the supervisor gave up (too many restarts). Wake
              * main's shutdown wait so the process shuts down and exits 1. */
             DLOG_ERROR("[API] the server's supervisor gave up after repeated crashes; stopping");
@@ -6095,6 +6135,7 @@ static void *app_thread_main(void *arg) {
             wake_owner(ctx);
         }
     }
+    app_start_report(&as, -1);   /* it did not start, or ended before it ran */
     /* Not destroyed here: xtc_app_shutdown (api_server_stop, another thread)
      * may still be reading the app after the loop stops. The app is freed
      * once that call returned and this thread was joined. */
@@ -6823,12 +6864,9 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
     const char *drain = getenv("DAVROS_TEST_DRAIN_MS");
     const int64_t drain_ns = drain && atoi(drain) > 0 ? (int64_t)atoi(drain) * 1000000LL
                                                       : SHUTDOWN_DRAIN_NS;
-    if (!app_prepare(ctx) ||
+    if (!app_prepare(ctx, NULL, NULL) ||
         xtc_app_drain_on_signal(ctx->app, drain_ns, SHUTDOWN_FORCE_NS, &rep) != XTC_OK) {
-        set_devices_loop(ctx, NULL);
-        if (ctx->app) xtc_app_destroy(ctx->app);
-        ctx->app = NULL;
-        engines_reg_clear(ctx);
+        app_undo(ctx);
         setup_undo(ctx);
         return TN_ERR_THREAD_CREATE;
     }
@@ -6855,8 +6893,8 @@ TernaryError api_server_run(int port, ApiContext *ctx) {
 }
 
 /* The engine process (api/engine_child.h): the engines' app, no listener.
- * ready() is called once the engines run (with the app's registry set on
- * each), and the app runs until the engine child's root asks it to drain
+ * ready() is called on the app's loop once it runs (with the app's registry
+ * set on each engine), and the app runs until the engine child's root asks it to drain
  * (api_engine_child_stop) or its supervisor gives up. */
 /* The running app, for api_engine_child_stop(); cleared (under the lock)
  * before the app is torn down, so a stop never reaches a freed app. */
@@ -6867,15 +6905,23 @@ static int child_restarts(void) { return g_child_ctx ? engine_restarts(g_child_c
 static int child_unwritten(int *busy) { return kvstore_unwritten(&g_child_ctx->kv_store, busy); }
 static pthread_mutex_t g_child_app_mu = PTHREAD_MUTEX_INITIALIZER;
 
+typedef struct {
+    ApiContext *ctx;
+    void      (*ready)(ApiContext *ctx);
+} ChildStart;
+
+static void child_running(void *arg) {
+    ChildStart *cs = (ChildStart *)arg;
+    cs->ready(cs->ctx);
+}
+
 int api_engine_child_run(ApiContext *ctx, void (*ready)(ApiContext *ctx)) {
     if (api_engine_setup(ctx) != TN_OK) return 1;
     atomic_store(&ctx->running, 1);
     ctx->owner_thread = pthread_self();
-    if (!app_prepare(ctx)) {
-        set_devices_loop(ctx, NULL);
-        if (ctx->app) xtc_app_destroy(ctx->app);
-        ctx->app = NULL;
-        engines_reg_clear(ctx);
+    ChildStart cs = { ctx, ready };
+    if (!app_prepare(ctx, child_running, &cs)) {
+        app_undo(ctx);
         return 1;
     }
     pthread_mutex_lock(&g_child_app_mu);
@@ -6884,7 +6930,11 @@ int api_engine_child_run(ApiContext *ctx, void (*ready)(ApiContext *ctx)) {
     g_child_ctx = ctx;
     engine_child_restarts = child_restarts;
     engine_child_unwritten = child_unwritten;
-    ready(ctx);
+    /* DAVROS_TEST_APP_RUN_MS=N: the engines' app runs N ms after it was
+     * made, so a server stopped at once stops it that early (tests/
+     * e2e_engine_process.sh). */
+    const char *hold = getenv("DAVROS_TEST_APP_RUN_MS");
+    if (hold && atoi(hold) > 0) (void)xtc_thrd_sleep_ns((int64_t)atoi(hold) * 1000000LL);
     (void)xtc_app_run(ctx->app);
     pthread_mutex_lock(&g_child_app_mu);
     g_child_app = NULL;
@@ -6939,7 +6989,7 @@ char *api_engine_child_prompt_cache(void) {
 void api_engine_child_stop(void) {
     pthread_mutex_lock(&g_child_app_mu);
     /* The engines had their drain: only the forced phase is left. */
-    if (g_child_app) (void)xtc_app_shutdown(g_child_app, 0, SHUTDOWN_FORCE_NS, NULL);
+    if (g_child_app) app_shutdown(g_child_app, 0);
     pthread_mutex_unlock(&g_child_app_mu);
 }
 
@@ -6972,10 +7022,7 @@ TernaryError api_server_start(int port, ApiContext *ctx) {
         pthread_mutex_unlock(&as.mu);
         if (!ok) {
             pthread_join(ctx->app_thread, NULL);
-            set_devices_loop(ctx, NULL);
-            if (ctx->app) xtc_app_destroy(ctx->app);
-            ctx->app = NULL;
-            engines_reg_clear(ctx);
+            app_undo(ctx);
         }
     }
     pthread_cond_destroy(&as.cv);
@@ -7350,8 +7397,7 @@ void api_server_stop(ApiContext *ctx) {
      * (drain_requests, ctx->req_gate); the engine rejects queued requests
      * (503), cancels running ones and returns once each has been handed
      * back; then the app's loop stops. Called from a plain thread. */
-    xtc_app_drain_report_t rep = XTC_APP_DRAIN_REPORT_INIT;
-    if (ctx->app) (void)xtc_app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS, SHUTDOWN_FORCE_NS, &rep);
+    app_shutdown(ctx->app, SHUTDOWN_DRAIN_NS);
     if (ctx->pressure) { xtc_slab_pressure_destroy(ctx->pressure); ctx->pressure = NULL; }
     pthread_join(ctx->app_thread, NULL);
     ctx->app_thread_started = 0;

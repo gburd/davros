@@ -49,6 +49,9 @@
  *      chunked and leaves it open; Connection: close ends it. At
  *      --max-connections a kept-alive connection waiting for its next
  *      request is closed so a new client is served at once.
+ *  12. A server stopped as soon as it has started ends, however late its
+ *      app's thread comes to run the app; an app that ends before it ran
+ *      is a start that failed.
  * The clients of cases 1-10 send Connection: close and read to EOF.
  */
 #include "test_harness.h"
@@ -1134,6 +1137,81 @@ static void parallel_kv_not_committed(void) {
     threadpool_destroy(tp);
 }
 
+/* The app's thread, held where it is about to run the app (a loaded host
+ * takes its CPU there now and then). */
+static atomic_int g_held, g_stopped;
+
+static void hold_app(const char *name, void *user) {
+    (void)name; (void)user;
+    sleep_ms(300);
+    atomic_store(&g_held, 1);
+}
+
+static void *stop_main(void *arg) {
+    api_server_stop(&CTX);
+    atomic_store(&g_stopped, 1);
+    return arg;
+}
+
+/* A server stopped as soon as it has started, however late its app comes to
+ * run: the start waits for that, since an app that does not run refuses its
+ * drain, and the stop would then wait for the app's thread without end. */
+static void stop_at_once_after_start(void) {
+    TEST_ASSERT(xtc_inject_attach("davros.app.before_run", hold_app, NULL) == XTC_OK, "attach");
+    server_up(0, 0);
+    TEST_ASSERT(atomic_load(&g_held), "the server has started once its app runs");
+    pthread_t th;
+    const int up = davros_rt_thread_create(&th, stop_main, NULL) == 0;
+    TEST_ASSERT(up, "a thread to stop it");
+    for (int i = 0; up && i < 2000 && !atomic_load(&g_stopped); i++) sleep_ms(5);
+    TEST_ASSERT(atomic_load(&g_stopped), "a stop right after the start ends");
+    /* By now the app runs, so a drain lets a stop that waits come back. */
+    if (up && !atomic_load(&g_stopped)) (void)xtc_app_shutdown(CTX.app, 0, 1000000000LL, NULL);
+    if (up) pthread_join(th, NULL);
+    (void)xtc_inject_detach("davros.app.before_run");
+}
+
+/* xtc_app_destroy() waits 5 s for a supervisor that never ran, then keeps
+ * it: held here, LeakSanitizer does not count it as the server's leak. */
+static xtc_supervisor_t *g_unrun_sup;
+
+static void end_app(const char *name, void *user) {
+    (void)name; (void)user;
+    g_unrun_sup = xtc_app_supervisor(CTX.app);
+    (void)xtc_loop_stop(xtc_app_loop(CTX.app));
+}
+
+/* An app that ends before its loop ran anything: the start fails, and does
+ * not wait for a report that will not come. */
+static void app_that_never_ran_is_no_start(void) {
+    TEST_ASSERT(xtc_inject_attach("davros.app.before_run", end_app, NULL) == XTC_OK, "attach");
+    api_context_init(&CTX, NULL, NULL, NULL, NULL, NULL, NULL);
+    CTX.server_config.web_ui = WEBUI_MODE_OFF;
+    TEST_ASSERT_EQ(api_server_start(0, &CTX), TN_ERR_THREAD_CREATE, "the start fails");
+    TEST_ASSERT(!CTX.app && !CTX.app_thread_started, "and leaves no app to stop");
+    (void)xtc_inject_detach("davros.app.before_run");
+}
+
+/* A supervisor that gave up has ended its app, which refuses the drain of
+ * the stop that follows: the stop ends and frees the server all the same.
+ * The give-up's SIGTERM comes to this thread, as to davros batch's. */
+static void stop_after_a_give_up(void) {
+    void (*term)(int) = signal(SIGTERM, SIG_IGN);
+    server_up(0, 0);
+    xtc_pid_t dead = XTC_PID_NONE, p = XTC_PID_NONE;
+    for (int i = 0; i < 2000 && !atomic_load(&CTX.app_failed); i++) {
+        if (xtc_reg_get(xtc_app_registry(CTX.app), "engine", &p) == XTC_OK && !xtc_pid_eq(p, dead)) {
+            (void)xtc_exit_pid(p, 7);
+            dead = p;
+        }
+        sleep_ms(5);
+    }
+    TEST_ASSERT(atomic_load(&CTX.app_failed), "the supervisor gives up on an engine that dies");
+    api_server_stop(&CTX);
+    TEST_ASSERT(!CTX.app && !CTX.app_thread_started, "a stop after that ends");
+    (void)signal(SIGTERM, term);
+}
+
 #if defined(__linux__)
 static int status_text_keep(const char *text, int64_t now, int64_t *until) {
     FILE *f = tmpfile();
@@ -1208,6 +1286,9 @@ int main(void) {
     RUN_TEST(keep_alive_state_reset);
     RUN_TEST(served_model_read_in_order);
     RUN_TEST(parallel_kv_not_committed);
+    RUN_TEST(stop_at_once_after_start);
+    RUN_TEST(app_that_never_ran_is_no_start);
+    RUN_TEST(stop_after_a_give_up);
 #if defined(__linux__)
     RUN_TEST(stopped_engine_process_keep);
 #endif
