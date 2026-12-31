@@ -8,11 +8,12 @@
  * x86 CPUID leaf 4, or AMD's 0x8000001D (deterministic cache parameters), then
  * documented fallbacks (L1d 32 KiB, L2 1 MiB, L3 0 = unknown, line 64 B). Each level
  * is the largest any usable CPU reports: a hybrid CPU's P- and E-cores
- * have different L2s, and the answer must not depend on the core the
- * process started on (the calibration cache is keyed by it). On a hybrid
- * x86 part (CPUID's hybrid flag) leaf 4 is read on each CPU in turn, at
- * most CACHE_PROBE_CPU_TIMEOUT_MS per CPU: a CPU that never runs the probe
- * is logged and the CPUs read before it stand.  Elsewhere the leaf is read
+ * have different L2s, some AMD core complexes different L3s, and the answer
+ * must not depend on the core the process started on (the calibration cache
+ * is keyed by it). On AMD, and on Intel's hybrid parts (CPUID's hybrid
+ * flag), the leaf is read on each CPU in turn, at most
+ * CACHE_PROBE_CPU_TIMEOUT_MS per CPU: a CPU that never runs the probe is
+ * logged and the CPUs read before it stand.  Elsewhere the leaf is read
  * once, on the calling CPU. Results are probed once and cached. Used to
  * size cache-blocked kernels (tiled attention) and reported by GET
  * /v1/config.

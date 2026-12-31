@@ -101,19 +101,25 @@ int tn_cache_probe_sysfs(const char *cpu_root, CacheInfo *ci) {
 }
 
 #if TN_ARCH_X86
+/* The CPUID leaf that describes this CPU's caches: 4, or AMD's 0x8000001D
+ * with the same registers.  AMD leaves leaf 4 empty and has its own where
+ * 0x80000001 ECX[22] (topology extensions) is set. */
+static unsigned cpuid_cache_leaf(void) {
+    unsigned eax, ebx, ecx, edx;
+    if (__get_cpuid_count(4, 0, &eax, &ebx, &ecx, &edx) && (eax & 0x1f) != 0) return 4;
+    if (__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) && ((ecx >> 22) & 1)) return 0x8000001Du;
+    return 4;
+}
+
 /* The CPUID cache leaf (deterministic cache parameters) of the CPU the
  * calling thread runs on, merged into ci level by level as the larger size.
  * Returns 1 when it reported any data or unified cache. */
 static int cpuid_this_cpu(CacheInfo *ci) {
-    unsigned eax, ebx, ecx, edx, leaf = 4;
+    unsigned eax, ebx, ecx, edx;
+    const unsigned leaf = cpuid_cache_leaf();
     int found = 0;
     CacheInfo one;
     memset(&one, 0, sizeof(one));
-    /* AMD leaves leaf 4 empty and has 0x8000001D, with the same registers, where
-     * 0x80000001 ECX[22] (topology extensions) is set. */
-    if ((!__get_cpuid_count(4, 0, &eax, &ebx, &ecx, &edx) || (eax & 0x1f) == 0) &&
-        __get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) && ((ecx >> 22) & 1))
-        leaf = 0x8000001Du;
     for (unsigned sub = 0; sub < 8; sub++) {
         if (!__get_cpuid_count(leaf, sub, &eax, &ebx, &ecx, &edx)) break;
         unsigned type = eax & 0x1f;          /* 0 = no more caches, 2 = instruction */
@@ -133,14 +139,14 @@ static int cpuid_this_cpu(CacheInfo *ci) {
     return found;
 }
 
-/* CPUID.07H:EDX[15], Intel's hybrid flag: the cores do not all report the
- * same caches (an i9-12900H's P-cores 1280 KiB of L2, its E-cores 2048
- * KiB).  Off a hybrid part every core answers leaf 4 the same, so one read
- * on the calling CPU is the answer.
- * shortcut: an AMD part whose core complexes have L3s of unlike size gets the
- * calling CPU's; walk every CPU there if a host without sysfs needs the largest. */
-static int x86_hybrid(void) {
+/* Whether two CPUs of this host can report different caches, so that each
+ * must be read.  Intel says so in its hybrid flag, CPUID.07H:EDX[15] (an
+ * i9-12900H's P-cores have 1280 KiB of L2, its E-cores 2048 KiB).  AMD has
+ * no such flag, and some parts have core complexes with L3s of unlike size
+ * (a 7950X3D's 96 and 32 MiB), so there it is always 1. */
+static int x86_caches_may_differ(void) {
     unsigned eax, ebx, ecx, edx;
+    if (cpuid_cache_leaf() != 4) return 1;
     if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7) return 0;
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return 0;
     return (edx >> 15) & 1;
@@ -283,7 +289,7 @@ int tn_cache_probe_cpuid(CacheInfo *ci, int every_cpu) {
 
 static int probe_cpuid(CacheInfo *ci) {
 #if TN_ARCH_X86
-    return tn_cache_probe_cpuid(ci, x86_hybrid());
+    return tn_cache_probe_cpuid(ci, x86_caches_may_differ());
 #else
     return tn_cache_probe_cpuid(ci, 0);
 #endif

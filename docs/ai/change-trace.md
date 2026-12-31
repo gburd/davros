@@ -4,6 +4,17 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: on AMD the CPUID cache probe reads every CPU (row 1-151)
+
+- The entry below left the probe reading one CPU on AMD, whose L3 is its own core complex's. Some
+  parts have complexes with unlike L3s (a 7950X3D), and the calibration cache is keyed by the L3, so
+  a start on the other complex printed "Hardware changed" and calibrated again. Before that entry the
+  L3 was 0 on such a host and the key held.
+- `x86_caches_may_differ()` (`src/threading/cache_probe.c`, was `x86_hybrid()`) is 1 on AMD, so the
+  probe walks the CPUs and keeps the largest, as on Intel's hybrid parts. `cpuid_cache_leaf()` names
+  the leaf for both.
+- It reaches the same hosts as the entry below: AMD without sysfs or Windows' API.
+
 ### 2026-12-31: the CPUID cache probe reads AMD's cache leaf (row 1-151)
 
 - `cpuid_this_cpu()` (`src/threading/cache_probe.c`) asked CPUID leaf 4 only, which an AMD CPU leaves
