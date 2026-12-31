@@ -72,7 +72,9 @@
  * depend on how many of its prompt's rows share its step (ROADMAP 3.18). */
 #define CU_ATTN_ROWS_MIN 1
 /* The cuBLAS workspace: set explicitly, so a graph capture never makes
- * cuBLAS allocate. */
+ * cuBLAS allocate. A constant for a second reason: lt_runs() reads it, so
+ * a size that came from a setting or from the free memory would choose
+ * the prompt rows' cuBLASLt algorithm, and with it their bits. */
 #define CU_BLAS_WS (32u << 20)
 /* A part's weights, norms, head, RoPE table and scratch are pieces of one
  * device allocation (its arena), each at a multiple of this (cuBLAS's and
@@ -4089,6 +4091,15 @@ static int gemm_from(const CuModel *m, const CuW *wt) {
  * in longer calls. */
 #define CU_LT_TRIAL_ROWS 64
 
+/* The workspace an algorithm wants grows with a call's rows, so whether it
+ * fits CU_BLAS_WS is asked at this count, whatever the part's max_rows (a
+ * setting): two servers then run one algorithm. A longer step is several
+ * calls (gemm_rows), which a row's bits do not show. On an RTX PRO 6000
+ * (24 shapes) calls of 256 rows would cost a step of 512 up to a fifth
+ * more, and at 1024 rows two shapes have no algorithm that fits. */
+#define CU_LT_CALL_ROWS 512
+#define CU_LT_CALL_MAX 4096   /* the longest call looked for (lt_pick) */
+
 /* A weight shape's GEMM through cuBLASLt with one algorithm for every row
  * count (lt_plans). cublasGemmEx picks its algorithm per call by the row
  * count, so a row's bits there change with the step's other rows. A fixed
@@ -4097,6 +4108,7 @@ static int gemm_from(const CuModel *m, const CuW *wt) {
  * so lt_pick runs each one before it takes it. */
 struct CuLtPlan {
     int n, d, ok;
+    int call;       /* the most rows of one call */
     const CuW *w;   /* a weight of the shape, for the trial */
     cublasLtMatmulDescOpaque_t op;
     cublasLtMatmulAlgo_t algo;
@@ -4225,8 +4237,9 @@ static int lt_holds(CuDev *dv, const CuLtPlan *p, const cublasLtMatmulAlgo_t *al
     return 1;
 }
 
-/* Picks p's algorithm: the first of lt_offers that runs at 1 and at max_rows rows and that
- * lt_holds passes. The trial's buffers are its own and freed here: the head's outputs are the
+/* Picks p's algorithm: the first of lt_offers that runs at 1 and at CU_LT_CALL_ROWS rows and that
+ * lt_holds passes. Sets p->call to the longest call of it that fits the workspace. Neither depends
+ * on m's max_rows. The trial's buffers are its own and freed here: the head's outputs are the
  * largest, 65 rows of the vocabulary. Without room for them the first that runs is taken untried,
  * since cublasGemmEx would take another at another row count. bad, bad_row: a test's
  * (cu_model_test_lt_offers): the first bad offers get lt_holds's bad_row. Returns the offer's
@@ -4236,8 +4249,7 @@ static int lt_pick(CuModel *m, CuLtPlan *p, int bad, int bad_row) {
     const CuW *o = p->w;
     cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS];
     const int got = lt_offers(dv, p, r);
-    CuLtTrial t = { .w = o->h ? o->h : m->wtmp,
-                    .rows = m->max_rows < CU_LT_TRIAL_ROWS ? m->max_rows : CU_LT_TRIAL_ROWS };
+    CuLtTrial t = { .w = o->h ? o->h : m->wtmp, .rows = CU_LT_TRIAL_ROWS };
     const size_t xb = (size_t)t.rows * p->n * 2, yb = ((size_t)t.rows + 1) * p->d * 4;
     int pick = -1, ready = 0;
     t.h = (float *)malloc(xb > yb ? xb : yb);
@@ -4255,12 +4267,16 @@ static int lt_pick(CuModel *m, CuLtPlan *p, int bad, int bad_row) {
                 "first is taken, and a prompt's logits can depend on how it is cut into chunks\n",
                 p->d, p->n);
     for (int i = 0; pick < 0 && i < got; i++)
-        if (lt_runs(dv, p, &r[i].algo, 1) && lt_runs(dv, p, &r[i].algo, m->max_rows) &&
+        if (lt_runs(dv, p, &r[i].algo, 1) && lt_runs(dv, p, &r[i].algo, CU_LT_CALL_ROWS) &&
             (!ready || lt_holds(dv, p, &r[i].algo, &t, i < bad ? bad_row : -1)))
             pick = i;
     if (room) cudaFree(t.y);
     free(t.h);
-    if (pick >= 0) p->algo = r[pick].algo;
+    if (pick >= 0) {
+        p->algo = r[pick].algo;
+        p->call = CU_LT_CALL_ROWS;
+        while (p->call < CU_LT_CALL_MAX && lt_runs(dv, p, &p->algo, 2 * p->call)) p->call *= 2;
+    }
     return pick;
 }
 
@@ -4311,7 +4327,7 @@ static void lt_plans(CuModel *m) {
 
 /* out rows [r0, r0 + rows) (+)= W . xh's rows [r0, r0 + rows): cuBLAS on
  * wt's F16 copy, or on wtmp after dequantizing wt into it; through its
- * fixed cuBLASLt algorithm where it has one. */
+ * fixed cuBLASLt algorithm where it has one, in calls that fit its workspace. */
 static void gemm_rows(CuModel *m, const CuW *wt, int r0, int rows, float *out, int acc) {
     const void *wh = wt->h;
     if (!wh) {
@@ -4323,7 +4339,10 @@ static void gemm_rows(CuModel *m, const CuW *wt, int r0, int rows, float *out, i
     out += (size_t)r0 * wt->d;
 #if !defined(DAVROS_HIP)
     if (wt->lt) {
-        CHK(lt_mul(m->dev, wt->lt, &wt->lt->algo, wh, xh, rows, out, acc));
+        const int call = wt->lt->call;
+        for (int r = 0; r < rows; r += call)
+            CHK(lt_mul(m->dev, wt->lt, &wt->lt->algo, wh, (const char *)xh + (size_t)r * wt->n * 2,
+                       rows - r < call ? rows - r : call, out + (size_t)r * wt->d, acc));
         return;
     }
 #endif
@@ -6919,7 +6938,7 @@ static int stage_tables(CuModel *m, int n, const int *pos, const int *slot,
 /* Tests: the cuBLASLt offer lt_pick takes for each weight shape of m, or -1, into offer[0 .. cap),
  * when the trial reads one bit of its output row `row` wrong for the first `bad` offers. Rows 0 to
  * R - 1 are the trial's call, R its one-row call, R + 1 to 2R + 1 the same when they add; R is
- * max_rows, at most 64. The model keeps its own picks. Returns the shapes; 0 on HIP. */
+ * CU_LT_TRIAL_ROWS. The model keeps its own picks. Returns the shapes; 0 on HIP. */
 int cu_model_test_lt_offers(CuModel *m, int bad, int row, int *offer, int cap) {
 #if defined(DAVROS_HIP)
     (void)m; (void)bad; (void)row; (void)offer; (void)cap;
@@ -6932,6 +6951,22 @@ int cu_model_test_lt_offers(CuModel *m, int bad, int row, int *offer, int cap) {
     }
     return m->n_lt;
 #endif
+}
+
+/* Tests: the most rows of one cuBLASLt call set to `rows` for every shape of m (0: left as they
+ * are). Returns the least it was before; 0 without a shape. */
+int cu_model_test_lt_call(CuModel *m, int rows) {
+    int least = 0;
+#if !defined(DAVROS_HIP)
+    for (int k = 0; k < m->n_lt; k++) {
+        if (!m->lt[k].ok) continue;
+        if (!least || m->lt[k].call < least) least = m->lt[k].call;
+        if (rows > 0) m->lt[k].call = rows;
+    }
+#else
+    (void)m; (void)rows;
+#endif
+    return least;
 }
 
 /* Tests: every byte of the KV buffers set to `byte`, so that a read of a position no step wrote
@@ -7671,11 +7706,10 @@ static int draft_attach(CuModel *m, const CuDraftIn *in, char *err, size_t err_c
     if (!g) return -1;
     /* Every block row takes cu_attention (a run kernel reads its rows causally). */
     g->attn_rows_min = 0;
-    /* The head is m's: its weights, its F16 copy and, where the draft's rows stay within
-     * the rows m's fixed algorithm was picked for, that algorithm. */
+    /* The head is m's: its weights and its F16 copy. It has no fixed cuBLASLt algorithm here,
+     * since lt_plans(m) runs after the draft is attached. */
     g->cls = m->cls;
     g->cls_lent = 1;
-    if (g->max_rows > m->max_rows) g->cls.lt = NULL;
     m->draft = g;
     return 0;
 }

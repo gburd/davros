@@ -4,6 +4,23 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: `--parallel-batch` does not choose a CUDA prompt's kernel (row 5-356)
+
+- `lt_pick()` asked whether a cuBLASLt algorithm fits the 32 MiB workspace at the part's
+  `max_rows`, which is `--parallel-batch`. On an RTX PRO 6000 the first one fits at 256 rows and not
+  at 512 for two weight shapes of SmolLM2-1.7B Q4_K_M: 11 of 20 greedy texts were equal between the
+  two settings.
+- `src/cuda/cu_model.c`: `lt_pick()` asks at `CU_LT_CALL_ROWS` (512) and tries each algorithm on 64
+  rows, whatever `max_rows` is. `CuLtPlan.call` is the longest call the picked algorithm runs within
+  the workspace, 512 to 4096 rows; `gemm_rows()` cuts a longer step into such calls.
+- The DFlash draft's lent head (`draft_attach()`) loses a guard that never acted: the draft is
+  attached before `lt_plans()`, so its head has no fixed algorithm.
+- `tests/test_cu_model.c` `gemm_max_rows`: equal picks on parts of 8 to 1024 rows. `gemm_calls`: a
+  step's bits do not depend on the rows of its calls, a last call of one row included, through
+  `cu_model_test_lt_call()`.
+- Prompt time at the default 512 is unchanged. `--parallel-batch` 256 costs SmolLM2-1.7B up to 3.3%
+  and Granite 3.1 2B up to 1.9%; 2048 costs SmolLM2-135M up to 6.4% and Qwen3-0.9B up to 3.1%.
+
 ### 2026-12-31: test_update_svr waits a minute for its check's result, not 6 seconds (row 1-142)
 
 - The test failed 22 of 27 once in 8 Windows ctest runs. Its stub answers after 2 s and the test

@@ -123,6 +123,9 @@ int cu_model_test_kv_fill(CuModel *m, int byte);
  * -1: none) when the trial that picks it reads output row `row` one bit wrong for the first `bad`
  * of them. Returns the shapes; 0 on HIP, which has no cuBLASLt. */
 int cu_model_test_lt_offers(CuModel *m, int bad, int row, int *offer, int cap);
+/* Tests: the most rows of one cuBLASLt call of m's prompt GEMM, `rows` for every weight shape from
+ * here on (0: no change). Returns the least of the shapes before; 0 on HIP. */
+int cu_model_test_lt_call(CuModel *m, int rows);
 /* The sliding blocks it holds; 0 when it keeps one kind. */
 int cu_model_kv_blocks_swa(const CuModel *m);
 /* Copies positions [0, n) of block src into block dst of a paged model (DvBackendOps

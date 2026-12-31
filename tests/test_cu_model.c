@@ -1950,6 +1950,87 @@ static void gemm_trial(CuModel *g) {
     TEST_ASSERT(moved == asked, "an algorithm whose rows differ in the trial is not taken");
 }
 
+/* A prompt of P rows into slot 0 of g, its first step `first` rows and the rest one step, then the
+ * next row alone: the last row's logits into lg, the next row's into lg + V. Returns 0, or -1. */
+static int prompt_two_steps(CuModel *g, int P, int first, float *lg, int V) {
+    int *tk = (int *)malloc(3 * (size_t)P * sizeof(int)), *ps = tk + P, *sl = tk + 2 * P;
+    unsigned char *wt = (unsigned char *)calloc((size_t)P, 1);
+    int ok = tk && wt;
+    for (int i = 0; ok && i < P; i++) { tk[i] = 1 + (37 * i) % 1000; ps[i] = i; sl[i] = 0; }
+    if (ok) wt[P - 1] = 1;
+    if (ok && first < P)
+        ok = fwd(g, tk, ps, sl, wt, first, lg) == 0 &&
+             fwd(g, tk + first, ps + first, sl, wt + first, P - first, lg) == 0;
+    else if (ok)
+        ok = fwd(g, tk, ps, sl, wt, P, lg) == 0;
+    const int t = 7, slot = 0;
+    ok = ok && fwd(g, &t, &P, &slot, wt + P - 1, 1, lg + V) == 0;
+    free(tk); free(wt);
+    return ok ? 0 : -1;
+}
+
+/* A step of more rows than one cuBLASLt call takes runs as several calls (row 5-356): the bits of
+ * a prompt of P rows in two steps of P / 2, whatever a call's rows. First at the shapes' own
+ * calls, where a card has one shorter than P: a step of one call and one row, and of P. Then at
+ * calls of 20 rows, which every card can run: 21 rows (a last call of one row) and P. */
+static void gemm_calls(CuModel *g, int P, int V) {
+    enum { SMALL = 20 };
+    const int own = cu_model_test_lt_call(g, 0);
+    TEST_ASSERT(own >= P / 2 || !CU_TENSOR_CORES, "a cuBLASLt call takes 512 rows");
+    if (own == 0) {
+        printf("  (no cuBLASLt here) GEMM calls skipped\n");
+        return;
+    }
+    cu_model_set_graphs(g, 0);   /* a graph would replay the calls it was recorded with */
+    float *ref = (float *)malloc((size_t)4 * V * sizeof(float)), *lg = ref + (size_t)2 * V;
+    int ok = ref && prompt_two_steps(g, P, P / 2, ref, V) == 0;
+    TEST_ASSERT(ok, "a prompt in two steps");
+    const struct { int call, first; } c[] = {
+        { 0, own < P ? own + 1 : P }, { 0, P }, { SMALL, SMALL + 1 }, { SMALL, P } };
+    for (size_t i = 0; ok && i < sizeof(c) / sizeof(*c); i++) {
+        cu_model_test_lt_call(g, c[i].call);
+        const int same = prompt_two_steps(g, P, c[i].first, lg, V) == 0 &&
+                         memcmp(lg, ref, (size_t)2 * V * sizeof(float)) == 0;
+        printf("  a prompt's first step of %d rows in calls of %d: %s\n", c[i].first,
+               c[i].call ? c[i].call : own, same ? "bit-identical" : "DIFFERS");
+        TEST_ASSERT(same, "a step's bits do not depend on the rows of its GEMM calls");
+    }
+    free(ref);
+}
+
+/* A part's max_rows is a setting (--parallel-batch), so it must not choose a kernel (row 5-356):
+ * parts made with 8 to 1024 rows take the same cuBLASLt algorithm for every weight shape. */
+static void gemm_max_rows(CuDev *d, const LoadedModel *M) {
+    enum { SHAPES = 32, P = 1024 };
+    static const int rows[] = { 8, 48, 256, 512, P };
+    enum { PARTS = sizeof(rows) / sizeof(*rows) };
+    if (M->config.seq_len <= P) {
+        printf("  (the model's context is shorter than %d) max_rows and picks skipped\n", P);
+        return;
+    }
+    char err[256] = "";
+    int pick[PARTS][SHAPES], n[PARTS] = { 0 }, made = 0, same = 0, asked = 0;
+    CuModel *g = NULL;
+    for (int i = 0; i < PARTS; i++) {
+        cu_model_free(g);
+        g = cu_model_create(d, &M->config, &M->weights, &M->moe_config, 0, M->config.n_layers, 1,
+                            P + 1, rows[i], err, sizeof(err));
+        if (!g) { printf("  max_rows %d: %s\n", rows[i], err); continue; }
+        made++;
+        n[i] = cu_model_test_lt_offers(g, 0, 0, pick[i], SHAPES);
+        printf("  max_rows %4d: cuBLASLt algorithm per shape:", rows[i]);
+        for (int k = 0; k < n[i] && k < SHAPES; k++) printf(" %d", pick[i][k]);
+        printf("\n");
+    }
+    TEST_ASSERT(made == PARTS, "parts of 8, 48, 256, 512 and 1024 rows");
+    for (int i = 0; i < PARTS; i++)
+        for (int k = 0; k < n[0] && k < SHAPES; k++, asked++)
+            same += n[i] == n[0] && pick[i][k] == pick[0][k];
+    TEST_ASSERT(same == asked, "max_rows does not choose a weight shape's algorithm");
+    if (g) gemm_calls(g, P, M->config.vocab_size);
+    cu_model_free(g);
+}
+
 /* Part 9b (row 5-147, ROADMAP 3.18): a request's logits whatever else
  * is in its steps. Slot 0 decodes D tokens alone, in 1-row steps; slot 1
  * the same tokens with another slot's prompt chunk in each step, 1 to 64 rows
@@ -4896,7 +4977,10 @@ int main(void) {
         moe_split(d, &M, tp);
         moe_device(d, &M, tp);
         /* Part 9b on the experts (row 5-181), where they run on the device. */
-        if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) mixed_invariance(d, &M);
+        if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) {
+            mixed_invariance(d, &M);
+            gemm_max_rows(d, &M);
+        }
         /* Parts 21, 22 and 23 on a recurrent MoE model (Qwen4). */
         if (!cu_model_supported(&M.config, &M.weights, &M.moe_config)) {
             recurrent_slots(d, &M, tp);
@@ -4999,6 +5083,7 @@ int main(void) {
         if (room_for_copy(gm, "sliding blocks")) paged_swa(d, &M);
         if (room_for_copy(gm, "integer GEMV invariance")) kq8_invariance(d, &M);
         if (room_for_copy(gm, "mixed steps")) mixed_invariance(d, &M);
+        if (room_for_copy(gm, "max_rows and picks")) gemm_max_rows(d, &M);
         if (room_for_copy(gm, "greedy ids")) greedy_ids(d, &M);
         if (room_for_copy(gm, "K-quant batch invariance")) kq_invariance(d, &M);
         if (room_for_copy(gm, "copies and none")) copies_invariance(d, &M);
