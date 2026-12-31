@@ -4908,6 +4908,10 @@ int main(void) {
         loaded_model_free(&M); threadpool_destroy(tp); cu_dev_close(d);
         TEST_SUMMARY();
     }
+    /* matrix.sh counts "(no model ...) skipped" as a host without its
+     * models, so this line is not worded that way. */
+    printf("  (not a MoE model) parts 14, 18, 20, 21 and 26 skipped: the MoE split, the experts on "
+           CU_API ", the GPU expert cache\n");
     const char *why = cu_model_supported(&M.config, &M.weights, &M.moe_config);
     if (!why) (void)cpu_weights(&M);   /* before the upload: it changes a K-quant head */
     if (why) {

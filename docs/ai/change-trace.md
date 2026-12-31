@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: test_cu_model and test_vk_model name the MoE parts a dense model skips (row 1-145)
+
+- `tests/test_cu_model.c` prints one line on a model that is not a MoE: parts 14, 18, 20, 21 and
+  26 (the split, the experts on the device, the GPU expert cache) are skipped.
+  `tests/test_vk_model.c` does so for part 15, its one part that needs a MoE.
+- The wording keeps clear of "(no model ...) skipped", which `tools/release/gates/matrix.sh` counts
+  as a host without its models and `rlib.sh`'s `mx_class()` then fails.
+- On an A10G the counts are the parent's: 758 and 301 (CUDA), 1122 and 602 (Vulkan) on
+  SmolLM2-135M Q8_0 and Qwen3-0.9B-A0.6B Q4_K_M. The line prints on the first model alone.
+- `tools/release/gates/cuda-leg.sh` keeps only each run's count line, so the new line shows in a
+  run of the program and not in that leg's output.
+
 ### 2026-12-31: a test for the mapped bytes the loader publishes with Q4_K x8 experts (row 1-134)
 
 - `tests/test_gguf_loader_checks.c` `test_x8_experts_kv_rule` sets every room it loads in from the

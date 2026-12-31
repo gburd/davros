@@ -1510,7 +1510,10 @@ static void part10_mixed_runs(VkCtx *vk, LoadedModel *M, ThreadPool *tp, const i
 static void part15_moe_boundary(LoadedModel *M) {
     enum { P = 24 };
     const MoEConfig *mc = &M->moe_config;
-    if (!mc->is_moe) return;
+    if (!mc->is_moe) {
+        printf("  (not a MoE model) part 15 skipped: the experts' switch of kernels\n");
+        return;
+    }
     char err[256] = "";
     const char *dv = getenv("DAVROS_VK_DEVICE");
     int V = M->config.vocab_size;
