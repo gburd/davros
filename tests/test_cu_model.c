@@ -1924,6 +1924,32 @@ static void kq8_invariance(CuDev *d, const LoadedModel *M) {
     cu_model_free(g);
 }
 
+/* The trial that picks each weight shape's cuBLASLt algorithm (row 5-355): the first offers, read
+ * one bit wrong in one output row, must lose their place, whichever of the trial's rows it is. An
+ * RTX PRO 6000 has algorithms that fail the trial on their own (mixed_invariance's chunks); this
+ * shows on any card that a failed trial counts. */
+static void gemm_trial(CuModel *g) {
+    enum { SHAPES = 32, R = 64, OFFERS = 8 };
+    static const int row[] = { 1, R - 1, R, R + 2, 2 * R + 1 };
+    int own[SHAPES], got[SHAPES], picked = 0, moved = 0, asked = 0;
+    const int n = cu_model_test_lt_offers(g, 0, 0, own, SHAPES);
+    TEST_ASSERT(n <= SHAPES && (n > 0 || !CU_TENSOR_CORES), "the shapes that take cuBLASLt");
+    printf("  cuBLASLt algorithm per shape, of the offers:");
+    for (int k = 0; k < n; k++) {
+        printf(" %d", own[k]);
+        picked += own[k] >= 0;
+    }
+    for (size_t i = 0; i < sizeof(row) / sizeof(*row); i++)
+        for (int bad = 1; bad <= OFFERS; bad++) {
+            cu_model_test_lt_offers(g, bad, row[i], got, SHAPES);
+            for (int k = 0; k < n; k++, asked++)
+                moved += own[k] >= bad ? got[k] == own[k] : got[k] == -1 || got[k] >= bad;
+        }
+    printf("; a failed trial moves the pick %d/%d\n", moved, asked);
+    TEST_ASSERT(picked == n, "every shape has an algorithm that passes the trial");
+    TEST_ASSERT(moved == asked, "an algorithm whose rows differ in the trial is not taken");
+}
+
 /* Part 9b (row 5-147, ROADMAP 3.18): a request's logits whatever else
  * is in its steps. Slot 0 decodes D tokens alone, in 1-row steps; slot 1
  * the same tokens with another slot's prompt chunk in each step, 1 to 64 rows
@@ -1950,6 +1976,7 @@ static void mixed_invariance(CuDev *d, const LoadedModel *M) {
         cu_model_free(g);
         return;
     }
+    gemm_trial(g);
     /* Slot 0 alone: positions 0 .. D - 1, one row a step. */
     for (int p = 0; p < D; p++) {
         s->n = 0;

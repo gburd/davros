@@ -4081,14 +4081,23 @@ static int gemm_from(const CuModel *m, const CuW *wt) {
  * 8.9% more than cublasGemmEx's own pick per m, at 64 19%, at 256 14%,
  * and at 512 16%. */
 #define CU_LT_PICK_ROWS 128
+#define CU_LT_OFFERS 8   /* algorithms asked for a shape */
+
+/* The rows of a trial call (lt_holds). On an RTX PRO 6000 (27 shapes) 25
+ * of the 202 algorithms that run gave a row other bits by its place in
+ * the call, and a call of 64 rows showed every one: none differed only
+ * in longer calls. */
+#define CU_LT_TRIAL_ROWS 64
 
 /* A weight shape's GEMM through cuBLASLt with one algorithm for every row
  * count (lt_plans). cublasGemmEx picks its algorithm per call by the row
- * count, so a row's bits there change with the step's other rows; one
- * fixed algorithm gives every row the same bits at any row count and any
- * row offset (probe on a T4: 27 to 37 algorithms per shape, each so). */
+ * count, so a row's bits there change with the step's other rows. A fixed
+ * algorithm does not by itself keep them: some give a row other bits by
+ * its place in the call, and no attribute cuBLASLt reports tells which,
+ * so lt_pick runs each one before it takes it. */
 struct CuLtPlan {
     int n, d, ok;
+    const CuW *w;   /* a weight of the shape, for the trial */
     cublasLtMatmulDescOpaque_t op;
     cublasLtMatmulAlgo_t algo;
 };
@@ -4120,17 +4129,17 @@ static int align_of(int v) {
     return a;
 }
 
-/* Picks p's algorithm: cuBLASLt's first suggestion for CU_LT_PICK_ROWS
- * rows that runs at 1 and at max_rows rows. The prompt rows of a step
- * start at any row, so the inputs and outputs are only as aligned as a
- * row is long. Returns 0, or -1 when none does. */
-static int lt_pick(CuDev *dv, CuLtPlan *p, int max_rows) {
+/* cuBLASLt's suggestions for p's shape at CU_LT_PICK_ROWS rows into r, its
+ * fastest first, and p's operation. The prompt rows of a step start at
+ * any row, so the inputs and outputs are only as aligned as a row is
+ * long. Returns how many. */
+static int lt_offers(CuDev *dv, CuLtPlan *p, cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS]) {
     const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
     const size_t ws = CU_BLAS_WS;
     const uint32_t al_a = 256, al_b = (uint32_t)align_of(2 * p->n),
                    al_c = (uint32_t)align_of(4 * p->d);
     if (cublasLtMatmulDescInit(&p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
-        return -1;
+        return 0;
     cublasLtMatmulDesc_t op = &p->op;
     cublasLtMatmulPreference_t pref = NULL;
     int ok = cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) ==
@@ -4148,21 +4157,111 @@ static int lt_pick(CuDev *dv, CuLtPlan *p, int max_rows) {
     for (size_t i = 0; ok && i < sizeof(set) / sizeof(*set); i++)
         ok = cublasLtMatmulPreferenceSetAttribute(pref, set[i].at, set[i].v, set[i].sz) ==
              CUBLAS_STATUS_SUCCESS;
-    cublasLtMatmulHeuristicResult_t r[8];
     int got = 0;
     cublasLtMatrixLayoutOpaque_t a, b, c;
     lt_layouts(p, CU_LT_PICK_ROWS, &a, &b, &c);
-    if (ok && cublasLtMatmulAlgoGetHeuristic(dv->blas_lt, op, &a, &b, &c, &c, pref, 8, r, &got) !=
-                  CUBLAS_STATUS_SUCCESS)
+    if (ok && cublasLtMatmulAlgoGetHeuristic(dv->blas_lt, op, &a, &b, &c, &c, pref, CU_LT_OFFERS, r,
+                                             &got) != CUBLAS_STATUS_SUCCESS)
         got = 0;
     if (pref) cublasLtMatmulPreferenceDestroy(pref);
-    for (int i = 0; ok && i < got; i++)
-        if (lt_runs(dv, p, &r[i].algo, 1) && lt_runs(dv, p, &r[i].algo, max_rows)) {
-            p->algo = r[i].algo;
-            p->ok = 1;
+    return got;
+}
+
+/* out [rows][d] (+)= x [rows][n] . W^T through algo, on the device's stream. Returns 0, or -1. */
+static int lt_mul(CuDev *dv, const CuLtPlan *p, const cublasLtMatmulAlgo_t *algo, const void *w,
+                  const void *x, int rows, float *out, int acc) {
+    const float one = 1.0f, beta = acc ? 1.0f : 0.0f;
+    cublasLtMatrixLayoutOpaque_t a, b, c;
+    lt_layouts(p, rows, &a, &b, &c);
+    return cublasLtMatmul(dv->blas_lt, (cublasLtMatmulDesc_t)&p->op, &one, w, &a, x, &b, &beta, out,
+                          &c, out, &c, algo, dv->blas_ws, CU_BLAS_WS,
+                          dv->stream) == CUBLAS_STATUS_SUCCESS ? 0 : -1;
+}
+
+/* A shape's trial: rows equal input rows x and room for rows + 1 output rows y on the device, h
+ * the host's copy of y, and w, a weight of the shape. */
+typedef struct {
+    const void *w;
+    uint16_t *x;
+    float *y, *h;
+    int rows;
+} CuLtTrial;
+
+/* Fills the trial's input with one row, repeated: random signs, mantissas and exponents (2^-7 to
+ * 2^0), so that a sum rounds differently in another order. Equal values, or values of one
+ * exponent, can sum exactly and hide it. Returns 0, or -1. */
+static int lt_input(CuDev *dv, const CuLtTrial *t, int n) {
+    uint16_t *x = (uint16_t *)t->h;
+    uint32_t s = 2463534242u;
+    for (int i = 0; i < n; i++) {
+        s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+        x[i] = (uint16_t)((s & 0x83ffu) | (8u + (s >> 16) % 8u) << 10);
+    }
+    for (int r = 1; r < t->rows; r++) memcpy(x + (size_t)r * n, x, (size_t)n * 2);
+    return cudaMemcpyAsync(t->x, x, (size_t)t->rows * n * 2, cudaMemcpyHostToDevice,
+                           dv->stream) == cudaSuccess &&
+           cudaStreamSynchronize(dv->stream) == cudaSuccess ? 0 : -1;
+}
+
+/* Whether algo gives equal input rows equal bits: at every place of one call, in a call of one
+ * row that starts at another row of both buffers, and when either adds to what is there.
+ * bad_row: a test's (cu_model_test_lt_offers), the output row to read one bit wrong; -1: none. */
+static int lt_holds(CuDev *dv, const CuLtPlan *p, const cublasLtMatmulAlgo_t *algo,
+                    const CuLtTrial *t, int bad_row) {
+    const size_t d = (size_t)p->d, all = (size_t)t->rows + 1;
+    for (int acc = 0; acc < 2; acc++) {
+        if (lt_mul(dv, p, algo, t->w, t->x, t->rows, t->y, acc) != 0 ||
+            lt_mul(dv, p, algo, t->w, t->x + (size_t)(t->rows - 1) * p->n, 1,
+                   t->y + (size_t)t->rows * d, acc) != 0 ||
+            cudaMemcpyAsync(t->h, t->y, all * d * 4, cudaMemcpyDeviceToHost, dv->stream) !=
+                cudaSuccess ||
+            cudaStreamSynchronize(dv->stream) != cudaSuccess)
             return 0;
-        }
-    return -1;
+        if (bad_row >= 0 && (size_t)bad_row / all == (size_t)acc)
+            ((unsigned char *)(t->h + (size_t)bad_row % all * d))[0] ^= 1;
+        for (size_t r = 1; r < all; r++)
+            if (memcmp(t->h + r * d, t->h, d * 4) != 0) return 0;
+    }
+    return 1;
+}
+
+/* Picks p's algorithm: the first of lt_offers that runs at 1 and at max_rows rows and that
+ * lt_holds passes. The trial's buffers are its own and freed here: the head's outputs are the
+ * largest, 65 rows of the vocabulary. Without room for them the first that runs is taken untried,
+ * since cublasGemmEx would take another at another row count. bad, bad_row: a test's
+ * (cu_model_test_lt_offers): the first bad offers get lt_holds's bad_row. Returns the offer's
+ * index, or -1 when none passes. */
+static int lt_pick(CuModel *m, CuLtPlan *p, int bad, int bad_row) {
+    CuDev *dv = m->dev;
+    const CuW *o = p->w;
+    cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS];
+    const int got = lt_offers(dv, p, r);
+    CuLtTrial t = { .w = o->h ? o->h : m->wtmp,
+                    .rows = m->max_rows < CU_LT_TRIAL_ROWS ? m->max_rows : CU_LT_TRIAL_ROWS };
+    const size_t xb = (size_t)t.rows * p->n * 2, yb = ((size_t)t.rows + 1) * p->d * 4;
+    int pick = -1, ready = 0;
+    t.h = (float *)malloc(xb > yb ? xb : yb);
+    const int room = t.h && cudaMalloc((void **)&t.y, yb + xb) == cudaSuccess;
+    /* A failed allocation, this one or one before, stays CUDA's last error, which every later
+     * kernel launch (dequant_w) would report as its own. */
+    (void)cudaGetLastError();
+    if (room) {
+        t.x = (uint16_t *)(void *)((char *)t.y + yb);
+        ready = (o->h || dequant_w((void *)dv->stream, o, m->wtmp) == 0) &&
+                lt_input(dv, &t, p->n) == 0;
+    }
+    if (!ready)
+        fprintf(stderr, CU_TAG " no device memory to try cuBLASLt's algorithms for %d x %d: its "
+                "first is taken, and a prompt's logits can depend on how it is cut into chunks\n",
+                p->d, p->n);
+    for (int i = 0; pick < 0 && i < got; i++)
+        if (lt_runs(dv, p, &r[i].algo, 1) && lt_runs(dv, p, &r[i].algo, m->max_rows) &&
+            (!ready || lt_holds(dv, p, &r[i].algo, &t, i < bad ? bad_row : -1)))
+            pick = i;
+    if (room) cudaFree(t.y);
+    free(t.h);
+    if (pick >= 0) p->algo = r[pick].algo;
+    return pick;
 }
 
 /* One heuristic query at device open, its answer unused: cuBLASLt's first query in a process
@@ -4170,10 +4269,11 @@ static int lt_pick(CuDev *dv, CuLtPlan *p, int max_rows) {
  * process's first part (lt_plans), outside the bytes that part was counted at. */
 static void lt_warm(CuDev *d) {
     CuLtPlan p;
+    cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS];
     memset(&p, 0, sizeof(p));
     p.n = 256;
     p.d = 256;
-    (void)lt_pick(d, &p, 1);
+    (void)lt_offers(d, &p, r);
 }
 
 /* One plan per shape of m's weights that can take cuBLAS (an F16 copy, or
@@ -4195,9 +4295,13 @@ static void lt_plans(CuModel *m) {
                 m->lt[k].n = o->n;
                 m->lt[k].d = o->d;
                 m->n_lt++;
-                if (lt_pick(m->dev, &m->lt[k], m->max_rows) != 0)
-                    fprintf(stderr, CU_TAG " no fixed cuBLASLt algorithm for %d x %d: cuBLAS picks "
-                            "one per step there\n", o->d, o->n);
+                m->lt[k].w = o;
+                m->lt[k].ok = lt_pick(m, &m->lt[k], 0, 0) >= 0;
+                if (!m->lt[k].ok)
+                    fprintf(stderr, CU_TAG " no cuBLASLt algorithm found for %d x %d that gives a "
+                            "row the same bits at every place in a step: cuBLAS picks one per step "
+                            "there, and a prompt's logits can depend on how it is cut into "
+                            "chunks\n", o->d, o->n);
             }
             o->lt = m->lt[k].ok ? &m->lt[k] : NULL;
         }
@@ -4219,12 +4323,7 @@ static void gemm_rows(CuModel *m, const CuW *wt, int r0, int rows, float *out, i
     out += (size_t)r0 * wt->d;
 #if !defined(DAVROS_HIP)
     if (wt->lt) {
-        cublasLtMatrixLayoutOpaque_t a, b, c;
-        lt_layouts(wt->lt, rows, &a, &b, &c);
-        if (cublasLtMatmul(m->dev->blas_lt, (cublasLtMatmulDesc_t)&wt->lt->op, &one, wh, &a, xh, &b,
-                           &beta, out, &c, out, &c, &wt->lt->algo, m->dev->blas_ws, CU_BLAS_WS,
-                           m->dev->stream) != CUBLAS_STATUS_SUCCESS)
-            m->failed = 1;
+        CHK(lt_mul(m->dev, wt->lt, &wt->lt->algo, wh, xh, rows, out, acc));
         return;
     }
 #endif
@@ -6815,6 +6914,24 @@ static int stage_tables(CuModel *m, int n, const int *pos, const int *slot,
         t[r] = first - r;
     }
     return 0;
+}
+
+/* Tests: the cuBLASLt offer lt_pick takes for each weight shape of m, or -1, into offer[0 .. cap),
+ * when the trial reads one bit of its output row `row` wrong for the first `bad` offers. Rows 0 to
+ * R - 1 are the trial's call, R its one-row call, R + 1 to 2R + 1 the same when they add; R is
+ * max_rows, at most 64. The model keeps its own picks. Returns the shapes; 0 on HIP. */
+int cu_model_test_lt_offers(CuModel *m, int bad, int row, int *offer, int cap) {
+#if defined(DAVROS_HIP)
+    (void)m; (void)bad; (void)row; (void)offer; (void)cap;
+    return 0;
+#else
+    cudaSetDevice(m->dev->index);
+    for (int k = 0; k < m->n_lt && k < cap; k++) {
+        CuLtPlan p = m->lt[k];
+        offer[k] = lt_pick(m, &p, bad, row);
+    }
+    return m->n_lt;
+#endif
 }
 
 /* Tests: every byte of the KV buffers set to `byte`, so that a read of a position no step wrote

@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: a CUDA prompt's bits do not depend on its chunks on every card (row 5-355)
+
+- On an RTX PRO 6000 a prompt's logits depended on how it was cut into chunks, and so on the
+  other requests of its steps: `lt_pick()` took cuBLASLt's first algorithm that runs, and for 4
+  of the 9 weight shapes of SmolLM2-135M Q8_0 and Qwen3-0.9B-A0.6B Q4_K_M that one gives a row
+  other bits by its place in the call. Served there with `--parallel-batch` 256 and 48, 17 and 18
+  of 40 greedy texts were equal, and log-probabilities moved by up to 0.8 and 0.9.
+- `src/cuda/cu_model.c`: `lt_pick()` runs each algorithm before it takes it (`lt_holds`: 64 equal
+  rows in one call and one row alone, plain and adding, every output row's bits equal) on a weight
+  of the shape. `lt_offers()` is the query, all that `lt_warm()` needs; `lt_mul()` is the one GEMM
+  call. A failed allocation there is cleared: CUDA keeps it as the last error, and every later
+  kernel launch would report it.
+- `include/cuda/cu_model.h`: `cu_model_test_lt_offers()`, the picks when the trial reads one bit
+  wrong. `tests/test_cu_model.c` `gemm_trial` uses it, since a T4 or an A10G may have no algorithm
+  that fails the trial on its own.
+
 ### 2026-12-30: --isolate-engine: a forced stop names the checkpoints it cut off (row 2-67)
 
 - What: when the drain's deadline ends an engine process that still had checkpoints to write,

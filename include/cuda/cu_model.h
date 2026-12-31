@@ -119,6 +119,10 @@ int cu_model_kv_blocks(const CuModel *m);
 /* Tests: fills the KV buffers with one byte value, so that a read of a position no step wrote
  * has a known value. Returns 0, or -1. */
 int cu_model_test_kv_fill(CuModel *m, int byte);
+/* Tests: which of cuBLASLt's algorithms m's prompt GEMM takes per weight shape (offer[0 .. cap),
+ * -1: none) when the trial that picks it reads output row `row` one bit wrong for the first `bad`
+ * of them. Returns the shapes; 0 on HIP, which has no cuBLASLt. */
+int cu_model_test_lt_offers(CuModel *m, int bad, int row, int *offer, int cap);
 /* The sliding blocks it holds; 0 when it keeps one kind. */
 int cu_model_kv_blocks_swa(const CuModel *m);
 /* Copies positions [0, n) of block src into block dst of a paged model (DvBackendOps
