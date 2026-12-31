@@ -899,7 +899,8 @@ PY
     [ $rc -eq 1 ] && echo "$out" | grep -q '\[gguf-tok\] ERROR' && echo "$out" | grep -q 'tokenizer did not load' \
         && pass "an encoder whose tokenizer does not load: --embed exits 1" \
         || fail "bad unknown_token_id, --embed (exit $rc: $(echo "$out" | tail -2))"
-    out=$(timeout 120 $BIN --model "$TMP/bad-tok.gguf" --server --port "${E2E_PORT:-$((24000 + RANDOM % 8000))}" \
+    out=$(timeout 120 $BIN --model "$TMP/bad-tok.gguf" --server \
+        --port "${E2E_PORT:-$((24000 + RANDOM % 8000))}" \
           --web-ui off --no-update-check 2>&1); rc=$?
     [ $rc -eq 1 ] && echo "$out" | grep -q '\[gguf-tok\] ERROR' && echo "$out" | grep -q 'tokenizer did not load' \
         && pass "an encoder whose tokenizer does not load: --server exits 1" \
