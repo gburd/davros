@@ -89,6 +89,7 @@ void ternary_matmul_packed_vnni(float *out, const float *x, const tn_u8 *packed_
 
     /* ── Step 3: Per-row VNNI dot product ── */
     size_t row_bytes = ((size_t)n + 3) >> 2;
+    const int use_vbmi = tn_unpack64_use_vbmi();
 
     if (group_size <= 0) {
         /* ── Per-matrix scale ── */
@@ -108,7 +109,7 @@ void ternary_matmul_packed_vnni(float *out, const float *x, const tn_u8 *packed_
             /* 64-weight VNNI loop */
             for (; j + 63 < n; j += 64) {
                 /* Unpack 64 weights from 16 packed bytes → 64 uint8 w_enc */
-                __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2));
+                __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2), use_vbmi);
 
                 /* Load 64 int8 activations */
                 __m512i qxv = _mm512_loadu_si512((const __m512i*)(q_x + j));
@@ -164,7 +165,7 @@ void ternary_matmul_packed_vnni(float *out, const float *x, const tn_u8 *packed_
                 int j = gs;
 
                 for (; j + 63 < ge; j += 64) {
-                    __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2));
+                    __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2), use_vbmi);
 
                     __m512i qxv = _mm512_loadu_si512((const __m512i*)(q_x + j));
                     acc = _mm512_dpbusds_epi32(acc, wenc, qxv);
@@ -216,6 +217,7 @@ void ternary_matmul_packed_vnni_preq(float *out,
     }
 
     size_t row_bytes = ((size_t)n + 3) >> 2;
+    const int use_vbmi = tn_unpack64_use_vbmi();
 
     if (group_size <= 0) {
         float w_scale = scales[0];
@@ -232,7 +234,7 @@ void ternary_matmul_packed_vnni_preq(float *out,
             int j = 0;
 
             for (; j + 63 < n; j += 64) {
-                __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2));
+                __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2), use_vbmi);
 
                 __m512i qxv = _mm512_loadu_si512((const __m512i*)(q_x + j));
                 acc = _mm512_dpbusds_epi32(acc, wenc, qxv);
@@ -279,7 +281,7 @@ void ternary_matmul_packed_vnni_preq(float *out,
                 int j = gs;
 
                 for (; j + 63 < ge; j += 64) {
-                    __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2));
+                    __m512i wenc = tn_unpack64_to_wenc_u8(row + (j >> 2), use_vbmi);
 
                     __m512i qxv = _mm512_loadu_si512((const __m512i*)(q_x + j));
                     acc = _mm512_dpbusds_epi32(acc, wenc, qxv);

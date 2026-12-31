@@ -4,6 +4,31 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-30: the VNNI kernels' weight unpack asks for VBMI once a matmul (row 1-144)
+
+- `tn_unpack64_to_wenc_u8()` (`include/math/bitunpack2_vnni.h`) kept "use VBMI" in a function-local
+  `static int`, filled at the first call and read at every call from every pool thread: a data race
+  (same value from every writer), one static in each file that includes the header.
+- Now the kernel asks: `tn_unpack64_use_vbmi()` once at the entry of
+  `ternary_matmul_packed_vnni()`, `_preq()`, `matmul_q2_0_vnni_run()` and
+  `parallel_matmul_q2_0_batch_vnni()`, and the answer goes to the unpack as an argument (through
+  the task's args and the row dots in `matmul_q2_0_vnni.c`).
+  No static, no atomic load; the compiler emits each loop once per unpack form.
+- `tests/test_threading.c`: the 4-thread first-call test also calls both kernels (VNNI builds
+  only).
+- Run on a Xeon 8488C (AVX-512 VNNI and VBMI; gcc 13.3, clang 18.1). ThreadSanitizer, both runtimes:
+  2 reports on the tree before, 0 with the change, 2 again with the static put back. Every output
+  of the unit tests' kernel calls and the greedy replies of both models are the same bytes, with
+  the VBMI and with the SSE unpack.
+- The loops are shorter (gcc 13.3, a pass of the VBMI form): the Q2_0 row dot 51 instructions to
+  25, a call and the flag's load gone; ternary 14 to 11, two constant reloads gone.
+  Ternary-Bonsai-27B Q2_0 prompt +4.9% and decode +5.8%, BitNet 2B4T decode +2.6% (8 threads, 8
+  interleaved rounds, two link orders of each tree; A/A medians within 0.2%). A ternary prompt
+  does not run these kernels (`ternary_matmul_packed_batch_task`).
+- `TN_CPU_DISABLE=avx512vbmi` does not select the SSE unpack in a build for a VBMI CPU: the start-up
+  check refuses to run without a feature the build uses. To reach it, compile
+  `build/core/isa_need.o` alone with `-mno-avx512vbmi` and link again.
+
 ### 2026-12-31: the cuBLASLt trial's small repairs (row 5-357)
 
 - `src/cuda/cu_model.c` `lt_pick()`: the trial's input starts at a multiple of 256 bytes, which

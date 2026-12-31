@@ -98,7 +98,7 @@ static inline float q2_0v_f16_to_f32(uint16_t h) { return tn_f16_to_f32(h); }   
  * fp16->f32 scale conversion per block.
  */
 static float dot_q2_0_row_vnni_ref(const uint8_t *row_q2_0, const int8_t *q_x,
-                                    const int32_t *sum_qx_blocks, int n_blocks) {
+                                    const int32_t *sum_qx_blocks, int n_blocks, int use_vbmi) {
     float total = 0.0f;
 
     for (int b = 0; b < n_blocks; b++) {
@@ -108,8 +108,8 @@ static float dot_q2_0_row_vnni_ref(const uint8_t *row_q2_0, const int8_t *q_x,
         const uint8_t *qs = blk + 2;                       /* 32 bytes, 128 codes */
         const int8_t *qxb = q_x + (size_t)b * Q2_0V_BLOCK;
 
-        __m512i wenc0 = tn_unpack64_to_wenc_u8(qs);
-        __m512i wenc1 = tn_unpack64_to_wenc_u8(qs + 16);
+        __m512i wenc0 = tn_unpack64_to_wenc_u8(qs, use_vbmi);
+        __m512i wenc1 = tn_unpack64_to_wenc_u8(qs + 16, use_vbmi);
         __m512i qxv0  = _mm512_loadu_si512((const void *)qxb);
         __m512i qxv1  = _mm512_loadu_si512((const void *)(qxb + 64));
 
@@ -143,7 +143,7 @@ static float dot_q2_0_row_vnni_ref(const uint8_t *row_q2_0, const int8_t *q_x,
  *   scalar bit-twiddle (identical IEEE semantics incl. subnormals/inf).
  */
 static float dot_q2_0_row_vnni(const uint8_t *row_q2_0, const int8_t *q_x,
-                                const int32_t *sum_qx_blocks, int n_blocks) {
+                                const int32_t *sum_qx_blocks, int n_blocks, int use_vbmi) {
     __m512 accf = _mm512_setzero_ps();
     float corr = 0.0f;
 
@@ -154,8 +154,8 @@ static float dot_q2_0_row_vnni(const uint8_t *row_q2_0, const int8_t *q_x,
         const uint8_t *qs = blk + 2;                       /* 32 bytes, 128 codes */
         const int8_t *qxb = q_x + (size_t)b * Q2_0V_BLOCK;
 
-        __m512i wenc0 = tn_unpack64_to_wenc_u8(qs);
-        __m512i wenc1 = tn_unpack64_to_wenc_u8(qs + 16);
+        __m512i wenc0 = tn_unpack64_to_wenc_u8(qs, use_vbmi);
+        __m512i wenc1 = tn_unpack64_to_wenc_u8(qs + 16, use_vbmi);
         __m512i qxv0  = _mm512_loadu_si512((const void *)qxb);
         __m512i qxv1  = _mm512_loadu_si512((const void *)(qxb + 64));
 
@@ -178,11 +178,13 @@ typedef struct {
     int            n_blocks;
     size_t         row_bytes;
     int            use_ref;   /* 1 = benchmark-baseline row dot (see above) */
+    int            use_vbmi;  /* tn_unpack64_use_vbmi(), asked once a matmul */
 } MatmulQ2_0VnniArgs;
 
 static void matmul_q2_0_vnni_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     MatmulQ2_0VnniArgs *a = (MatmulQ2_0VnniArgs *)arg;
+    const int use_vbmi = a->use_vbmi;
     /* Branch once per task, not per row — and keep two separate loops rather
      * than a function pointer, so each (static, single-call-site) row dot
      * still inlines into its loop. An indirect call would deoptimize the
@@ -193,7 +195,7 @@ static void matmul_q2_0_vnni_task(void *arg, int thread_id, int start, int end) 
                 Q2_0V_PREFETCH_ROW_ALL(a->w + (size_t)(i + TN_PREFETCH_ROWS) * a->row_bytes,
                                         a->row_bytes, _MM_HINT_T1);
             float total = dot_q2_0_row_vnni_ref(a->w + (size_t)i * a->row_bytes, a->q_x,
-                                                 a->sum_qx_blocks, a->n_blocks);
+                                                 a->sum_qx_blocks, a->n_blocks, use_vbmi);
             a->out[i] = total * a->act_scale;
         }
     } else {
@@ -202,7 +204,7 @@ static void matmul_q2_0_vnni_task(void *arg, int thread_id, int start, int end) 
                 Q2_0V_PREFETCH_ROW_ALL(a->w + (size_t)(i + TN_PREFETCH_ROWS) * a->row_bytes,
                                         a->row_bytes, _MM_HINT_T1);
             float total = dot_q2_0_row_vnni(a->w + (size_t)i * a->row_bytes, a->q_x,
-                                             a->sum_qx_blocks, a->n_blocks);
+                                             a->sum_qx_blocks, a->n_blocks, use_vbmi);
             a->out[i] = total * a->act_scale;
         }
     }
@@ -237,6 +239,7 @@ static int matmul_q2_0_vnni_run(float *out, const float *x, const uint8_t *w_q2_
         .out = out, .q_x = q_x, .sum_qx_blocks = sum_qx_blocks,
         .act_scale = act_scale, .w = w_q2_0, .n_blocks = n_blocks,
         .row_bytes = row_bytes, .use_ref = use_ref,
+        .use_vbmi = tn_unpack64_use_vbmi(),
     };
     if (!tp) { matmul_q2_0_vnni_task(&args, 0, 0, d); return 1; }
     threadpool_dispatch(tp, matmul_q2_0_vnni_task, &args, d);
@@ -271,19 +274,21 @@ typedef struct {
     const uint8_t *const *ws;
     int            n_out, n_blocks;
     size_t         row_bytes;
+    int            use_vbmi;
 } MatmulQ2_0BatchVnniArgs;
 
 static void matmul_q2_0_batch_vnni_task(void *arg, int thread_id, int start, int end) {
     (void)thread_id;
     MatmulQ2_0BatchVnniArgs *a = (MatmulQ2_0BatchVnniArgs *)arg;
     int n_out = a->n_out;
+    const int use_vbmi = a->use_vbmi;
     for (int r = start; r < end; r++) {
         int ei = r / n_out;
         int ri = r % n_out;
         if (a->act_scales[ei] == 0.0f) { a->outs[ei][ri] = 0.0f; continue; }
         float total = dot_q2_0_row_vnni(a->ws[ei] + (size_t)ri * a->row_bytes,
                                          a->q_xs[ei], a->sum_qx_blocks_per_expert[ei],
-                                         a->n_blocks);
+                                         a->n_blocks, use_vbmi);
         a->outs[ei][ri] = total * a->act_scales[ei];
     }
 }
@@ -340,6 +345,7 @@ int parallel_matmul_q2_0_batch_vnni(float **outs, float **xs,
         .outs = outs, .q_xs = q_xs, .act_scales = act_scales,
         .sum_qx_blocks_per_expert = sum_qx_ptrs, .ws = ws,
         .n_out = d, .n_blocks = n_blocks, .row_bytes = row_bytes,
+        .use_vbmi = tn_unpack64_use_vbmi(),
     };
     if (!tp) matmul_q2_0_batch_vnni_task(&args, 0, 0, k * d);
     else     threadpool_dispatch(tp, matmul_q2_0_batch_vnni_task, &args, k * d);

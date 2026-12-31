@@ -11,6 +11,7 @@
 #include "math/attn_tile.h"
 #include "math/cpu_features.h"
 #include "math/matmul_iq23.h"
+#include "math/matmul_q2_0.h"
 #include "math/matmul_q4k.h"
 #include "math/matmul_q4k_x8.h"
 #include "math/q4k_amx.h"
@@ -37,8 +38,16 @@
  * races nobody, and tn_simd_init() fills the CPU's feature record, whose
  * first call the threads make here too.
  */
-enum { LAZY_THREADS = 4, LAZY_SWITCHES = 12 };
-typedef struct { long long v[LAZY_SWITCHES]; } LazyCalls;
+enum { LAZY_THREADS = 4, LAZY_SWITCHES = 12, LAZY_N = 128, LAZY_D = 4 };
+typedef struct {
+    long long v[LAZY_SWITCHES];
+    float     dot[2 * LAZY_D];   /* the packed-ternary rows, then the Q2_0 rows */
+} LazyCalls;
+
+/* LAZY_D rows of LAZY_N 2-bit codes, as packed ternary and as Q2_0 (a 2-byte scale a block). */
+static float   g_lazy_x[LAZY_N];
+static tn_u8   g_lazy_tern[LAZY_D * (LAZY_N / 4)];
+static uint8_t g_lazy_q2[LAZY_D * (2 + LAZY_N / 4)];
 
 static void *lazy_first_calls(void *arg) {
     LazyCalls *c = (LazyCalls *)arg;
@@ -54,17 +63,36 @@ static void *lazy_first_calls(void *arg) {
     c->v[9] = tn_q8_0_i8mm_ok();
     c->v[10] = tn_cpu_features_detect()->avx2;
     c->v[11] = tn_cpu_use_rvv();
+#if TN_HAS_AVX512VNNI
+    /* The packed-ternary and Q2_0 VNNI kernels pick their weight unpack by the CPU's VBMI flag. */
+    if (tn_cpu_features_detect()->avx512vnni) {
+        const float scale = 0.75f;
+        ternary_matmul_packed_vnni(c->dot, g_lazy_x, g_lazy_tern, LAZY_N, LAZY_D, &scale, 0);
+        parallel_matmul_q2_0_vnni(c->dot + LAZY_D, g_lazy_x, g_lazy_q2, LAZY_N, LAZY_D, NULL);
+    }
+#endif
     return NULL;
 }
 
 static void test_lazy_switches_first_call_from_threads(void) {
     static LazyCalls c[LAZY_THREADS];
     pthread_t th[LAZY_THREADS];
+    for (int i = 0; i < LAZY_N; i++) g_lazy_x[i] = (float)((i * 37) % 23) / 11.0f - 1.0f;
+    for (int r = 0; r < LAZY_D; r++) {
+        uint8_t *blk = g_lazy_q2 + r * (2 + LAZY_N / 4);
+        blk[1] = 0x3c;   /* the block's scale: 1.0 as a little-endian fp16 */
+        for (int i = 0; i < LAZY_N / 4; i++) {   /* four codes in 0..2 a byte */
+            int   k = r * 7 + i;
+            tn_u8 b = (tn_u8)((k % 3) | ((k / 3) % 3) << 2 | ((k / 9) % 3) << 4 |
+                              ((k / 27) % 3) << 6);
+            blk[2 + i] = g_lazy_tern[r * (LAZY_N / 4) + i] = b;
+        }
+    }
     for (int t = 0; t < LAZY_THREADS; t++)
         TEST_ASSERT(pthread_create(&th[t], NULL, lazy_first_calls, &c[t]) == 0, "thread started");
     for (int t = 0; t < LAZY_THREADS; t++) pthread_join(th[t], NULL);
     for (int t = 1; t < LAZY_THREADS; t++)
-        TEST_ASSERT(memcmp(c[t].v, c[0].v, sizeof(c[0].v)) == 0,
+        TEST_ASSERT(memcmp(&c[t], &c[0], sizeof(c[0])) == 0,
                     "every thread read the same switches");
 }
 

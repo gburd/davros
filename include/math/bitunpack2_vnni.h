@@ -123,15 +123,27 @@ static inline __m512i tn_unpack64_to_wenc_u8_sse(const tn_u8 *row_j)
     return wenc;
 }
 
-/* Runtime dispatch: only take the VBMI path if the CPUID bit was also
- * execution-verified (see cpu_features.c) — never just the compile-time
- * capability. Cached after the first call, same pattern as tn_simd_init(). */
-static inline __m512i tn_unpack64_to_wenc_u8(const tn_u8 *row_j)
+/* Whether this CPU takes the VBMI unpack: only if the CPUID bit was also
+ * execution-verified (see cpu_features.c), never just the compile-time
+ * capability. A kernel asks once at its entry, on any thread, and hands the
+ * answer to tn_unpack64_to_wenc_u8() at each call. */
+static inline int tn_unpack64_use_vbmi(void)
 {
 #if TN_HAS_AVX512VBMI
-    static int s_use_vbmi = -1;
-    if (s_use_vbmi < 0) s_use_vbmi = tn_cpu_features_detect()->avx512vbmi ? 1 : 0;
-    if (s_use_vbmi) return tn_unpack64_to_wenc_u8_vbmi(row_j);
+    return tn_cpu_features_detect()->avx512vbmi;
+#else
+    return 0;
+#endif
+}
+
+/* use_vbmi is tn_unpack64_use_vbmi()'s answer, constant over the caller's
+ * loop, so the compiler emits the loop once per form and no test in it. */
+static inline __m512i tn_unpack64_to_wenc_u8(const tn_u8 *row_j, int use_vbmi)
+{
+#if TN_HAS_AVX512VBMI
+    if (use_vbmi) return tn_unpack64_to_wenc_u8_vbmi(row_j);
+#else
+    (void)use_vbmi;
 #endif
     return tn_unpack64_to_wenc_u8_sse(row_j);
 }
