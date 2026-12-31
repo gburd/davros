@@ -5362,6 +5362,14 @@ static void ex8_kv_rule_child(void) {
     TEST_ASSERT(ex8_load(32 * gib + need / 2, 0, 0, out, sizeof(out)) == x8 &&
                     strstr(out, "sizing tier Full F32 -> Quantized I8: kept") && ex8_pred_ok(out),
                 "x8: the sizing tier's label changes at the same context: x8, both tiers printed");
+    /* What the loader told the KV sizer, against the fixture: the x8 load
+     * drops its two Q4_K slabs, of which a token reads 2 experts in EX8T_NE.
+     * Every room of ex8_load() is set from the published count, so no other
+     * case here can tell a loader that publishes nothing. */
+    printf("  mapped: rows %lld, x8 %lld\n", g_ex8_rows_mapped, g_ex8_last_mapped);
+    TEST_ASSERT(g_ex8_last_mapped > 0 &&
+                    g_ex8_rows_mapped - g_ex8_last_mapped == need / EX8T_NE * 2,
+                "x8: the rows load publishes the two slabs' top-2 share, the x8 load none of it");
     /* Quantized I8 at 8 GiB and a little more, a sliding window of 1024
      * below: the trained context would no longer fit. */
     TEST_ASSERT(ex8_load(8 * gib + need / 2, 0, 0, out, sizeof(out)) == rows &&

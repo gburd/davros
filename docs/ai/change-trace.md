@@ -1,8 +1,22 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2026-12-31: a test for the mapped bytes the loader publishes with Q4_K x8 experts (row 1-134)
+
+- `tests/test_gguf_loader_checks.c` `test_x8_experts_kv_rule` sets every room it loads in from the
+  bytes the loader published, so a loader that publishes nothing (0 for the rows, 0 for the x8
+  copies) passed it. One check now compares the two counts with the fixture: the rows load
+  publishes 9216 bytes more, the two slabs' top-2 share of 512 experts.
+- With the publish switched off that check fails on Linux and FreeBSD, where the count holds
+  mapped pages. The case runs in a child process, so the program's own count does not move
+  (587 on an AVX2 host, 595 on FreeBSD 15.2).
+- The row's other half was closed by row 4-75: `tests/test_kv_cache.c`
+  `test_reclaim_reserve_host` reads each platform's reserve with no variable in its place. A
+  reserve that reads nothing fails 1 check on Linux, 3 on FreeBSD, 3 on illumos and 2 on
+  Windows (MSVC and clang-cl). macOS has no reserve.
 
 ### 2026-12-31: the slow-thread test waits for the other threads (row 1-146)
 
