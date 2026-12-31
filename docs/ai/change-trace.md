@@ -4,6 +4,38 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: the portable build runs the Q2_0 and Q4_K VNNI row kernels (row 4-90)
+
+- Cause: `src/math/matmul_q2_0.c` and `src/math/matmul_q4k.c` are kernel-copy files, and no copy
+  gets an AVX-512 VNNI flag, so `#if TN_HAS_AVX512VNNI` was false in all three.  The copies stay
+  without the flag: the AVX-512 one also runs on Skylake-X, which has no VNNI.
+- `matmul_q2_0_vnni.c` (its own object, built with the flag) says whether it holds the kernel in
+  the constant `tn_q2_0_vnni_built`; `matmul_q2_0_uses_vnni()` reads that and the CPU's flag.  It
+  is a constant because a function there could itself be compiled to an instruction the CPU lacks.
+- `matmul_q4k.c`'s VNNI row dot and its multi form carry a target attribute, as `q8_0_act.c`'s do.
+  MSVC and clang-cl builds (`/arch:AVX2`) have the kernel now too.
+  NB: a build for a CPU without VNNI holds the kernel now, so `vnni` must be `tn_q4k_vnni_ok()`:
+  `test_moe_experts` passed a constant 1 and died with SIGILL on a Skylake 8124M.
+- `cpu_features.c`: the portable build runs the "does VNNI execute" probe under a target attribute.
+- Checks: `make check-dist-isa` fails on a kernel file that gates code on a macro no copy is built
+  with; `make check-dist-vnni` (new, in CI after `make dist`) links `tests/portable/vnni_reach.c`
+  with the portable objects.  With the old `matmul_q2_0.c` it passes 3 of 5, with the old
+  `matmul_q4k.c` 4 of 5.
+- Measured, Xeon 8488C, 8 threads on 8 cores, 5 rounds by turns, portable build as a share of
+  `make release`, before and after:
+
+  | weights | prompt | decode |
+  |---|---|---|
+  | Ternary-Bonsai-27B Q2_0 | 0.045 -> 0.581 | 0.045 -> 0.581 |
+  | TinyMixtral Q4_K_M, experts kept as GGUF rows | 0.826 -> 0.945 | 0.980 -> 1.007 |
+  | SmolLM2-1.7B Q4_K_M (repacked: other kernels) | 1.044 -> 1.043 | 0.999 -> 1.006 |
+
+- v0.2.0's own `make dist` has the same gap: 0.38 tok/s on the Q2_0 model against 8.7 for its
+  `make release` (same host, 3 rounds).
+- Bits: Q4_K's do not change; Q2_0's become `make release`'s (the kernel rounds the activations to
+  int8, the float path does not).  With `TN_CPU_DISABLE=avx512vnni`, `avx512f` or `avx2` the
+  portable build gives the bits it gave before.
+
 ### 2026-12-30: the VNNI kernels' weight unpack asks for VBMI once a matmul (row 1-144)
 
 - `tn_unpack64_to_wenc_u8()` (`include/math/bitunpack2_vnni.h`) kept "use VBMI" in a function-local

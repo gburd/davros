@@ -119,6 +119,14 @@ Design — **per-TU multiversioning** (leverages the existing `simd_dispatch`):
   `TN_CPU_DISABLE=avx512f` or `=avx2` steps it down for a test.
   `make check-dist-isa` (part of `make test`) fails when a TU that picks an AVX2
   or AVX-512 path at compile time would be built only at the baseline.
+- No copy gets an AVX-512 VNNI flag, because the AVX-512 one also runs on CPUs
+  without VNNI (Skylake-X). A VNNI kernel in one of those files carries a target
+  attribute and a run-time check, or lives in a file of its own that is built
+  with the flag; `make check-dist-isa` fails on one gated on the compile-time
+  macro. `make check-dist-vnni` builds the portable binary, links its objects
+  into `tests/portable/vnni_reach.c` and, on a CPU with VNNI, fails when the
+  Q2_0 or Q4_K row kernels are not the VNNI ones (elsewhere it prints
+  "skipped").
 - Before `main`, `src/core/isa_check.c` compares the features the build's
   global flags use with the CPU and exits 1 with a message naming any that are
   missing, instead of a `SIGILL` later.

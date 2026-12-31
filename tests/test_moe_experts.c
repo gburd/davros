@@ -176,7 +176,7 @@ static void test_q4k_vnni_matches_avx2(void) {
         TnQ8KActBlock *a = (TnQ8KActBlock *)malloc((size_t)nb * sizeof(TnQ8KActBlock));
         tn_quantize_q8k(a, x, nb);
         float d0 = tn_dot_q4k_row_q8k(row, a, nb, 0);
-        float d1 = tn_dot_q4k_row_q8k(row, a, nb, 1);
+        float d1 = tn_dot_q4k_row_q8k(row, a, nb, tn_q4k_vnni_ok());
         TEST_ASSERT(memcmp(&d0, &d1, sizeof d0) == 0, "Q4_K VNNI dot == AVX2 dot (bits)");
 #if TN_ARCH_RISCV
         /* The RVV dot reproduces the scalar kernel's integer sums and float

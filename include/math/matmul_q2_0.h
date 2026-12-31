@@ -40,15 +40,21 @@ void parallel_matmul_q2_0_batch(float **outs, float **xs,
                                  int n, int d, int k, ThreadPool *tp);
 
 /*
- * AVX-512 VNNI fast-path entries (only compiled/linked when the build has
- * TN_HAS_AVX512VNNI — matmul_q2_0_vnni.c). Return 1 if handled, 0 if the
- * caller should fall back to the portable kernel. parallel_matmul_q2_0()
- * dispatches to the first automatically; the _ref variant is the frozen
- * pre-2026-07-17 row-dot kept exclusively for tools/bench_q2_0's in-binary
- * A/B baseline and correctness cross-checks — never call it from engine code.
+ * AVX-512 VNNI fast-path entries (matmul_q2_0_vnni.c). Return 1 if handled,
+ * 0 if the caller should fall back to the portable kernel, always 0 when
+ * tn_q2_0_vnni_built is 0 (that file was compiled without AVX-512 VNNI).
+ * Call them only where matmul_q2_0_uses_vnni(); parallel_matmul_q2_0() and
+ * _batch() do so. The _ref variant exists only in a build with the kernel:
+ * it is the frozen pre-2026-07-17 row-dot kept exclusively for
+ * tools/bench_q2_0's in-binary A/B baseline and correctness cross-checks —
+ * never call it from engine code.
  */
+extern const int tn_q2_0_vnni_built;
 int parallel_matmul_q2_0_vnni(float *out, const float *x, const uint8_t *w_q2_0,
                                int n, int d, ThreadPool *tp);
+int parallel_matmul_q2_0_batch_vnni(float **outs, float **xs,
+                                     const uint8_t * const *ws,
+                                     int n, int d, int k, ThreadPool *tp);
 int parallel_matmul_q2_0_vnni_ref(float *out, const float *x, const uint8_t *w_q2_0,
                                    int n, int d, ThreadPool *tp);
 

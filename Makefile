@@ -440,7 +440,9 @@ $(OBJS): | $(XTC_LIB)
 # tests/dst/ holds the deterministic-simulation tests: they link a libxtc
 # built --with-io-backend=sim and run under `make check-dst`, not `make test`.
 # tests/modules/ holds backend modules the tests dlopen, not tests.
-TEST_SRCS := $(shell find tests -name '*.c' -not -path 'tests/dst/*' -not -path 'tests/modules/*' 2>/dev/null)
+# tests/portable/ links with make dist's objects (check-dist-vnni).
+TEST_SRCS := $(shell find tests -name '*.c' -not -path 'tests/dst/*' -not -path 'tests/modules/*' \
+               -not -path 'tests/portable/*' 2>/dev/null)
 TEST_BINS := $(patsubst tests/%.c, build/tests/%, $(TEST_SRCS))
 
 TARGET = davros
@@ -787,6 +789,8 @@ DIST_BASELINE_TUS := core/isa_need math/gemm_tiled_neon multimodal/vision_encode
                      multimodal/vision_projector
 DIST_ISA_MACROS := TN_HAS_(AVX2|AVX512[A-Z0-9]*|AVXVNNI)|__(AVX2|AVX512[A-Z0-9]*|F16C|FMA)__
 DIST_ISA_GUARD := ^[[:space:]]*\#[[:space:]]*(el)?if.*($(DIST_ISA_MACROS))
+# No copy of a kernel TU is built for these: the AVX-512 copy must run on a CPU without them.
+DIST_NOCOPY_GUARD := ^[[:space:]]*\#[[:space:]]*(el)?if.*(AVX512(VNNI|VBMI|BF16|FP16)|AVXVNNI)
 # The packages' version forms (tools/release/build-pkg.sh): a tag's names as
 # they have always been, and a commit past its tag in a form each format
 # accepts and sorts above the tag.
@@ -817,7 +821,24 @@ check-dist-isa:
 	        *-mavx2*|*-mavx512*|*-mavxvnni*|*-DTN_FORCE_DISPATCH*) ;; \
 	        *) echo "check-dist-isa: src/$$t.c picks AVX paths at compile time but make dist" \
 	                "builds it only at the baseline (add it to KERNEL_TUS)"; bad=1;; esac; \
-	 done; [ $$bad = 0 ] && echo "check-dist-isa: $$n files ok"
+	 done; \
+	 for t in $(KERNEL_TUS); do \
+	    ! grep -HnE '$(DIST_NOCOPY_GUARD)' src/$$t.c || { bad=1; \
+	        echo "check-dist-isa: src/$$t.c: no kernel copy is built with that ISA, so make dist" \
+	             "drops the code (use a target attribute and a run-time check)"; }; done; \
+	 [ $$bad = 0 ] && echo "check-dist-isa: $$n files ok"
+
+# The portable build's own answer, on the CPU this runs on: tests/portable/vnni_reach.c linked with
+# make dist's objects.  Run it after `make dist`, with the same CC and CXX (CI does).
+check-dist-vnni: dist
+	$(MAKE) CFLAGS="$(CFLAGS_DIST)" LDFLAGS="$(LDFLAGS_DIST)" TLS=$(DIST_TLS) \
+	        $(DIST_ISA) KERNEL_COPIES=$(DIST_KERNEL_COPIES) build/tests/dist_vnni_reach
+	build/tests/dist_vnni_reach
+
+build/tests/dist_vnni_reach: tests/portable/vnni_reach.c $(LIB_OBJS) $(XTC_LIB)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@.o $<
+	$(CXX) -o $@ $@.o $(LIB_OBJS) $(LDFLAGS_XTC) $(LDFLAGS)
 
 # Calibration decides which backends to benchmark from the same macros.
 build/core/calibration.o: src/core/calibration.c
@@ -1173,7 +1194,7 @@ $(DST_BUILD)/kvstore_bug%: tests/dst/kvstore.c $(DST_KV_SRCS) $(XTC_SIM_LIB) FOR
 	    $(foreach src,tests/dst/kvstore.c $(DST_KV_SRCS),$@.o.d/$(subst /,_,$(src)).o) \
 	    $(DST_KV_OBJS) $$($(XTC_SIM_PC) --libs xtc-sim) -pthread -lm $(LDL) $(SAN)
 
-.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval check-contract check-dist-isa check-pkg-versions
+.PHONY: FORCE_DST_OBJS check-dst check-dst-bugs check-eval check-contract check-dist-isa check-dist-vnni check-pkg-versions
 FORCE_DST_OBJS:
 	@$(MAKE) --no-print-directory test-objs >/dev/null
 

@@ -87,7 +87,16 @@ static void apply_isa_mask(TnCpuFeatures *f) {
     f->avx_f16c = (isa & (TN_ISA_AVX | TN_ISA_F16C)) == (TN_ISA_AVX | TN_ISA_F16C);
 }
 
-#if TN_HAS_AVX512VBMI || TN_HAS_AVX512VNNI
+/* The portable build has VNNI kernels (per-file flags and target attributes)
+ * though this file is compiled at the baseline, so it carries the VNNI probe
+ * under a target attribute. */
+#if TN_HAS_AVX512VNNI || defined(TN_FORCE_DISPATCH_ALL)
+#  define CPUF_VNNI_PROBE 1
+#else
+#  define CPUF_VNNI_PROBE 0
+#endif
+
+#if TN_HAS_AVX512VBMI || CPUF_VNNI_PROBE
 #include <signal.h>
 #include <setjmp.h>
 #include <immintrin.h>
@@ -135,7 +144,7 @@ static bool verify_avx512vbmi_executable(void) {
 }
 #endif /* TN_HAS_AVX512VBMI */
 
-#if TN_HAS_AVX512VNNI
+#if CPUF_VNNI_PROBE
 static sigjmp_buf g_vnni_test_jmpbuf;
 
 static void vnni_test_sigill_handler(int sig) {
@@ -157,6 +166,7 @@ static void vnni_test_sigill_handler(int sig) {
  * VNNI dot-product instruction under a SIGILL trap, same pattern as the
  * VBMI check, before any caller trusts the CPUID-reported bit.
  */
+__attribute__((target("avx512f,avx512vnni")))
 static bool verify_avx512vnni_executable(void) {
     struct sigaction sa, old_sa;
     memset(&sa, 0, sizeof(sa));
@@ -183,7 +193,7 @@ static bool verify_avx512vnni_executable(void) {
     sigaction(SIGILL, &old_sa, NULL);
     return ok;
 }
-#endif /* TN_HAS_AVX512VNNI */
+#endif /* CPUF_VNNI_PROBE */
 #endif /* TN_ARCH_X86 */
 
 /* ── ARM feature detection ────────────────────────────────────────────────── */
@@ -321,7 +331,7 @@ static void detect_once(void) {
         g_features.avx512vbmi = false;
     }
 #endif
-#if TN_HAS_AVX512VNNI
+#if CPUF_VNNI_PROBE
     /* Same verified-execution safety net as VBMI above — see
      * verify_avx512vnni_executable(). */
     if (g_features.avx512vnni && !verify_avx512vnni_executable()) {

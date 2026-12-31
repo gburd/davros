@@ -30,10 +30,14 @@
 
 #include "core/platform.h"
 #include "core/f16.h"
+#include "math/matmul_q2_0.h"
+
+/* NB: a constant, not a function: every CPU reads it, and code of a file
+ * built with AVX-512 VNNI may run only where the CPU has that. */
+const int tn_q2_0_vnni_built = TN_HAS_AVX512VNNI;
 
 #if TN_HAS_AVX512VNNI
 
-#include "math/matmul_q2_0.h"
 #include "math/quantize_i8.h"
 #include "math/bitunpack2_vnni.h"
 #include "memory/safe_alloc.h"   /* tn_size_mul3, tn_align_up */
@@ -352,6 +356,22 @@ int parallel_matmul_q2_0_batch_vnni(float **outs, float **xs,
 
     free(blk);
     return 1;
+}
+
+#else
+
+/* Without the kernel the entries decline every call. */
+int parallel_matmul_q2_0_vnni(float *out, const float *x, const uint8_t *w_q2_0,
+                               int n, int d, ThreadPool *tp) {
+    (void)out; (void)x; (void)w_q2_0; (void)n; (void)d; (void)tp;
+    return 0;
+}
+
+int parallel_matmul_q2_0_batch_vnni(float **outs, float **xs,
+                                     const uint8_t * const *ws,
+                                     int n, int d, int k, ThreadPool *tp) {
+    (void)outs; (void)xs; (void)ws; (void)n; (void)d; (void)k; (void)tp;
+    return 0;
 }
 
 #endif /* TN_HAS_AVX512VNNI */

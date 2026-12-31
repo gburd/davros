@@ -557,12 +557,24 @@ static float dot_q4k_row_q8k(const uint8_t *row_q4k,
  * vs ~7 for AVX2 (a 512-bit vpdpbusd+vpmulld variant reached ~9 but
  * regressed single-thread DRAM streaming). The block sums are the AVX2
  * path's integers and the float steps are the same (q4k_block_acc), so the
- * result has that kernel's bits.
+ * result has that kernel's bits. The target attribute (as q8_0_act.c's)
+ * compiles it wherever AVX2 is on: the portable build's copies of this file
+ * get no AVX-512 VNNI flag, since the AVX-512 one must run without VNNI.
  */
-#if TN_HAS_AVX2 && TN_HAS_AVX512VNNI && defined(__AVX512VL__)
+#if TN_HAS_AVX2
 #  define Q4K_HAS_VNNI 1
-static float dot_q4k_row_q8k_vnni(const uint8_t *row_q4k,
-                                   const TnQ8KActBlock *acts, int n_blocks) {
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    define Q4K_VNNI_TARGET
+#  else
+#    define Q4K_VNNI_TARGET __attribute__((target("avx512vnni,avx512vl,avx2,fma,f16c")))
+#  endif
+
+Q4K_VNNI_TARGET static inline float q4k_f16c(uint16_t h) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
+}
+
+Q4K_VNNI_TARGET static float dot_q4k_row_q8k_vnni(const uint8_t *row_q4k,
+                                                  const TnQ8KActBlock *acts, int n_blocks) {
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
@@ -577,8 +589,8 @@ static float dot_q4k_row_q8k_vnni(const uint8_t *row_q4k,
         uint16_t d_bits, dmin_bits;
         memcpy(&d_bits, blk, 2);
         memcpy(&dmin_bits, blk + 2, 2);
-        const float d_w    = _cvtsh_ss(d_bits);
-        const float dmin_w = _cvtsh_ss(dmin_bits);
+        const float d_w    = q4k_f16c(d_bits);
+        const float dmin_w = q4k_f16c(dmin_bits);
 
         uint32_t utmp[4];
         memcpy(utmp, blk + 4, 12);
@@ -746,9 +758,9 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_multi4(const uint8_t *row_q4k,
  * kernel's bits. The
  * scale decode, the nibble unpack and the scale broadcasts run once per
  * block for all nt tokens. */
-Q4K_MULTI_INLINE void dot_q4k_row_q8k_vnni_multi(const uint8_t *row_q4k,
-                                                 const TnQ8KActBlock *const *acts,
-                                                 const int nt, int n_blocks, float *out) {
+Q4K_VNNI_TARGET Q4K_MULTI_INLINE void dot_q4k_row_q8k_vnni_multi(
+        const uint8_t *row_q4k, const TnQ8KActBlock *const *acts, const int nt, int n_blocks,
+        float *out) {
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
@@ -761,8 +773,8 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_vnni_multi(const uint8_t *row_q4k,
         uint16_t d_bits, dmin_bits;
         memcpy(&d_bits, blk, 2);
         memcpy(&dmin_bits, blk + 2, 2);
-        const float d_w    = _cvtsh_ss(d_bits);
-        const float dmin_w = _cvtsh_ss(dmin_bits);
+        const float d_w    = q4k_f16c(d_bits);
+        const float dmin_w = q4k_f16c(dmin_bits);
 
         /* Step 1: the block's scales and mins (as in dot_q4k_row_q8k_vnni). */
         uint32_t utmp[4];
@@ -805,6 +817,25 @@ Q4K_MULTI_INLINE void dot_q4k_row_q8k_vnni_multi(const uint8_t *row_q4k,
     }
 
     Q4K_MULTI_RESULT(acc, nt, out)
+}
+
+/* tn_dot_q4k_row_q8k_multi on the VNNI kernels, eight tokens at a time. */
+Q4K_VNNI_TARGET static void dot_q4k_row_q8k_vnni_tokens(const uint8_t *row_q4k,
+                                                        const TnQ8KActBlock *const *acts,
+                                                        int n_acts, int n_blocks, float *out) {
+    int t = 0;
+    for (; t + Q4K_VNNI_MULTI_T <= n_acts; t += Q4K_VNNI_MULTI_T)
+        dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, Q4K_VNNI_MULTI_T, n_blocks, out + t);
+    if (n_acts - t >= 4) {
+        dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, 4, n_blocks, out + t);
+        t += 4;
+    }
+    switch (n_acts - t) {
+    case 3: dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, 3, n_blocks, out + t); break;
+    case 2: dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, 2, n_blocks, out + t); break;
+    case 1: out[t] = dot_q4k_row_q8k_vnni(row_q4k, acts[t], n_blocks); break;
+    default: break;
+    }
 }
 #endif
 
@@ -1009,19 +1040,7 @@ void tn_dot_q4k_row_q8k_multi(const uint8_t *row_q4k, const TnQ8KActBlock *const
 #if TN_HAS_AVX2
 #if Q4K_HAS_VNNI
     if (vnni) {
-        int t = 0;
-        for (; t + Q4K_VNNI_MULTI_T <= n_acts; t += Q4K_VNNI_MULTI_T)
-            dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, Q4K_VNNI_MULTI_T, n_blocks, out + t);
-        if (n_acts - t >= 4) {
-            dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, 4, n_blocks, out + t);
-            t += 4;
-        }
-        switch (n_acts - t) {
-        case 3: dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, 3, n_blocks, out + t); break;
-        case 2: dot_q4k_row_q8k_vnni_multi(row_q4k, acts + t, 2, n_blocks, out + t); break;
-        case 1: out[t] = dot_q4k_row_q8k_vnni(row_q4k, acts[t], n_blocks); break;
-        default: break;
-        }
+        dot_q4k_row_q8k_vnni_tokens(row_q4k, acts, n_acts, n_blocks, out);
         return;
     }
 #endif

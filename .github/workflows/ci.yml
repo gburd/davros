@@ -80,6 +80,7 @@ jobs:
             echo "ERROR: dist binary dynamically links libstdc++/libgcc"; exit 1
           fi
           ./davros --version
+          make check-dist-vnni CC=${{ matrix.compiler }}
 
   build-macos:
     name: Build & Test (macOS)

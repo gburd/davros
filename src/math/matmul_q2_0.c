@@ -114,33 +114,17 @@ static void matmul_q2_0_task(void *arg, int thread_id, int start, int end) {
         a->out[i] = dot_q2_0_row(a->w + (size_t)i * a->row_bytes, a->x, a->n);
 }
 
-#if TN_HAS_AVX512VNNI
-/* matmul_q2_0_vnni.c — same translation-unit-local extern pattern
- * ternary_matmul_packed_vnni.c's own AVX-512 fallback uses. Returns 1 if it
- * handled the call, 0 if the caller should use the portable path below
- * (n not a multiple of 128, or larger than its stack-buffer ceiling —
- * never happens for this model's actual dims). */
-extern int parallel_matmul_q2_0_vnni(float *out, const float *x, const uint8_t *w_q2_0,
-                                      int n, int d, ThreadPool *tp);
-#endif
-
 /* 2026-10-21: single source of truth for which path parallel_matmul_q2_0()
- * takes. The VNNI call is compiled in only when THIS translation unit is
- * built with AVX-512 VNNI (Makefile -march=native, `dist`/DAVROS_DIST per-file
- * flags); a baseline build (e.g. the CMake security-audit job) uses the float
- * path even on a VNNI CPU. test_q2_0_matmul used to infer the path from the
- * runtime flag alone and failed on VNNI runners for such builds. */
+ * takes: the kernel is in the build and this CPU runs it. NB: ask
+ * matmul_q2_0_vnni.c how IT was built, never this file's own
+ * TN_HAS_AVX512VNNI: the portable build compiles this file without AVX-512
+ * VNNI in every copy (math/kernel_copies.h) and that one with it. */
 int matmul_q2_0_uses_vnni(void) {
-#if TN_HAS_AVX512VNNI
-    return tn_cpu_features_detect()->avx512vnni;
-#else
-    return 0;
-#endif
+    return tn_q2_0_vnni_built && tn_cpu_features_detect()->avx512vnni;
 }
 
 void parallel_matmul_q2_0(float *out, const float *x, const uint8_t *w_q2_0,
                            int n, int d, ThreadPool *tp) {
-#if TN_HAS_AVX512VNNI
     /* Gated on the verified-executable runtime flag, not just the
      * TN_HAS_AVX512VNNI compile-time macro: a hypervisor can advertise
      * AVX-512VNNI in CPUID while the underlying execution unit faults on
@@ -149,7 +133,6 @@ void parallel_matmul_q2_0(float *out, const float *x, const uint8_t *w_q2_0,
      * docs/ai/mistakes.md, 2026-09-24 entry). */
     if (matmul_q2_0_uses_vnni() &&
         parallel_matmul_q2_0_vnni(out, x, w_q2_0, n, d, tp)) return;
-#endif
     size_t row_bytes = (size_t)(n / Q2_0_BLOCK) * Q2_0_BYTES;
     MatmulQ2_0Args args = { .out = out, .x = x, .w = w_q2_0,
                              .n = n, .d = d, .row_bytes = row_bytes };
@@ -168,12 +151,6 @@ void parallel_matmul_q2_0(float *out, const float *x, const uint8_t *w_q2_0,
  * synthetic unit tests (tests/test_q2_0_matmul.c) rather than an end-to-end
  * model run. Correctness parity with the portable path is what matters here,
  * not measured speedup, since there's no real hot-path call site today. */
-
-#if TN_HAS_AVX512VNNI
-extern int parallel_matmul_q2_0_batch_vnni(float **outs, float **xs,
-                                            const uint8_t * const *ws,
-                                            int n, int d, int k, ThreadPool *tp);
-#endif
 
 typedef struct {
     float        **outs;
@@ -198,12 +175,10 @@ static void matmul_q2_0_batch_task(void *arg, int thread_id, int start, int end)
 void parallel_matmul_q2_0_batch(float **outs, float **xs,
                                  const uint8_t * const *ws,
                                  int n, int d, int k, ThreadPool *tp) {
-#if TN_HAS_AVX512VNNI
     /* See parallel_matmul_q2_0()'s comment above: verified-executable
      * runtime flag, not just the compile-time macro. */
     if (matmul_q2_0_uses_vnni() &&
         parallel_matmul_q2_0_batch_vnni(outs, xs, ws, n, d, k, tp)) return;
-#endif
     size_t row_bytes = (size_t)(n / Q2_0_BLOCK) * Q2_0_BYTES;
     MatmulQ2_0BatchArgs args = {
         .outs = outs, .xs = xs, .ws = ws,

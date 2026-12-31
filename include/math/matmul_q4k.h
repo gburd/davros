@@ -45,8 +45,9 @@ void tn_quantize_q8k(TnQ8KActBlock *out, const float *x, int n_blocks);
 
 /*
  * tn_dot_q4k_row_q8k — one Q4_K row (n_blocks super-blocks) · Q8K activations.
- * vnni != 0 selects the AVX-512 VNNI kernel when compiled in (2026-10-21);
- * pass tn_q4k_vnni_ok() evaluated on the calling (main) thread. Exposed for
+ * vnni != 0 selects the AVX-512 VNNI kernel (2026-10-21). NB: pass
+ * tn_q4k_vnni_ok(), never a constant 1: a build for a CPU without VNNI holds
+ * the kernel too, and it faults there. Exposed for
  * fused multi-matrix tasks (moe_experts.c) that interleave several weight
  * types inside one thread-pool dispatch.
  */
