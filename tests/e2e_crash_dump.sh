@@ -29,7 +29,7 @@ MODEL="${1:?usage: e2e_crash_dump.sh <model.gguf>}"
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
 . "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
-PORT=$((23000 + $$ % 10000))
+PORT=$((23000 + $$ % 9000))
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0
 pass() { echo "  [PASS] $1"; n_pass=$((n_pass + 1)); }

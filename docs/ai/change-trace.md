@@ -4,6 +4,18 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: no e2e script draws a port of 32768 or more (row 1-152)
+
+- Twelve scripts and `tools/release/gates/matrix.sh` drew ports up to 39999 (40003 with second
+  ports), where Linux takes the local ports of outgoing connections; one of those on the port makes
+  the server's bind fail.  Same bases, smaller moduli: the highest port is 32003.
+- `tests/e2e_otlp.sh` fails at once, with the server's last three log lines, when a server exits
+  before it answers.
+- FreeBSD's range starts at 10000 (`sys/netinet/in.h`), so the bound does not help there: set
+  `E2E_PORT` below that where the script takes it.
+
+### 2026-12-31: check-dist-vnni calls the kernels' entries without VNNI too (row 1-153)
+
 ### 2026-12-31: on AMD the CPUID cache probe reads every CPU (row 1-151)
 
 - The entry below left the probe reading one CPU on AMD, whose L3 is its own core complex's. Some

@@ -35,7 +35,7 @@ shift
 BIN="./davros"
 DEV="${E2E_DEVICE:-vulkan}"
 KIND=${DEV%%:*}
-PORT=${E2E_PORT:-$((25000 + $$ % 10000))}
+PORT=${E2E_PORT:-$((25000 + $$ % 7000))}
 LP_TOL=${E2E_LP_TOL:-0.25}
 TMP=$(mktemp -d)
 SERVER_PID=

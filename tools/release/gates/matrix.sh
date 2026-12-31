@@ -7,8 +7,9 @@
 J=${J:-16}
 # Each run gets its own e2e port, so two matrices on one host do not collide on the scripts'
 # default 8099 (2026-11-30: e2e_utf8 0/11 and e2e_parallel 2/15 under four concurrent matrices).
-# A caller's E2E_PORT wins.
-export E2E_PORT=${E2E_PORT:-$((20000 + $$ % 20000))}
+# A caller's E2E_PORT wins.  Below 32768, where Linux takes the local ports of outgoing
+# connections from: one of those on the port makes a server's bind fail.
+export E2E_PORT=${E2E_PORT:-$((20000 + $$ % 12000))}
 echo "matrix: E2E_PORT=$E2E_PORT"
 # Every step's, script's and test's whole output goes to a file in one directory a run
 # (MATRIX_LOGS wins); a passing one's is removed, so what stays there is what failed and the

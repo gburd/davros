@@ -30,7 +30,7 @@ MODEL="${1:?usage: e2e_otlp.sh <model.gguf>}"
 BIN="./davros"
 # shellcheck source=tests/e2e_warm.sh
 . "$(dirname "$0")/e2e_warm.sh"   # a first run's calibration, before the timed waits
-PORT=$((24000 + $$ % 10000))
+PORT=$((24000 + $$ % 8000))   # below 32768, where Linux takes outgoing connections' ports
 SINK_PORT=$((PORT + 1))
 TMP=$(mktemp -d)
 n_pass=0; n_fail=0
@@ -78,6 +78,11 @@ start_server() {  # start_server <log> [env assignment] [flags...]
     SERVER_PID=$!
     for _ in $(seq 1 240); do
         curl -s -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break
+        kill -0 "$SERVER_PID" 2>/dev/null || {
+            fail "the server of $(basename "$log") exited before it answered: $(tail -3 "$log" |
+                tr '\n' '|' | cut -c1-600)"
+            break
+        }
         sleep 0.25
     done
 }

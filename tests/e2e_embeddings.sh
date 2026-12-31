@@ -40,7 +40,7 @@ trap cleanup EXIT
 # start <model> [flags...]: the embedding model runs with --device
 # $E2E_DEVICE --placement single (when set), the chat model on the CPU.
 start() {
-    PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
+    PORT=${E2E_PORT:-$((24000 + RANDOM % 8000))}
     local m=$1 dev=
     shift
     [ "$m" = "${DAVROS_EMBED_MODEL:-}" ] && dev=${E2E_DEVICE:-}
@@ -197,7 +197,7 @@ fi
 # the user's decisions out of it.
 if [ -n "${E2E_DEVICE:-}" ] && [ -n "${DAVROS_EMBED_MODEL:-}" ] &&
     [ -f "$DAVROS_EMBED_MODEL" ]; then
-    PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
+    PORT=${E2E_PORT:-$((24000 + RANDOM % 8000))}
     mkdir -p "$TMP/acache"
     DAVROS_CACHE_DIR="$TMP/acache" $BIN --model "$DAVROS_EMBED_MODEL" --port "$PORT" --server \
         --web-ui off --no-update-check --device "$E2E_DEVICE" > "$TMP/server.log" 2>&1 &

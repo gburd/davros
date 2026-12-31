@@ -86,7 +86,7 @@ fi
 # start <model> [flags...]: with --device $E2E_DEVICE when set (CPU_ONLY=1: never), and
 # --placement single there, so the encoder is on the device whatever auto would pick.
 start() {
-    PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
+    PORT=${E2E_PORT:-$((24000 + RANDOM % 8000))}
     local m=$1 dev=${E2E_DEVICE:-}
     shift
     [ "${CPU_ONLY:-0}" = 1 ] && dev=
@@ -899,7 +899,7 @@ PY
     [ $rc -eq 1 ] && echo "$out" | grep -q '\[gguf-tok\] ERROR' && echo "$out" | grep -q 'tokenizer did not load' \
         && pass "an encoder whose tokenizer does not load: --embed exits 1" \
         || fail "bad unknown_token_id, --embed (exit $rc: $(echo "$out" | tail -2))"
-    out=$(timeout 120 $BIN --model "$TMP/bad-tok.gguf" --server --port "${E2E_PORT:-$((24000 + RANDOM % 10000))}" \
+    out=$(timeout 120 $BIN --model "$TMP/bad-tok.gguf" --server --port "${E2E_PORT:-$((24000 + RANDOM % 8000))}" \
           --web-ui off --no-update-check 2>&1); rc=$?
     [ $rc -eq 1 ] && echo "$out" | grep -q '\[gguf-tok\] ERROR' && echo "$out" | grep -q 'tokenizer did not load' \
         && pass "an encoder whose tokenizer does not load: --server exits 1" \
@@ -1034,7 +1034,7 @@ fi
 # dispatches /metrics shows before the first request (review w8-place-4, F2: the probe's
 # passes are not serving).
 auto_start() {
-    PORT=${E2E_PORT:-$((24000 + RANDOM % 10000))}
+    PORT=${E2E_PORT:-$((24000 + RANDOM % 8000))}
     local m=$1 n url
     shift
     $BIN --model "$m" --port "$PORT" --server --web-ui off --no-update-check --metrics "$@" \
