@@ -380,8 +380,9 @@ TernaryError api_server_start(int port, ApiContext *ctx);
 
 /* What computes ctx's --device parts' KV, as KvKey.dev: each part's
  * module, device, driver, first layer and KV type, FNV-1a; a CPU part's
- * also names its kv_read order ("kvio2", 2026-12-10), so its checkpoints
- * from before are never matched. Never 0. */
+ * also names its kv_read order ("kvio2", 2026-12-10), and a CUDA part's
+ * that its checkpoints end before the prompt's last row ("canon1"), so
+ * their checkpoints from before are never matched. Never 0. */
 unsigned long long api_parts_kv_key(const ApiContext *ctx);
 
 /* 1 when path is one of the POST routes a `davros batch` line may name

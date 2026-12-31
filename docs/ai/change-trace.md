@@ -4,6 +4,27 @@
 > Update after each meaningful sub-step. Last updated: 2027-01-01. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: on CUDA the prompt cache keeps prompt rows only (rows 3-164, 3-172)
+
+- A CUDA part runs a row that wants logits (a decode row, a prompt's last row) on other kernels than
+  a prompt row that wants none. The caches kept both, so a follow-up turn, or a prompt that extends
+  an earlier one, read rows a cold run computes with other bits: on an A10G every conversation
+  tried differed (0.04 to 1.8 nats), and at near ties the text did.
+- `dv_keeps_prompt_rows()` (`include/backend/backend.h`) says where only rows that wanted no logits
+  may outlive a request: CUDA and HIP, but not a MoE split (`BatchCoreOptions.host_experts`), whose
+  prompt rows change with their step's row count anyway (row 5-361), nor Vulkan (row 5-296).
+- `src/engine/batch_core.c`: `Slot.canon`, which a prefill device already used, counts those rows.
+  Blocks are registered up to it, a slot's record is cut to it when its job ends (its partial tail
+  block, or its whole context where the part does not page: `--kv-disk-dir`, `--tensor-parallel`,
+  `--placement data`), and the prompt's disk checkpoint ends at it. The checkpoints' key changes
+  ("canon1", `api_parts_kv_key()`), so none that holds a last row is read.
+- The price is turn 2's: the last reply is computed again as prompt rows, once. A reply of 500
+  tokens delays the next answer's start from 12 to 58 ms with SmolLM2-1.7B and from 140 to 552 ms
+  with Qwen3-14B (Q4_K_M, A10G).
+- Tests: `prompt_rows_test` in `tests/test_engine.c`, the key in `tests/test_api_info.c`, and
+  `tests/e2e_two_turn_device.sh`, whose cached pairs are hard checks on CUDA now. A preempted
+  request still differs from the same request alone.
+
 ### 2027-01-01: short release notes (row 1-162)
 
 - `tools/changelog.py notes` prints `docs/release-notes/<version>.md` when it exists (a candidate

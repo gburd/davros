@@ -77,10 +77,12 @@ typedef struct {
      * blocks, which are full and offered to the pool's cache. */
     uint64_t    *bhash;
     int          n_hashed;
-    /* With a prefill device (dev_chunk): positions [0, canon) of the job's
-     * KV are a cold run's (reused aligned blocks, then device chunks in
-     * order); blocks past it are not offered to the block cache. */
+    /* Positions [0, canon) of the job's KV are a cold run's: with a
+     * prefill device (dev_chunk) the reused aligned blocks, then device
+     * chunks in order; with prompt_kv the reused positions, then the rows
+     * computed with no logits wanted. No later request gets KV past it. */
     int          canon;
+    int          prompt_kv;    /* dv_keeps_prompt_rows for a part of the slot's route */
     /* With a prefill device: the cached block that stands for the slot's
      * block n_hashed - 1 (its own, or an equal one another slot registered
      * first), the parent its next block registers under; -1 for none. */
@@ -901,11 +903,12 @@ static void slot_register_blocks(BatchCore *bc, Slot *sl) {
     /* Stored events name the session. */
     bc->pool.ev_session = sl->job->gp ? sl->job->gp->session_id : NULL;
     int full = sl->pc->n / bs;
-    /* With a prefill device, the blocks a cold run fills alike only
-     * (canon): not a decode row's (the CPU's, where a later prompt's chunk
-     * would run on the device), nor rows the CPU ran for a declined chunk. */
+    /* With a prefill device or prompt_kv, the blocks a cold run fills
+     * alike only (canon): not a decode row's (a later prompt computes that
+     * position on the device, or in a prompt row's kernels), nor rows the
+     * CPU ran for a declined chunk. */
     const GenSession *g = &sl->job->g;
-    if (dev_chunk(bc, g) && full > sl->canon / bs) full = sl->canon / bs;
+    if ((sl->prompt_kv || dev_chunk(bc, g)) && full > sl->canon / bs) full = sl->canon / bs;
     const KvKey key = gen_session_kv_key(g);
     for (int i = sl->n_hashed; i < full && i < sl->n_blocks; i++) {
         const int *tok = sl->pc->tokens + (size_t)i * bs;
@@ -960,6 +963,9 @@ static void slot_keep_tail(BatchCore *bc, Slot *sl) {
 static void slot_job_ended(BatchCore *bc, Slot *sl) {
     /* A disk load that failed on a part left its KV there undefined. */
     if (atomic_exchange(&sl->kv_bad, 0)) prefix_cache_reset(sl->pc);
+    /* What the record keeps, the slot's next job may take: the KV of a
+     * contiguous slot, or the last partial block below. */
+    if (sl->prompt_kv) prefix_cache_truncate(sl->pc, sl->canon);
     if (!bc->paged) return;
     slot_keep_tail(bc, sl);
     (void)slot_free_kv(bc, sl);
@@ -1688,7 +1694,8 @@ static int slot_load_parts(BatchCore *bc, Slot *sl, BatchCoreJob *job, int match
 static void kvio_save(BatchCore *bc, Slot *sl) {
     BatchCoreJob *j = sl->job;
     if (!bc->kvio_on || !j || !j->g.kv_ckpt_n || atomic_load(&sl->kv_bad)) return;
-    const int n = j->g.kv_ckpt_n;
+    int n = j->g.kv_ckpt_n;
+    if (sl->prompt_kv && n > sl->canon) n = sl->canon;   /* not the prompt's last row */
     j->g.kv_ckpt_n = 0;
     const KvKey key = gen_session_kv_key(&j->g);
     KvDiskCkpt *c = NULL;
@@ -1789,6 +1796,7 @@ static void start_job(BatchCore *bc, int idx, BatchCoreJob *job) {
     } else {
         gen_session_start(&job->g, sl->s, uc ? sl->pc : NULL, uc ? bc->pstore : NULL);
     }
+    if (sl->prompt_kv) sl->canon = job->g.kv_pos;
     sl->job = job;
     sl->admit_seq = ++bc->seq;
     if (bc->mtp == MTP_DFLASH && !bc->opt.draft_on_part) df_take_context(bc, sl);
@@ -2016,7 +2024,8 @@ static struct {
  * rows' logits from the out-th packed row. */
 static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, TernaryError err,
                             float *single, float *rows) {
-    GenSession *g = &bc->slots[gr->order[o]].job->g;
+    Slot *sl = &bc->slots[gr->order[o]];
+    GenSession *g = &sl->job->g;
     int accepted = 0, proposed = 0;
     /* A disk load failed on a part: the job ends with an error, unless the
      * device was lost, where the engine's recovery gives every running job
@@ -2059,6 +2068,8 @@ static void consume_session(BatchCore *bc, Group *gr, int o, int r, int out, Ter
                 break;
             accepted++;
         }
+        /* A row that wants no logits extends the prompt rows' KV (Slot.canon). */
+        if (sl->prompt_kv && !gr->row_want[r] && gr->row_pos[r] == sl->canon) sl->canon++;
         if (id >= 0) gen_session_consume_id(g, id);
         else gen_session_consume(g, lg);
     }
@@ -4578,6 +4589,12 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w,
         }
     }
     bc->slots = (Slot *)calloc((size_t)n, sizeof(Slot));
+    for (int g = 0; bc->slots && g < bc->routes; g++) {
+        int keeps = 0;
+        for (int p = bc->grp[g].p0; p < bc->grp[g].p1; p++)
+            keeps |= dv_keeps_prompt_rows(opt->ops[p], opt->host_experts);
+        for (int i = bc->grp[g].s0; i < bc->grp[g].s1; i++) bc->slots[i].prompt_kv = keeps;
+    }
     if (bc->opt.spec_tokens < 0) bc->opt.spec_tokens = 0;
     /* Wanted rows per step: each slot's last prompt row or decode row,
      * and its draft rows (at most the policy's depth). */

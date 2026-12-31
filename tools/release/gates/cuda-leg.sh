@@ -118,8 +118,8 @@ if [ "$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -c 
 else
   echo "  test_cu_model tensor parallel at a long context: skipped (one GPU)"
 fi
-# Row 3-164: a two-turn conversation, cached against cold. On CUDA the pairs over generated rows are
-# expected failures until the owner rules (the script prints them as such); the control is a hard check.
+# Rows 3-164, 3-172: a follow-up turn, and a prompt that extends an earlier one, cached against cold:
+# identical on CUDA.
 if [ -f tests/e2e_two_turn_device.sh ] && [ -f models/smollm2-q8_0.gguf ]; then
   echo "  e2e_two_turn_device cuda: $(E2E_DEVICE=cuda timeout 900 bash tests/e2e_two_turn_device.sh \
       "$PWD/models/smollm2-q8_0.gguf" --placement single 2>&1 | tail -1)"

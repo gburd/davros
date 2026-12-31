@@ -1,47 +1,46 @@
 #!/usr/bin/env bash
-# tests/e2e_two_turn_device.sh: a follow-up turn answered from the prompt
-# cache against the same turn answered cold (row 3-164). A device part runs
-# a row that wants logits (a decode row, a prompt's last row) on other
-# kernels than a prompt row, and the block cache keeps full blocks of
-# generated rows. Turn 2's prompt is turn 1's prompt, its reply and a new
-# message: after turn 1 the server takes the reply's rows from the cache
-# (computed as decode rows), a fresh server computes them as prompt rows.
-# Four conversations of different lengths (replies of 40, 56, 72 and 160
-# tokens: two to ten full 16-position blocks of generated rows), token-id
-# prompts, greedy, the log-probabilities of every reply token:
-#   - the warm turn 2 took generated rows from the cache (cached_tokens
-#     reaches at least 16 positions past turn 1's prompt), or the
-#     comparison says nothing;
+# tests/e2e_two_turn_device.sh: a follow-up turn answered with the prompt
+# cache is the same turn answered cold (rows 3-164 and 3-172). A CUDA part
+# runs a row that wants logits (a decode row, a prompt's last row) on other
+# kernels than a prompt row that wants none, so no later request may take
+# such a row from the cache where a cold run computes the position as a
+# prompt row. Turn 2's prompt is turn 1's prompt, its reply and a new
+# message. Four conversations of different lengths (replies of 40, 56, 72
+# and 160 tokens: two to ten full 16-position blocks of generated rows),
+# token-id prompts, greedy, the log-probabilities of every reply token:
+#   - what the warm turn 2 took from the cache (cached_tokens), or the
+#     comparison says nothing: on CUDA (and HIP, the same source) every row
+#     of turn 1's prompt but its last, and no more; elsewhere at least 16
+#     generated positions past turn 1's prompt;
 #   - two cold runs of turn 2 are identical (the comparison's floor);
 #   - the warm turn 2 is the cold turn 2: the same tokens and the same
 #     log-probabilities, to the six digits the server prints. Where they
 #     differ it prints the largest difference, the first token whose
 #     log-probability differs and the first whose text differs, each with
-#     both log-probabilities and the gap between the top two tokens there.
-#     MEASURED (row 3-164): identical on the CPU; on CUDA and Vulkan parts
-#     they differ (a T4, SmolLM2-135M Q8_0 on CUDA: 0.18 to 0.26 nats, and
-#     another text in one conversation of four, at a token whose top two
-#     were 0.02 nats apart), so there each differing pair is an
-#     "[XFAIL row 3-164]" line that does not fail the script;
+#     both log-probabilities and the gap between the top two tokens there;
 #   - the control beside it: turn 2 again on the cold server, a hit over
-#     rows computed as prompt rows, is the cold turn 2 (row 5-290: exact on
-#     the CPU and on CUDA; on Vulkan a prompt step's kernels follow its row
-#     count, row 5-296, so there a difference is an "[XFAIL row 5-296]"
-#     line). A device whose two columns are alike shows row 5-296's effect;
-#     one whose control is exact and whose warm turn differs, row 3-164's.
+#     rows computed as prompt rows, is the cold turn 2 (row 5-290);
+#   - a prompt that extends an earlier one, whose last row was computed for
+#     its logits, is that prompt answered cold (row 3-172).
+# On Vulkan a step's kernels follow its row count (row 5-296), and beside a
+# MoE split whether its experts run on the GPU or on the CPU does (row
+# 5-361), so the cache keeps every row there, and a pair that differs, the
+# control's too, is an "[XFAIL row N]" line that does not fail the script.
 # Then preemption (a preempted request's generated rows are computed again
 # as prompt rows): a server of 8 slots, each request alone and then all at
 # once. Where the KV pool is smaller than the 8 slots' contexts the
 # requests grow past it and are preempted and recomputed (counted by
 # davros_preemptions_total): the same tokens and log-probabilities as
-# alone (on CUDA and Vulkan parts a preempted request differs: row 3-164's
-# expected failures again). A pool that holds the requests cannot preempt:
-# the same check then stands for the unpreempted run (Vulkan: reported
-# only, a step's kernels follow its row count). The CPU's pool is one
-# context here; a device part's is what its memory leaves, so there the
-# preempted run needs a device short of memory (DAVROS_TEST_FREE_RAM where
-# the device's memory is the host's, another process's allocation on a
-# GPU: a T4 with 1 GiB free).
+# alone, on the CPU. On a CUDA or Vulkan part a preempted request differs
+# from the request alone (its own rows change kernels, which the cache's
+# rule does not cure): "[XFAIL row 3-164, preemption]". A pool that holds
+# the requests cannot preempt: the same check then stands for the
+# unpreempted run (reported only on Vulkan, and for a MoE model on a
+# device, whose expert kernel follows a decode step's row count: row
+# 5-302). The CPU's pool is one context here; a device part's is what its
+# memory leaves, so there the preempted run needs a device short of memory
+# (DAVROS_TEST_FREE_RAM where the device's memory is the host's, another
+# process's allocation on a GPU: a T4 with 1 GiB free).
 # Skips (exit 0) when ./davros has no module or device for E2E_DEVICE, or
 # when the server's placement left no layer on that device.
 # Usage: tests/e2e_two_turn_device.sh <model.gguf> [server flags ...]
@@ -212,17 +211,16 @@ parts = "; ".join(f"{p['layers']} layers on {' + '.join(p['devices'])}"
                   for p in plc.get("parts") or [])
 
 
-# Row 3-164, measured 2026-12-29 (SmolLM2-135M and Qwen2.5-0.5B Q8_0, a T4 and llvmpipe): on
-# CUDA and Vulkan parts turn 2 after turn 1 is NOT the cold turn 2, and a preempted request is
-# not the request alone; the CPU is exact. What to do about it is the owner's decision
-# (ROADMAP 3.18), so on these kinds a differing pair is printed as an expected failure with
-# what differs, and does not fail the script. Remove a kind here when its pairs must be
-# identical.
-XFAIL = ("cuda", "vulkan")
+# Where the batch core gives no later request a row computed for its logits
+# (dv_keeps_prompt_rows), and the row a cached pair's difference is an expected failure of.
+SPLIT = kind != "cpu" and plc.get("moe_cpu_layers", 0) > 0
+PROMPT_ROWS = kind in ("cuda", "hip") and not SPLIT
+XROW = "5-296" if kind == "vulkan" else "5-361" if SPLIT else None
 
 
-def judge(what, cold, other):
-    """A warm or preempted reply against its cold run: identical, or what differs."""
+def judge(what, cold, other, xfail):
+    """A warm or preempted reply against its cold run: identical, or what differs. xfail: the
+    row a difference is an expected failure of on this kind of device, or None."""
     global n_xfail
     ok, worst, first, shared = same(cold, other)
     if ok:
@@ -232,9 +230,9 @@ def judge(what, cold, other):
     text = "the same text" if cold["tokens"] == other["tokens"] else "ANOTHER TEXT"
     line = (f"{differs(what, cold, other, first)}; max |dlogprob| {worst:.3g} over the "
             f"{shared} tokens they share, {text}")
-    if kind in XFAIL:
+    if xfail:
         n_xfail += 1
-        print(f"  [XFAIL row 3-164] {line}", flush=True)
+        print(f"  [XFAIL row {xfail}] {line}", flush=True)
     else:
         check(False, line)
 
@@ -263,15 +261,31 @@ if phase == "warm":
         rep = [i for t in t1["tokens"] for i in tok(t)]
         ids2 = p1 + rep + tok(f"\n\nQuestion: {q}\nAnswer:")
         warm = gen(ids2, TURN2, True)
-        check(warm["cached"] is not None and warm["cached"] >= n1 + 16,
+        got = warm["cached"] or 0
+        check(got == n1 - 1 if PROMPT_ROWS else got >= n1 + 16,
               f"conversation {c + 1} ({n1} + {len(rep)} + {len(ids2) - n1 - len(rep)} tokens): "
-              f"turn 2 took {warm['cached']} tokens from the cache, {(warm['cached'] or 0) - n1}"
-              f" of them generated rows (want at least 16)")
+              f"turn 2 took {got} tokens from the cache, want "
+              + (f"{n1 - 1}, turn 1's prompt but its last row" if PROMPT_ROWS
+                 else f"at least {n1 + 16}, 16 of them generated"))
         convs.append({"ids2": ids2, "n1": n1, "warm": warm})
     # Turn 2 again in this process, nothing reused: the cold run's twin (checked in "cold").
     for cv in convs:
         cv["recold"] = gen(cv["ids2"], TURN2, False)
     save("convs", convs)
+    # A prompt that extends an earlier one, from elsewhere in the filler: the earlier prompt's
+    # last row, computed for its logits, is an inner row of the longer one.
+    for c, cv in enumerate(convs):
+        n1 = cv["n1"]
+        q1 = fill[1000 + 100 * c:1000 + 100 * c + n1]
+        longer = q1 + fill[:24]
+        gen(q1, 1, True)
+        warm, cold = gen(longer, TURN2, True), gen(longer, TURN2, False)
+        want = n1 - 1 if PROMPT_ROWS else n1 // max(bs, 1) * bs if bs else n1
+        got = warm["cached"] or 0
+        what = f"a prompt of {n1} + 24 tokens after its first {n1} (cached {got})"
+        check(got == want if PROMPT_ROWS else got >= want,
+              f"{what}: want {'' if PROMPT_ROWS else 'at least '}{want}")
+        judge(what, cold, warm, XROW)
 elif phase == "cold":
     convs = load("convs")
     for c, cv in enumerate(convs):
@@ -286,26 +300,28 @@ elif phase == "cold":
               f"{what}: two cold runs are identical, in this server and the warm one's "
               f"(max |dlogprob| {max(wa, wb if coldb['cached'] == 0 else 0):.3g}; cached "
               f"{cold['cached']}, {cv['recold']['cached']}, {coldb['cached']})")
-        judge(f"{what}, turn 2 after turn 1 (cached {cv['warm']['cached']})", cold, cv["warm"])
+        judge(f"{what}, turn 2 after turn 1 (cached {cv['warm']['cached']})", cold, cv["warm"],
+              XROW)
         _, ww, _, sw = same(cold, cv["warm"])
         oh, wh, fh, sh = same(cold, hit)
         print(f"  ({what}: max |dlogprob| against the cold run over the shared tokens: "
-              f"generated rows from the cache {ww:.3g} over {sw} (cached {cv['warm']['cached']}, "
-              f"{cv['warm']['cached'] - cv['n1']} of them generated); prompt rows from the cache "
+              f"after turn 1 {ww:.3g} over {sw} (cached {cv['warm']['cached']}, turn 1's prompt "
+              f"{cv['n1']}); prompt rows from the cache "
               f"{wh:.3g} over {sh} (cached {hit['cached']} of {hit['prompt']}))", flush=True)
         # The control: a hit over rows computed as prompt rows. Exact on the CPU and on CUDA
-        # (row 5-290); Vulkan picks a prompt step's kernels by its row count (row 5-296).
+        # (row 5-290), but not where a prompt step's kernels follow its row count (XROW).
         ctl = f"{what}: a hit over prompt rows (cached {hit['cached']} of {hit['prompt']})"
-        if oh or kind != "vulkan":
+        if oh or not XROW:
             check(oh and hit["cached"], f"{ctl}: identical to the cold run" if oh else
                   f"{differs(ctl, cold, hit, fh)}; max |dlogprob| {wh:.3g}")
         else:
             n_xfail += 1
-            print(f"  [XFAIL row 5-296] {differs(ctl, cold, hit, fh)}; max |dlogprob| {wh:.3g}",
+            print(f"  [XFAIL row {XROW}] {differs(ctl, cold, hit, fh)}; max |dlogprob| {wh:.3g}",
                   flush=True)
 elif phase == "pre":
     budget, slots = par["kv_budget_tokens"], par["slots"]
-    ctx = (call("/v1/models").get("data") or [{}])[0].get("context_length") or 1024
+    info = (call("/v1/models").get("data") or [{}])[0]
+    ctx, moe = info.get("context_length") or 1024, info.get("moe")
     # A short pool: the requests grow to two pools together (at least one and a half: with
     # less, requests that end early can leave room for the rest), from prompts that fit in
     # half of one, so every request starts and the pool runs dry while they generate. A pool
@@ -340,7 +356,7 @@ elif phase == "pre":
                                     f"positions on a pool of {budget}: {pre} preemptions")
         for i in range(slots):
             judge(f"request {i + 1} of {slots} at once, {pre} preemptions in all", alone[i],
-                  out[i])
+                  out[i], None if kind == "cpu" else "3-164, preemption")
     else:
         res = [same(alone[i], out[i]) for i in range(slots)]
         n_same, worst = sum(r[0] for r in res), max(r[1] for r in res)
@@ -349,8 +365,9 @@ elif phase == "pre":
                 f"{pre} preemptions): {slots} requests of {need} positions at once, "
                 f"unpreempted: {n_same} of {slots} identical to the request alone (max "
                 f"|dlogprob| {worst:.3g} over shared tokens, {n_text} of {slots} the same text)")
-        # Vulkan picks a step's kernels by its row count (the owner's 3-29 ruling).
-        if kind == "vulkan":
+        # Vulkan picks a step's kernels by its row count (the owner's 3-29 ruling), and a CUDA
+        # part a decode step's expert kernel (row 5-302).
+        if kind == "vulkan" or kind != "cpu" and moe:
             print(f"  (preemption skipped: {line})", flush=True)
         else:
             check(n_same == slots and pre == 0, f"preemption skipped: {line}")
@@ -372,7 +389,7 @@ phase() {   # name: runs it against the server that is up; adds its counts
 }
 done_line() {
     local x=
-    [ "$n_xfail" -gt 0 ] && x=", $n_xfail expected failures (rows 3-164, 5-296)"
+    [ "$n_xfail" -gt 0 ] && x=", $n_xfail expected failures (rows 3-164, 5-296, 5-361)"
     echo "=== e2e_two_turn_device: $n_pass passed, $n_fail failed$x ==="
     [ "$n_fail" = 0 ]
     exit $?

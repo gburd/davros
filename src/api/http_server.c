@@ -6194,7 +6194,10 @@ static const char *kv_disk_parts(const ApiContext *ctx) {
  * adds "kvio2": its kv_read and kv_write moved to backend.h's DvKvIo
  * order (per layer, K then V) after a week of master that wrote all K
  * rows, then all V rows. Its checkpoints from then carry the old key and
- * are never matched, so none is read in the wrong order. */
+ * are never matched, so none is read in the wrong order. A part that keeps
+ * prompt rows only (dv_keeps_prompt_rows) adds "canon1" likewise: its
+ * checkpoints end before the prompt's last row, which older ones hold, and
+ * a MoE split's still do. */
 unsigned long long api_parts_kv_key(const ApiContext *ctx) {
     unsigned long long h = 0xcbf29ce484222325ULL;
     for (int i = 0; i < ctx->n_parts; i++) {
@@ -6203,7 +6206,8 @@ unsigned long long api_parts_kv_key(const ApiContext *ctx) {
         dv_device_driver(ops, ctx->part_dev[i], drv, sizeof(drv));
         snprintf(id, sizeof(id), "%s|%s|%s|%d|%s%s;", ops->name, ops->device_name(ctx->part_dev[i]),
                  drv, ctx->part_l0[i], ctx->part_kv[i] ? ctx->part_kv[i] : "?",
-                 strcmp(ops->name, "cpu") == 0 ? "|kvio2" : "");
+                 strcmp(ops->name, "cpu") == 0 ? "|kvio2"
+                 : dv_keeps_prompt_rows(ops, ctx->moe_split_n > 0) ? "|canon1" : "");
         for (const char *c = id; *c; c++) h = (h ^ (unsigned char)*c) * 0x100000001b3ULL;
     }
     return h ? h : 1;

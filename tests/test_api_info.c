@@ -40,8 +40,9 @@ static const char *fake_name(const DvDevice *d) { (void)d; return "Fake GPU"; }
 static DvAttention fake_attention(const DvPart *p) { (void)p; return DV_ATTN_HEAD; }
 
 /* A CPU part's KvKey.dev changed with its kv_read order (2026-12-10), so a
- * --kv-disk-dir checkpoint it wrote before is never matched; a GPU part's,
- * whose order did not change, keeps its key and its checkpoints. */
+ * --kv-disk-dir checkpoint it wrote before is never matched, and so did a
+ * CUDA part's when its checkpoints stopped holding the prompt's last row; a
+ * Vulkan part and a MoE split's keep their key and their checkpoints. */
 static void test_parts_kv_key(void) {
     ApiContext ctx; Config cfg;
     make_ctx(&ctx, &cfg);
@@ -61,7 +62,13 @@ static void test_parts_kv_key(void) {
     ctx.n_parts = 1;
     ctx.part_ops[0] = &gpu; ctx.part_dev[0] = NULL; ctx.part_kv[0] = "f16";
     TEST_ASSERT(api_parts_kv_key(&ctx) == old_parts_key(&ctx),
-                "a GPU part keeps its KV key (its checkpoints still load)");
+                "a Vulkan part keeps its KV key (its checkpoints still load)");
+    gpu.name = "cuda";
+    TEST_ASSERT(api_parts_kv_key(&ctx) != old_parts_key(&ctx),
+                "a CUDA part's KV key is not the one its checkpoints with a last row carry");
+    ctx.moe_split_n = 1;
+    TEST_ASSERT(api_parts_kv_key(&ctx) == old_parts_key(&ctx),
+                "a MoE split's CUDA part keeps its KV key, apart from the whole model's");
     if (d) cpu->close(d);
     server_config_free(&ctx.server_config);
 }

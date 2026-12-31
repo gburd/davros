@@ -89,6 +89,7 @@ void api_parts_options(ApiContext *ctx, int want, BatchCoreOptions *o, int route
     o->ops = ctx->part_ops;
     o->part = ctx->parts;
     o->n_parts = ctx->n_parts;
+    o->host_experts = ctx->moe_split_n > 0;
     o->kv_budget_tokens = 0;          /* the parts' KV was sized when they were created */
     /* --placement layers: a CPU + GPU split runs as a two-group
      * pipeline, each part on its device's thread (cpu0 / gpu0), the

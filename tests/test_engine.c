@@ -1556,6 +1556,100 @@ static void cow_prefix_test(PrefixCache *pc) {
     }
 }
 
+/* One greedy request of n of ids whose reply is n_reply times token fill (its bias outweighs
+ * every logit), on core bc; behind: another request first, which takes the lowest free slot.
+ * Returns the positions it took from cached KV. */
+static int follow_run(BatchCore *bc, const int *ids, int n, int fill, int n_reply, int behind) {
+    static int other[20];
+    static BatchCoreJob job[2];
+    static GenerationParams gp[2];
+    static GenerationStats st;
+    static atomic_int ab[2];
+    static const float bias = 1000.0f;
+    memset(&st, 0, sizeof(st));
+    for (int i = 0; i < 20; i++) other[i] = 1500 + 3 * i;
+    for (int j = behind ? 0 : 1; j < 2; j++) {
+        core_job(&job[j], &gp[j], &ab[j], 0);
+        job[j].prompt = NULL;
+        job[j].use_cache = 1;
+        gp[j].prompt_ids = j ? ids : other;
+        gp[j].n_prompt_ids = j ? n : 20;
+        gp[j].max_tokens = n_reply;
+        gp[j].ignore_eos = 1;
+        gp[j].bias_ids = &fill;
+        gp[j].bias_vals = &bias;
+        gp[j].n_bias = 1;
+        if (j) gp[j].stats = &st;
+        batch_core_add(bc, &job[j]);
+    }
+    (void)drive(bc, -1, 4000);
+    while (batch_core_take_done(bc)) {}
+    for (int j = behind ? 0 : 1; j < 2; j++) free(job[j].out);
+    return st.cached_tokens;
+}
+
+/* Rows 3-164 and 3-172: on a part that keeps prompt rows only (dv_keeps_prompt_rows: here the
+ * CPU's part under the name "cuda"), a later request takes only the rows a prompt computed with
+ * no logits wanted. Turn 1 has 37 ids and a reply of 20, so its KV is 36 such rows, then the
+ * prompt's last row and 19 of the reply. Turn 2 (turn 1, its reply, 5 ids) takes 36 on turn 1's
+ * slot and the two whole blocks among them on another slot, where the CPU's own part gives 56
+ * (every row) and 48. Turn 3 takes turn 2's prompt but its last row, the first reply included:
+ * a reply is computed again once. The same in blocks and in whole contexts, whose slot keeps
+ * its own rows only. A MoE split's part (host_experts) gives what the CPU's gives. */
+static void prompt_rows_test(PrefixCache *pc) {
+    const DvBackendOps *cpu = dv_backend_cpu();
+    DvBackendOps cuda = *cpu;
+    cuda.name = "cuda";
+    enum { N1 = 37, REPLY = 20, N2 = N1 + REPLY + 5, N3 = N2 + REPLY + 5, FILL = 700 };
+    static int ids[N3];
+    for (int i = 0; i < N3; i++) ids[i] = 300 + 7 * i;
+    for (int i = 0; i < REPLY; i++) ids[N1 + i] = ids[N2 + i] = FILL;
+    const int seq_len = M.config.seq_len;
+    M.config.seq_len = 256;
+    for (int c = 0; c < 6; c++) {
+        const int paged = c & 1, split = c >> 1 == 2, keeps = c >> 1 == 1;
+        const int blocks = paged ? 2 * 256 / DV_KV_BLOCK : 0;
+        const DvBackendOps *ops[1] = { c >> 1 ? &cuda : cpu };
+        static const int device[1] = { 0 };
+        char err[256] = "";
+        DvPartSpec spec = { 0, M.config.n_layers, 2, 256, 64, NULL, NULL, DV_ATTN_HEAD, NULL,
+                            blocks, 0 };
+        DvDevice *dev = cpu->open(0, err, sizeof(err));
+        DvPart *part = dev ? cpu->part_create(dev, &M.config, &M.weights, &spec, err, sizeof(err))
+                           : NULL;
+        for (int other = 0; part && other < 1 + paged; other++) {
+            prefix_cache_init(pc, M.state->max_seq_len);
+            BatchCoreOptions o;
+            memset(&o, 0, sizeof(o));
+            o.n_slots = 2; o.max_batch_rows = 64; o.ops = ops; o.part = &part; o.n_parts = 1;
+            o.device = device; o.groups = 1; o.host_experts = split;
+            BatchCore *bc = batch_core_create(&M.config, &M.weights, M.state, pc, NULL,
+                                              &M.moe_config, &T, TP, &o);
+            TEST_ASSERT(bc && (batch_core_kv_block(bc) > 0) == paged, "prompt rows: a core");
+            if (!bc) break;
+            const int t1 = follow_run(bc, ids, N1, FILL, REPLY, 0);
+            const int t2 = follow_run(bc, ids, N2, FILL, REPLY, other);
+            const int t3 = follow_run(bc, ids, N3, FILL, REPLY, 0);
+            printf("  prompt rows, a %s part%s, %s, turn 2 on %s slot: cached %d, %d, %d\n",
+                   ops[0]->name, split ? " of a MoE split" : "",
+                   paged ? "blocks" : "whole contexts", other ? "another" : "its", t1, t2, t3);
+            TEST_ASSERT_EQ(t2, keeps ? (other ? 32 : N1 - 1) : (other ? 48 : N1 + REPLY - 1),
+                           "prompt rows: turn 2 takes the rows its part's rule allows");
+            /* Turn 3 runs on the first slot; after a turn 2 on the other, whole blocks. */
+            TEST_ASSERT_EQ(t3, keeps ? (other ? (N2 - 1) / DV_KV_BLOCK * DV_KV_BLOCK : N2 - 1)
+                                     : (other ? (N2 + REPLY - 1) / DV_KV_BLOCK * DV_KV_BLOCK
+                                              : N2 + REPLY - 1),
+                           "prompt rows: turn 3 takes turn 2's prompt, the first reply included");
+            batch_core_destroy(bc);
+            prefix_cache_free(pc);
+        }
+        TEST_ASSERT(part != NULL, "prompt rows: a part");
+        if (part) cpu->part_free(part);
+        if (dev) (cpu->close)(dev);
+    }
+    M.config.seq_len = seq_len;
+}
+
 /* Row 5-274: sliding-window blocks. A fake of the CPU part that answers kv_blocks_swa and
  * checks, in each step's begin, what a device part with two block kinds would read: every
  * row's table_swa entry from its window's first block less DV_SWA_MARGIN up to its own is
@@ -2292,6 +2386,7 @@ static void pipeline_phase(PrefixCache *pc) {
     paged_pipeline_test(tp1, pc, N_PIPE * 256 / DV_KV_BLOCK, "every context's blocks");
     paged_pipeline_test(tp1, pc, 256 / DV_KV_BLOCK, "one context's blocks");
     cow_prefix_test(pc);
+    prompt_rows_test(pc);
     swa_blocks_test(pc);
 
     /* Data mode: two whole-model parts, each a route with N_PIPE slots on

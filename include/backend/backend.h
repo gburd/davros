@@ -887,6 +887,21 @@ static inline int dv_stream_rows_fixed(int ne, int top_k, int mxfp4, int host_me
  * op up to same_kernel_rows. */
 #define DV_BACKEND_OPS_MIN_SIZE (offsetof(DvBackendOps, same_kernel_rows) + sizeof(void (*)(void)))
 
+/* Whether only the KV of rows that wanted no logits may outlive a request
+ * on ops' parts: the CUDA module (and HIP, the same source) runs a row that
+ * wants logits on other kernels than a prompt row that wants none
+ * (cu_model.c stage_meta), so the two leave other bits for the same token
+ * at the same position. The CPU's kernels are the same for both. Where a
+ * prompt row's bits follow its step's row count, the rule would cost time
+ * and still not give a cold run's answer: Vulkan, and a part beside a MoE
+ * split (host_experts: some layer's experts run on the host), which runs
+ * the experts of long prompt steps on the device and of short ones on the
+ * host. That holds for every split, streaming now or not, since a split
+ * without room for its buffers does not stream. */
+static inline int dv_keeps_prompt_rows(const DvBackendOps *ops, int host_experts) {
+    return !host_experts && (strcmp(ops->name, "cuda") == 0 || strcmp(ops->name, "hip") == 0);
+}
+
 /* Whether d's memory is host RAM (DvBackendOps.device_host_memory); 0
  * when the module predates the op. */
 static inline int dv_device_host_memory(const DvBackendOps *ops, const DvDevice *d) {

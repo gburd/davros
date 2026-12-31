@@ -66,6 +66,7 @@ typedef struct {
     const DvBackendOps *const *ops;
     DvPart *const *part;
     int       n_parts;
+    int       host_experts;      /* the part is a MoE split's (dv_keeps_prompt_rows) */
     /* The engine device (0 cpu0, 1 + k gpu<k>) each part runs on (NULL:
      * all on device 0), and the groups: 1, or 2 up to n_parts (and
      * BATCH_CORE_MAX_GROUPS) for the layer pipeline (parts on two or more

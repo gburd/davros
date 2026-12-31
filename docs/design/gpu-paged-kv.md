@@ -366,7 +366,14 @@ prefill-device job), and `--prompt-cache-mb` is not 0; recurrent models (Qwen3.5
 off, since a block hit cannot restore their per-slot state. A hit's text is the same as a miss's
 only up to the GPU's batch-variance (a prompt computed in one chunk and a prompt resumed after
 a cached prefix take different kernels); the e2e check compares greedy text, as the CPU's
-cache tests do.
+cache tests do. On CUDA (and HIP) a hit gives a miss's bits (rows 3-164, 3-172): a row that wants
+logits (a decode row, a prompt's last row) runs on other kernels there than a prompt row that wants
+none, so no later request gets such a row's KV (`dv_keeps_prompt_rows`, `Slot.canon`): blocks are
+registered, and a slot's own tail or contiguous context kept, up to the first of them. The next
+turn computes the previous reply again as prompt rows, which are then cached for the turn after it.
+A MoE split keeps every row, as Vulkan does: its prompt steps run the experts on the GPU from a row
+count on (256 by default) and on the CPU below it, so a hit that shortens a step changes bits
+whatever the cache holds (row 5-361).
 
 A hit reuses at most `n_known - min_tail` positions (`reuse_limit`: two prompt rows stay on
 device parts, row 5-290), so every row the job computes lies past its cached blocks and no
