@@ -4242,15 +4242,17 @@ static int lt_holds(CuDev *dv, const CuLtPlan *p, const cublasLtMatmulAlgo_t *al
  * on m's max_rows. The trial's buffers are its own and freed here: the head's outputs are the
  * largest, 65 rows of the vocabulary. Without room for them the first that runs is taken untried,
  * since cublasGemmEx would take another at another row count. bad, bad_row: a test's
- * (cu_model_test_lt_offers): the first bad offers get lt_holds's bad_row. Returns the offer's
- * index, or -1 when none passes. */
-static int lt_pick(CuModel *m, CuLtPlan *p, int bad, int bad_row) {
+ * (cu_model_test_lt_offers): the first bad offers get lt_holds's bad_row. r gets the offers.
+ * Returns the picked one's index, or -1 when none passes. */
+static int lt_pick(CuModel *m, CuLtPlan *p, int bad, int bad_row,
+                   cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS]) {
     CuDev *dv = m->dev;
     const CuW *o = p->w;
-    cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS];
     const int got = lt_offers(dv, p, r);
     CuLtTrial t = { .w = o->h ? o->h : m->wtmp, .rows = CU_LT_TRIAL_ROWS };
-    const size_t xb = (size_t)t.rows * p->n * 2, yb = ((size_t)t.rows + 1) * p->d * 4;
+    /* The input follows the outputs, at the 256 bytes lt_offers promises for a buffer's start. */
+    const size_t xb = (size_t)t.rows * p->n * 2,
+                 yb = (((size_t)t.rows + 1) * p->d * 4 + 255) & ~(size_t)255;
     int pick = -1, ready = 0;
     t.h = (float *)malloc(xb > yb ? xb : yb);
     const int room = t.h && cudaMalloc((void **)&t.y, yb + xb) == cudaSuccess;
@@ -4263,9 +4265,10 @@ static int lt_pick(CuModel *m, CuLtPlan *p, int bad, int bad_row) {
                 lt_input(dv, &t, p->n) == 0;
     }
     if (!ready)
-        fprintf(stderr, CU_TAG " no device memory to try cuBLASLt's algorithms for %d x %d: its "
-                "first is taken, and a prompt's logits can depend on how it is cut into chunks\n",
-                p->d, p->n);
+        fprintf(stderr, CU_TAG " cuBLASLt's algorithms for %d x %d not tried (%s): its first is "
+                "taken, and a prompt's logits can depend on how it is cut into chunks\n",
+                p->d, p->n, !t.h ? "no host memory" : !room ? "no device memory"
+                                                            : "a copy to the device failed");
     for (int i = 0; pick < 0 && i < got; i++)
         if (lt_runs(dv, p, &r[i].algo, 1) && lt_runs(dv, p, &r[i].algo, CU_LT_CALL_ROWS) &&
             (!ready || lt_holds(dv, p, &r[i].algo, &t, i < bad ? bad_row : -1)))
@@ -4296,6 +4299,7 @@ static void lt_warm(CuDev *d) {
  * room in wtmp), after make_f16_copies. A shape without one keeps
  * cublasGemmEx, whose bits depend on the step's rows. */
 static void lt_plans(CuModel *m) {
+    cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS];
     m->lt = (CuLtPlan *)calloc((size_t)CU_PART_WS * (m->n_layers + 1), sizeof(CuLtPlan));
     if (!m->lt) return;
     for (int i = 0; i <= m->n_layers; i++) {
@@ -4312,7 +4316,7 @@ static void lt_plans(CuModel *m) {
                 m->lt[k].d = o->d;
                 m->n_lt++;
                 m->lt[k].w = o;
-                m->lt[k].ok = lt_pick(m, &m->lt[k], 0, 0) >= 0;
+                m->lt[k].ok = lt_pick(m, &m->lt[k], 0, 0, r) >= 0;
                 if (!m->lt[k].ok)
                     fprintf(stderr, CU_TAG " no cuBLASLt algorithm found for %d x %d that gives a "
                             "row the same bits at every place in a step: cuBLAS picks one per step "
@@ -6938,7 +6942,9 @@ static int stage_tables(CuModel *m, int n, const int *pos, const int *slot,
 /* Tests: the cuBLASLt offer lt_pick takes for each weight shape of m, or -1, into offer[0 .. cap),
  * when the trial reads one bit of its output row `row` wrong for the first `bad` offers. Rows 0 to
  * R - 1 are the trial's call, R its one-row call, R + 1 to 2R + 1 the same when they add; R is
- * CU_LT_TRIAL_ROWS. The model keeps its own picks. Returns the shapes; 0 on HIP. */
+ * CU_LT_TRIAL_ROWS. An offer is found by the algorithm lt_pick stored, among the offers of the same
+ * query: another query can return an algorithm with other bytes. The model keeps its own picks.
+ * Returns the shapes; 0 on HIP. */
 int cu_model_test_lt_offers(CuModel *m, int bad, int row, int *offer, int cap) {
 #if defined(DAVROS_HIP)
     (void)m; (void)bad; (void)row; (void)offer; (void)cap;
@@ -6947,7 +6953,12 @@ int cu_model_test_lt_offers(CuModel *m, int bad, int row, int *offer, int cap) {
     cudaSetDevice(m->dev->index);
     for (int k = 0; k < m->n_lt && k < cap; k++) {
         CuLtPlan p = m->lt[k];
-        offer[k] = lt_pick(m, &p, bad, row);
+        cublasLtMatmulHeuristicResult_t r[CU_LT_OFFERS];
+        memset(r, 0, sizeof(r));
+        const int n = lt_pick(m, &p, bad, row, r) >= 0 ? CU_LT_OFFERS : 0;
+        offer[k] = -1;
+        for (int i = 0; offer[k] < 0 && i < n; i++)
+            if (memcmp(&r[i].algo, &p.algo, sizeof(p.algo)) == 0) offer[k] = i;
     }
     return m->n_lt;
 #endif

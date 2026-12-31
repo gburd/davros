@@ -4,6 +4,16 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: the cuBLASLt trial's small repairs (row 5-357)
+
+- `src/cuda/cu_model.c` `lt_pick()`: the trial's input starts at a multiple of 256 bytes, which
+  `lt_offers()` promises cuBLASLt. A vocabulary of 49155 left it at 4. The line for a trial that
+  did not run says whether the host's memory, the device's, or a copy failed; it always blamed the
+  device's memory.
+- `cu_model_test_lt_offers()` finds the offer by the algorithm that is stored, so `gemm_trial` also
+  fails when `lt_pick()` stores another than the one it tried. It compares within one query: two
+  equal queries to cuBLASLt can return an algorithm with other bytes.
+
 ### 2026-12-31: `--parallel-batch` does not choose a CUDA prompt's kernel (row 5-356)
 
 - `lt_pick()` asked whether a cuBLASLt algorithm fits the 32 MiB workspace at the part's
