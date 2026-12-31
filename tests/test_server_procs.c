@@ -1200,7 +1200,8 @@ static void stop_after_a_give_up(void) {
     server_up(0, 0);
     xtc_pid_t dead = XTC_PID_NONE, p = XTC_PID_NONE;
     for (int i = 0; i < 2000 && !atomic_load(&CTX.app_failed); i++) {
-        if (xtc_reg_get(xtc_app_registry(CTX.app), "engine", &p) == XTC_OK && !xtc_pid_eq(p, dead)) {
+        if (xtc_reg_get(xtc_app_registry(CTX.app), "engine", &p) == XTC_OK &&
+            !xtc_pid_eq(p, dead)) {
             (void)xtc_exit_pid(p, 7);
             dead = p;
         }

@@ -56,8 +56,9 @@ int engine_child_status_keep(FILE *status, int64_t now, int64_t *until);
 
 /* The child: sets up ctx's engines (api_engine_setup()) and runs them in
  * an app with no listener until the parent's drain or death; ready() runs on
- * a proc of that app, so api_engine_child_stop() may follow it at once. 0, or 1 when they did not start. main() calls it in the
- * engine process instead of api_server_run(). */
+ * a proc of that app, so api_engine_child_stop() may follow it at once. 0, or
+ * 1 when they did not start. main() calls it in the engine process instead of
+ * api_server_run(). */
 int api_engine_child_run(ApiContext *ctx, void (*ready)(ApiContext *ctx));
 
 /* Stops the engine process's app, from any thread once ready() was called:
