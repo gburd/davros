@@ -431,7 +431,9 @@ static void test_parallel_matmul_repeated(void) {
 
 /* ---- Main ---- */
 
-/* Counts each item's visits and each thread's items; thread 0 is slow. */
+/* Counts each item's visits and each thread's items; thread 0 is slow: it
+ * holds its first chunk until the others have run every item outside it
+ * (30 s at most), so the test needs no guess at when they are scheduled. */
 typedef struct {
     atomic_int hits[256];
     atomic_int per_thread[4];
@@ -439,10 +441,15 @@ typedef struct {
 
 static void slow_thread0_task(void *arg, int thread_id, int start, int end) {
     SlowArgs *a = (SlowArgs *)arg;
+    if (thread_id == 0 && atomic_load(&a->per_thread[0]) == 0) {
+        const int64_t until = xtc_clock_mono() + 30ll * 1000 * 1000 * 1000;
+        while (atomic_load(&a->per_thread[1]) + atomic_load(&a->per_thread[2]) +
+               atomic_load(&a->per_thread[3]) < 256 - (end - start) && xtc_clock_mono() < until)
+            xtc_thrd_sleep_ns(200000);
+    }
     for (int i = start; i < end; i++) {
         atomic_fetch_add(&a->hits[i], 1);
         atomic_fetch_add(&a->per_thread[thread_id], 1);
-        if (thread_id == 0) xtc_thrd_sleep_ns(200000);
     }
 }
 

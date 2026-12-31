@@ -4,6 +4,15 @@
 > Update after each meaningful sub-step. Last updated: 2026-12-30. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2026-12-31: the slow-thread test waits for the other threads (row 1-146)
+
+- `tests/test_threading.c` `test_threadpool_slow_thread_sheds_work` made thread 0 slow by a sleep
+  an item and wanted it to run under a quarter of the items. On a loaded host the other threads
+  can start later than thread 0 takes for that quarter: 5 of 2400 runs failed on Windows with 8
+  copies at once.
+- Thread 0 now holds its first chunk until the other threads have run every item outside it (30 s
+  at most), so the check does not depend on when they are scheduled.
+
 ### 2026-12-31: a request's data no longer reaches the C library's qsort() (rows 3-179, 3-180)
 
 - Microsoft's `qsort()` is quadratic, so a request that orders its elements against it holds a
