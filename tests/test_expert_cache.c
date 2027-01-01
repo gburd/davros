@@ -29,6 +29,7 @@
 #include "memory/mapped_file.h"
 #include "quant/gguf_write.h"
 #include "quant/kquant.h"
+#include "runtime/xtc_rt.h"
 #include "speculative/spec_scratch.h"
 #include "threading/thread_pool.h"
 #include "transformer/forward.h"
@@ -37,6 +38,7 @@
 #include <xtc_fs.h>
 #include <xtc_inject.h>
 #include <xtc_inspect.h>
+#include <xtc_runtime.h>
 
 #include <fcntl.h>
 #if TN_POSIX
@@ -789,6 +791,10 @@ static void test_split_model(void) {
 
 int main(void) {
     tn_simd_init();
+    /* The program's fiber stacks (davros_rt_init), not libxtc's 64 KiB: a
+     * read fiber starts a blocking-pool thread, and on macOS under ASan
+     * that call never returned on 64 KiB. */
+    TEST_ASSERT_EQ(xtc_runtime_set_stack_size(DAVROS_RT_STACK_BYTES), XTC_OK, "stack size");
     RUN_TEST(test_cache);
     RUN_TEST(test_model);
     RUN_TEST(test_split_model);
