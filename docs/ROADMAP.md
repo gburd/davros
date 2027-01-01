@@ -1324,7 +1324,7 @@ formula, `install.sh` and `SHA256SUMS`. `tools/release/build-all.sh` builds them
 any Linux host and `check-all.sh` installs and runs each; `release.yml` runs one job per format
 and publishes only on a tag ([RELEASING.md](RELEASING.md)). `make install` and a `VERSION` file
 for tarball builds; `make dist` names the missing `libstdc++.a` and its package before it
-compiles; the Ubuntu 22.04 and Alpine Vulkan builds have no warnings. Open: the v1.0.0 tag and
+compiles; the Ubuntu 22.04 and Alpine Vulkan builds have no warnings. Open: the v0.3.0 tag and
 release (the owner's); the CUDA, HIP and OpenVINO modules are not packaged.)
 (**2026-12-25**, rows 4-56, 4-57, 4-58, 4-59: the portable build's kernels. `make dist` compiles a
 file at the baseline unless a rule gives it more, so a file that picks its AVX path at compile
@@ -2082,10 +2082,10 @@ mechanism of both. What the comparison exposed, in the order the work should run
 
 | Row | Stage | What | First step | When |
 |---|---|---|---|---|
-| 3-164 | 3.18 | Does a reply taken from the block cache change a follow-up turn's bits on a GPU part (decode-row KV read where a cold run computes prompt-row KV)? By reading only | The two-turn test on `--device cuda`: turn 2 cold against turn 2 after turn 1 | Before v1: it is a test, and a failure belongs in 3.18's list of bit switches |
-| 1-130 | 1.9 | A long-context retrieval check (several thousand tokens, one planted fact) as the gate for attention and KV kernel changes | One e2e leg on the CPU and each GPU backend | Before v1 |
-| 1-131 | 1.9 | Four small tests: a batched request whose first token ends it; prompt lengths around one block; the paged device tests on a pool filled with NaN; the top-two logit gap printed when an invariance test fails | The tests | Before v1 |
-| 3-165 | 3.3 | A counter for admissions that waited for KV and a peak gauge; nothing committed at the end of the pool's tests and when the engine goes idle (debug); the dry-pool branch unreachable under `--admission reserve` | The assertions | Before v1 |
+| 3-164 | 3.18 | On CUDA a follow-up turn that reads the previous reply from the prompt cache differs from the same turn answered cold: the decode kernels computed the reply's rows, on 8-bit activations, where a cold run computes them as prompt rows.  On T4s the log-probabilities moved by 0.06 to 0.6 nats in 20 of 20 conversations, and in 6 the text parted, each time at a near tie.  The CPU is exact | The two-turn test, done 2026-12-29 (`tests/e2e_two_turn_device.sh`) | @PENDING |
+| 1-130 | 1.9 | A long-context retrieval check (several thousand tokens, one planted fact) as the gate for attention and KV kernel changes | One e2e leg on the CPU and each GPU backend | Done 2026-12-29 |
+| 1-131 | 1.9 | Four small tests: a batched request whose first token ends it; prompt lengths around one block; the paged device tests on a pool filled with NaN; the top-two logit gap printed when an invariance test fails | The tests | Done 2026-12-29 |
+| 3-165 | 3.3 | A counter for admissions that waited for KV and a peak gauge; nothing committed at the end of the pool's tests and when the engine goes idle (debug); the dry-pool branch unreachable under `--admission reserve` | The assertions | Done 2026-12-29 |
 | 3-167 | 3.20 | An option that pads each streamed event with a field of random length, so packet sizes on a TLS stream do not give away token lengths (infire does this by default) | The option and a test that event sizes vary | After v1, small |
 | 5-342 | 5.5 | The CUDA logits buffer sized by the rows that can want logits, in passes of 64 as Vulkan does: 250 to 297 MiB of VRAM and as much pinned memory back at the default 512 rows | `nvidia-smi` at `--max-batched-tokens` 64 against 512 | After v1, first |
 | 3-163 | 3.3 | Admission charges a new request for prefix blocks a running request holds, which it will share: 8 run where 12 fit in a worked case | N requests sharing a long prefix on a pool of prefix + N tails under reserve | After v1 |
@@ -2113,7 +2113,7 @@ Before the release candidate, tests and gates were run in places no leg had run 
 with AVX-512 VNNI under ThreadSanitizer, a tensor-parallel pair, a MoE model on CUDA, a Windows
 job with a memory limit, a FreeBSD restart with little free memory, a slow disk at a stop, a busy
 server's `/load`. Each first run found a defect or a test that could not see one. The rows, with
-their state on the commit that carries this note:
+their state on 2026-12-31:
 
 | Row | Stage | What | State |
 |---|---|---|---|
@@ -2124,12 +2124,12 @@ their state on the commit that carries this note:
 | 5-353 | 5.4 | CUDA: no GPU expert cache since the host's Q4_K row dot changed its steps; the device's copy no longer matched bit for bit and was refused | Done: the copy takes the host's steps; the CUDA leg now runs a MoE file |
 | 5-245 | 5.4 | The GPU's cache of hot experts for a MoE model larger than its memory: with the host's bits on CUDA | Done; rows 5-353 and 5-354 are about its check |
 | 5-354 | 5.4 | The expert cache's bits check compares the first cache layer only | After the release |
-| 5-355 | 5.2 | CUDA on some GPUs (an RTX PRO 6000): a prompt's logits depend on how it is cut into chunks | Before the release |
-| 5-356 | 5.2 | CUDA on some GPUs (an RTX PRO 6000): two servers started with different `--parallel-batch` values can answer differently, because the setting decides which cuBLASLt algorithm runs (512 against 256: 11 of 20 greedy replies equal on SmolLM2-1.7B Q4_K_M, 15 of 20 on Granite 3.1 2B) | Before the release |
+| 5-355 | 5.2 | CUDA on some GPUs (an RTX PRO 6000): a prompt's logits depend on how it is cut into chunks | Done: each algorithm cuBLASLt suggests is run before it is taken, and one that gives a row other bits by its place in the call is passed over |
+| 5-356 | 5.2 | CUDA on some GPUs (an RTX PRO 6000): two servers started with different `--parallel-batch` values can answer differently, because the setting decides which cuBLASLt algorithm runs (512 against 256: 11 of 20 greedy replies equal on SmolLM2-1.7B Q4_K_M, 15 of 20 on Granite 3.1 2B) | Done: the algorithm is chosen at 1 and 512 rows whatever the setting, and a longer step runs as several calls.  The default (512) keeps its speed; at 256 SmolLM2-1.7B's prompts take 2 to 3% longer on that card |
 | 5-351 | 5.x | A CUDA test's byte bound counted F16 copies the second part could not buy | Done (the test) |
 | 5-352 | 5.x | CUDA `device_bytes` over-counts small F16 copies | After the release |
 | 1-139 | 1.x | `make test-tsan` reported three races on a VNNI host: switches read at a first call from several threads | Done: atomic switches, CPU detection once; the matrix runs ThreadSanitizer. On RISC-V the K-quant dots keep 0.1 to 0.3% of a 0.6% cost, about what link order moves |
-| 1-144 | 1.x | The same kind of race in the ternary and Q2_0 VNNI kernels' unpack, inside their inner loops | Before the release |
+| 1-144 | 1.x | The same kind of race in the ternary and Q2_0 VNNI kernels' unpack, inside their inner loops | Done: a kernel asks for the CPU's VBMI flag once a matmul.  In a native build on a Xeon 8488C Ternary-Bonsai-27B decodes about 5% faster |
 | 1-147 | 1.x | More lazily filled process-wide state of that kind, outside the kernels | After the release |
 | 4-78 | 4.x | Windows: start-up sized itself by available memory alone; under a job's commit limit, or with the system's commit short, its allocations failed and a `--parallel` server fell to one slot | Done: the KV cache is sized by the available memory and kept within the commit left, of which 2 GiB of the system's stays for other processes. A job nested in another sees its own limit only |
 | 4-76 | 4.x | Windows: a weight range given back after a repack stayed in the working set | Done |
@@ -2145,19 +2145,19 @@ their state on the commit that carries this note:
 | 4-80 | 4.x | The Windows reserve beside the mapped bytes is one host's figure | After the release |
 | 3-169 | 3.2 | A server's KV can reach twice the room when an exclusive request fills its own context beside a full pool | After the release |
 | 2-65 | 2.14 | A server stopped on a slow disk loses KV checkpoints that were waiting for it, and said nothing | (a) Done: one warning with the count. (b) With the owner: should a stop wait for the store |
-| 2-67 | 2.14 | The same under `--isolate-engine`, where the store is in the engine process | Before the release |
+| 2-67 | 2.14 | The same under `--isolate-engine`, where the store is in the engine process | Done: the server logs the number of checkpoints cut, which can be one too many, and a stop now waits for the engines' last checkpoints within its drain |
 | 2-68 | 2.14 | The engine's own shutdown checkpoints do not reach the store in a forced stop | With 2-65 (b) |
 | 2-69 | 2.14 | No test covers the reset of the exit bound for each new engine process | After the release |
 | 2-66 | 2.14 | `e2e_engine_process`'s core-dump check failed on a GPU host: the server ended the engine process once its dump was over and it was still exiting | Done: a process in its exit is left alone for up to 20 s |
-| 1-140 | 1.x | A grammar whose class lists many characters is slow: one mask took 9 s for 100,000 listed characters, and the gate's fuzz run ends on two smaller inputs of that kind | Before the release |
+| 1-140 | 1.x | A grammar whose class lists many characters is slow: one mask took 9 s for 100,000 listed characters, and the gate's fuzz run ends on two smaller inputs of that kind | Done: a class is sorted and bisected, and a second limit bounds the comparisons of a mask (the limit of row 3-118 counts stack operations only).  The 100,000-character class takes 0.01 s where it took 9 s (Gemma 3's vocabulary, a Xeon 8488C) |
 | 1-148 | 1.x | The CPU server is slightly slower than before this wave: SmolLM2-1.7B Q8_0 with 16 clients on a Xeon 8488C VM gives 0.7% fewer tokens a second (16 rounds, 95% interval 0.3 to 1.1%).  It runs the same number of instructions a token and takes about 0.8% more cycles; the order of linking moves the difference between 0.2 and 0.6%, and none of three suspected changes explains it alone.  The 135M model shows no loss | Open: cause not found |
 | 3-176 | 3.5 | A `guided_grammar` the server refuses costs the requests beside it one gap of up to 0.2 s first, and some are refused only after 10 to 20 tokens of the reply | After the release |
 | 3-178 | 3.5 | A negated grammar class refuses characters that share a UTF-8 prefix with a listed one | After the release |
-| 3-179, 3-180 | 3.x | Windows: `qsort()` is quadratic there, and a request can order what it sorts (a rerank body's keys, a long penalty window) | Before the release |
-| 1-146 | 1.x | A timing-bound thread-pool test fails about one Windows test run in twenty | Before the release |
-| 1-145 | 1.x | `test_cu_model` and `test_vk_model` print nothing when their MoE parts are skipped | Before the release if it rides with a test change |
-| 1-142 | 1.x | `test_update_svr` failed once in eight Windows runs, not reproduced | If it shows again |
-| 1-134 | 1.x | Two tests that pass with the thing they check switched off | Before the release |
+| 3-179, 3-180 | 3.x | Windows: `qsort()` is quadratic there, and a request can order what it sorts (a rerank body's keys, a long penalty window) | Done: a sort of davros's own.  240,000 keys in the worst order take 45 ms instead of 106 s on a Core Ultra 7 258V; in an ordinary order they take 222 ms instead of 99 |
+| 1-146 | 1.x | A timing-bound thread-pool test fails about one Windows test run in twenty | Done: the test waits for the other threads (0 of 2,400 runs fail under load, 6 of 2,400 before) |
+| 1-145 | 1.x | `test_cu_model` and `test_vk_model` print nothing when their MoE parts are skipped | Done: both print it, and the CUDA leg shows the line |
+| 1-142 | 1.x | `test_update_svr` failed once in eight Windows runs, not reproduced | Done: the test waits a minute for the result, not 6 s.  A late result gives the same five failed checks; why it was late on that run is not known |
+| 1-134 | 1.x | Two tests that pass with the thing they check switched off | Done |
 | 1-99, 1-103, 1-116 | 1.9 | Three device tests that failed for the test's reasons: a third copy of the weights on a 23 GiB card; a near-tie allowance of 2 whatever the number of positions; a greedy comparison that moved with the prompt cache and the day | Done |
 | 1-132, 1-133, 1-136, 1-137 | 1.x | Tests for row 4-69's and 3-168's changes: where start-up's read-in sits; a mapping's own faults under ThreadSanitizer; lazily zeroed buffers freed by two threads; a wait on the store's write where the test slept 4 s | Done |
 | 1-138, 1-141, 1-143 | 1.x | An 8-bit KL bound that misses a planted 1% error; test temp files with fixed names; fixed sleeps in the disk store's tests | After the release |
@@ -2165,8 +2165,76 @@ their state on the commit that carries this note:
 The release-candidate gates are in the tree (`tools/release/gates/`, [RELEASING.md](RELEASING.md)):
 the Linux matrix with ThreadSanitizer and fuzzing, CUDA and Vulkan on a GPU host, FreeBSD in two
 builds, Windows with MSVC and clang-cl, each with a floor on the number of tests it must run. On
-this commit gate 1 fails only by row 1-140 and gate 3 only by row 2-66; the FreeBSD and Windows
-gates pass. Not run on it: macOS, the Intel Arc and NPU host, a 24 GB card, the packaging gate.
+that wave's last commit gate 1 failed only by row 1-140 and gate 3 only by row 2-66; the FreeBSD
+and Windows gates passed.  The next section has the later runs.
+
+## From the release rehearsals (2026-12-31)
+
+The release gates then ran on trees of the v0.3.0 branch, on hosts that wave had left out: an
+AMD server, a laptop with an Intel Arc GPU and an NPU, two NVIDIA GPUs in one machine, and a CPU
+with AVX and no AVX2.  The rows of that work, and three older ones that the user documentation or
+the release notes name (3-177, 5-250, 5-310):
+
+| Row | Stage | What | State |
+|---|---|---|---|
+| 3-184 | 3.x | A request cancelled before its first step left a KV block whose cached rows had not been copied yet, and the slot's next request with the same tokens read it: a wrong reply in 12 of 12 tries (Qwen3-4B on an A10G), and another client's request could change that reply.  GPU parts with a paged KV only; on master since 2026-12-21, in no release | Done: a block is kept only once every part has filled it |
+| 3-186 | 3.x | No test fails when row 3-184's fix loses its look at a copy that was given up: a tail worth keeping is then dropped, with no wrong answer | After the release |
+| 3-185 | 3.x | A disk KV load that fails on a GPU part can end a later request, not its own, with an error (by reading; it needs `--kv-disk-dir`, a GPU, and a failing disk) | After the release |
+| 3-172 | 3.18 | On CUDA a prompt that extends an earlier one differs from the same prompt answered cold when the earlier prompt's last row sits in a cached block, because the decode kernels computed that row: 0.04 to 0.17 nats on a T4, the text parting in 4 of 8 cases.  With only interior rows shared it is exact, 8 of 8.  Row 3-164's cause at one row, and the same change | @PENDING |
+| 3-183 | 3.18 | An idea, not measured: while a CUDA part is idle it computes a finished reply again as prompt rows, so the next turn finds them cached and need not wait for them | After the release |
+| 3-181 | 3.x | A server stopped right after its start could hang: the stop was refused until the app ran, and then waited without end.  With 48 processes at once starting and stopping servers on a Xeon 8124M, 453 of 1,708 hung.  The tests and `davros batch` stop a server this way (`davros batch` was never seen to hang); under `--isolate-engine` the same window made a stop take 30 s; `davros --server` is not affected | Done: a start is reported by the running app; 0 of 1,688 hung |
+| 2-70 | 2.x | `--isolate-engine`: a stop in the first moments can go to an engine that has no pid yet, and then takes 30 s.  Shown with two planted delays only, never in 2,500 early stops without them | After the release |
+| 3-177 | 2.14 | `--isolate-engine`: an engine process restarted with less free memory can size a shorter context than the first one, while `/v1/models` and the server's own limits keep the first figure.  A prompt past the new context gets a clean 400 | After the release |
+| 3-182 | 3.x | When its port is taken, the server says "Socket or network I/O failed" and not that the port is in use | After the release |
+| 5-365 | 5.x | CUDA decode of K-quant weights (steps of 1 to 16 rows) rounds activations to 8 bits with one scale per 256 values, where llama.cpp has one per 32.  One token at a time on an A10G, the KL from the same file in F16 is 0.0067 on Qwen3-Coder-30B-A3B Q4_K_M (llama.cpp CUDA 0.0037) and 0.0035 on Qwen3-4B Q4_K_M (0.0008) | @PENDING |
+| 5-363 | 5.x | Is davros's CPU off on Qwen3-Coder-30B-A3B Q4_K_M, whose greedy reply parted from llama.cpp's at a wide gap? | Done, no: on an EPYC 7R32 its KL from the same file in F16 is 0.0052 against 0.0049 for llama.cpp's CPU, and 0.0317 against 0.0314 on Qwen4-35B-A3B, both differences inside their intervals.  Not run: a CPU with AVX-512 |
+| 5-364 | 5.x | Activations rounded to 8 bits can make one token certain where the F16 reference is undecided.  At one position of one text, in 12 variants of the prompt on an AVX2 host (Qwen3-4B Q4_K_M): davros's CPU 6 times, llama.cpp's CPU 5, the reference never.  That is no rate for users | After the release: a rate over many prompts, and whether finer scales help |
+| 5-361 | 3.18, 5.2 | A MoE split's replies (`--cpu-moe`, `--n-cpu-moe`) depend on how the prompt is cut: a prompt step of 256 rows or more runs the experts on the GPU, a shorter one on the CPU.  Qwen3-30B-A3B on an A10G: a turn repeated after itself differs in 8 of 12 conversations.  One side for every prompt step is exact, but a step of 2 rows on the GPU takes 1.0 s | After the release |
+| 5-362 | 5.2 | That row count looks too high on some hosts: on an A10G host with 8 vCPUs, 172 rows take 2.85 s on the CPU and 1.05 s on the GPU | After the release: measure 32 to 256 rows on three hosts |
+| 5-357 | 5.2 | Three small faults of row 5-355's trial: the alignment of its input, a message that blamed device memory for a host failure, a test that could not see another algorithm stored | Done |
+| 5-358 | 5.2 | CUDA: a DFlash draft's output head has no fixed cuBLASLt algorithm, because the draft is attached before the algorithms are chosen, so its bits may follow its rows.  By reading this moves the acceptance rate and never the text, since the target checks each draft | After the release: acceptance and draft speed before and after |
+| 5-359 | 5.2 | CUDA, by reading: with little device memory the output head can lose its matrix-matrix kernel, so the kernel follows the free memory.  With 3,000 MiB left on an RTX PRO 6000 the head had none and no reply moved, but that run did not count the steps that could show it | After the release |
+| 5-366 | 5.x | CUDA, by reading: the output head's kernel at prompt rows follows whether its F16 copy fitted in memory | After the release |
+| 5-360 | 5.2 | A CUDA test asked the DFlash draft to refuse a row count that is legal, and read past its own arrays | Done (the test) |
+| 5-367 | 5.x | With an MTP draft head, no draft tokens are proposed from a conversation's second turn on.  The text is right; the speed of drafting is lost | After the release |
+| 4-90 | 4.x | The portable build (`make dist`, what a release ships) never ran the Q2_0 and Q4_K AVX-512 VNNI row kernels, v0.2.0's included: on a Xeon 8488C with 8 threads Ternary-Bonsai-27B Q2_0 decoded at 0.38 tok/s against 8.7 in a native build | Done: with row 4-91 it decodes at 0.88 of the native rate; `make check-dist-vnni` fails without the fix |
+| 4-91 | 4.x | The portable build decoded BitNet at 0.76 of a native build's rate on that Xeon: without VBMI the 2-bit weight unpack took about 20 instructions | Done: six AVX-512F operations, 0.98 of the native rate.  A CPU with VNNI and no VBMI gains in both builds (a Xeon 8259CL: BitNet 1.39 times as fast) |
+| 4-92 | 4.x | The portable build reads Q8_0 prompts at 0.93 of a native build's rate on a Xeon 8488C with AMX, and at the same rate without AMX; cause not found | After the release |
+| 4-93 | 4.x | Windows builds have no Q2_0 VNNI kernel, because every file is built for AVX2 (by reading, not run) | After the release |
+| 4-94 | 4.x | On a CPU with VBMI no test sees a wrong form of the 2-bit unpack without VBMI, which the portable build ships; a CPU without VBMI sees it | After the release |
+| 4-95 | 4.x | `make dist` fails to link where `uname -m` says amd64, FreeBSD's name for x86-64 (tried on Linux with that name) | After the release |
+| 1-150 | 1.x | The GGUF loader read four metadata arrays through pointers the format does not align (DFlash, Qwen4, Gemma 3n).  x86 loads them; a debug build stopped at a DFlash file, and a CPU that refuses misaligned loads could fault | Done: the elements are copied.  No such CPU was run |
+| 1-151 | 1.x | On AMD CPUs the CPUID cache probe found nothing, so `make test` stopped there, and davros on FreeBSD or illumos used fallback cache sizes | Done: `make test` runs to its end on an EPYC 7R32.  Such hosts calibrate once more after the upgrade |
+| 1-155 | 1.x | No test sees that the probe reads every CPU of an AMD part, whose L3 caches can differ in size | After the release |
+| 1-156 | 1.x | On a CPU with unlike caches a start under a `taskset` of the smaller half calibrates again, and so does the next start without it (shown on simulated L3 sizes) | After the release |
+| 1-161 | 1.x | The two-GPU test wanted a tensor-parallel reply equal to one GPU's, and failed 5 of 5 on A10Gs.  Not a fault of the split: its KL is one card's on three models, and the replies part at a near tie | Done (the test): a near tie of at most 0.65 nats passes.  It is weak against a wrong weight slice (31 of 84 planted ones fail it); `test_cu_model` compares logits |
+| 1-152 | 1.x | End-to-end scripts drew server ports from the range Linux uses for outgoing connections, so a start could fail on a port in use | Done: no script draws a port above 32003 |
+| 1-154 | 1.x | FreeBSD's range starts at 10000 by its source, so those ports are still exposed there, and eight scripts do not take `E2E_PORT` | After the release |
+| 1-153 | 1.x | The portable build's checks passed with the run-time VNNI check removed, which would crash every CPU without VNNI | Done: the check calls the kernels' entries without VNNI too, and gates 1 and 4 run it |
+| 1-149 | 1.x | `make` does not rebuild a test when only a header it includes changed.  The gates build clean trees | After the release |
+| 1-157 | 1.x | `test_server_procs` has a data race of its own, so it is not among the tests run under ThreadSanitizer | After the release |
+| 1-158 | 1.x | Three parts of row 3-181's fix can be taken out with no test failing | After the release |
+| 1-159 | 1.x | Small faults of the gate scripts: a wrong file name in a header, a login during timed parts, a missing script passed over in silence | Done; no verdict of a saved run changed |
+| 1-160 | 1.x | A rerun of gate 4's Intel GPU parts alone deletes the build they need, so a rerun costs the whole gate | After the release, unless gate 4 needs a rerun before it |
+| 5-250 | 5.4 | With `--device vulkan`, the GPU's cache of hot experts (`--moe-cache-mib`) runs kernels of its own, so a reply can depend on which experts were cached; on CUDA it has the host's bits (row 5-245) | Open |
+| 5-310 | 5.4 | Recurrent models (Qwen3.5, LFM2, Mamba, Nemotron-H) run whole on one device: the CPU part of a layer split refuses them | Open |
+
+The rehearsals' results are below, each on a commit before the release's last one, so they do not
+stand in for the release's own run of every gate on one commit.
+
+| Gate | Host | Result |
+|---|---|---|
+| 1 | an Intel AVX-512 server; an AMD EPYC 9R14 | 97 steps passed on each, 0 failed; ten fuzz targets for ten minutes each, 0 findings |
+| 2 | the EPYC; a Xeon E5-2697 v2 (AVX, no AVX2) | 21 and 8 passed, 0 failed |
+| 3 | an A10G | 55 passed, 0 failed, 2 expected failures (rows 3-164, 5-296), 2 skipped (they need two GPUs) |
+| 4 | Fedora with an Intel UHD 630 | 44 passed, 0 failed, 1 skipped (it needs two GPUs).  The CPU has no VNNI, so gate 1 covers row 4-90's kernels |
+| 5 | Windows 11, Core Ultra 7 258V, Arc 140V, NPU | 52 passed, 0 failed, 5 skipped (the NPU's disk KV test, and four result-line counts) |
+| 5b | Windows Server 2022 | 9 passed, 0 failed, 1 expected failure (row 4-62) |
+| 6 | FreeBSD 15.2 in two builds; illumos | 6 and 1 passed, 0 failed |
+| 7 | an A10G | 19 passed, 0 failed, 2 expected failures (rows 3-164, 5-296), 1 skipped (it needs two GPUs).  davros's GPU replies part from its CPU's in 5 of 21 on CUDA and 8 on Vulkan, llama.cpp's in 10 and 10 |
+| 8 | an A10G | 3 passed: both servers answered every turn |
+
+On four A10Gs the CUDA leg of gate 3 had no failure but row 1-161's.  Not run: macOS.
 
 ## Points where the reports changed the brief
 
@@ -2229,7 +2297,7 @@ Settled by the owner, 2026-12-07 (wave 8's rows that needed a ruling on "done"):
 | `--isolate-engine` with other placements (row 2-19) | Reversed by the owner on 2026-12-18: the whole engine runs in the child (option B, done 2026-12-22), and every placement runs under isolation as in process. |
 | macOS CI (row 4-18) | No standing macOS runner: nothing depends on one being up. macOS is built and tested on an EC2 Mac instance (`mac-m4.metal`, `mac1.metal` for x86-64) when a change needs it. |
 
-Settled by the owner, 2026-12-09 (v1 scope):
+The v1 release ships as v0.3.0 (owner, 2026-12-29).  Settled by the owner, 2026-12-09 (v1 scope):
 
 | Question | Decision |
 |---|---|
