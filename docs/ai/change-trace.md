@@ -4,6 +4,22 @@
 > Update after each meaningful sub-step. Last updated: 2027-01-01. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2027-01-01: three faults of the simulation harness (rows 1-165, 1-166)
+
+- In 11 of 60000 `DST_LINK=1` runs a live request had no answer until the drain. The fake core
+  counted the checkpoint reads charged at once in one variable for all simulated child processes, so
+  a killed child's charges blocked the next child's reads. The count is now the process's
+  (`ChildInc.charged`, `fake_core_bind()`), as `KvStore.reading` is in the program.
+- I1 (`tests/dst/engine.c`) now also fails a run in which a live request has no answer when the
+  coordinator stops waiting (100 s). Before, the drain that follows answered it and the run passed.
+- On a real server, killing the engine process (`--isolate-engine`), or crashing the engine inside
+  the server, while it held a read's charge left no charge behind: 6 of 6 and 20 of 20 rounds.
+- The fake core keeps every read it sends out on a list of its own and frees the rest with itself, so
+  a killed child's reads no longer leak (row 1-165).
+- In a watchdog run a request's wait for a restarted engine outlasts the run's device work, which
+  moves the clock while every proc stands still (`restart_wait_ns()`, row 1-166).
+- Every default sweep replays `0x6c1419d1a2e9be7a` and `0x21125657135961e5`. No product code changed.
+
 ### 2027-01-01: the hang watchdog reads the engine's mail before it reports
 
 - `check_hang()` (`src/engine/engine.c`) reported a hang as soon as the clock was past
