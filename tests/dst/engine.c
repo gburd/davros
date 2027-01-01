@@ -144,6 +144,7 @@ static const char *const SITES[] = { "davros.engine.admit", "davros.engine.grant
 static int g_site_reached[N_SITES], g_site_taken[N_SITES];
 
 #define MAX_REQ     24
+#define MAX_PIECES  30   /* of one request */
 #define MS          (1000LL * 1000LL)
 
 /* ── Seeded draws (the APP stream: independent of scheduling) ───────────── */
@@ -533,6 +534,14 @@ static int request_priority(uint64_t seed, int idx) {
     return (int)((h >> 7) % 3);
 }
 
+/* How long a request waits for a restarted engine. In a watchdog run an
+ * exclusive job's pieces move the clock while every proc stands still, so
+ * a wait can run out before the waiter looks once at the engine that is
+ * there. Such a wait outlasts all the work the run's requests can hold. */
+static int64_t restart_wait_ns(void) {
+    return 5000 * MS + (g_watchdog ? g_n_req * MAX_PIECES * WATCHDOG_PIECE_NS : 0);
+}
+
 static void request_main(void *arg) {
     Req *r = (Req *)arg;
     r->job.requester = xtc_self();
@@ -586,7 +595,7 @@ static void request_main(void *arg) {
         if (xtc_down_info(msg, sz, &di) == XTC_OK) {
             xtc_free(msg);
             if (xtc_pid_eq(di.pid, eng)) {
-                eng = engine_wait_restart(r->sh, eng, 5000 * MS);
+                eng = engine_wait_restart(r->sh, eng, restart_wait_ns());
                 if (xtc_pid_is_none(eng)) { atomic_fetch_add(&g_reqs_done, 1); return; }
             }
             continue;
@@ -1090,6 +1099,8 @@ static int load_run(uint64_t seed) {
  *   0x6c1419d1a2e9be7a, 3x3 (its own shape), DST_LINK=1, found a fault of
  *   this harness: a killed child's reads stayed charged against the next
  *   child's, so a request had no answer until the drain.
+ *   0x21125657135961e5, 3x2 (its own shape), without the link, another:
+ *   the 9 s of one job used up three requests' 5 s wait for a restart.
  * And two that catch planted bug 10 (kick_device rotating its first group
  * per call starves a group of two), whose catch at 0x8441b84bf696f904
  * (DST_SHAPE=2x2) went with the fixes for the two above: index 3281 and
@@ -1101,6 +1112,7 @@ static const struct { uint64_t seed; const char *shape; } REPLAYS[] = {
     { 0x3061ccd4f74c9d6ULL, "2x2" },
     { 0xa566c8d21cbdf4e5ULL, "2x2" },
     { 0x6c1419d1a2e9be7aULL, "3x3" },
+    { 0x21125657135961e5ULL, "3x2" },
     { 0xc4ff12686a7abe2aULL, "3x2" },
     { 0xf8fcef72913ebd57ULL, "4x2" },
 };
@@ -1217,7 +1229,7 @@ static RunResult run_one(uint64_t seed) {
         r->job.free_fn = req_free;
         uint64_t s = draw(10);
         r->script = s < 5 ? SCRIPT_WAIT : s < 7 ? SCRIPT_CANCEL : s < 9 ? SCRIPT_EXIT : SCRIPT_LATE;
-        r->pieces = paged ? 16 + (int)draw(15) : 1 + (int)draw(30);
+        r->pieces = paged ? 16 + (int)draw(15) : 1 + (int)draw(MAX_PIECES);
         r->job.gp.max_tokens = r->pieces;   /* batched: the fake core's tokens */
         r->delay_ns = (int64_t)(1 + draw(200)) * MS;
         if ((r->script == SCRIPT_CANCEL || r->script == SCRIPT_EXIT) &&
