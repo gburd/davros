@@ -120,6 +120,9 @@ typedef struct {
     long long  started;
 } FakeGroup;
 
+/* A checkpoint read, on its core's list from send_fetches until it is freed. */
+typedef struct FakeFetch { BatchCoreFetch f; struct FakeFetch *next; } FakeFetch;
+
 struct BatchCore {
     int              n_slots;
     int              n_parts, n_groups;   /* P parts on devices 0 .. P - 1; G groups */
@@ -130,6 +133,7 @@ struct BatchCore {
      * last part's stage while its fence is out), -1 none. */
     int              holder[FAKE_MAX_PARTS];
     atomic_uintptr_t inbox, done, fetching;
+    FakeFetch       *reads;            /* sent out and not freed */
     BatchCoreJob    *pend_head, *pend_tail, *done_head;
     atomic_int       n_waiting, n_active;
     int              pool, pool_free;  /* blocks; pool 0: no paged KV */
@@ -254,11 +258,9 @@ static int begin_fence(BatchCore *bc, int g, DvFence *f) {
 
 void batch_core_destroy(BatchCore *bc) {
     if (!bc) return;
-    /* Reads no engine took (it was killed with the run's child process). */
-    for (BatchCoreJob *j = (BatchCoreJob *)atomic_load(&bc->fetching); j; j = j->next) {
-        free(j->fetch);
-        j->fetch = NULL;
-    }
+    /* Reads of an engine killed with its child process, on whichever list
+     * they were: a real process would take them with it. */
+    while (bc->reads) batch_core_fetch_free(&bc->reads->f);
     for (int g = 0; g < bc->n_groups; g++)
         if (bc->grp[g].in_flight) {
             fence_withdraw(bc, bc->grp[g].fence_rd);
@@ -299,8 +301,13 @@ void batch_core_fetch(BatchCoreFetch *f) {
 }
 
 void batch_core_fetch_free(BatchCoreFetch *f) {
-    if (f && f->charge) atomic_fetch_sub(&fake_core_reads, 1);
-    free(f);
+    if (!f) return;
+    if (f->charge) atomic_fetch_sub(&fake_core_reads, 1);
+    FakeFetch **link = &f->dev->reads;
+    while (&(*link)->f != f) link = &(*link)->next;
+    FakeFetch *ff = *link;
+    *link = ff->next;
+    free(ff);
 }
 
 /* As the real one, in reads rather than bytes: the charge lives until the
@@ -375,14 +382,18 @@ static void send_fetches(BatchCore *bc) {
     while (fake_core_loads && *link) {
         BatchCoreJob *j = *link;
         int leaves = !j->fetched && j->prepared != 2 && j->gp && (j->gp->max_tokens & 1);
-        if (leaves) j->fetch = (BatchCoreFetch *)calloc(1, sizeof(*j->fetch));
-        if (!leaves || !j->fetch) {
+        FakeFetch *ff = leaves ? (FakeFetch *)calloc(1, sizeof(*ff)) : NULL;
+        if (!ff) {
             prev = j;
             link = &j->next;
             continue;
         }
         *link = j->next;
         if (bc->pend_tail == j) bc->pend_tail = prev;
+        ff->f.dev = bc;
+        ff->next = bc->reads;
+        bc->reads = ff;
+        j->fetch = &ff->f;
         fake_core_fetches++;
         atomic_fetch_sub(&bc->n_waiting, 1);
         push(&bc->fetching, j);
