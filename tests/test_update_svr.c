@@ -191,6 +191,8 @@ int main(void) {
      * cached answer, and its server then started no check (row 1-111). */
     snprintf(g_dir, sizeof(g_dir), "%s", tn_test_tmp("davros_updsvr_XXXXXX"));
     if (!mkdtemp(g_dir)) { printf("cannot create temp dir\n"); return 1; }
+    /* The checker is off where one of these is set, and a CI runner sets CI. */
+    unsetenv("DAVROS_NO_UPDATE_CHECK"); unsetenv("DO_NOT_TRACK"); unsetenv("CI");
     davros_rt_init();
     update_set_fetcher(slow_fetch);
     atomic_store(&g_sleep_ms, 2000);
