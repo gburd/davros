@@ -92,10 +92,10 @@ int64_t fake_core_fence_ns;   /* how long each stays in flight; 0: a seeded 1-3 
 void (*fake_core_on_pass)(void);   /* called on the engine's passes (batch_core_kv_held) */
 int fake_core_loads;          /* this run's jobs of odd length leave for a checkpoint read */
 long long fake_core_fetches;  /* jobs that left for one */
-/* Reads charged at once (batch_core_fetch_reserve), at most FAKE_READ_CAP,
- * so a burst of them waits in the engine for room; and the refusals. */
+/* Reads charged at once (batch_core_fetch_reserve), at most FAKE_READ_CAP
+ * in one simulated process (BatchCore.charged), so a burst of them waits
+ * in the engine for room; and the refusals. */
 #define FAKE_READ_CAP 2
-static atomic_int fake_core_reads;
 long long fake_core_read_waits;
 long long fake_core_wait_slices;   /* calls of that wait that said "not yet" */
 /* The engine's device workers, set by tests/dst/engine.c for each run. */
@@ -142,11 +142,14 @@ struct BatchCore {
     unsigned long long seq;
     long long        preemptions;
     DeviceWorker    *dev[FAKE_MAX_PARTS];   /* its engine's devices (fake_core_bind) */
+    atomic_int      *charged;  /* its process's reads charged, as KvStore.reading counts them */
 };
 
 /* The device workers of the engine that runs bc, one per part: with
- * --engines N each engine has its own (tests/dst/engine.c). */
-void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev) {
+ * --engines N each engine has its own (tests/dst/engine.c). charged is the
+ * count all engines of one process share, which ends with the process. */
+void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev, atomic_int *charged) {
+    bc->charged = charged;
     for (int d = 0; d < bc->n_parts; d++) bc->dev[d] = dev[d];
 }
 
@@ -160,7 +163,6 @@ BatchCore *batch_core_create(const Config *cfg, const TransformerWeights *w, Run
     (void)cfg; (void)w; (void)slot0; (void)slot0_cache; (void)pstore; (void)mc; (void)tok; (void)tp;
     BatchCore *bc = (BatchCore *)calloc(1, sizeof(*bc));
     if (!bc) return NULL;
-    atomic_store(&fake_core_reads, 0);   /* a run's reads end with it */
     bc->n_slots = opt && opt->n_slots > 0 && opt->n_slots <= FAKE_SLOTS ? opt->n_slots : FAKE_SLOTS;
     bc->pool = bc->pool_free = opt && opt->kv_budget_tokens > 0 ? (int)opt->kv_budget_tokens : 0;
     bc->reserve = opt && opt->admission == BATCH_CORE_ADMIT_RESERVE &&
@@ -302,7 +304,7 @@ void batch_core_fetch(BatchCoreFetch *f) {
 
 void batch_core_fetch_free(BatchCoreFetch *f) {
     if (!f) return;
-    if (f->charge) atomic_fetch_sub(&fake_core_reads, 1);
+    if (f->charge) atomic_fetch_sub(f->dev->charged, 1);
     FakeFetch **link = &f->dev->reads;
     while (&(*link)->f != f) link = &(*link)->next;
     FakeFetch *ff = *link;
@@ -313,8 +315,8 @@ void batch_core_fetch_free(BatchCoreFetch *f) {
 /* As the real one, in reads rather than bytes: the charge lives until the
  * read is freed (batch_core_readd here, the slot's copy in the real core). */
 int batch_core_fetch_reserve(BatchCoreFetch *f) {
-    if (atomic_fetch_add(&fake_core_reads, 1) >= FAKE_READ_CAP) {
-        atomic_fetch_sub(&fake_core_reads, 1);
+    if (atomic_fetch_add(f->dev->charged, 1) >= FAKE_READ_CAP) {
+        atomic_fetch_sub(f->dev->charged, 1);
         fake_core_read_waits++;
         return -1;
     }

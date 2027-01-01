@@ -32,7 +32,9 @@
  * The run is a pure function of the seed: same seed, same event log.
  *
  * Invariants checked when the run ends:
- *   I1 every request that stayed alive got exactly one DONE or REJECTED;
+ *   I1 every request that stayed alive got exactly one DONE or REJECTED,
+ *      and got it before the coordinator gave up waiting and drained the
+ *      server: a drain answers what nothing else ever would;
  *   I2 a request that exited early had its job either freed exactly once by
  *      the engine (free_fn) or handed back (an answer in its mailbox: then
  *      the request owned it), never both; no live request's job was freed;
@@ -202,7 +204,7 @@ extern int fake_core_fence_on, fake_core_wait_fn, fake_core_loads;
 extern int64_t fake_core_fence_ns;
 extern void (*fake_core_on_pass)(void);
 extern long long fake_core_wait_slices, fake_core_fetches, fake_core_read_waits;
-void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev);   /* tests/dst/fake_core.c */
+void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev, atomic_int *charged);
 
 /* Device jobs submitted (engine fiber) and run with their completion
  * handed to libxtc (device threads). */
@@ -288,6 +290,7 @@ typedef struct {
     int        delivered_unread;   /* left early with an answer in its mailbox */
     atomic_int answered;
     int        alive;              /* stayed until the answer */
+    int        stuck;              /* alive without it when the coordinator gave up */
     int        admit_order, start_order;
     int        rejected_restart;
     int        got_pieces;         /* pieces received (batched: one per token) */
@@ -306,6 +309,7 @@ static atomic_int g_kills_hit;
 #define MAX_ENG 2
 #define MAX_DEV 4   /* parts, each on its own device (tests/dst/fake_core.c FAKE_MAX_PARTS) */
 static EngineShared E[MAX_ENG];
+static atomic_int g_charged;     /* their checkpoint reads charged (fake_core_bind) */
 static int g_n_dev, g_n_grp;   /* this run's pipeline: parts (devices) and groups */
 static int g_n_eng;
 static const char *const ENG_NAME[MAX_ENG] = { "engine", "engine1" };
@@ -330,6 +334,7 @@ typedef struct ChildInc {
     EngineShared  E[MAX_ENG];
     EngineChild   C;
     engine_child_ops_t ops;     /* CHILD_OPS with this child as ud */
+    atomic_int    charged;      /* its checkpoint reads charged: they end with the process */
     xtc_reg_t    *reg;
     /* The child's supervisor: a nested one (xtc_sup_child_main) whose
      * children are the engines; it releases itself when it ends. */
@@ -865,7 +870,7 @@ static int link_prepare(const BatchCoreOptions *bo, const char *const *dev_name)
             }
             sh->core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, bo);
             if (!sh->core) return -1;
-            fake_core_bind(sh->core, sh->device);
+            fake_core_bind(sh->core, sh->device, &inc->charged);
             inc->C.eng[k] = sh;
         }
     }
@@ -992,6 +997,9 @@ static void coordinator_main(void *arg) {
     (void)arg;
     for (int i = 0; i < 20000 && atomic_load(&g_reqs_done) < g_n_req; i++)
         (void)xtc_proc_sleep(5 * MS);
+    if (atomic_load(&g_reqs_done) < g_n_req)
+        for (int i = 0; i < g_n_req; i++)
+            g_req[i].stuck = g_req[i].alive && !atomic_load(&g_req[i].answered);
     (void)xtc_proc_sleep(100 * MS);          /* let late frees and restarts settle */
     atomic_store(&g_stopping, 1);
     (void)xtc_proc_sleep(1 * MS);            /* a chaos proc mid-kill finishes first */
@@ -1079,6 +1087,9 @@ static int load_run(uint64_t seed) {
  *   0x74e4409bff816069: a CPU part's DONE was unread;
  *   0x3061ccd4f74c9d6: the DONE of a job that left a GPU stage in flight;
  *   0xa566c8d21cbdf4e5: the fence waiter's report.
+ *   0x6c1419d1a2e9be7a, 3x3 (its own shape), DST_LINK=1, found a fault of
+ *   this harness: a killed child's reads stayed charged against the next
+ *   child's, so a request had no answer until the drain.
  * And two that catch planted bug 10 (kick_device rotating its first group
  * per call starves a group of two), whose catch at 0x8441b84bf696f904
  * (DST_SHAPE=2x2) went with the fixes for the two above: index 3281 and
@@ -1089,6 +1100,7 @@ static const struct { uint64_t seed; const char *shape; } REPLAYS[] = {
     { 0x74e4409bff816069ULL, "2x2" },
     { 0x3061ccd4f74c9d6ULL, "2x2" },
     { 0xa566c8d21cbdf4e5ULL, "2x2" },
+    { 0x6c1419d1a2e9be7aULL, "3x3" },
     { 0xc4ff12686a7abe2aULL, "3x2" },
     { 0xf8fcef72913ebd57ULL, "4x2" },
 };
@@ -1143,6 +1155,7 @@ static RunResult run_one(uint64_t seed) {
     atomic_store(&g_admit_seq, 0);
     atomic_store(&g_start_seq, 0);
     atomic_store(&g_reqs_done, 0);
+    atomic_store(&g_charged, 0);
     atomic_store(&g_kills_hit, 0);
     atomic_store(&g_stopping, 0);
     atomic_store(&g_child_kills, 0);
@@ -1230,7 +1243,7 @@ static RunResult run_one(uint64_t seed) {
     for (int k = 0; k < g_n_eng; k++) {
         E[k].capacity = E[0].capacity;
         E[k].core = batch_core_create(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &bo);
-        fake_core_bind(E[k].core, E[k].device);
+        fake_core_bind(E[k].core, E[k].device, &g_charged);
     }
     if (g_link && link_prepare(&bo, DEV_NAME) != 0) {
         snprintf(res.why, sizeof(res.why), "link run: child incarnations failed to start");
@@ -1364,6 +1377,13 @@ static RunResult run_one(uint64_t seed) {
     for (int i = 0; i < g_n_req; i++) {
         Req *r = &g_req[i];
         int t = atomic_load(&r->terminals), f = atomic_load(&r->freed);
+        if (r->stuck) {
+            snprintf(res.why, sizeof(res.why),
+                     "I1: r%d had no answer after 100 s (script %d, kind %d, started %d, kills %d, "
+                     "child kills %d)", i, r->script, (int)r->job.kind, r->job.started,
+                     atomic_load(&g_kills_hit), atomic_load(&g_child_kills));
+            goto out;
+        }
         if (r->alive && t != 1) {
             snprintf(res.why, sizeof(res.why), "I1: r%d got %d answers (script %d, kind %d, engine %d of %d, queued %d started %d finishing %d, reqs_done %d/%d, kills %d)",
                      i, t, r->script, (int)r->job.kind, (int)(r->sh - E), g_n_eng, r->job.queued, r->job.started, r->job.finishing,
