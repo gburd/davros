@@ -15,6 +15,11 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#if defined(__APPLE__)
+#define STAT_MTIME_NSEC(st) ((st).st_mtimespec.tv_nsec)
+#else
+#define STAT_MTIME_NSEC(st) ((st).st_mtim.tv_nsec)
+#endif
 #endif
 
 /* One .ovblob file of the cache directory: its name, size and when it was
@@ -87,7 +92,7 @@ static int list_blobs(const char *dir, CacheFile *f, int cap, unsigned long long
         memcpy(f[n].name, e->d_name, OV_CACHE_NAME_LEN + 1);   /* ov_cache_blob_name's length */
         f[n].bytes = (unsigned long long)st.st_size;
         f[n++].used = (unsigned long long)st.st_mtime * 1000000000ull +
-                      (unsigned long long)st.st_mtim.tv_nsec;
+                      (unsigned long long)STAT_MTIME_NSEC(st);
     }
     closedir(d);
 #endif
