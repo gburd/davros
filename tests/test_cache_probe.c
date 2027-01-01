@@ -9,6 +9,7 @@
 #include "sampling/rng.h"
 #include "core/platform.h"
 #include <string.h>
+#include <unistd.h>   /* mkdtemp on macOS */
 #include <xtc.h>
 #include <xtc_inject.h>
 

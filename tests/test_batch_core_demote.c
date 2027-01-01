@@ -61,6 +61,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>   /* mkdtemp on macOS */
 
 #define CTX 256
 #define PROMPT 200
