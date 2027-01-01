@@ -15,9 +15,10 @@ container of its distro from the recipes in [`packaging/`](../packaging/README.m
 #    and update the link references at the bottom:
 #      [Unreleased]: https://codeberg.org/gregburd/davros/compare/v0.3.0...HEAD
 #      [0.3.0]: https://codeberg.org/gregburd/davros/compare/v0.2.0...v0.3.0
+#    Write the release's notes, docs/release-notes/0.3.0.md: a page for readers.
 python3 tools/changelog.py check            # format lint (also runs in CI)
-python3 tools/changelog.py notes v0.3.0     # preview the release notes
-git commit -m "Release v0.3.0" CHANGELOG.md
+python3 tools/changelog.py notes v0.3.0     # what the release page will show
+git commit -m "Release v0.3.0" CHANGELOG.md docs/release-notes/0.3.0.md
 # 2. Build and check every artefact on a Linux host with podman (or CONTAINER=docker):
 git tag -a v0.3.0 -m "davros v0.3.0"
 sh tools/release/build-all.sh v0.3.0 /scratch/davros-v0.3.0
@@ -28,10 +29,10 @@ git push origin v0.3.0
 # 4. Attach the files from step 2 (minus the *.log files) to the Codeberg release by hand.
 ```
 
-The workflow: refuses a tag that has no `CHANGELOG.md` section, runs the full test suite (gcc +
+The workflow: refuses a tag that has no `CHANGELOG.md` section or whose notes are too long, runs the full test suite (gcc +
 clang), builds each artefact in its own job (a failing distro does not stop the others), checks
 them all in fresh containers, and publishes a release with every artefact, `install.sh` and
-`SHA256SUMS`, and that changelog section as its notes.  A tag with a pre-release part
+`SHA256SUMS`, and the output of `tools/changelog.py notes` as its notes.  A tag with a pre-release part
 (`v1.0.0-rc1`) publishes as a prerelease.  `workflow_dispatch` builds and checks `HEAD` without
 publishing.  Codeberg has no CI for davros; `build-all.sh` exists so the owner builds the same
 files from the tag on any Linux host.
@@ -51,6 +52,11 @@ files from the tag on any Linux host.
   Breaking changes and deprecations always get an entry, with the removal release named.
 - How to write entries (wording, breaking changes, deprecations, security, curation):
   [`docs/ai/changelog-guidance.md`](ai/changelog-guidance.md).
+- **Release notes** are `docs/release-notes/<version>.md`, one page written for people who do not
+  know the project: what is new, what to do before upgrading, known limits.  A release candidate
+  without a file of its own takes its release's.  Without either, the notes are the changelog
+  section.  GitHub refuses notes of more than 125,000 characters, and davros's update check reads
+  at most 2 MiB of the release list, so a long section needs the page.
 - `tools/changelog.py check` lints the format (CI job `changelog`); `tools/changelog.py notes <tag>`
   is what the release workflow publishes, so the GitHub release page, the update banner's link and
   the web UI's "Release notes" link all show the same curated text.

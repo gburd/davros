@@ -1,8 +1,18 @@
 # Decision Log — davros
 
 > Timestamped architectural / tooling / workflow / process decisions. Newest first.
-> Read at session start. Last updated: 2026-11-30. Entries before 2026-11-08 were written for
+> Read at session start. Last updated: 2027-01-01. Entries before 2026-11-08 were written for
 > Project Zero and keep its names (`pz`, `PZ_*`, `project-zero`).
+
+### 2027-01-01: release notes are a page of their own (row 1-162)
+
+- A release's notes are `docs/release-notes/<version>.md` with a link to the changelog at the tag,
+  not the changelog section (2026-10-21).  The section for v0.3.0 holds over 330,000 characters;
+  GitHub refuses a release body over 125,000, so the publish step would have failed after every
+  build had passed.  davros's update check also reads at most 2 MiB of the release list
+  (`UPDATE_MAX_BODY`), which a few releases with such notes would fill.
+- Cutting the section to fit was not taken: it is the record of what changed, and two thirds of it
+  would have to go.
 
 ### 2026-12-01 — Encrypted inference under FHE is on the plan (owner)
 

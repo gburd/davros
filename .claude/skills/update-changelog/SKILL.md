@@ -28,4 +28,4 @@ Canonical rules: `docs/ai/changelog-guidance.md` (read it first). Release steps:
    verify every named flag/field still exists.
 3. Rename to `## [X.Y.Z] - YYYY-MM-DD`, add an empty `## [Unreleased]` above, update the compare links.
 4. `python3 tools/changelog.py check` and preview `python3 tools/changelog.py notes vX.Y.Z`; commit,
-   then tag `vX.Y.Z` (the release workflow publishes that section as the release notes).
+   then tag `vX.Y.Z` (the release workflow publishes `docs/release-notes/X.Y.Z.md`, or that section without one).

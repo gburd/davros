@@ -9,7 +9,7 @@ version is 0, a minor bump (0.x.0) may carry breaking changes; they are always l
 **Changed**, **Deprecated** or **Removed**.
 
 Every user-facing change adds a line under **[Unreleased]** in the same commit; at release time the
-section becomes the version's entry and is published as its release notes. Writing rules:
+section becomes the version's entry, and a release's notes link to it. Writing rules:
 [`docs/ai/changelog-guidance.md`](docs/ai/changelog-guidance.md); release steps:
 [`docs/RELEASING.md`](docs/RELEASING.md).
 

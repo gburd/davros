@@ -96,11 +96,14 @@
 2. Re-read `[Unreleased]` as a user: merge duplicates, drop noise, order breaking first, check
    flags/fields still exist under those names.
 3. Rename it to `## [X.Y.Z] - <today>`, add a fresh empty `## [Unreleased]` above it, update the
-   reference links. `tools/changelog.py check` must pass; preview with
-   `tools/changelog.py notes vX.Y.Z`.
-4. Commit the changelog **before** tagging; tag that commit `vX.Y.Z`. The release workflow refuses
-   a tag without a changelog section and publishes that section as the GitHub release notes, so the
-   release page, the update banner link and the web UI's "Release notes" link show the same text.
+   reference links. Write `docs/release-notes/X.Y.Z.md`, a page for people who do not know the
+   project (new, before you upgrade, known limits). `tools/changelog.py check` must pass; preview
+   with `tools/changelog.py notes vX.Y.Z`.
+4. Commit both **before** tagging; tag that commit `vX.Y.Z`. The release workflow refuses a tag
+   without a changelog section and publishes what `notes` prints: that page with a link to the
+   changelog at the tag, or the section when there is no page. It refuses more than 125,000
+   characters, GitHub's limit. The release page, the update banner link and the web UI's "Release
+   notes" link show the same text.
 5. Prereleases (`X.Y.Z-rc.N`): either give them their own entry and point the final release's
    notice at it, or write the final entry as if the prereleases never existed. Internal-only test
    builds get no entry.

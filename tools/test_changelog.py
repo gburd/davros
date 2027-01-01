@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for tools/changelog.py (run: python3 tools/test_changelog.py)."""
+import contextlib
+import io
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -127,6 +130,59 @@ class Notes(unittest.TestCase):
         self.assertIsNone(changelog.notes(GOOD, "9.9.9"))
         empty = GOOD.replace("### Changed\n\n- renamed\n", "")
         self.assertIsNone(changelog.notes(empty, "0.2.0"))
+
+
+class NotesFile(unittest.TestCase):
+    """The notes command on a tree of its own: a changelog and docs/release-notes/."""
+
+    def run_notes(self, version, files, text=GOOD):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "docs", "release-notes"))
+            for name, body in files.items():
+                with open(os.path.join(d, "docs", "release-notes", name), "w",
+                          encoding="utf-8") as f:
+                    f.write(body)
+            path = os.path.join(d, "CHANGELOG.md")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = changelog.main(["notes", version, "--file", path])
+            return rc, out.getvalue(), err.getvalue()
+
+    def test_file_replaces_the_section(self):
+        rc, out, _ = self.run_notes("v0.2.0", {"0.2.0.md": "short words\n"})
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("short words\n\n**Full changes:** https://x/compare/"))
+        self.assertIn("/src/tag/v0.2.0/CHANGELOG.md", out)
+        self.assertNotIn("- renamed", out)
+
+    def test_without_a_file_the_section(self):
+        rc, out, _ = self.run_notes("v0.2.0", {"0.1.0.md": "other"})
+        self.assertEqual(rc, 0)
+        self.assertIn("- renamed", out)
+        self.assertNotIn("other", out)
+
+    def test_a_file_does_not_stand_in_for_the_section(self):
+        rc, _, err = self.run_notes("v0.3.0", {"0.3.0.md": "short words"})
+        self.assertEqual(rc, 1)
+        self.assertIn("no non-empty section", err)
+
+    def test_candidate(self):
+        t = GOOD.replace("[0.2.0]", "[0.2.0-rc1]")
+        rc, out, _ = self.run_notes("v0.2.0-rc1", {"0.2.0.md": "the release's"}, t)
+        self.assertEqual((rc, out.split("\n")[0]), (0, "the release's"))
+        self.assertIn("/src/tag/v0.2.0-rc1/CHANGELOG.md", out)
+        both = {"0.2.0.md": "the release's", "0.2.0-rc1.md": "its own"}
+        self.assertTrue(self.run_notes("v0.2.0-rc1", both, t)[1].startswith("its own"))
+
+    def test_too_long(self):
+        rc, out, err = self.run_notes("v0.2.0", {"0.2.0.md": "x" * changelog.NOTES_MAX})
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("docs/release-notes/<version>.md", err)
+        long_section = GOOD.replace("- renamed", "- " + "x" * changelog.NOTES_MAX)
+        self.assertEqual(self.run_notes("v0.2.0", {}, long_section)[0], 1)
+        self.assertEqual(self.run_notes("v0.2.0", {"0.2.0.md": "short"}, long_section)[0], 0)
 
 
 if __name__ == "__main__":

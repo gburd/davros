@@ -1,8 +1,16 @@
 # Change Trace — davros
 
 > Notable changes: what, why, affected areas, related commit/PR. Newest first.
-> Update after each meaningful sub-step. Last updated: 2026-12-31. Entries before 2026-11-08 use
+> Update after each meaningful sub-step. Last updated: 2027-01-01. Entries before 2026-11-08 use
 > the Project Zero names.
+
+### 2027-01-01: short release notes (row 1-162)
+
+- `tools/changelog.py notes` prints `docs/release-notes/<version>.md` when it exists (a candidate
+  takes its release's), else the section as before, then a link to the changelog at the tag.  It
+  exits 1 over 125,000 characters, and still without a changelog section.
+- `release.yml`: that check is a job of its own, and the tests and the builds wait for it.
+- `docs/release-notes/0.3.0.md` is the first such page.
 
 ### 2026-12-31: small faults of the release-gate scripts (row 1-159)
 

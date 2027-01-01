@@ -14,11 +14,15 @@ Changed, Deprecated, Removed, Added, Fixed, Security; every version heading has
 a link reference at the bottom; no two entries of one version start with the
 same 60 characters (an older and a newer text of one change, both kept by a
 merge) unless each ends with a different "<!-- id: name -->" comment.
-notes: prints the body of that section (without its heading) plus a link to
-the full diff; exits 1 if the section is missing or empty, so a tag cannot be
-released without changelog notes.
+notes: prints a release's notes: docs/release-notes/<version>.md beside the
+changelog when it exists (a candidate X.Y.Z-rcN without one takes X.Y.Z.md), else
+the body of the version's section, then links to the full diff and to the
+changelog at the tag.  Exits 1 if the section is missing or empty, so a tag cannot
+be released without a changelog entry, and if the notes are longer than GitHub
+accepts.
 """
 import argparse
+import os
 import re
 import sys
 
@@ -32,6 +36,9 @@ LINK_RE = re.compile(r"^\[([^\]]+)\]: (\S+)$")
 # that share as much (one sentence pattern per GPU or ISA) carry different ids.
 DUP_PREFIX = 60
 ID_RE = re.compile(r"<!-- id: (\S+) -->")
+REPO = "https://codeberg.org/gregburd/davros"
+# GitHub refuses a release whose body has more characters.
+NOTES_MAX = 125000
 
 
 def parse(text):
@@ -133,7 +140,18 @@ def _repeated_entries(entry):
     return errors
 
 
-def notes(text, version):
+def _notes_file(notes_dir, v):
+    """The hand-written notes of version v, or None; a candidate falls back to its release's."""
+    for name in (v, v.split("-", 1)[0]):
+        path = os.path.join(notes_dir, name + ".md")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                return f.read().strip()
+    return None
+
+
+def notes(text, version, notes_dir=None):
+    """A release's notes, or None when the changelog has no non-empty section for it."""
     v = version[1:] if version[:1] in "vV" and version[1:2].isdigit() else version
     entries, links, _ = parse(text)
     for name, _date, _n, body in entries:
@@ -141,8 +159,12 @@ def notes(text, version):
             out = "\n".join(body).strip()
             if not out:
                 return None
+            if notes_dir:
+                out = _notes_file(notes_dir, name) or out
             if name in links:
                 out += f"\n\n**Full changes:** {links[name]}"
+            if name != "Unreleased":
+                out += f"\n\n**Changelog:** {REPO}/src/tag/v{name}/CHANGELOG.md"
             return out + "\n"
     return None
 
@@ -166,10 +188,14 @@ def main(argv=None):
         if not errs:
             print(f"{a.file}: ok")
         return 1 if errs else 0
-    out = notes(text, a.version)
+    out = notes(text, a.version, os.path.join(os.path.dirname(a.file), "docs", "release-notes"))
     if out is None:
         print(f"{a.file}: no non-empty section for {a.version!r} — add release notes first",
               file=sys.stderr)
+        return 1
+    if len(out) > NOTES_MAX:
+        print(f"{a.file}: the notes of {a.version!r} have {len(out)} characters, over "
+              f"{NOTES_MAX}: write a short docs/release-notes/<version>.md", file=sys.stderr)
         return 1
     sys.stdout.write(out)
     return 0
