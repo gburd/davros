@@ -125,6 +125,18 @@ if [ -f tests/e2e_two_turn_device.sh ] && [ -f models/smollm2-q8_0.gguf ]; then
       "$PWD/models/smollm2-q8_0.gguf" --placement single 2>&1 | tail -1)"
   echo "  e2e_two_turn_device cuda pipeline: $(E2E_DEVICE=cuda timeout 900 bash tests/e2e_two_turn_device.sh \
       "$PWD/models/smollm2-q8_0.gguf" --gpu-layers 10 --placement layers 2>&1 | tail -1)"
+  # The cut of a disk checkpoint shows only with --kv-disk-dir, and the rule's exception for a MoE
+  # split only with --cpu-moe (its cached pairs are expected failures, row 5-361).
+  KD=$(mktemp -d)
+  echo "  e2e_two_turn_device cuda disk: $(E2E_DEVICE=cuda timeout 900 bash tests/e2e_two_turn_device.sh \
+      "$PWD/models/smollm2-q8_0.gguf" --placement single --kv-disk-dir "$KD" 2>&1 | tail -1)"
+  find "$KD" -depth -delete
+  if [ -f "$PWD/models/Qwen3-0.9B-A0.6B.Q4_K_M.gguf" ]; then
+    echo "  e2e_two_turn_device cuda split: $(E2E_DEVICE=cuda timeout 900 bash tests/e2e_two_turn_device.sh \
+        "$PWD/models/Qwen3-0.9B-A0.6B.Q4_K_M.gguf" --cpu-moe 2>&1 | tail -1)"
+  else
+    echo "  e2e_two_turn_device cuda split: skipped (no Qwen3-0.9B-A0.6B.Q4_K_M.gguf)"
+  fi
 else
   echo "  e2e_two_turn_device cuda: skipped (no tests/e2e_two_turn_device.sh or no models/smollm2-q8_0.gguf)"
 fi
