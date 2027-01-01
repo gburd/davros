@@ -89,6 +89,7 @@ long long fake_core_fences;   /* GPU stages left in flight */
 int fake_core_fence_on;       /* this run's GPU stages fence */
 int fake_core_wait_fn;        /* ... through a module's wait, not an fd */
 int64_t fake_core_fence_ns;   /* how long each stays in flight; 0: a seeded 1-3 ms */
+void (*fake_core_on_pass)(void);   /* called on the engine's passes (batch_core_kv_held) */
 int fake_core_loads;          /* this run's jobs of odd length leave for a checkpoint read */
 long long fake_core_fetches;  /* jobs that left for one */
 /* Reads charged at once (batch_core_fetch_reserve), at most FAKE_READ_CAP,
@@ -639,7 +640,11 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
 
 long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g].started : 0; }
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
-long long batch_core_kv_held(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_held) : 0; }
+/* The engine asks on every pass of its loop while a device job is out. */
+long long batch_core_kv_held(const BatchCore *bc) {
+    if (fake_core_on_pass) fake_core_on_pass();
+    return bc ? atomic_load(&bc->kv_held) : 0;
+}
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_waits(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_kv_peak(const BatchCore *bc) { (void)bc; return 0; }

@@ -509,7 +509,8 @@ from the shared log instead of the server's exit status.
 
 **A hung step** (`--step-timeout`): the watchdog stays in the engine, in the child, because
 that is where a step's age is known (`check_hang()` counts from the oldest device job's
-submit, or an exclusive job's last progress). Under isolation its action becomes "end this
+submit, or an exclusive job's last progress, and reads the mail queued by then before it
+reports). Under isolation its action becomes "end this
 process": the child logs the hang, spills its tail ring and xtc_dump to its stderr (which is
 the parent's), and `_exit(70)`s, which the link handles as a crash. That covers the hang the
 watchdog exists for, a device thread stuck in a driver call, since the engine proc keeps

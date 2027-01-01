@@ -4,20 +4,28 @@
 > Update after each meaningful sub-step. Last updated: 2027-01-01. Entries before 2026-11-08 use
 > the Project Zero names.
 
-### 2027-01-01: the hang watchdog counts a finished job from when its DONE would be given up
+### 2027-01-01: the hang watchdog reads the engine's mail before it reports
 
-- `device_work_since()` (`src/engine/engine.c`) timed a device job from its submit until the engine
-  read its DONE. An engine that waits on something else meanwhile (`sync_started()` under
-  `--isolate-engine`) then found the job over `--step-timeout` and reported a hang, with the device
-  thread idle and the DONE in its mailbox. A simulation seed met it: 0x74e4409bff816069 with
-  `DST_LINK=1`, which GitHub's 1000-seed run reaches and a 50-seed run does not.
-- While the device's worker is idle the job's start moves out by `DEVICE_DONE_WAIT_NS` (100 s, now in
-  `include/engine/device_worker.h`), when its DONE is given up, so a lost DONE is still reported. A
-  core job that left a GPU stage in flight is timed from its submit, as before.
-- Not changed: the wait itself. An `ENGINE_SYNCED` the engine's mailbox refuses still costs it 2 s.
-- Tests: `tests/dst/engine.c` runs four one-request cases before the sweep (WATCH_CASES: a DONE that
-  waits, one that does not come, a GPU stage in flight, and one whose DONE waits), and replays that
-  seed in every sweep.
+- `check_hang()` (`src/engine/engine.c`) reported a hang as soon as the clock was past
+  `--step-timeout`. An engine that had been away meanwhile (`sync_started()` under
+  `--isolate-engine` waits up to 2 s) then reported work that had ended: the DONE, or the fence
+  waiter's report, was in its mailbox. Three simulation seeds under `DST_LINK=1` meet it; GitHub's
+  1000-seed run reaches the first, a 50-seed run none.
+- Before a report the engine now looks twice: it parks for 5 ms, then reads as many messages as were
+  queued at that moment. The first look makes room in a full mailbox, so a refused DONE gets in for
+  the second. Later mail is not waited for, so traffic cannot hide a hang. A hang is reported 10 ms
+  later than before, plus the time to read that mail.
+- `adopt_submitted_step()`: a GPU stage whose limit had passed when the engine read its DONE gets a
+  limit from that read. If that stage hangs, it is reported one `--step-timeout` after the read, which
+  is up to twice the limit after the submit when the engine was away that long.
+- `on_fence_done()`: a fence waiter that gave up after a whole `--step-timeout` is the hang itself.
+  Without this, reading its report would have hidden the hang.
+- Not changed: an `ENGINE_SYNCED` the engine's mailbox refuses still costs it 2 s (row 3-188).
+- Tests: `tests/dst/engine.c` replays the three seeds in every sweep and ends with 17 one-request
+  cases (WATCH_CASES) over 4 seeds and 3 shapes: work that ended with its news unread or refused, and
+  work that hangs, also under traffic, for an exclusive job, a CPU step, and a GPU stage; and a long
+  job that reports its progress, which now catches planted bug 13 (the sweep's jobs are done before
+  the engine looks).
 
 ### 2027-01-01: CUDA's K-quant GEMVs win back the speed of row 5-365
 

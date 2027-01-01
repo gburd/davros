@@ -31,9 +31,6 @@ typedef struct DeviceWorker DeviceWorker;
  * libxtc's DOWN ('D') / EXIT ('E') signals or the app shutdown message ('$'). */
 #define DEVICE_MSG_DONE 0x01
 
-/* A DONE nobody takes in this long is dropped (no engine came back). */
-#define DEVICE_DONE_WAIT_NS (100LL * 1000 * 1000 * 1000)
-
 typedef struct {
     uint8_t  kind;    /* DEVICE_MSG_DONE */
     uint64_t tag;     /* the submit's tag, echoed back */
