@@ -2215,6 +2215,7 @@ documentation, or the release notes name (3-118, 3-168, 3-177, 5-250, 5-296, 5-3
 | 1-154 | 1.x | FreeBSD's range starts at 10000 by its source, so those ports are still exposed there, and eight scripts do not take `E2E_PORT` | After the release |
 | 1-153 | 1.x | The portable build's checks passed with the run-time VNNI check removed, which would crash every CPU without VNNI | Done: the check calls the kernels' entries without VNNI too, and gates 1 and 4 run it |
 | 1-162 | 1.x | The release workflow published the whole changelog section as the release's notes: over 330,000 characters for v0.3.0, where GitHub refuses a body over 125,000 | Done: the notes are a page of their own, `docs/release-notes/<version>.md`, and the workflow checks their length before it builds |
+| 1-163 | 1.x | About half of the changelog's entries under Changed for v0.3.0 (99 of 197) compare with an earlier state of the same development, which no release had | One sentence at the head of the section says so.  After the release: rewrite or fold them |
 | 1-149 | 1.x | `make` does not rebuild a test when only a header it includes changed.  The gates build clean trees | After the release |
 | 1-157 | 1.x | `test_server_procs` has a data race of its own, so it is not among the tests run under ThreadSanitizer | After the release |
 | 1-158 | 1.x | Three parts of row 3-181's fix can be taken out with no test failing | After the release |
