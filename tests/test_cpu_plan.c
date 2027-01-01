@@ -95,10 +95,16 @@ static void test_hybrid(void) {
 static void test_topology(void) {
     CpuPlanCpu *h = NULL;
     int n = cpu_plan_topology(&h);
+#if defined(__APPLE__)
+    /* xtc_topology has nothing on macOS: the count is the system's own. */
+    TEST_ASSERT(n < 1 && h == NULL, "no topology on macOS");
+    TEST_ASSERT(tn_cpu_physical_cores() > 0, "at least one physical core");
+#else
     TEST_ASSERT(n > 0 && h != NULL, "this host's topology");
     int one = cpu_plan_count_cores(h, n);
     TEST_ASSERT(one > 0, "at least one physical core");
     TEST_ASSERT_EQ(tn_cpu_physical_cores(), one, "tn_cpu_physical_cores counts those cores");
+#endif
     TEST_ASSERT(tn_cpu_physical_cores() <= xtc_ncpus(), "no more cores than usable CPUs");
     /* The machine's cores: never fewer than this process's (under a CPU
      * mask, more). Run under taskset to see them differ. */
