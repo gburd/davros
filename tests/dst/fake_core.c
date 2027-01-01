@@ -88,6 +88,7 @@ atomic_int fake_core_violations, fake_core_early_fences;
 long long fake_core_fences;   /* GPU stages left in flight */
 int fake_core_fence_on;       /* this run's GPU stages fence */
 int fake_core_wait_fn;        /* ... through a module's wait, not an fd */
+int64_t fake_core_fence_ns;   /* how long each stays in flight; 0: a seeded 1-3 ms */
 int fake_core_loads;          /* this run's jobs of odd length leave for a checkpoint read */
 long long fake_core_fetches;  /* jobs that left for one */
 /* Reads charged at once (batch_core_fetch_reserve), at most FAKE_READ_CAP,
@@ -207,6 +208,10 @@ static int fake_wait(void *arg, int64_t timeout_ns) {
     return xtc_clock_mono() >= due ? 0 : 1;
 }
 
+static int64_t fence_delay(void) {
+    return fake_core_fence_ns ? fake_core_fence_ns : (int64_t)(1 + xtc_sim_rand(3)) * MS;
+}
+
 /* Leaves group g's last-part stage in flight: *f is its fence (a pipe's
  * read end, or fake_wait), done a seeded while from now. Returns 0, or -1
  * when this run does not fence or no pipe could be made (the stage then
@@ -216,7 +221,7 @@ static int begin_fence(BatchCore *bc, int g, DvFence *f) {
     int p[2];
     if (!fake_core_fence_on) return -1;
     if (fake_core_wait_fn) {
-        gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
+        gr->fence_due = xtc_clock_mono() + fence_delay();
         gr->fence_rd = gr->fence_wr = -1;
         f->fn = fake_wait;
         f->arg = &gr->fence_due;
@@ -231,7 +236,7 @@ static int begin_fence(BatchCore *bc, int g, DvFence *f) {
         close(p[1]);
         return -1;
     }
-    gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
+    gr->fence_due = xtc_clock_mono() + fence_delay();
     if (xtc_sim_fd_ready_at(p[0], gr->fence_due, XTC_IO_READABLE) != XTC_OK) {
         close(p[0]);
         close(p[1]);

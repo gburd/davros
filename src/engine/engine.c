@@ -1475,7 +1475,12 @@ void engine_default_on_hang(EngineShared *sh, int64_t ran_ns) {
 
 /* When device d's job last moved on: its submit, or for the running
  * exclusive job (one request's whole generation) its last progress report
- * when that is later, so the watchdog times a forward pass, not a request. */
+ * when that is later, so the watchdog times a forward pass, not a request.
+ * Once the device thread is done with the job only its DONE is out, which
+ * this engine may read late (a wait of its own, a long mailbox): the job
+ * then counts from when that DONE would be given up, so a lost one is
+ * still reported.  A GPU stage the job left in flight is not done: it
+ * counts from the submit, here and once adopted (fence_since). */
 static int64_t device_work_since(const Engine *e, int d) {
     int64_t since = e->dev[d].since;
     if (since && e->dev[d].kind == DJ_EXCLUSIVE && e->running_exclusive &&
@@ -1487,6 +1492,10 @@ static int64_t device_work_since(const Engine *e, int d) {
             if (p > since) since = p;
         }
     }
+    /* Ask the worker first: in_flight is the device thread's until then. */
+    if (since && dev_worker_idle(e->sh, d) &&
+        !(e->dev[d].kind == DJ_CORE && e->core_submit[d].in_flight))
+        since += DEVICE_DONE_WAIT_NS;
     return since;
 }
 

@@ -15,6 +15,9 @@ section becomes the version's entry, and a release's notes link to it. Writing r
 
 ## [Unreleased]
 
+### Fixed
+- Fix `--step-timeout` taking a step for hung when its device work is finished and the engine has not yet read the result.
+
 ## [0.3.0] - 2027-01-01
 
 ### Changed

@@ -4,6 +4,21 @@
 > Update after each meaningful sub-step. Last updated: 2027-01-01. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2027-01-01: the hang watchdog counts a finished job from when its DONE would be given up
+
+- `device_work_since()` (`src/engine/engine.c`) timed a device job from its submit until the engine
+  read its DONE. An engine that waits on something else meanwhile (`sync_started()` under
+  `--isolate-engine`) then found the job over `--step-timeout` and reported a hang, with the device
+  thread idle and the DONE in its mailbox. A simulation seed met it: 0x74e4409bff816069 with
+  `DST_LINK=1`, which GitHub's 1000-seed run reaches and a 50-seed run does not.
+- While the device's worker is idle the job's start moves out by `DEVICE_DONE_WAIT_NS` (100 s, now in
+  `include/engine/device_worker.h`), when its DONE is given up, so a lost DONE is still reported. A
+  core job that left a GPU stage in flight is timed from its submit, as before.
+- Not changed: the wait itself. An `ENGINE_SYNCED` the engine's mailbox refuses still costs it 2 s.
+- Tests: `tests/dst/engine.c` runs four one-request cases before the sweep (WATCH_CASES: a DONE that
+  waits, one that does not come, a GPU stage in flight, and one whose DONE waits), and replays that
+  seed in every sweep.
+
 ### 2027-01-01: CUDA's K-quant GEMVs win back the speed of row 5-365
 
 - One activation scale per 32 values cost Qwen3-4B Q4_K_M 4.4% of its decode speed at 4 requests on

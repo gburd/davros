@@ -60,9 +60,6 @@ struct DeviceWorker {
     DvParPool        par;
 };
 
-/* A DONE nobody takes in this long is dropped (no engine came back). */
-#define DEVICE_DONE_WAIT_NS (100LL * 1000 * 1000 * 1000)
-
 /* Under a simulation run, a job's completion is delivered at a seeded
  * virtual time up to this long after its submit (xtc_sim_external_begin):
  * the device time the simulation models. */
