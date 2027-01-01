@@ -15,6 +15,8 @@ section becomes the version's entry, and a release's notes link to it. Writing r
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
 ### Changed
 
 _Where 0.2.0 had no such feature (it had no GPU backend, and it does not build on Windows, FreeBSD or illumos), a figure or a "before" in this section compares with davros during its development._
@@ -677,6 +679,7 @@ _First release with a prebuilt, portable x86-64 Linux binary (`adaptive_ai_engin
 - Fix wrong value-cache indexing in attention.
 - Fix the sampling RNG being re-seeded on every call.
 
-[Unreleased]: https://codeberg.org/gregburd/davros/compare/v0.2.0...HEAD
+[Unreleased]: https://codeberg.org/gregburd/davros/compare/v0.3.0...HEAD
+[0.3.0]: https://codeberg.org/gregburd/davros/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/shifulegend/project-zero/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/shifulegend/project-zero/releases/tag/v0.1.0
