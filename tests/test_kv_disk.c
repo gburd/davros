@@ -1732,7 +1732,11 @@ static void late_landing_driver(void *arg) {
     (void)xtc_proc_sleep(100LL * 1000000LL);   /* the writer is in Z's 300 ms write */
     TEST_ASSERT_EQ(g_ls.n_pending, 1, "Z is pending");
     restart_server();
-    (void)xtc_proc_sleep(500LL * 1000000LL);   /* Z lands, its 'D' finds the server gone */
+    /* Z lands, its 'D' finds the server gone, and the settle follows.  All three together hold
+     * only after it: dir_bytes() counts Z's temp file, and the index lists Z only then. */
+    for (int i = 0; i < 1000 && (files() != 2 || dir_bytes() > (long long)g_ls.budget ||
+                                 atomic_load(&g_ls.entries) != 2); i++)
+        (void)xtc_proc_sleep(10LL * 1000000LL);
     TEST_ASSERT_EQ(files(), 2, "the late write's settle leaves two files");
     TEST_ASSERT(dir_bytes() <= (long long)g_ls.budget, "within the budget");
     TEST_ASSERT_EQ((int)atomic_load(&g_ls.entries), 2, "and the new server's index lists both");
