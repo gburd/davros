@@ -1303,18 +1303,20 @@ build/fuzz/%: tests/fuzz/%.c $(LIB_OBJS) $(XTC_LIB)
 # so switching from a non-instrumented build doesn't link stale objects.
 # 2026-10-21: runs `run-tests`, not `test` -- `test` now switches to the debug
 # variant, which would wipe the coverage objects (CI reported 40 lines covered).
-# lcov 2.x fails on an exclude pattern that matched nothing (e.g. '/usr/*' when
-# no system header was instrumented); lcov 1.x rejects `--ignore-errors unused`.
-LCOV_IGNORE_UNUSED = $(if $(shell lcov --version 2>/dev/null | grep -E 'version [2-9]'),--ignore-errors unused)
+# lcov 2.x stops on faults that 1.x passed over: an exclude pattern that matched nothing
+# (unused; 1.x rejects that class), and, with gcc 15, lines and branches whose counts do not
+# agree, in libstdc++'s headers and in ours (mismatch, inconsistent).
+LCOV_IGNORE = $(if $(shell lcov --version 2>/dev/null | grep -E 'version [2-9]'),\
+                --ignore-errors unused$(comma)mismatch$(comma)inconsistent)
 coverage:
 	$(call ensure_variant,coverage)
 	$(MAKE) CFLAGS="$(CFLAGS_COVERAGE)" CXXFLAGS="$(CXXFLAGS_COVERAGE)" LDFLAGS="$(LDFLAGS) --coverage" run-tests
 	@mkdir -p build/coverage
-	lcov --capture --directory build --output-file build/coverage/coverage_raw.info --rc lcov_branch_coverage=1
-	lcov --remove build/coverage/coverage_raw.info '/usr/*' '*/tests/*' --output-file build/coverage/coverage.info --rc lcov_branch_coverage=1 $(LCOV_IGNORE_UNUSED)
-	genhtml build/coverage/coverage.info --output-directory build/coverage/html --rc lcov_branch_coverage=1
+	lcov --capture --directory build --output-file build/coverage/coverage_raw.info --rc lcov_branch_coverage=1 $(LCOV_IGNORE)
+	lcov --remove build/coverage/coverage_raw.info '/usr/*' '*/tests/*' --output-file build/coverage/coverage.info --rc lcov_branch_coverage=1 $(LCOV_IGNORE)
+	genhtml build/coverage/coverage.info --output-directory build/coverage/html --rc lcov_branch_coverage=1 $(LCOV_IGNORE)
 	@echo "=== Coverage summary ==="
-	lcov --summary build/coverage/coverage.info --rc lcov_branch_coverage=1
+	lcov --summary build/coverage/coverage.info --rc lcov_branch_coverage=1 $(LCOV_IGNORE)
 	@echo "=== HTML report: build/coverage/html/index.html ==="
 
 bench: $(LIB_OBJS) $(XTC_LIB) tools/bench_simd.c
