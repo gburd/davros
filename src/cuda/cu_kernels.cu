@@ -478,32 +478,44 @@ extern "C" int cu_gemv_wide(void *st, const void *w, int wt, const float *x, flo
 
 /* Activations to 8 bits per 32-element block, as the CPU's
  * tn_quantize_q8_0_act (d = amax / 127, round to nearest even): xq is
- * [rows][n] int8, then [rows][n / 32] float scales. Thread per block. */
+ * [rows][n] int8, then [rows][n / 32] float scales, then [rows][n / 32]
+ * int16 sums of the blocks' codes (the K-quants' min term). Four lanes a
+ * block, 8 elements each, so a warp's loads are contiguous. */
 __global__ void quant_q8_kernel(const float *x, int8_t *xq, int n, int rows) {
-    int b = blockIdx.x * blockDim.x + threadIdx.x, nb = n / 32;
-    if (b >= rows * nb) return;
-    const float4 *v = (const float4 *)(x + (size_t)b * 32);
-    float4 f[8];
+    const int blocks = rows * (n / 32), t = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = min(t >> 2, blocks - 1), part = t & 3;
+    const float4 *v = (const float4 *)(x + (size_t)b * 32 + part * 8);
+    const float4 f0 = v[0], f1 = v[1];
+    const float e[8] = { f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w };
     float amax = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 8; i++) {
-        f[i] = v[i];
-        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f[i].x), fabsf(f[i].y)), fmaxf(fabsf(f[i].z), fabsf(f[i].w))));
-    }
-    float id = amax > 0.0f ? 127.0f / amax : 0.0f;
-    uint32_t *o = (uint32_t *)(xq + (size_t)b * 32);
+    for (int i = 0; i < 8; i++) amax = fmaxf(amax, fabsf(e[i]));
+    amax = fmaxf(amax, CU_SHFL_XOR(amax, 1));
+    amax = fmaxf(amax, CU_SHFL_XOR(amax, 2));
+    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    uint32_t o[2] = { 0, 0 };
+    int sum = 0;
 #pragma unroll
     for (int i = 0; i < 8; i++) {
-        int a = max(-127, min(127, __float2int_rn(f[i].x * id))), c = max(-127, min(127, __float2int_rn(f[i].y * id)));
-        int e = max(-127, min(127, __float2int_rn(f[i].z * id))), g = max(-127, min(127, __float2int_rn(f[i].w * id)));
-        o[i] = (uint32_t)(a & 0xff) | ((uint32_t)(c & 0xff) << 8) | ((uint32_t)(e & 0xff) << 16) | ((uint32_t)(g & 0xff) << 24);
+        const int q = max(-127, min(127, __float2int_rn(e[i] * id)));
+        sum += q;
+        o[i / 4] |= (uint32_t)(q & 0xff) << (8 * (i % 4));
     }
-    ((float *)(xq + (size_t)rows * n))[b] = amax / 127.0f;
+    sum += CU_SHFL_XOR(sum, 1);
+    sum += CU_SHFL_XOR(sum, 2);
+    /* Lanes past the last block leave here: the shuffles want the whole warp. */
+    if (t >> 2 >= blocks) return;
+    *(uint2 *)(xq + (size_t)b * 32 + part * 8) = make_uint2(o[0], o[1]);
+    if (part != 0) return;
+    float *sc = (float *)(xq + (size_t)rows * n);
+    sc[b] = amax / 127.0f;
+    ((int16_t *)(sc + blocks))[b] = (int16_t)sum;
 }
 
 extern "C" int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows) {
-    int blocks = rows * (n / 32);
-    quant_q8_kernel<<<(unsigned)((blocks + 127) / 128), 128, 0, ST(st)>>>(x, (int8_t *)xq, n, rows);
+    const int threads = rows * (n / 32) * 4;
+    quant_q8_kernel<<<(unsigned)((threads + 127) / 128), 128, 0, ST(st)>>>(x, (int8_t *)xq, n,
+                                                                          rows);
     return LAUNCHED();
 }
 
@@ -881,37 +893,6 @@ extern "C" int cu_gemv_q4_0(void *st, const void *w, int wt, const void *xq, flo
     return gemv_q8_any(st, w, xq, out, n, d, rows, acc, 0, wt == CU_WT_Q4_0 ? 4 : 5);
 }
 
-/* Activations to 8 bits per 256-element block, as the CPU's
- * tn_quantize_q8k (d = amax / 127, round to nearest even): xq is
- * [rows][n] int8, then [rows][n / 256] float scales. A warp per block,
- * 8 elements a lane. */
-__global__ void quant_q8k_kernel(const float *x, int8_t *xq, int n, int rows) {
-    int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (b >= rows * (n / 256)) return;
-    const float4 *v = (const float4 *)(x + (size_t)b * 256 + lane * 8);
-    float4 f0 = v[0], f1 = v[1];
-    float amax = fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w))),
-                       fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
-    amax = warp_max(amax);
-    float id = amax > 0.0f ? 127.0f / amax : 0.0f;
-    const float e[8] = { f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w };
-    uint32_t o[2] = { 0, 0 };
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-        int q = max(-127, min(127, __float2int_rn(e[i] * id)));
-        o[i / 4] |= (uint32_t)(q & 0xff) << (8 * (i % 4));
-    }
-    *(uint2 *)(xq + (size_t)b * 256 + lane * 8) = make_uint2(o[0], o[1]);
-    if (lane == 0) ((float *)(xq + (size_t)rows * n))[b] = amax / 127.0f;
-}
-
-extern "C" int cu_quant_q8k(void *st, const float *x, void *xq, int n, int rows) {
-    if (n % 256) return -1;
-    int warps = rows * (n / 256);
-    quant_q8k_kernel<<<(unsigned)((warps + 3) / 4), 128, 0, ST(st)>>>(x, (int8_t *)xq, n, rows);
-    return LAUNCHED();
-}
-
 /* Four signed bytes from four 6-bit Q6_K codes a byte (0..63): code - 32
  * (per byte (c + 96) mod 256 - 128, with no carry between bytes). */
 static __device__ __forceinline__ int q6_codes(uint32_t c) {
@@ -923,18 +904,13 @@ static __device__ __forceinline__ int dot16i(int4 a, int4 b) {
     return cu_dp4a(a.w, b.w, cu_dp4a(a.z, b.z, cu_dp4a(a.y, b.y, cu_dp4a(a.x, b.x, 0))));
 }
 
-/* The sum of 16 activation codes. */
-static __device__ __forceinline__ int sum16i(int4 b) {
-    const int one = 0x01010101;
-    return cu_dp4a(one, b.w, cu_dp4a(one, b.z, cu_dp4a(one, b.y, cu_dp4a(one, b.x, 0))));
-}
-
 /* A lane's quarter of a weight row's super-block: 64 codes as int8 and the
- * integer scales (Q4_K: 2 sub-blocks of 32, scales and mins; Q6_K: 4
- * groups of 16, int8 scales) with the block's float scales. */
+ * block's scales (Q4_K: 2 sub-blocks of 32, scales and mins; Q6_K: 4
+ * groups of 16), integers held as floats: converted once a weight row, not
+ * once for each input row it meets. */
 struct KQuarter {
     int4 c[4];        /* codes of elements 16 i .. 16 i + 15 of the quarter */
-    int sc[4], mn[2];
+    float sc[4], mn[2];
     float d, dmin;
 };
 
@@ -976,8 +952,8 @@ static __device__ __forceinline__ void kq_quarter(const uint8_t *__restrict__ w,
                 scv = (q4k_byte(h, s + 4u) & 15u) | ((q4k_byte(h, s - 4u) >> 6) << 4);
                 mnv = (q4k_byte(h, s + 4u) >> 4) | ((q4k_byte(h, s) >> 6) << 4);
             }
-            o.sc[hi] = (int)scv;
-            o.mn[hi] = (int)mnv;
+            o.sc[hi] = (float)(int)scv;
+            o.mn[hi] = (float)(int)mnv;
         }
         o.c[0] = make_int4((int)(q0.x & m4), (int)(q0.y & m4), (int)(q0.z & m4), (int)(q0.w & m4));
         o.c[1] = make_int4((int)(q1.x & m4), (int)(q1.y & m4), (int)(q1.z & m4), (int)(q1.w & m4));
@@ -995,7 +971,7 @@ static __device__ __forceinline__ void kq_quarter(const uint8_t *__restrict__ w,
             o.c[2] = q5k_fifth(o.c[2], h0, lo + 1u);
             o.c[3] = q5k_fifth(o.c[3], h1, lo + 1u);
         }
-        o.sc[2] = o.sc[3] = 0;
+        o.sc[2] = o.sc[3] = 0.0f;
     } else {
         const uint32_t nn = (uint32_t)qt >> 1, l = 16u * ((uint32_t)qt & 1u);
         const size_t blk = (size_t)j * nb + b;
@@ -1022,46 +998,44 @@ static __device__ __forceinline__ void kq_quarter(const uint8_t *__restrict__ w,
 #undef Q6C
         /* Scale of group g: byte 2 g + qt % 2 of the half's 8. */
         const uint32_t odd = (uint32_t)qt & 1u;
-        o.sc[0] = (int)(int8_t)(s8x >> (8u * odd));
-        o.sc[1] = (int)(int8_t)(s8x >> (8u * (2u + odd)));
-        o.sc[2] = (int)(int8_t)(s8y >> (8u * odd));
-        o.sc[3] = (int)(int8_t)(s8y >> (8u * (2u + odd)));
-        o.mn[0] = o.mn[1] = 0;
+        o.sc[0] = (float)(int8_t)(s8x >> (8u * odd));
+        o.sc[1] = (float)(int8_t)(s8x >> (8u * (2u + odd)));
+        o.sc[2] = (float)(int8_t)(s8y >> (8u * odd));
+        o.sc[3] = (float)(int8_t)(s8y >> (8u * (2u + odd)));
+        o.mn[0] = o.mn[1] = 0.0f;
     }
 }
 
-/* A quarter times its 64 activation codes x[0..3] (16 each, in the order
- * of o.c), as a float before the activation scale. Q4_K: d * (sc0 * dot0 +
- * sc1 * dot1) - dmin * (m0 * sum0 + m1 * sum1), the dots over 32 codes
- * (Q5_K alike); Q6_K: d * sum_g sc_g * dot_g. Integer sums are exact, so
- * only the two float products and their difference round. */
-template <int Q>
-static __device__ __forceinline__ float kq_quarter_dot(const KQuarter &o, const int4 x[4]) {
-    if (Q != 6) {
-        int s0 = dot16i(o.c[0], x[0]) + dot16i(o.c[1], x[1]);
-        int s1 = dot16i(o.c[2], x[2]) + dot16i(o.c[3], x[3]);
-        int m = o.mn[0] * (sum16i(x[0]) + sum16i(x[1])) + o.mn[1] * (sum16i(x[2]) + sum16i(x[3]));
-        int s = o.sc[0] * s0 + o.sc[1] * s1;
-        return __fsub_rn(__fmul_rn(o.d, (float)s), __fmul_rn(o.dmin, (float)m));
-    }
-    int s = o.sc[0] * dot16i(o.c[0], x[0]) + o.sc[1] * dot16i(o.c[1], x[1]) +
-            o.sc[2] * dot16i(o.c[2], x[2]) + o.sc[3] * dot16i(o.c[3], x[3]);
-    return __fmul_rn(o.d, (float)s);
+/* v + a Q4_K or Q5_K quarter times its 64 activation codes x[0..3] (16
+ * each, in the order of o.c). The quarter is two 32-blocks, x[0..1] and
+ * x[2..3], the sub-blocks of its weight scales and mins; sx holds their
+ * activation scales and sums their code sums (int16 halves): d * sum_h
+ * sx_h (sc_h * dot_h) - dmin * sum_h sx_h (mn_h * sum_h). The products of
+ * integers are exact (below 2^24), so only the other float steps round, in
+ * an order the quarter fixes. */
+static __device__ __forceinline__ float kq_quarter_add(const KQuarter &o, const int4 x[4],
+                                                       float2 sx, int sums, float v) {
+    const float s0 = __fmul_rn(o.sc[0], (float)(dot16i(o.c[0], x[0]) + dot16i(o.c[1], x[1])));
+    const float s1 = __fmul_rn(o.sc[1], (float)(dot16i(o.c[2], x[2]) + dot16i(o.c[3], x[3])));
+    const float m0 = __fmul_rn(o.mn[0], (float)(int16_t)sums);
+    const float m1 = __fmul_rn(o.mn[1], (float)(sums >> 16));
+    const float s = __fmaf_rn(s1, sx.y, __fmul_rn(s0, sx.x));
+    const float m = __fmaf_rn(m1, sx.y, __fmul_rn(m0, sx.x));
+    return __fmaf_rn(-o.dmin, m, __fmaf_rn(o.d, s, v));
 }
 
 /*
- * Q4_K and Q6_K weights times cu_quant_q8k activations (integer dots, the
+ * Q4_K and Q6_K weights times cu_quant_q8 activations (integer dots, the
  * shape of llama.cpp's mul_mat_vec_q). A warp owns WR adjacent weight rows;
  * lane L takes quarter L % 4 of super-blocks L / 4, L / 4 + 8, ... of each,
  * so a warp pass covers KQ8_SB super-blocks of its rows. The block stages
  * those blocks of its R activation rows in shared memory, KQ8_STAGE rows
  * at a time, which its warps share; a weight quarter is loaded once for R
  * input rows and an activation quarter read once for WR weight rows. Each
- * quarter's float
- * (kq_quarter_dot) times the activation block's scale is added to the
- * lane's partial (fma), and the partials meet in q8_reduce_rows: every
- * lane sums its quarters in the same order whatever R and WR, so a row's
- * result does not depend on the other rows of the step (batch invariant).
+ * quarter is added to the lane's partial (kq_quarter_add; Q6_K: below),
+ * and the partials meet in q8_reduce_rows: every lane sums its quarters in the
+ * same order whatever R and WR, so a row's result does not depend on the
+ * other rows of the step (batch invariant).
  * Row r of the step reads activation row src.in(r) of xq's rows_all rows
  * and writes row src.out(r) of out (Q8Rows: the step's rows from r0).
  */
@@ -1074,7 +1048,7 @@ template <int R, int WR, int Q, class Rows, int G = 1>
 static __device__ __forceinline__ void
 gemv_kq8_body(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
               float *__restrict__ out, int n, int d, int rows, int rows_all, const Rows &src,
-              int acc, int bx, int4 (*xs)[4][32], float (*xss)[KQ8_SB]) {
+              int acc, int bx, int4 (*xs)[4][32], float2 (*xss)[32], int (*xsm)[32]) {
     /* G > 1 (rows of at most KQ8_SB / G super-blocks): the warp's lanes in G
      * groups of 32 / G, group grp on weight rows WR grp .. WR grp + WR - 1
      * of the warp's G WR, a lane on the same super-block and quarter as
@@ -1086,6 +1060,7 @@ gemv_kq8_body(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
     const int j0 = (bx * KQ8_WARPS + (threadIdx.x >> 5)) * WR * G;
     const int nb = n / 256;
     const float *xsc = (const float *)(xq + (size_t)rows_all * n);
+    const int16_t *xsu = (const int16_t *)(xsc + (size_t)rows_all * (n / 32));
     float v[CNT];
 #pragma unroll
     for (int i = 0; i < CNT; i++) v[i] = 0.0f;
@@ -1101,7 +1076,7 @@ gemv_kq8_body(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
         }
         /* The activation rows in groups of RS. One group's staging leaves
          * room for more blocks an SM than all R rows' would (R 16 on a T4:
-         * 33 KB a block, one block of its 64 KB). */
+         * 38912 bytes a block, one block in its 64 KB). */
 #pragma unroll
         for (int h = 0; h < R; h += RS) {
             __syncthreads();   /* the previous group's reads are done */
@@ -1119,25 +1094,54 @@ gemv_kq8_body(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
                                           p * 16);
                 xs[r][g][sb * 4 + q] = val;
             }
-            for (int e = threadIdx.x; e < RS * KQ8_SB; e += blockDim.x) {
-                const int r = e / KQ8_SB, sb = e % KQ8_SB;
-                xss[r][sb] = h + r < rows && sb < kn ? xsc[src.in(h + r) * nb + b0 + sb] : 0.0f;
+            /* Slot [r][4 sb + i]: the scales of 32-blocks 2 i and 2 i + 1 of block sb, and
+             * their code sums (the mins', which Q6_K has none of). */
+            for (int e = threadIdx.x; e < RS * 32; e += blockDim.x) {
+                const int r = e / 32, s = e % 32;
+                const int in = h + r < rows && s / 4 < kn;
+                const size_t at = in ? src.in(h + r) * (n / 32) + b0 * 8 + s * 2 : 0;
+                xss[r][s] = in ? *(const float2 *)(xsc + at) : make_float2(0.0f, 0.0f);
+                if (Q != 6) xsm[r][s] = in ? *(const int *)(xsu + at) : 0;
             }
             __syncthreads();
             if (sbl >= kn) continue;
             const int sl = lane % GL;   /* the staged slot of this lane's super-block, quarter */
-    #pragma unroll
+#pragma unroll
             for (int r = 0; r < RS; r++) {
                 if (h + r >= rows) continue;
-                const int4 x4[4] = { xs[r][0][sl], xs[r][1][sl], xs[r][2][sl], xs[r][3][sl] };
-                const float sx = xss[r][sbl];
-    #pragma unroll
+                float p[WR];   /* Q6_K: weight row k's quarter, before its d */
+                int4 x4[4];
+                float2 sx = make_float2(0.0f, 0.0f);
+                int sums = 0;
+                if (Q == 6) {
+                    /* A quarter is half of each of 32-blocks 4 (qt / 2) .. + 3: group g's 16
+                     * codes, their dot times its two scales. The groups' codes are loaded one
+                     * at a time, so few are held at once. */
+#pragma unroll
+                    for (int g = 0; g < 4; g++) {
+                        const int4 x = xs[r][g][sl];
+                        const float2 f = xss[r][g < 2 ? sl & ~1 : sl | 1];
+                        const float sg = g & 1 ? f.y : f.x;
+#pragma unroll
+                        for (int k = 0; k < WR; k++) {
+                            const float t = __fmul_rn(wq[k].sc[g], (float)dot16i(wq[k].c[g], x));
+                            p[k] = g ? __fmaf_rn(t, sg, p[k]) : __fmul_rn(t, sg);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int g = 0; g < 4; g++) x4[g] = xs[r][g][sl];
+                    sx = xss[r][sl];
+                    sums = xsm[r][sl];
+                }
+#pragma unroll
                 for (int g = 0; g < G; g++) {
                     if (g != grp) continue;
-    #pragma unroll
+#pragma unroll
                     for (int k = 0; k < WR; k++) {
                         float *vi = &v[(g * WR + k) * R + h + r];
-                        *vi = __fmaf_rn(kq_quarter_dot<Q>(wq[k], x4), sx, *vi);
+                        *vi = Q == 6 ? __fmaf_rn(wq[k].d, p[k], *vi)
+                                     : kq_quarter_add(wq[k], x4, sx, sums, *vi);
                     }
                 }
             }
@@ -1152,9 +1156,10 @@ gemv_kq8_kernel(const uint8_t *__restrict__ w, const int8_t *__restrict__ xq,
                 float *__restrict__ out, int n, int d, int rows, int rows_all, int r0, int acc) {
     constexpr int RS = R < KQ8_STAGE ? R : KQ8_STAGE;
     __shared__ int4 xs[RS][4][32];   /* [row][16-group of the quarter][lane]: lane-consecutive */
-    __shared__ float xss[RS][KQ8_SB];
+    __shared__ float2 xss[RS][32];
+    __shared__ int xsm[RS][32];
     gemv_kq8_body<R, WR, Q>(w, xq, out, n, d, rows, rows_all, Q8Rows{r0}, acc, blockIdx.x, xs,
-                            xss);
+                            xss, xsm);
 }
 
 /* gemv_kq8_kernel over up to CU_KQ8_SEGS weights of one input (a layer's
@@ -1174,7 +1179,8 @@ gemv_kq8_segs_kernel(Kq8Segs sg, const int8_t *__restrict__ xq, int n, int rows,
                      int r0) {
     constexpr int RS = R < KQ8_STAGE ? R : KQ8_STAGE;
     __shared__ int4 xs[RS][4][32];
-    __shared__ float xss[RS][KQ8_SB];
+    __shared__ float2 xss[RS][32];
+    __shared__ int xsm[RS][32];
     /* Constant indices: a runtime index into the parameter struct would
      * copy it to local memory. */
     const int s = CU_KQ8_SEGS > 2 && (int)blockIdx.x >= sg.b[2] && sg.n_segs > 2 ? 2
@@ -1186,62 +1192,85 @@ gemv_kq8_segs_kernel(Kq8Segs sg, const int8_t *__restrict__ xq, int n, int rows,
     const int q4 = s == 0 ? sg.q4[0] : s == 1 ? sg.q4[1] : sg.q4[2];
     const int bx = (int)blockIdx.x - (s == 0 ? 0 : s == 1 ? sg.b[1] : sg.b[2]);
     if (q4)
-        gemv_kq8_body<R, WR, 4>(w, xq, out, n, d, rows, rows_all, Q8Rows{r0}, 0, bx, xs, xss);
+        gemv_kq8_body<R, WR, 4>(w, xq, out, n, d, rows, rows_all, Q8Rows{r0}, 0, bx, xs, xss, xsm);
     else
-        gemv_kq8_body<R, WR, 6>(w, xq, out, n, d, rows, rows_all, Q8Rows{r0}, 0, bx, xs, xss);
+        gemv_kq8_body<R, WR, 6>(w, xq, out, n, d, rows, rows_all, Q8Rows{r0}, 0, bx, xs, xss, xsm);
 }
 
-/* Weight rows per warp for gemv_kq8_kernel by input rows (R = 1, 2, 4, 8,
- * 16); DAVROS_CU_KQ8_WR overrides (each 1, 2 or 4: tuning). */
-static int g_kq8_wr[5] = { 1, 2, 2, 2, 2 };
+/* Weight rows a warp for a launch of R input rows, in each form (cu_kq8_form). */
+template <int R> struct Kq8Wr {
+    static constexpr int wide = R == 1 ? 1 : 2, narrow = R == 4 || R == 8 ? 1 : wide;
+};
+
+extern "C" int cu_kq8_rows(int form, int n) {
+    /* A10G, 15 weight shapes, 9 to 16 rows: from 8192 columns on (down projections) one
+     * launch takes 2% to 20% less time than launches of 8; below that, mostly more. */
+    return form == CU_KQ8_NARROW && n < 8192 ? 8 : CU_GEMV_MAX_ROWS;
+}
+
+extern "C" int cu_kq8_form(int cc) {
+#if defined(DAVROS_HIP)
+    (void)cc;   /* a gfx generation, not a compute capability: gfx90a reads 90 */
+    return CU_KQ8_WIDE;
+#else
+    /* A step's GPU time, narrow (launches of at most 8 at every width) against wide, at 4 to
+     * 16 rows of Q4_K_M and Q6_K files.
+     * A10G: 3% to 21% less, but 1.7% more at 4 rows of Q6_K. T4: 5% to 36% more. L4: from 2%
+     * less to 11% more. A capability nobody measured stays wide. */
+    return cc == 86 ? CU_KQ8_NARROW : CU_KQ8_WIDE;
+#endif
+}
+
+template <int R, int WR, int Q>
+static void gemv_kq8_wr(cudaStream_t st, const uint8_t *w, const int8_t *x, float *out, int n,
+                        int d, int nr, int rows, int r0, int acc) {
+    gemv_kq8_kernel<R, WR, Q><<<(unsigned)((d + KQ8_WARPS * WR - 1) / (KQ8_WARPS * WR)),
+                                KQ8_WARPS * 32, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
+}
 
 template <int R, int Q>
-static void gemv_kq8_launch(int wr, cudaStream_t st, const uint8_t *w, const int8_t *x, float *out,
-                            int n, int d, int nr, int rows, int r0, int acc) {
-    dim3 b(KQ8_WARPS * 32);
-    unsigned g = (unsigned)((d + KQ8_WARPS * wr - 1) / (KQ8_WARPS * wr));
-    if (wr == 1) gemv_kq8_kernel<R, 1, Q><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
-    else if (wr == 2) gemv_kq8_kernel<R, 2, Q><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
-    else gemv_kq8_kernel<R, 4, Q><<<g, b, 0, st>>>(w, x, out, n, d, nr, rows, r0, acc);
+static void gemv_kq8_launch(int form, cudaStream_t st, const uint8_t *w, const int8_t *x,
+                            float *out, int n, int d, int nr, int rows, int r0, int acc) {
+    if (form == CU_KQ8_NARROW)
+        gemv_kq8_wr<R, Kq8Wr<R>::narrow, Q>(st, w, x, out, n, d, nr, rows, r0, acc);
+    else
+        gemv_kq8_wr<R, Kq8Wr<R>::wide, Q>(st, w, x, out, n, d, nr, rows, r0, acc);
 }
 
 template <int Q>
 static void gemv_kq8_rows(cudaStream_t s, const uint8_t *w, const int8_t *x, float *out, int n,
-                          int d, int nr, int rows, int r0, int acc) {
-    if (nr == 1) gemv_kq8_launch<1, Q>(g_kq8_wr[0], s, w, x, out, n, d, nr, rows, r0, acc);
-    else if (nr == 2) gemv_kq8_launch<2, Q>(g_kq8_wr[1], s, w, x, out, n, d, nr, rows, r0, acc);
-    else if (nr <= 4) gemv_kq8_launch<4, Q>(g_kq8_wr[2], s, w, x, out, n, d, nr, rows, r0, acc);
-    else if (nr <= 8) gemv_kq8_launch<8, Q>(g_kq8_wr[3], s, w, x, out, n, d, nr, rows, r0, acc);
-    else gemv_kq8_launch<16, Q>(g_kq8_wr[4], s, w, x, out, n, d, nr, rows, r0, acc);
+                          int d, int nr, int rows, int r0, int acc, int form) {
+    if (nr == 1) gemv_kq8_launch<1, Q>(form, s, w, x, out, n, d, nr, rows, r0, acc);
+    else if (nr == 2) gemv_kq8_launch<2, Q>(form, s, w, x, out, n, d, nr, rows, r0, acc);
+    else if (nr <= 4) gemv_kq8_launch<4, Q>(form, s, w, x, out, n, d, nr, rows, r0, acc);
+    else if (nr <= 8) gemv_kq8_launch<8, Q>(form, s, w, x, out, n, d, nr, rows, r0, acc);
+    else gemv_kq8_wr<16, Kq8Wr<16>::wide, Q>(s, w, x, out, n, d, nr, rows, r0, acc);
 }
 
 template <int R, int WR>
-static void gemv_kq8_segs_launch(cudaStream_t st, const Kq8Segs &sg, const int8_t *x, int n,
-                                 int rows) {
+static void gemv_kq8_segs_wr(cudaStream_t st, Kq8Segs &sg, const int8_t *x, int n, int nr,
+                             int rows, int r0) {
+    sg.b[0] = 0;
+    for (int s = 0; s < sg.n_segs; s++)
+        sg.b[s + 1] = sg.b[s] + (sg.d[s] + KQ8_WARPS * WR - 1) / (KQ8_WARPS * WR);
     gemv_kq8_segs_kernel<R, WR><<<(unsigned)sg.b[sg.n_segs], KQ8_WARPS * 32, 0, st>>>(
-        sg, x, n, rows, rows, 0);
+        sg, x, n, nr, rows, r0);
 }
 
 template <int R>
-static int gemv_kq8_segs_wr(cudaStream_t st, Kq8Segs &sg, int wr, const int8_t *x, int n,
-                            int rows) {
-    if (wr != 1 && wr != 2) return 1;   /* DAVROS_CU_KQ8_WR's 4: the caller's own launches */
-    sg.b[0] = 0;
-    for (int s = 0; s < sg.n_segs; s++)
-        sg.b[s + 1] = sg.b[s] + (sg.d[s] + KQ8_WARPS * wr - 1) / (KQ8_WARPS * wr);
-    if (wr == 1) gemv_kq8_segs_launch<R, 1>(st, sg, x, n, rows);
-    else gemv_kq8_segs_launch<R, 2>(st, sg, x, n, rows);
-    return 0;
+static void gemv_kq8_segs_launch(int form, cudaStream_t st, Kq8Segs &sg, const int8_t *x, int n,
+                                 int nr, int rows, int r0) {
+    if (form == CU_KQ8_NARROW)
+        gemv_kq8_segs_wr<R, Kq8Wr<R>::narrow>(st, sg, x, n, nr, rows, r0);
+    else
+        gemv_kq8_segs_wr<R, Kq8Wr<R>::wide>(st, sg, x, n, nr, rows, r0);
 }
 
-static void kq8_once(void) { wr_read("DAVROS_CU_KQ8_WR", g_kq8_wr); }
-
 extern "C" int cu_gemv_kq8_segs(void *st, const void *const *w, const int *wt, const void *xq,
-                                float *const *out, int n, const int *d, int n_segs, int rows) {
+                                float *const *out, int n, const int *d, int n_segs, int rows,
+                                int form) {
     if (n_segs < 1 || n_segs > CU_KQ8_SEGS || n % 256 || rows < 1 || rows > CU_GEMV_MAX_ROWS)
         return -1;
-    static std::once_flag once;
-    std::call_once(once, kq8_once);
     Kq8Segs sg;
     sg.n_segs = n_segs;
     for (int s = 0; s < n_segs; s++) {
@@ -1252,27 +1281,33 @@ extern "C" int cu_gemv_kq8_segs(void *st, const void *const *w, const int *wt, c
         sg.q4[s] = wt[s] == CU_WT_Q4K;
     }
     const int8_t *x = (const int8_t *)xq;
-    int rc;
-    if (rows == 1) rc = gemv_kq8_segs_wr<1>(ST(st), sg, g_kq8_wr[0], x, n, rows);
-    else if (rows == 2) rc = gemv_kq8_segs_wr<2>(ST(st), sg, g_kq8_wr[1], x, n, rows);
-    else if (rows <= 4) rc = gemv_kq8_segs_wr<4>(ST(st), sg, g_kq8_wr[2], x, n, rows);
-    else if (rows <= 8) rc = gemv_kq8_segs_wr<8>(ST(st), sg, g_kq8_wr[3], x, n, rows);
-    else rc = gemv_kq8_segs_wr<16>(ST(st), sg, g_kq8_wr[4], x, n, rows);
-    return rc ? rc : LAUNCHED();
+    /* As on a narrow input at any n: only those were measured fused. */
+    const int most = cu_kq8_rows(form, 0);
+    for (int r0 = 0; r0 < rows; r0 += most) {
+        const int nr = min(most, rows - r0);
+        if (nr == 1) gemv_kq8_segs_launch<1>(form, ST(st), sg, x, n, nr, rows, r0);
+        else if (nr == 2) gemv_kq8_segs_launch<2>(form, ST(st), sg, x, n, nr, rows, r0);
+        else if (nr <= 4) gemv_kq8_segs_launch<4>(form, ST(st), sg, x, n, nr, rows, r0);
+        else if (nr <= 8) gemv_kq8_segs_launch<8>(form, ST(st), sg, x, n, nr, rows, r0);
+        else gemv_kq8_segs_wr<16, Kq8Wr<16>::wide>(ST(st), sg, x, n, nr, rows, r0);
+    }
+    return LAUNCHED();
 }
 
 extern "C" int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n,
-                           int d, int rows, int acc) {
+                           int d, int rows, int acc, int form) {
     if ((wt != CU_WT_Q4K && wt != CU_WT_Q5K && wt != CU_WT_Q6K) || n % 256) return -1;
-    static std::once_flag once;
-    std::call_once(once, kq8_once);
     const uint8_t *wb = (const uint8_t *)w;
     const int8_t *x = (const int8_t *)xq;
-    for (int r0 = 0; r0 < rows; r0 += CU_GEMV_MAX_ROWS) {
-        int nr = rows - r0 < CU_GEMV_MAX_ROWS ? rows - r0 : CU_GEMV_MAX_ROWS;
-        if (wt == CU_WT_Q4K) gemv_kq8_rows<4>(ST(st), wb, x, out, n, d, nr, rows, r0, acc);
-        else if (wt == CU_WT_Q5K) gemv_kq8_rows<5>(ST(st), wb, x, out, n, d, nr, rows, r0, acc);
-        else gemv_kq8_rows<6>(ST(st), wb, x, out, n, d, nr, rows, r0, acc);
+    const int most = cu_kq8_rows(form, n);
+    for (int r0 = 0; r0 < rows; r0 += most) {
+        const int nr = min(most, rows - r0);
+        if (wt == CU_WT_Q4K)
+            gemv_kq8_rows<4>(ST(st), wb, x, out, n, d, nr, rows, r0, acc, form);
+        else if (wt == CU_WT_Q5K)
+            gemv_kq8_rows<5>(ST(st), wb, x, out, n, d, nr, rows, r0, acc, form);
+        else
+            gemv_kq8_rows<6>(ST(st), wb, x, out, n, d, nr, rows, r0, acc, form);
     }
     return LAUNCHED();
 }
@@ -1291,7 +1326,7 @@ struct Q8Entries {
     }
 };
 
-/* cu_moe_gemv on cu_quant_q8k activations (row 5-240): block (z, j tile)
+/* cu_moe_gemv on cu_quant_q8 activations (row 5-240): block (z, j tile)
  * runs gemv_kq8_body on expert eid[z]'s weights for its sorted entries z
  * .. z + R - 1 when z starts a group of R of that expert's entries, and
  * returns at once otherwise; so the grid's x is the entries, not the
@@ -1306,82 +1341,80 @@ moe_gemv_kq8_kernel(const uint8_t *__restrict__ w, size_t stride, const int8_t *
                     int rows_all, int gather, int scatter) {
     constexpr int RS = R < KQ8_STAGE ? R : KQ8_STAGE;
     __shared__ int4 xs[RS][4][32];
-    __shared__ float xss[RS][KQ8_SB];
+    __shared__ float2 xss[RS][32];
+    __shared__ int xsm[RS][32];
     const int z = (int)blockIdx.x, e = __ldg(eid + z), first = __ldg(ofs + e);
     if ((z - first) % R) return;   /* block-uniform: not a group's first entry */
     const int nr = min(R, __ldg(ofs + e + 1) - z);
     const Q8Entries src = { er, z, k, gather, scatter };
     gemv_kq8_body<R, WR, Q, Q8Entries, G>(w + (size_t)e * stride, xq, out, n, d, nr, rows_all,
-                                          src, 0, (int)blockIdx.y, xs, xss);
+                                          src, 0, (int)blockIdx.y, xs, xss, xsm);
 }
 
-template <int R, int Q>
-static void moe_gemv_kq8_launch(cudaStream_t st, int wr, const uint8_t *w, size_t stride,
-                                const int8_t *x, float *out, const int *eid, const int *ofs,
-                                const int *er, int n, int d, int k, int entries, int rows_all,
-                                int gather, int scatter) {
+template <int R, int WR, int Q>
+static void moe_gemv_kq8_wr(cudaStream_t st, const uint8_t *w, size_t stride, const int8_t *x,
+                            float *out, const int *eid, const int *ofs, const int *er, int n,
+                            int d, int k, int entries, int rows_all, int gather, int scatter) {
     /* Rows of few super-blocks (an expert's down projection, n its hidden
      * width: Qwen4-35B-A3B's 512 is 2) leave most of a warp's lanes idle at
      * one row a lane group; G groups of lanes then take G WR rows a warp
      * (gemv_kq8_body), with the same bits. */
-    const int nb = n / 256, G = R * wr <= 8 && nb <= KQ8_SB / 4 ? 4
-                                : R * wr <= 16 && nb <= KQ8_SB / 2 ? 2 : 1;
-    const int per = KQ8_WARPS * wr * G;
-    const dim3 g((unsigned)entries, (unsigned)((d + per - 1) / per));
-    const dim3 b(KQ8_WARPS * 32);
-#define MKQ(WR, G)                                                                             \
+    const int nb = n / 256, G = R * WR <= 8 && nb <= KQ8_SB / 4 ? 4
+                                : R * WR <= 16 && nb <= KQ8_SB / 2 ? 2 : 1;
+    const int per = KQ8_WARPS * WR * G;
+    const dim3 g((unsigned)entries, (unsigned)((d + per - 1) / per)), b(KQ8_WARPS * 32);
+#define MKQ(G)                                                                                 \
     moe_gemv_kq8_kernel<R, WR, Q, G><<<g, b, 0, st>>>(w, stride, x, out, eid, ofs, er, n, d, k, \
                                                       rows_all, gather, scatter)
-    /* Only the G a (R, WR) can take is instantiated (the others' arrays would spill). */
-#define MKG(WR)                                   \
-    if (G == 4) MKQ(WR, (R * WR <= 8 ? 4 : 1));   \
-    else if (G == 2) MKQ(WR, (R * WR <= 16 ? 2 : 1)); \
-    else MKQ(WR, 1)
-    if (wr == 1) { MKG(1); }
-    else if (wr == 2) { MKG(2); }
-    else { MKG(4); }
-#undef MKG
+    /* Only the G that R and WR can take is instantiated (the others' arrays would spill). */
+    if (G == 4) MKQ((R * WR <= 8 ? 4 : 1));
+    else if (G == 2) MKQ((R * WR <= 16 ? 2 : 1));
+    else MKQ(1);
 #undef MKQ
 }
 
 template <int Q>
 static void moe_gemv_kq8_rows(cudaStream_t st, const uint8_t *w, size_t stride, const int8_t *x,
                               float *out, const int *eid, const int *ofs, const int *er, int n,
-                              int d, int k, int entries, int rows_all, int gather, int scatter) {
+                              int d, int k, int entries, int rows_all, int gather, int scatter,
+                              int form) {
     /* An expert holds at most the step's rows (each row picks it once). An
      * expert with more than 8 entries runs in blocks of 8 of them: at 9 to
      * 512 rows the groups of 16 took longer (Qwen3-Coder-30B-A3B's and
      * Qwen4-35B-A3B's expert shapes, thor RTX PRO 4000: 16 rows 610 against
      * 507 us a layer, 512 rows 4818 against 4121). */
     const int rows = entries / k;
-#define MKR(R, I)                                                                               \
-    moe_gemv_kq8_launch<R, Q>(st, g_kq8_wr[I], w, stride, x, out, eid, ofs, er, n, d, k, entries, \
-                              rows_all, gather, scatter)
-    if (rows <= 1) MKR(1, 0);
-    else if (rows <= 2) MKR(2, 1);
-    else if (rows <= 4) MKR(4, 2);
-    else MKR(8, 3);
+#define MKR(R)                                                                                   \
+    if (form == CU_KQ8_NARROW)                                                                   \
+        moe_gemv_kq8_wr<R, Kq8Wr<R>::narrow, Q>(st, w, stride, x, out, eid, ofs, er, n, d, k,    \
+                                                entries, rows_all, gather, scatter);             \
+    else                                                                                         \
+        moe_gemv_kq8_wr<R, Kq8Wr<R>::wide, Q>(st, w, stride, x, out, eid, ofs, er, n, d, k,      \
+                                              entries, rows_all, gather, scatter)
+    if (rows <= 1) { MKR(1); }
+    else if (rows <= 2) { MKR(2); }
+    else if (rows <= 4) { MKR(4); }
+    else { MKR(8); }
 #undef MKR
 }
 
 extern "C" int cu_moe_gemv_kq8(void *st, const void *w, size_t stride, int wt, const void *xq,
                                float *out, const int *eid, const int *ofs, const int *er, int n,
-                               int d, int k, int entries, int rows_all, int gather, int scatter) {
+                               int d, int k, int entries, int rows_all, int gather, int scatter,
+                               int form) {
     if ((wt != CU_WT_Q4K && wt != CU_WT_Q5K && wt != CU_WT_Q6K) || n % 256 || k < 1) return -1;
     if (entries <= 0) return 0;
-    static std::once_flag once;
-    std::call_once(once, kq8_once);
     const uint8_t *wb = (const uint8_t *)w;
     const int8_t *x = (const int8_t *)xq;
     if (wt == CU_WT_Q4K)
         moe_gemv_kq8_rows<4>(ST(st), wb, stride, x, out, eid, ofs, er, n, d, k, entries, rows_all,
-                             gather, scatter);
+                             gather, scatter, form);
     else if (wt == CU_WT_Q5K)
         moe_gemv_kq8_rows<5>(ST(st), wb, stride, x, out, eid, ofs, er, n, d, k, entries, rows_all,
-                             gather, scatter);
+                             gather, scatter, form);
     else
         moe_gemv_kq8_rows<6>(ST(st), wb, stride, x, out, eid, ofs, er, n, d, k, entries, rows_all,
-                             gather, scatter);
+                             gather, scatter, form);
     return LAUNCHED();
 }
 

@@ -85,7 +85,9 @@ int cu_gemv_wide(void *st, const void *w, int wt, const float *x, float *out, in
                  int rows, int acc);
 /* x [rows][n] to 8-bit blocks of 32 (d = amax / 127, round to nearest
  * even, as the CPU's tn_quantize_q8_0_act) into xq: [rows][n] int8, then
- * [rows][n / 32] float scales. */
+ * [rows][n / 32] float scales, then [rows][n / 32] int16 sums of the
+ * blocks' codes, which the K-quant GEMVs read: CU_Q8_BYTES in all. */
+#define CU_Q8_BYTES(rows, n) ((size_t)(rows) * (n) + (size_t)(rows) * ((n) / 32) * 6)
 int cu_quant_q8(void *st, const float *x, void *xq, int n, int rows);
 /* cu_gemv for Q8_0 weights on cu_quant_q8 activations (integer dots):
  * dp4a for few rows, int8 tensor cores from cu_gemv_q8_mma_rows rows on
@@ -99,24 +101,29 @@ int cu_gemv_q8(void *st, const void *w, const void *xq, float *out, int n, int d
  * about half the bytes; dp4a only. */
 int cu_gemv_q4_0(void *st, const void *w, int wt, const void *xq, float *out, int n, int d,
                  int rows, int acc);
-/* x [rows][n] (n a multiple of 256) to 8-bit blocks of 256 (d = amax /
- * 127, round to nearest even, as the CPU's tn_quantize_q8k) into xq:
- * [rows][n] int8, then [rows][n / 256] float scales. */
-int cu_quant_q8k(void *st, const float *x, void *xq, int n, int rows);
 /* cu_gemv for Q4_K, Q5_K or Q6_K weights (wt CU_WT_Q4K, CU_WT_Q5K or
- * CU_WT_Q6K) on cu_quant_q8k activations: integer dots per sub-block, as
- * the CPU's K-quant row dots. A row's bits do not depend on rows. */
+ * CU_WT_Q6K; n a multiple of 256) on cu_quant_q8 activations: integer dots
+ * per weight sub-block. A row's bits depend neither on rows nor on form. */
 int cu_gemv_kq8(void *st, const void *w, int wt, const void *xq, float *out, int n, int d, int rows,
-                int acc);
+                int acc, int form);
+/* How the K-quant GEMVs on 8-bit activations cut a step, for speed alone.
+ * Wide: a warp takes 2 weight rows from 2 input rows on, a launch up to
+ * CU_GEMV_MAX_ROWS input rows. Narrow: 1 weight row at 3 to 8 input rows,
+ * and launches of at most 8 on inputs of under 8192 columns. cu_kq8_form:
+ * the faster one on a device of compute capability cc (10 major + minor);
+ * wide on HIP. cu_kq8_rows: the most input rows of one cu_gemv_kq8 launch
+ * over n columns; a step of more rows runs several. */
+enum { CU_KQ8_WIDE, CU_KQ8_NARROW, CU_KQ8_FORMS };
+int cu_kq8_form(int cc);
+int cu_kq8_rows(int form, int n);
 /* cu_gemv_kq8 (acc 0) of n_segs (at most CU_KQ8_SEGS) weights on one
- * input in one launch: out[s] = w[s] (type wt[s], d[s] rows of n) . x for
- * rows rows (at most CU_GEMV_MAX_ROWS), each output with the bits of
- * cu_gemv_kq8's. Returns 0 when launched, 1 when DAVROS_CU_KQ8_WR asks
- * for a form it does not run (call cu_gemv_kq8 per weight then), -1 for
- * bad arguments or a failed launch. */
+ * input together: out[s] = w[s] (type wt[s], d[s] rows of n) . x for rows
+ * rows (at most CU_GEMV_MAX_ROWS), each output with the bits of
+ * cu_gemv_kq8's. One launch, or in the narrow form one for every 8 rows at
+ * any n. Returns 0 when launched, -1 for bad arguments or a failed launch. */
 #define CU_KQ8_SEGS 3
 int cu_gemv_kq8_segs(void *st, const void *const *w, const int *wt, const void *xq,
-                     float *const *out, int n, const int *d, int n_segs, int rows);
+                     float *const *out, int n, const int *d, int n_segs, int rows, int form);
 /* Whether the current device runs the int8 tensor-core GEMV: this build
  * holds code for it compiled for compute 8.0 or newer. */
 int cu_gemv_q8_mma_usable(void);
@@ -262,14 +269,14 @@ int cu_moe_sort(void *st, const int *pick, int *eid, int *er, int *ofs, int entr
 int cu_moe_gemv(void *st, const void *w, size_t stride, int wt, const float *in, float *out,
                 const int *ofs, const int *er, int n, int d, int ne, int k, int entries,
                 int gather, int scatter);
-/* cu_moe_gemv for Q4_K, Q5_K or Q6_K experts on cu_quant_q8k activations xq
+/* cu_moe_gemv for Q4_K, Q5_K or Q6_K experts on cu_quant_q8 activations xq
  * (rows_all rows of n): out[scatter ? er[i] : i] = W_e . xq[gather ? er[i]
  * / k : i] for sorted entry i of expert e = eid[i]. Each entry's result has
  * the bits of cu_gemv_kq8 of its row on its expert's weights, so it does
  * not depend on the other entries. -1: wt not a K-quant or n % 256. */
 int cu_moe_gemv_kq8(void *st, const void *w, size_t stride, int wt, const void *xq, float *out,
                     const int *eid, const int *ofs, const int *er, int n, int d, int k,
-                    int entries, int rows_all, int gather, int scatter);
+                    int entries, int rows_all, int gather, int scatter, int form);
 /* cu_moe_gemv on F16 tensor cores for prefill-sized steps (row 5-123): xh
  * is the input as half ([rows][n], gathered by er[i] / k when gather, or
  * [entries][n]), max_entries the most entries one expert can hold (the

@@ -32,11 +32,12 @@
  *      the one-row bits (the counts take 1, 2 and 4 weight rows a warp),
  *      with acc set too, and one row is within float rounding of a double
  *      reference on the dequantized weights; and Q4_K and Q6_K on 8-bit
- *      activations in blocks of 256 (cu_quant_q8k, cu_gemv_kq8) the same,
- *      the reference on the dequantized activations, and the quantizer's
- *      codes and scales those of the CPU's tn_quantize_q8k; the same GEMV
- *      over three weights in one launch (cu_gemv_kq8_segs) gives each
- *      output the bits of its own launch, and over Q4_K and Q6_K experts
+ *      activations in blocks of 32 (cu_quant_q8, cu_gemv_kq8) the same,
+ *      the reference on activations rounded here (round_q8), in each
+ *      form of cutting a step (cu_kq8_form), and the quantizer's bytes
+ *      those of round_rows; the same GEMV over three weights in one
+ *      launch (cu_gemv_kq8_segs) gives each output the bits of its own
+ *      launch, and over Q4_K and Q6_K experts
  *      (cu_moe_gemv_kq8, gathered and scattered entries) each entry the
  *      bits cu_gemv_kq8 gives its row on its expert;
  *   6. the K-quant GEMM on F16 tensor cores (cu_kq_gemm) over Q4_K, Q6_K,
@@ -81,7 +82,6 @@
 #if defined(DAVROS_HAS_CUDA)
 #include "backend/to_q8_0.h"
 #include "core/gguf_quant.h"
-#include "math/matmul_q4k.h"
 #include "math/rope.h"
 #include "math/simd_dispatch.h"
 #include "sampling/sampling.h"
@@ -177,23 +177,71 @@ static int gemv_rows(const void *w, const float *x_d, void *xq_d, float *out_d, 
     return cudaMemcpy(out, out_d, (size_t)rows * GD * 4, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
 }
 
+/* The reference for cu_quant_q8: 32 activations as codes q, their scale
+ * returned (amax / 127, round to nearest even). round_rows: rows x n of
+ * them as cu_quant_q8 lays them out, CU_Q8_BYTES(rows, n) at xq. */
+static float round_q8(const float *x, int8_t *q) {
+    float amax = 0;
+    for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(x[i]));
+    const float id = amax > 0 ? 127.0f / amax : 0.0f;
+    for (int i = 0; i < 32; i++) {
+        const int c = (int)nearbyintf(x[i] * id);
+        q[i] = (int8_t)(c > 127 ? 127 : c < -127 ? -127 : c);
+    }
+    return amax / 127.0f;
+}
+
+static void round_rows(const float *x, int rows, int n, int8_t *xq) {
+    const size_t blocks = (size_t)rows * (n / 32);
+    float *sc = (float *)(void *)(xq + blocks * 32);
+    int16_t *su = (int16_t *)(void *)(sc + blocks);
+    for (size_t b = 0; b < blocks; b++) {
+        int sum = 0;
+        sc[b] = round_q8(x + b * 32, xq + b * 32);
+        for (int i = 0; i < 32; i++) sum += xq[b * 32 + i];
+        su[b] = (int16_t)sum;
+    }
+}
+
+/* cu_quant_q8 against round_rows at widths that leave its last warp (8
+ * blocks) and its last thread block part-filled, and nothing written past
+ * the result. */
+static void quant_widths(void) {
+    static const int ns[] = { 32, 96, 576, 1536 }, rs[] = { 1, 3, 16 };
+    enum { NMAX = 1536, RMAX = 16, PAD = 64 };
+    const size_t cap = CU_Q8_BYTES(RMAX, NMAX) + PAD;
+    float *x = (float *)malloc((size_t)RMAX * NMAX * 4);
+    int8_t *ref = (int8_t *)malloc(cap), *got = (int8_t *)malloc(cap);
+    for (int i = 0; x && i < RMAX * NMAX; i++) x[i] = i / 32 % 5 == 4 ? 0.0f : frand() * (i % 7);
+    void *x_d = x ? dev_copy(x, (size_t)RMAX * NMAX * 4) : NULL, *xq_d = dev_copy(NULL, cap);
+    int ok = ref && got && x_d && xq_d, same = 0, total = 0;
+    for (size_t a = 0; ok && a < sizeof(ns) / sizeof(*ns); a++)
+        for (size_t b = 0; ok && b < sizeof(rs) / sizeof(*rs); b++, total++) {
+            memset(ref, 0x5a, cap);
+            ok = cudaMemcpy(xq_d, ref, cap, cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cu_quant_q8(NULL, (const float *)x_d, xq_d, ns[a], rs[b]) == 0 &&
+                 cudaMemcpy(got, xq_d, cap, cudaMemcpyDeviceToHost) == cudaSuccess;
+            round_rows(x, rs[b], ns[a], ref);
+            same += ok && memcmp(got, ref, cap) == 0;
+        }
+    printf("  cu_quant_q8 at 1 to 48 blocks a row: %d/%d shapes the reference's bytes\n", same,
+           total);
+    TEST_ASSERT(ok && same == total,
+                "cu_quant_q8: codes, scales and code sums of the reference, nothing past them");
+    cudaFree(x_d); cudaFree(xq_d);
+    free(x); free(ref); free(got);
+}
+
 /* The double reference of one row: dequantized weights times the row's
- * activations as cu_quant_q8 rounds them (amax / 127 per block). */
+ * activations as cu_quant_q8 rounds them. */
 static void gemv_ref(const int8_t *wq, const uint16_t *ws, const float *x, double *ref) {
     for (int j = 0; j < GD; j++) {
         double s = 0;
         for (int b = 0; b < GN / 32; b++) {
-            float amax = 0;
-            for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(x[b * 32 + i]));
-            float id = amax > 0 ? 127.0f / amax : 0.0f, dx = amax / 127.0f;
+            int8_t qx[32];
+            const float dx = round_q8(x + b * 32, qx);
             double t = 0;
-            for (int i = 0; i < 32; i++) {
-                float v = x[b * 32 + i] * id;
-                int qx = (int)nearbyintf(v);
-                if (qx > 127) qx = 127;
-                if (qx < -127) qx = -127;
-                t += (double)wq[(size_t)j * GN + b * 32 + i] * qx;
-            }
+            for (int i = 0; i < 32; i++) t += (double)wq[(size_t)j * GN + b * 32 + i] * qx[i];
             s += t * half_bits_to_float(ws[(size_t)j * (GN / 32) + b]) * dx;
         }
         ref[j] = s;
@@ -213,7 +261,7 @@ static void gemv_parts(void) {
     for (size_t i = 0; i < (size_t)GR * GN; i++) x[i] = frand() * (1.0f + (float)(i % 7));
     void *w_d = dev_copy(wh, wbytes);
     float *x_d = (float *)dev_copy(x, (size_t)GR * GN * 4), *out_d = (float *)dev_copy(NULL, (size_t)GR * GD * 4);
-    void *xq_d = dev_copy(NULL, (size_t)GR * GN + (size_t)GR * (GN / 32) * 4);
+    void *xq_d = dev_copy(NULL, CU_Q8_BYTES(GR, GN));
     TEST_ASSERT(w_d && x_d && out_d && xq_d, "GEMV buffers on the device");
     if (!w_d || !x_d || !out_d || !xq_d) goto done;
 
@@ -1071,64 +1119,77 @@ static void fgemv_type(int wt, const char *name, const float *x, const float *x_
     cudaFree(w_d);
 }
 
-/* Q4_K or Q6_K weights on 8-bit activations in blocks of 256 (cu_quant_q8k,
- * cu_gemv_kq8): the quantizer against the CPU's tn_quantize_q8k, one row
- * against a double reference on the dequantized weights and activations,
- * every row count against the one-row bits, and acc. */
-static void kq8_type(int wt, const char *name, const float *x, const float *x_d, float *out_d,
-                     float *wf, float *one, float *out) {
-    enum { NB = GN / 256 };
-    void *w_d = NULL, *xq_d = dev_copy(NULL, (size_t)GR * GN + (size_t)GR * NB * 4);
-    int8_t *xq = (int8_t *)malloc((size_t)GR * GN + (size_t)GR * NB * 4);
-    TnQ8KActBlock *cpu = (TnQ8KActBlock *)malloc((size_t)GR * NB * sizeof(TnQ8KActBlock));
+/* Fills a result buffer before the launch that is tested: a row's right
+ * bits are the same at every row count and in every form, so a row that
+ * launch leaves unwritten would pass on an earlier one's. The reference
+ * gets other bytes, or two unwritten rows would be equal. */
+enum { POISON_OUT = 0xff, POISON_REF = 0x7f };
+static int poison(float *p, int byte, size_t floats) {
+    return cudaMemset(p, byte, floats * sizeof(float)) == cudaSuccess;
+}
+
+/* Q4_K, Q5_K or Q6_K weights on 8-bit activations in blocks of 32
+ * (cu_quant_q8, cu_gemv_kq8): the quantizer against round_q8, one row
+ * against a double reference on the dequantized weights and round_q8's
+ * activations, every row count against the one-row bits, and acc. The
+ * weights are fw_make's blocks as [d][n], d * n = FD * GN; x is [GR][n]. */
+static void kq8_type(int wt, const char *name, int n, int d, const float *x, const float *x_d,
+                     float *out_d, float *wf, float *one, float *out) {
+    const int nb = n / 32;
+    const size_t xqb = CU_Q8_BYTES(GR, n);
+    void *w_d = NULL, *xq_d = dev_copy(NULL, xqb);
+    int8_t *xq = (int8_t *)malloc(xqb), *cpu = (int8_t *)malloc(xqb);
     int ok = xq_d && xq && cpu && fw_make(wt, &w_d, wf) == 0 &&
-             cu_quant_q8k(NULL, x_d, xq_d, GN, GR) == 0 &&
-             cudaMemcpy(xq, xq_d, (size_t)GR * GN + (size_t)GR * NB * 4,
-                        cudaMemcpyDeviceToHost) == cudaSuccess;
+             cu_quant_q8(NULL, x_d, xq_d, n, GR) == 0 &&
+             cudaMemcpy(xq, xq_d, xqb, cudaMemcpyDeviceToHost) == cudaSuccess;
     for (int k = 0; ok && k < GR; k++)
-        ok = cu_quant_q8k(NULL, x_d + (size_t)k * GN, xq_d, GN, 1) == 0 &&
-             cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, GN, FD, 1, 0) == 0 &&
-             cudaMemcpy(one + (size_t)k * FD, out_d, FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        ok = cu_quant_q8(NULL, x_d + (size_t)k * n, xq_d, n, 1) == 0 &&
+             cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, n, d, 1, 0, CU_KQ8_WIDE) == 0 &&
+             cudaMemcpy(one + (size_t)k * d, out_d, (size_t)d * 4, cudaMemcpyDeviceToHost) ==
+                 cudaSuccess;
     TEST_ASSERT(ok, "8-bit K-quant GEMV: weights, activations and the one-row baseline");
     if (!ok) { cudaFree(w_d); cudaFree(xq_d); free(xq); free(cpu); return; }
-    /* The codes and scales of the CPU's quantizer, so the integer dots are
-     * the CPU's. */
-    tn_quantize_q8k(cpu, x, GR * NB);
-    const float *xs = (const float *)(xq + (size_t)GR * GN);
-    int qsame = 1;
-    for (int b = 0; b < GR * NB; b++)
-        qsame = qsame && memcmp(xq + (size_t)b * 256, cpu[b].qs, 256) == 0 && xs[b] == cpu[b].d;
-    double worst = 0, ref[FD];
+    const float *xs = (const float *)(const void *)(cpu + (size_t)GR * n);
+    round_rows(x, GR, n, cpu);
+    const int qsame = memcmp(xq, cpu, xqb) == 0;
+    double worst = 0, ref[FD];   /* d <= FD */
     for (int k = 0; k < GR; k++) {
-        for (int j = 0; j < FD; j++) {
+        for (int j = 0; j < d; j++) {
             double s = 0;
-            for (int i = 0; i < GN; i++)
-                s += (double)wf[(size_t)j * GN + i] * xq[(size_t)k * GN + i] * xs[k * NB + i / 256];
+            for (int i = 0; i < n; i++)
+                s += (double)wf[(size_t)j * n + i] * cpu[(size_t)k * n + i] * xs[k * nb + i / 32];
             ref[j] = s;
         }
-        double e = rel_l2(one + (size_t)k * FD, ref, FD);
+        double e = rel_l2(one + (size_t)k * d, ref, d);
         if (e > worst) worst = e;
     }
-    int same = 0, total = 0;
-    for (int r = 1; r <= GR; r++) {
-        TEST_ASSERT(cu_quant_q8k(NULL, x_d, xq_d, GN, r) == 0 &&
-                    cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, GN, FD, r, 0) == 0 &&
-                    cudaMemcpy(out, out_d, (size_t)r * FD * 4, cudaMemcpyDeviceToHost) ==
+    int same = 0, total = 0, acc = 1;
+    for (int c = 0; c < CU_KQ8_FORMS * GR; c++) {
+        const int f = c / GR, r = c % GR + 1;
+        TEST_ASSERT(cu_quant_q8(NULL, x_d, xq_d, n, r) == 0 &&
+                    poison(out_d, POISON_OUT, (size_t)r * d) &&
+                    cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, n, d, r, 0, f) == 0 &&
+                    cudaMemcpy(out, out_d, (size_t)r * d * 4, cudaMemcpyDeviceToHost) ==
                         cudaSuccess,
                     "8-bit K-quant GEMV step");
         for (int k = 0; k < r; k++, total++)
-            same += memcmp(out + (size_t)k * FD, one + (size_t)k * FD, FD * 4) == 0;
+            same += memcmp(out + (size_t)k * d, one + (size_t)k * d, (size_t)d * 4) == 0;
     }
-    int acc = cudaMemcpy(out_d, one, (size_t)GR * FD * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-              cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, GN, FD, GR, 1) == 0 &&
-              cudaMemcpy(out, out_d, (size_t)GR * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-    for (size_t i = 0; acc && i < (size_t)GR * FD; i++) acc = out[i] == one[i] + one[i];
-    printf("  %s GEMV on 8-bit activations: codes %s the CPU's; one row vs the double reference "
-           "%.2e; 1..16 rows: %d/%d rows bit-identical to one row\n", name,
+    for (int f = 0; f < CU_KQ8_FORMS; f++) {
+        acc = acc &&
+              cudaMemcpy(out_d, one, (size_t)GR * d * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cu_gemv_kq8(NULL, w_d, wt, xq_d, out_d, n, d, GR, 1, f) == 0 &&
+              cudaMemcpy(out, out_d, (size_t)GR * d * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (size_t i = 0; acc && i < (size_t)GR * d; i++) acc = out[i] == one[i] + one[i];
+    }
+    printf("  %s GEMV on 8-bit activations, %d wide: codes %s round_q8's; one row vs the double "
+           "reference %.2e; 1..16 rows in each form: %d/%d rows bit-identical to one row\n",
+           name, n,
            qsame ? "equal" : "differ from", worst, same, total);
-    TEST_ASSERT(qsame, "cu_quant_q8k: the codes and scales of tn_quantize_q8k");
+    TEST_ASSERT(qsame, "cu_quant_q8: the codes and scales of the reference, one scale per 32");
     TEST_ASSERT(worst < 1e-5, "8-bit K-quant GEMV matches the double reference");
-    TEST_ASSERT(same == total, "8-bit K-quant GEMV: the one-row bits at every row count");
+    TEST_ASSERT(same == total,
+                "8-bit K-quant GEMV: the one-row bits at every row count in every form");
     TEST_ASSERT(acc, "8-bit K-quant GEMV adds into out (acc)");
     cudaFree(w_d); cudaFree(xq_d);
     free(xq); free(cpu);
@@ -1143,7 +1204,7 @@ static void moe_kq8_type(int wt, const char *name, float *wf, int n) {
     enum { QE = 5, QK = 3, QE_ROWS = GR * QK };
     const size_t bs = wt == CU_WT_Q4K ? 144 : wt == CU_WT_Q5K ? 176 : 212;
     const size_t one = (size_t)FD * n / 256 * bs;
-    const size_t stride = (one + 255) / 256 * 256, xqb = (size_t)QE_ROWS * (n + n / 256 * 4);
+    const size_t stride = (one + 255) / 256 * 256, xqb = CU_Q8_BYTES(QE_ROWS, n);
     unsigned char *w_d = (unsigned char *)dev_copy(NULL, stride * QE);
     float *x = (float *)malloc((size_t)QE_ROWS * n * 4), *x_d = NULL;
     float *a = (float *)malloc((size_t)QE_ROWS * FD * 4);
@@ -1154,10 +1215,16 @@ static void moe_kq8_type(int wt, const char *name, float *wf, int n) {
     int *pick_d = (int *)dev_copy(NULL, QE_ROWS * 4), *eid_d = (int *)dev_copy(NULL, QE_ROWS * 4);
     int *er_d = (int *)dev_copy(NULL, QE_ROWS * 4), *ofs_d = (int *)dev_copy(NULL, (QE + 1) * 4);
     int ok = w_d && x && a && b && o_d && ref_d && xq_d && pick_d && eid_d && er_d && ofs_d;
+    /* The first FD * n / 256 blocks of an [FD][GN] matrix: one piece, or on Q6_K the codes
+     * and, past all of that matrix's codes, the scales. */
+    const size_t nb = (size_t)FD * n / 256, codes = wt == CU_WT_Q6K ? nb * 192 : one;
     for (int e = 0; ok && e < QE; e++) {
-        void *we = NULL;
-        ok = fw_make(wt, &we, wf) == 0 &&
-             cudaMemcpy(w_d + e * stride, we, one, cudaMemcpyDeviceToDevice) == cudaSuccess;
+        unsigned char *we = NULL;
+        ok = fw_make(wt, (void **)&we, wf) == 0 &&
+             cudaMemcpy(w_d + e * stride, we, codes, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+             (codes == one ||
+              cudaMemcpy(w_d + e * stride + codes, we + (size_t)FD * GN / 256 * 192, one - codes,
+                         cudaMemcpyDeviceToDevice) == cudaSuccess);
         cudaFree(we);
     }
     for (int i = 0; ok && i < QE_ROWS * n; i++) x[i] = frand();
@@ -1165,7 +1232,8 @@ static void moe_kq8_type(int wt, const char *name, float *wf, int n) {
     ok = ok && x_d;
     TEST_ASSERT(ok, "8-bit expert GEMV: experts, activations and buffers");
     int same[2] = { 0, 0 }, total = 0;
-    for (int r = 1; ok && r <= GR; r++) {
+    for (int c = 0; ok && c < CU_KQ8_FORMS * GR; c++) {
+        const int f = c / GR, r = c % GR + 1;
         const int E = r * QK;
         int pick[QE_ROWS], eid[QE_ROWS], er[QE_ROWS];
         for (int i = 0; i < r; i++)   /* QK distinct experts, a row-dependent start and step */
@@ -1177,13 +1245,16 @@ static void moe_kq8_type(int wt, const char *name, float *wf, int n) {
         /* Gather from r rows, then scatter from E rows. */
         for (int sc = 0; ok && sc < 2; sc++) {
             const int nx = sc ? E : r;
-            ok = cu_quant_q8k(NULL, x_d, xq_d, n, nx) == 0 &&
+            ok = cu_quant_q8(NULL, x_d, xq_d, n, nx) == 0 &&
+                 poison(o_d, POISON_OUT, (size_t)E * FD) &&
                  cu_moe_gemv_kq8(NULL, w_d, stride, wt, xq_d, o_d, eid_d, ofs_d, er_d, n, FD,
-                                 QK, E, nx, !sc, sc) == 0 &&
+                                 QK, E, nx, !sc, sc, f) == 0 &&
                  cudaMemcpy(a, o_d, (size_t)E * FD * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
             int good = ok;
             for (int e = 0; ok && e < QE; e++) {
-                ok = cu_gemv_kq8(NULL, w_d + e * stride, wt, xq_d, ref_d, n, FD, nx, 0) == 0 &&
+                ok = poison(ref_d, POISON_REF, (size_t)nx * FD) &&
+                     cu_gemv_kq8(NULL, w_d + e * stride, wt, xq_d, ref_d, n, FD, nx, 0,
+                                 CU_KQ8_WIDE) == 0 &&
                      cudaMemcpy(b, ref_d, (size_t)nx * FD * 4, cudaMemcpyDeviceToHost) ==
                          cudaSuccess;
                 for (int i = 0; ok && i < E; i++) {
@@ -1200,8 +1271,10 @@ static void moe_kq8_type(int wt, const char *name, float *wf, int n) {
            "scatter %d/%d steps with cu_gemv_kq8's bits\n", name, QE, FD, n, QK, GR, same[0],
            total, same[1], total);
     TEST_ASSERT(ok, "8-bit expert GEMV steps");
-    TEST_ASSERT(same[0] == GR, "8-bit expert GEMV, gather: each entry has cu_gemv_kq8's bits");
-    TEST_ASSERT(same[1] == GR, "8-bit expert GEMV, scatter: each entry has cu_gemv_kq8's bits");
+    TEST_ASSERT(same[0] == GR * CU_KQ8_FORMS,
+                "8-bit expert GEMV, gather: each entry has cu_gemv_kq8's bits");
+    TEST_ASSERT(same[1] == GR * CU_KQ8_FORMS,
+                "8-bit expert GEMV, scatter: each entry has cu_gemv_kq8's bits");
     cudaFree(w_d); cudaFree(x_d); cudaFree(o_d); cudaFree(ref_d); cudaFree(xq_d);
     cudaFree(pick_d); cudaFree(eid_d); cudaFree(er_d); cudaFree(ofs_d);
     free(x); free(a); free(b);
@@ -1215,7 +1288,7 @@ static void kq8_segs(const float *x_d, float *wf) {
     const int wt[S] = { CU_WT_Q4K, CU_WT_Q6K, CU_WT_Q4K }, d[S] = { FD, FD - 64, 33 };
     void *w_d[S] = { NULL, NULL, NULL };
     float *o_d[S], *ref_d = (float *)dev_copy(NULL, (size_t)GR * FD * 4);
-    void *xq_d = dev_copy(NULL, (size_t)GR * GN + (size_t)GR * (GN / 256) * 4);
+    void *xq_d = dev_copy(NULL, CU_Q8_BYTES(GR, GN));
     float *a = (float *)malloc((size_t)GR * FD * 4), *b = (float *)malloc((size_t)GR * FD * 4);
     int ok = ref_d && xq_d && a && b;
     for (int s = 0; s < S; s++) {
@@ -1224,11 +1297,15 @@ static void kq8_segs(const float *x_d, float *wf) {
     }
     TEST_ASSERT(ok, "fused 8-bit K-quant GEMV: buffers and weights");
     int same = 0, total = 0;
-    for (int r = 1; ok && r <= GR; r++) {
-        ok = cu_quant_q8k(NULL, x_d, xq_d, GN, r) == 0 &&
-             cu_gemv_kq8_segs(NULL, (const void *const *)w_d, wt, xq_d, o_d, GN, d, S, r) == 0;
+    for (int c = 0; ok && c < CU_KQ8_FORMS * GR; c++) {
+        const int f = c / GR, r = c % GR + 1;
+        ok = cu_quant_q8(NULL, x_d, xq_d, GN, r) == 0;
+        for (int s = 0; s < S; s++) ok = ok && poison(o_d[s], POISON_OUT, (size_t)r * d[s]);
+        ok = ok &&
+             cu_gemv_kq8_segs(NULL, (const void *const *)w_d, wt, xq_d, o_d, GN, d, S, r, f) == 0;
         for (int s = 0; ok && s < S; s++) {
-            ok = cu_gemv_kq8(NULL, w_d[s], wt[s], xq_d, ref_d, GN, d[s], r, 0) == 0 &&
+            ok = poison(ref_d, POISON_REF, (size_t)r * d[s]) &&
+                 cu_gemv_kq8(NULL, w_d[s], wt[s], xq_d, ref_d, GN, d[s], r, 0, CU_KQ8_WIDE) == 0 &&
                  cudaMemcpy(a, o_d[s], (size_t)r * d[s] * 4, cudaMemcpyDeviceToHost) ==
                      cudaSuccess &&
                  cudaMemcpy(b, ref_d, (size_t)r * d[s] * 4, cudaMemcpyDeviceToHost) ==
@@ -1241,17 +1318,37 @@ static void kq8_segs(const float *x_d, float *wf) {
            "%d/%d outputs bit-identical to their own launches\n", d[0], d[1], d[2], GR, same,
            total);
     TEST_ASSERT(ok, "fused 8-bit K-quant GEMV steps");
-    TEST_ASSERT(same == S * GR, "fused 8-bit K-quant GEMV: each output, its own launch's bits");
+    TEST_ASSERT(same == S * GR * CU_KQ8_FORMS,
+                "fused 8-bit K-quant GEMV: each output, its own launch's bits");
     for (int s = 0; s < S; s++) { cudaFree(w_d[s]); cudaFree(o_d[s]); }
     cudaFree(ref_d); cudaFree(xq_d);
     free(a); free(b);
 }
 
+/* The form a device's K-quant GEMVs take, by its compute capability: narrow
+ * on 8.6, where it was measured faster, wide on every other; on HIP, whose
+ * major is a gfx generation, wide whatever it reads. */
+static void kq8_form_lookup(void) {
+    static const int cc[] = { 70, 75, 80, 86, 87, 89, 90, 100, 120 };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(cc) / sizeof(*cc); i++)
+        ok &= cu_kq8_form(cc[i]) ==
+              (CU_TENSOR_CORES && cc[i] == 86 ? CU_KQ8_NARROW : CU_KQ8_WIDE);
+    TEST_ASSERT(ok, "cu_kq8_form: narrow on compute 8.6 alone");
+    TEST_ASSERT(cu_kq8_rows(CU_KQ8_NARROW, 4096) == 8 && cu_kq8_rows(CU_KQ8_NARROW, 7936) == 8 &&
+                    cu_kq8_rows(CU_KQ8_NARROW, 8192) == CU_GEMV_MAX_ROWS &&
+                    cu_kq8_rows(CU_KQ8_WIDE, 4096) == CU_GEMV_MAX_ROWS,
+                "cu_kq8_rows: launches of 8 in the narrow form under 8192 columns alone");
+}
+
 static void fgemv_parts(void) {
-    float *wf = (float *)malloc((size_t)FD * GN * 4), *x = (float *)malloc((size_t)GR * GN * 4);
+    /* WN is 15 super-blocks: the 8-bit K-quant GEMV's second pass over a row, part-filled.
+     * VN, 67 of them, is past the width at which the narrow form launches 16 rows at once. */
+    enum { WN = 3 * GN, WD = FD / 3, VN = 67 * 256, VD = FD * GN / VN };
+    float *wf = (float *)malloc((size_t)FD * GN * 4), *x = (float *)malloc((size_t)GR * VN * 4);
     float *one = (float *)malloc((size_t)GR * FD * 4), *out = (float *)malloc((size_t)GR * FD * 4);
-    for (size_t i = 0; x && i < (size_t)GR * GN; i++) x[i] = frand() * (1.0f + (float)(i % 7));
-    float *x_d = x ? (float *)dev_copy(x, (size_t)GR * GN * 4) : NULL;
+    for (size_t i = 0; x && i < (size_t)GR * VN; i++) x[i] = frand() * (1.0f + (float)(i % 7));
+    float *x_d = x ? (float *)dev_copy(x, (size_t)GR * VN * 4) : NULL;
     float *out_d = (float *)dev_copy(NULL, (size_t)GR * FD * 4);
     int ok = wf && x && one && out && x_d && out_d;
     TEST_ASSERT(ok, "f32 GEMV buffers");
@@ -1263,20 +1360,26 @@ static void fgemv_parts(void) {
         fgemv_type(CU_WT_Q5K, "Q5_K", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q4_0, "Q4_0", x, x_d, out_d, wf, one, out);
         fgemv_type(CU_WT_Q5_0, "Q5_0", x, x_d, out_d, wf, one, out);
-        kq8_type(CU_WT_Q4K, "Q4_K", x, x_d, out_d, wf, one, out);
-        kq8_type(CU_WT_Q6K, "Q6_K", x, x_d, out_d, wf, one, out);
-        kq8_type(CU_WT_Q5K, "Q5_K", x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q4K, "Q4_K", GN, FD, x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q6K, "Q6_K", GN, FD, x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q5K, "Q5_K", GN, FD, x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q4K, "Q4_K", WN, WD, x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q6K, "Q6_K", WN, WD, x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q4K, "Q4_K", VN, VD, x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q5K, "Q5_K", VN, VD, x, x_d, out_d, wf, one, out);
+        kq8_type(CU_WT_Q6K, "Q6_K", VN, VD, x, x_d, out_d, wf, one, out);
         kq8_segs(x_d, wf);
         moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, GN);
         moe_kq8_type(CU_WT_Q6K, "Q6_K", wf, GN);
         moe_kq8_type(CU_WT_Q5K, "Q5_K", wf, GN);
         /* Rows of 1 to 4 super-blocks (an expert's down projection: 512 wide on Qwen4), which
-         * take several weight rows a warp (row 5-301). A prefix of a Q4_K or Q5_K matrix's
-         * blocks is a matrix of fewer columns. */
+         * take several weight rows a warp (row 5-301). */
         moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, 256);
         moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, 512);
         moe_kq8_type(CU_WT_Q5K, "Q5_K", wf, 768);
         moe_kq8_type(CU_WT_Q4K, "Q4_K", wf, 1024);
+        moe_kq8_type(CU_WT_Q6K, "Q6_K", wf, 512);
+        moe_kq8_type(CU_WT_Q6K, "Q6_K", wf, 768);
     }
     cudaFree(x_d); cudaFree(out_d);
     free(wf); free(x); free(one); free(out);
@@ -2193,8 +2296,10 @@ int main(void) {
     printf("  int8 tensor-core GEMV: %s\n", mma ? "available" : "unavailable");
     if (CU_TENSOR_CORES)
         TEST_ASSERT(major >= 8 || !mma, "a device below compute 8.0 never runs the int8 tensor-core GEMV");
+    tn_simd_init();   /* the host router, part 7c's reference, runs the dispatched kernels */
+    quant_widths();
     gemv_parts();
-    tn_simd_init();   /* tn_quantize_q8k, the reference of part 5's 8-bit K-quant GEMV */
+    kq8_form_lookup();
     fgemv_parts();
     kq_parts();
     moe_parts();

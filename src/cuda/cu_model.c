@@ -106,6 +106,7 @@ struct CuDev {
     int              q8_mma;         /* runs the int8 tensor-core GEMV (cu_gemv_q8_mma_usable) */
     int              kq_gemm;        /* runs cu_kq_gemm (cu_kq_gemm_usable) */
     int              kq_max;         /* most rows kq_rows gives it (kq_rows_limit), 0: none */
+    int              kq8_form;       /* how the 8-bit K-quant GEMVs cut a step (cu_kq8_form) */
     cudaStream_t     stream;
     cublasHandle_t   blas;
     void            *blas_ws;
@@ -309,6 +310,7 @@ CuDev *cu_dev_open(int index, char *err, size_t err_cap) {
     d->attn_rows = cu_attn_rows_setup(optin);
     d->q8_mma = cu_gemv_q8_mma_usable();
     d->kq_gemm = cu_kq_gemm_usable();
+    d->kq8_form = cu_kq8_form(d->cc);
     d->kq_max = d->kq_gemm ? kq_rows_limit() : 0;
     if (CU_TENSOR_CORES && d->attn_rows != (CU_ATTN_ROWS_HD64 | CU_ATTN_ROWS_HD128))
         fprintf(stderr, CU_TAG " %s: %d KiB of shared memory per block; prompts at head width %s run on the "
@@ -691,13 +693,12 @@ struct CuModel {
     float *x, *xb, *q, *k, *v, *att, *hb, *hb2, *logits, *attn_part;
     void *xh;                 /* F16 activations for cuBLAS [max_rows][widest input] */
     const float *xh_of;       /* the buffer xh holds, converted in this step; NULL: none */
-    void *xq;                 /* 8-bit activations (cu_quant_q8) [max_rows][widest], then scales */
+    void *xq;                 /* 8-bit activations (cu_quant_q8), CU_Q8_BYTES(max_rows, widest) */
     const float *xq_of;       /* the buffer xq holds; NULL: none */
     int q8_act;               /* integer GEMVs on 8-bit activations (default; tests turn it off) */
     void *wtmp;               /* F16 dequant scratch for a weight without a copy (NULL: none) */
     size_t wtmp_bytes;
     int xq_rows;              /* the rows xq holds (its scales follow them) */
-    int xq_k;                 /* xq holds cu_quant_q8k's 256-blocks, not cu_quant_q8's 32-blocks */
     /* cuBLASLt plans (lt_plans), one per shape of the weights that GEMM. */
     CuLtPlan *lt;
     int n_lt;
@@ -2924,7 +2925,7 @@ static int alloc_buffers(CuModel *m) {
     if ((size_t)m->ple_w > wide) wide = (size_t)m->ple_w;
     if (m->dfc.q && (size_t)m->dfc.n > wide) wide = (size_t)m->dfc.n;   /* a draft's fc input */
     m->xh = dev_take(m, R * wide * 2);
-    m->xq = dev_take(m, R * wide + R * (wide / 32) * 4);
+    m->xq = dev_take(m, CU_Q8_BYTES(R, wide));
     if (m->head) m->logits = (float *)dev_take(m, R * (size_t)m->cls_vn * 4 + R * 4);
     if (m->head) m->ids_d = (int *)(void *)(m->logits + R * (size_t)m->cls_vn);
     if (m->head) m->mask_d = (int *)dev_take(m, (size_t)(1 + CU_MASK_MAX) * 4);
@@ -3882,7 +3883,7 @@ static size_t part_layout(const Config *cfg, const TransformerWeights *w, const 
         if (fn > wide) wide = fn;
     }
     PIECE(R * wide * 2);
-    PIECE(R * wide + R * (wide / 32) * 4);
+    PIECE(CU_Q8_BYTES(R, wide));
     if (head) PIECE(R * (size_t)tv.vn * 4 + R * 4);   /* the logits, then the greedy ids */
     if (head) PIECE((size_t)(1 + CU_MASK_MAX) * 4);   /* the greedy rows' EOS masks */
     if (tr_wide > 0) PIECE(R * tr_wide * 4);
@@ -4061,11 +4062,11 @@ static int kq_rows(const CuModel *m, const CuW *wt) {
  * (no F16 copy and no wtmp room for it). */
 static int gemm_from(const CuModel *m, const CuW *wt) {
     if (!wt->h && !(m->wtmp && (size_t)wt->n * wt->d * 2 <= m->wtmp_bytes)) return INT_MAX;
-    /* Q8_0, Q4_0 and Q5_0 on 8-bit activations in blocks of 32, and Q4_K
-     * and Q6_K in blocks of 256, run integer dots, which beat cuBLAS and
-     * cu_kq_gemm through CU_GEMV_MAX_ROWS rows (K-quants on a T4 and an
-     * L4, Qwen2.5-7B Q4_K_M and Q6_K, SmolLM2-1.7B: 8 to 16 rows 0.37-0.95
-     * of cu_kq_gemm's time, 2026-12-09). */
+    /* Q8_0, Q4_0, Q5_0, Q4_K and Q6_K on 8-bit activations in blocks of 32
+     * run integer dots, which beat cuBLAS and cu_kq_gemm through
+     * CU_GEMV_MAX_ROWS rows (K-quants on a T4 and an L4, Qwen2.5-7B Q4_K_M
+     * and Q6_K, SmolLM2-1.7B: 8 to 16 rows 0.37-0.95 of cu_kq_gemm's time,
+     * 2026-12-09). */
     const int q8_dots = wt->wt == CU_WT_Q8_0 || wt->wt == CU_WT_Q4_0 || wt->wt == CU_WT_Q5_0 ||
                         wt->wt == CU_WT_Q4K || wt->wt == CU_WT_Q6K;
     if (q8_dots && m->q8_act && m->gemm_rows < CU_GEMV_MAX_ROWS + 1) return CU_GEMV_MAX_ROWS + 1;
@@ -4392,13 +4393,22 @@ static int mm_kind(const CuModel *m, const CuW *wt, int rows) {
     return MK_BLAS;
 }
 
+/* rows rows of x, n wide, as 8-bit activations in m->xq, for the integer
+ * GEMVs: quantized once per input buffer and row count. Blocks of 32 for
+ * every weight type: the CPU's K-quant paths take one scale per 256, which
+ * rounds a block with one large element more coarsely. */
+static void q8_input(CuModel *m, const float *x, int n, int rows) {
+    if (m->xq_of == x && m->xq_rows == rows) return;
+    CHK(cu_quant_q8((void *)m->dev->stream, x, m->xq, n, rows));
+    m->xq_of = x;
+    m->xq_rows = rows;
+}
+
 /* out (+)= W . x for rows rows, the kernel picked by that count: cuBLAS
  * over the F16 weights (converting x to F16 once per input buffer:
  * m->xh_of) from gemm_from's rows on, cu_kq_gemm through kq_rows, else
- * the GEMV over the stored weights; for Q8_0, Q4_0 and Q5_0 weights on
- * 8-bit activations in blocks of 32, and Q4_K and Q6_K on 8-bit blocks of
- * 256 (quantized once per input buffer, row count and form: m->xq_of,
- * xq_rows, xq_k), as the CPU's paths for those types. */
+ * the GEMV over the stored weights; for Q8_0, Q4_0, Q5_0, Q4_K and Q6_K
+ * weights on 8-bit activations (q8_input). */
 static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, int rows, int acc) {
     void *st = (void *)m->dev->stream;
     const int k = mm_kind(m, wt, rows);
@@ -4417,33 +4427,19 @@ static void mm_by_rows(CuModel *m, const CuW *wt, const float *x, float *out, in
         }
     }
     if (k == MK_Q8) {
-        if (m->xq_of != x || m->xq_rows != rows || m->xq_k) {
-            CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
-            m->xq_of = x;
-            m->xq_rows = rows;
-            m->xq_k = 0;
-        }
+        q8_input(m, x, wt->n, rows);
         CHK(cu_gemv_q8(st, wt->q, m->xq, out, wt->n, wt->d, rows, acc, m->dev->q8_mma));
         return;
     }
     if (k == MK_Q4_0) {
-        if (m->xq_of != x || m->xq_rows != rows || m->xq_k) {
-            CHK(cu_quant_q8(st, x, m->xq, wt->n, rows));
-            m->xq_of = x;
-            m->xq_rows = rows;
-            m->xq_k = 0;
-        }
+        q8_input(m, x, wt->n, rows);
         CHK(cu_gemv_q4_0(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
         return;
     }
     if (k == MK_KQ8) {
-        if (m->xq_of != x || m->xq_rows != rows || !m->xq_k) {
-            CHK(cu_quant_q8k(st, x, m->xq, wt->n, rows));
-            m->xq_of = x;
-            m->xq_rows = rows;
-            m->xq_k = 1;
-        }
-        CHK(cu_gemv_kq8(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc));
+        q8_input(m, x, wt->n, rows);
+        CHK(cu_gemv_kq8(st, wt->q, wt->wt, m->xq, out, wt->n, wt->d, rows, acc,
+                        m->dev->kq8_form));
         return;
     }
     if (k == MK_GEMV) {
@@ -4543,19 +4539,11 @@ static int qkv_segs(CuModel *m, const CuLayer *y, int n) {
         if (!on_kq8(m, ws[i], n)) return 0;
     void *st = (void *)m->dev->stream;
     const float *x = m->xb;
-    if (m->xq_of != x || m->xq_rows != n || !m->xq_k) {
-        CHK(cu_quant_q8k(st, x, m->xq, y->wq.n, n));
-        m->xq_of = x;
-        m->xq_rows = n;
-        m->xq_k = 1;
-    }
+    q8_input(m, x, y->wq.n, n);
     const void *w[3] = { y->wq.q, y->wk.q, y->wv.q };
     const int wt[3] = { y->wq.wt, y->wk.wt, y->wv.wt }, d[3] = { y->wq.d, y->wk.d, y->wv.d };
     float *out[3] = { m->q35 ? m->qg : m->q, m->k, m->v };
-    const int rc = cu_gemv_kq8_segs(st, w, wt, m->xq, out, y->wq.n, d, 3, n);
-    CHK(rc < 0 ? -1 : 0);
-    for (int i = 0; rc == 1 && i < 3; i++)   /* a tuning the fused launch does not run */
-        CHK(cu_gemv_kq8(st, w[i], wt[i], m->xq, out[i], y->wq.n, d[i], n, 0));
+    CHK(cu_gemv_kq8_segs(st, w, wt, m->xq, out, y->wq.n, d, 3, n, m->dev->kq8_form));
     return 1;
 }
 
@@ -5299,20 +5287,15 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
         CHK(cu_moe_gemm(st, ex->e2, ex->s2, ex->t2, u, y, o, er, eh, dim, ne, k, rows, 0, 1));
     } else {
         /* K-quant experts on 8-bit activations, as mm()'s cu_gemv_kq8: the
-         * rows of xb (quantized once a buffer, m->xq_of), and down's input
-         * into u's buffer, which act_mul is done with. */
+         * rows of xb (q8_input), and down's input into u's buffer, which
+         * act_mul is done with. */
         const int q13 = m->q8_act && expert_kq(ex->t13), q2 = m->q8_act && expert_kq(ex->t2);
-        if (q13 && (m->xq_of != xb || m->xq_rows != rows || !m->xq_k)) {
-            CHK(cu_quant_q8k(st, xb, m->xq, dim, rows));
-            m->xq_of = xb;
-            m->xq_rows = rows;
-            m->xq_k = 1;
-        }
         if (q13) {
+            q8_input(m, xb, dim, rows);
             CHK(cu_moe_gemv_kq8(st, ex->e1, ex->s13, ex->t13, m->xq, g, eid, o, er, dim, eh, k, E,
-                                rows, 1, 0));
+                                rows, 1, 0, m->dev->kq8_form));
             CHK(cu_moe_gemv_kq8(st, ex->e3, ex->s13, ex->t13, m->xq, u, eid, o, er, dim, eh, k, E,
-                                rows, 1, 0));
+                                rows, 1, 0, m->dev->kq8_form));
         } else {
             CHK(cu_moe_gemv(st, ex->e1, ex->s13, ex->t13, xb, g, o, er, dim, eh, ne, k, E, 1, 0));
             CHK(cu_moe_gemv(st, ex->e3, ex->s13, ex->t13, xb, u, o, er, dim, eh, ne, k, E, 1, 0));
@@ -5320,9 +5303,9 @@ static void moe_rows(CuModel *m, const CuExperts *ex, int r0, int rows, int gemm
         moe_gate_bias(m, ex, g, u, eid, er, E);
         CHK(cu_act_mul(st, g, u, (size_t)E * eh, m->cfg->act_type));
         if (q2) {
-            CHK(cu_quant_q8k(st, g, u, eh, E));
+            CHK(cu_quant_q8(st, g, u, eh, E));
             CHK(cu_moe_gemv_kq8(st, ex->e2, ex->s2, ex->t2, u, y, eid, o, er, eh, dim, k, E, E, 0,
-                                1));
+                                1, m->dev->kq8_form));
         } else {
             CHK(cu_moe_gemv(st, ex->e2, ex->s2, ex->t2, g, y, o, er, eh, dim, ne, k, E, 0, 1));
         }

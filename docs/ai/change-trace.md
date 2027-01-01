@@ -4,6 +4,47 @@
 > Update after each meaningful sub-step. Last updated: 2027-01-01. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2027-01-01: CUDA's K-quant GEMVs win back the speed of row 5-365
+
+- One activation scale per 32 values cost Qwen3-4B Q4_K_M 4.4% of its decode speed at 4 requests on
+  an A10G, and 8.6% of a 16-row step's GPU time. The same bits now take less time.
+- `cu_quant_q8()` puts four lanes on a 32-block, so a warp's loads are contiguous, and writes each
+  block's code sum (int16) after the scales; the Q4_K and Q5_K min term reads it. `CU_Q8_BYTES()`
+  is the layout's size, and the part's sizing counts it. Q6_K loads its four code groups one at a
+  time, and weight scales are converted to float once a weight row.
+- `cu_kq8_form()` picks how a step is cut, by the device's compute capability: on 8.6, 1 weight row
+  a warp at 3 to 8 rows and launches of at most 8, but of 16 on inputs of 8192 columns or more (down
+  projections; `cu_kq8_rows()`); on every other device, and on HIP, 2 weight rows and launches of up
+  to 16. With the A10G's form a T4 takes up to 36% more GPU time a step, and an L4 up to 11%. A
+  capability that nobody measured keeps the default, with which a card like the A10G takes about 6%
+  more at 16 rows than before row 5-365. `DAVROS_CU_KQ8_WR` is gone.
+- Tests: `tests/test_cu_ops.c` runs both forms on any device and the quantizer at widths that leave
+  its last warp part-filled; `moe_device()` bounds the 8-bit rows' KL from the F32 ones.
+
+### 2027-01-01: CUDA's K-quant decode rounds activations per 32 values (row 5-365)
+
+- The integer GEMVs of Q4_K, Q5_K and Q6_K weights read activations with one scale per 256 values,
+  as the CPU's K-quant dots do. A block with one large value was rounded coarsely as a whole:
+  decode's mean KL from the same weights in F16 was 1.8 to 5.9 times llama.cpp's on the same card.
+- `gemv_kq8_body()` (`src/cuda/cu_kernels.cu`; the dense, fused Q/K/V, and expert kernels) now takes
+  `cu_quant_q8()`'s codes, one scale per 32, as the Q8_0, Q4_0 and Q5_0 kernels do. A lane's quarter
+  of a super-block holds two 32-blocks of a Q4_K or Q5_K row and half of each of four of a Q6_K row
+  (`kq_quarter_add()`). `cu_quant_q8k()` and `CuModel.xq_k` are gone; `q8_input()` rounds an input
+  once for every weight that reads it.
+- KL, one-row steps, 40 chunks of 512, A10G, before, after, and llama.cpp: Qwen3-Coder-30B-A3B
+  Q4_K_M 0.0067, 0.0038, 0.0037; Qwen3-4B Q4_K_M 0.0035, 0.0013, 0.0008; SmolLM2-1.7B Q4_K_M
+  0.0088, 0.0015, 0.0015, and Q6_K 0.0086, 0.0015, 0.0015.
+- Prompt rows change only where they ran on these kernels before: on a card where the head or a
+  dense weight has no F16 copy and no room for one, in parts of at most 16 rows a step, and for
+  routed experts where `cu_moe_gemm()` does not take them (a part of fewer rows a step than
+  `moe_gemm_from()`, 65 on Qwen3-Coder, or a card below compute 7.5).
+- HIP builds the same sources, so its dense K-quant weights take the new rounding too (by reading;
+  not run on an AMD GPU). It refuses routed experts.
+- The CPU keeps one scale per 256, and so does `cu_hotexp.cu`, which reproduces the CPU's experts.
+- Tests: `tests/test_cu_ops.c` rounds its reference per 32 itself and adds rows of 15 super-blocks
+  (a second pass) and narrow Q6_K experts; part 8 of `tests/test_cu_model.c` rounds its CPU pass
+  per 32.
+
 ### 2026-12-31: on CUDA the prompt cache keeps prompt rows only (rows 3-164, 3-172)
 
 - A CUDA part runs a row that wants logits (a decode row, a prompt's last row) on other kernels than

@@ -25,9 +25,9 @@
  *      them): the bits of the one-part model;
  *   7. the step's completion goes to the host as a bounded wait
  *      (DvHost.wait_offload), which the host runs off the device thread;
- *   8. Q8_0, Q4_K and Q6_K on 8-bit activations (the default for GEMV
- *      steps): no further from the F32 reference than the CPU's own 8-bit
- *      paths;
+ *   8. Q8_0, Q4_K and Q6_K on 8-bit activations, one scale per 32 (the
+ *      default for GEMV steps): within twice the distance from the F32
+ *      reference that the same rounding gives the CPU's F32 kernels;
  *   9. batch invariance as far as cu_model_same_kernel_rows says (16
  *      rows on the 8-bit integer GEMVs, 8 on F16, 7 where cuBLAS takes
  *      8): a row's logits in S-row steps have the bits of its logits in
@@ -614,40 +614,6 @@ static const TransformerWeights *cpu_weights_host_experts(LoadedModel *M) {
         RH.expert_w2_quant_type = w->expert_w2_quant_type;
     }
     return &RH;
-}
-
-/* cpu_weights' set with the Q4_K and Q6_K projections kept as the model's
- * own, which the CPU runs as integer dots on 8-bit activations in blocks of
- * 256 (the GPU's cu_quant_q8k codes): part 8's 8-bit arm. */
-static const TransformerWeights *cpu_weights_q8(LoadedModel *M) {
-    static TransformerWeights R8;
-    static int built;
-    const TransformerWeights *w = &M->weights, *r = cpu_weights(M);
-    if (r == w || built) return r == w ? w : &R8;
-    built = 1;
-    R8 = *r;
-    const int L = M->config.n_layers;
-    tn_i8 **const ws[7] = { w->wq, w->wk, w->wv, w->wo, w->w1, w->w2, w->w3 };
-    int *const wt[7] = { w->wq_type, w->wk_type, w->wv_type, w->wo_type, w->w1_type, w->w2_type,
-                         w->w3_type };
-    tn_i8 ***fs[7] = { &R8.wq, &R8.wk, &R8.wv, &R8.wo, &R8.w1, &R8.w2, &R8.w3 };
-    int **ts[7] = { &R8.wq_type, &R8.wk_type, &R8.wv_type, &R8.wo_type, &R8.w1_type, &R8.w2_type,
-                    &R8.w3_type };
-    for (int i = 0; i < 7; i++) {
-        tn_i8 **f = (tn_i8 **)malloc((size_t)L * sizeof(tn_i8 *));
-        int *t = (int *)malloc((size_t)L * sizeof(int));
-        TEST_ASSERT(f && t, "the 8-bit CPU reference weights");
-        if (!f || !t) { free(f); free(t); continue; }
-        for (int l = 0; l < L; l++) {
-            const int kq = wt[i][l] == WEIGHT_TYPE_Q4K || wt[i][l] == WEIGHT_TYPE_Q4K_X8 ||
-                           wt[i][l] == WEIGHT_TYPE_Q6K;
-            f[l] = kq ? ws[i][l] : (*fs[i])[l];
-            t[l] = kq ? wt[i][l] : (*ts[i])[l];
-        }
-        *fs[i] = f;
-        *ts[i] = t;
-    }
-    return &R8;
 }
 
 /* Whether the device has room for another copy of gm's weights (parts 6,
@@ -1417,12 +1383,30 @@ static double kl_div(const float *p, const float *q, int n) {
     return s;
 }
 
+/* A tn_imatrix_hook that rounds a projection's input in place as the GPU
+ * does: 8-bit codes, one scale per 32. The rows belong to the pass's
+ * scratch, which the caller owns, so writing through the const is allowed;
+ * an input that two projections share rounds to itself the second time.
+ * Routed experts would escape it (the hook sees their inputs after the
+ * dots), but a MoE file does not reach part 8. */
+static void round_input(const tn_i8 *w, const float *x, int n, int n_tokens) {
+    float *v = (float *)(uintptr_t)x;
+    (void)w;
+    for (float *e = v + (size_t)n * n_tokens; v < e; v += 32) {
+        float amax = 0;
+        for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(v[i]));
+        for (int i = 0; amax > 0 && i < 32; i++)
+            v[i] = nearbyintf(v[i] * (127.0f / amax)) * (amax / 127.0f);
+    }
+}
+
 /* Part 8: 8-bit activations, as test_vk_model part 7. Rounding
  * activations to 8 bits moves logits by a few percent, and the rounding
- * of one element flips with the last bit of its input, so the GPU and the
- * CPU's 8-bit path drift apart; both are scored against the CPU's F32
- * activations instead: the GPU's mean KL divergence must be within twice
- * the CPU's, and most argmaxes the same. */
+ * of one element flips with the last bit of its input, so the GPU and a
+ * CPU pass with the same rounding (round_input; the CPU's own K-quant
+ * paths take a scale per 256) drift apart; both are scored against the
+ * CPU's F32 activations instead: the GPU's mean KL divergence must be
+ * within twice the CPU's, and most argmaxes the same. */
 static void q8_activations(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *seq) {
     char err[256] = "";
     int V = M->config.vocab_size;
@@ -1435,16 +1419,23 @@ static void q8_activations(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *
     for (int p = 0; p < 24; p++) memcpy(ref + (size_t)p * V, cpu_step(M, tp, seq[p], p), (size_t)V * sizeof(float));
     double kl_cpu = 0, kl_gpu = 0;
     int agree_cpu = 0, agree_gpu = 0;
-    tn_q8_0_f32_activations = 0;
+    SpecBatchScratch sb;
+    memset(&sb, 0, sizeof(sb));
+    int ok = spec_batch_scratch_alloc(&sb, &M->config, 1) == TN_OK;
+    tn_q8_0_f32_activations = 0;   /* a Q8_0 head, which the hook does not see */
+    tn_imatrix_hook = round_input;
     M->state->current_pos = 0;
-    for (int p = 0; p < 24; p++) {
-        const float *c = transformer_forward(seq[p], p, &M->config, cpu_weights_q8(M), M->state,
-                                             &M->moe_config, tp);
+    for (int p = 0; ok && p < 24; p++) {
+        ok = transformer_forward_multi(&seq[p], &p, &M->state, 1, &M->config, cpu_weights(M), &sb,
+                                       &M->moe_config, tp, gl) == TN_OK;
         cpu_kv_to_f16(M->state, &M->config, p);
-        kl_cpu += kl_div(ref + (size_t)p * V, c, V) / 24;
-        agree_cpu += argmax(c, V) == argmax(ref + (size_t)p * V, V);
+        kl_cpu += kl_div(ref + (size_t)p * V, gl, V) / 24;
+        agree_cpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
     }
+    tn_imatrix_hook = NULL;
     tn_q8_0_f32_activations = 1;
+    spec_batch_scratch_free(&sb);
+    TEST_ASSERT(ok, "the CPU pass on rounded activations");
     for (int p = 0; p < 24; p++) {
         int slot = 0;
         unsigned char want = 1;
@@ -1452,9 +1443,15 @@ static void q8_activations(CuDev *d, LoadedModel *M, ThreadPool *tp, const int *
         kl_gpu += kl_div(ref + (size_t)p * V, gl, V) / 24;
         agree_gpu += argmax(gl, V) == argmax(ref + (size_t)p * V, V);
     }
-    printf("  8-bit activations vs F32: GPU mean KL %.2e nats, argmax %d/24; CPU 8-bit %.2e, %d/24\n", kl_gpu,
-           agree_gpu, kl_cpu, agree_cpu);
-    TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4, "8-bit activations: GPU within 2x the CPU 8-bit path's KL divergence");
+    printf("  8-bit activations vs F32: GPU mean KL %.2e nats, argmax %d/24; the CPU with the same "
+           "rounding %.2e, %d/24\n", kl_gpu, agree_gpu, kl_cpu, agree_cpu);
+    if (M->config.ple_dim > 0)
+        /* The embeddings' projections read the residual itself, which round_input then
+         * rounds and the GPU does not. */
+        printf("  (per-layer embeddings) the bound on the GPU's KL divergence skipped\n");
+    else
+        TEST_ASSERT(kl_gpu <= 2 * kl_cpu + 1e-4,
+                    "8-bit activations: GPU within 2x the KL divergence of the CPU so rounded");
     TEST_ASSERT(agree_gpu >= 18, "8-bit activations: GPU argmax matches F32 at 18 of 24 positions or more");
     free(ref); free(gl);
     cu_model_free(g);
@@ -3853,11 +3850,17 @@ static void moe_device(CuDev *d, LoadedModel *M, ThreadPool *tp) {
         TEST_ASSERT(exact == S * P, "MoE on the device: S-row and 1-row steps give the same bits");
         /* The last 1-row step of each pass: the 8-bit pass must run its own
          * kernels, not the F32 pass's recorded graphs. */
-        if (q8)
+        if (q8) {
             TEST_ASSERT(memcmp(one, f32, (size_t)V * sizeof(float)) != 0,
                         "MoE on the device: the 8-bit pass runs 8-bit kernels");
-        else
+            /* Rows that agree with each other can all be wrong (a stale m->xq): about 12 nats
+             * then, 0.001 for the rounding alone. */
+            const double kl = kl_div(f32, one, V);
+            printf("  MoE on the device, 8-bit activations vs F32: KL %.2e nats\n", kl);
+            TEST_ASSERT(kl < 0.1, "MoE on the device: the 8-bit pass stays near the F32 one");
+        } else {
             memcpy(f32, one, (size_t)V * sizeof(float));
+        }
     }
     cu_model_set_q8_activations(p, 0);
     /* A 24-row prompt step takes the experts on tensor cores (cu_moe_gemm)
