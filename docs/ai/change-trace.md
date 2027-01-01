@@ -4,6 +4,29 @@
 > Update after each meaningful sub-step. Last updated: 2027-01-01. Entries before 2026-11-08 use
 > the Project Zero names.
 
+### 2027-01-01: the hang watchdog reads the engine's mail before it reports
+
+- `check_hang()` (`src/engine/engine.c`) reported a hang as soon as the clock was past
+  `--step-timeout`. An engine that had been away meanwhile (`sync_started()` under
+  `--isolate-engine` waits up to 2 s) then reported work that had ended: the DONE, or the fence
+  waiter's report, was in its mailbox. Three simulation seeds under `DST_LINK=1` meet it; GitHub's
+  1000-seed run reaches the first, a 50-seed run none.
+- Before a report the engine now looks twice: it parks for 5 ms, then reads as many messages as were
+  queued at that moment. The first look makes room in a full mailbox, so a refused DONE gets in for
+  the second. Later mail is not waited for, so traffic cannot hide a hang. A hang is reported 10 ms
+  later than before, plus the time to read that mail.
+- `adopt_submitted_step()`: a GPU stage whose limit had passed when the engine read its DONE gets a
+  limit from that read. If that stage hangs, it is reported one `--step-timeout` after the read, which
+  is up to twice the limit after the submit when the engine was away that long.
+- `on_fence_done()`: a fence waiter that gave up after a whole `--step-timeout` is the hang itself.
+  Without this, reading its report would have hidden the hang.
+- Not changed: an `ENGINE_SYNCED` the engine's mailbox refuses still costs it 2 s (row 3-188).
+- Tests: `tests/dst/engine.c` replays the three seeds in every sweep and ends with 17 one-request
+  cases (WATCH_CASES) over 4 seeds and 3 shapes: work that ended with its news unread or refused, and
+  work that hangs, also under traffic, for an exclusive job, a CPU step, and a GPU stage; and a long
+  job that reports its progress, which now catches planted bug 13 (the sweep's jobs are done before
+  the engine looks).
+
 ### 2027-01-01: CUDA's K-quant GEMVs win back the speed of row 5-365
 
 - One activation scale per 32 values cost Qwen3-4B Q4_K_M 4.4% of its decode speed at 4 requests on

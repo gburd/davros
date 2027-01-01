@@ -119,6 +119,9 @@ typedef struct EngineState {
     unsigned      pred_steps;      /* steps toward the auto prediction line (auto_mode) */
     double        pred_secs;       /* their seconds */
     int           hang_reported;
+    int64_t       hang_due;        /* the hang deadline found past (check_hang), or 0 */
+    int           hang_looks;      /* looks for its end taken since */
+    size_t        hang_mail;       /* messages of the last look still to read */
     unsigned      bug_flip[4];     /* decision_site alternation (simulation only) */
     int           grant_skipped;   /* a decision site deferred grant(): retry at once */
     EngineJob    *admitting;       /* taken from sh->inbox, not yet admitted (drain_inbox) */
@@ -144,7 +147,7 @@ typedef struct EngineState {
     int           fence_group;     /* the group whose stage it is */
     int           fence_dev;       /* the device that began it */
     uint64_t      fence_tag;       /* that device job's tag (EngineFenceMsg.tag) */
-    int64_t       fence_since;     /* that job's submit time (hang watchdog) */
+    int64_t       fence_since;     /* that job's submit, or a late read of its DONE (watchdog) */
     xtc_pid_t     waiter;          /* fence waiter proc (this incarnation's), or none */
     uint64_t      fence_waits;     /* GPU steps whose completion came through a fence */
     /* Device idle with work waiting (davros_device_idle_with_work_*): set
@@ -776,7 +779,12 @@ static int adopt_submitted_step(Engine *e, int d) {
     e->fence_group = cs->g;
     e->fence_dev = d;
     e->fence_tag = e->dev[d].tag;
-    e->fence_since = e->dev[d].since ? e->dev[d].since : xtc_clock_mono();
+    /* Timed from the job's submit.  A limit that has passed already says
+     * only that this engine read the DONE late: nobody has waited for the
+     * stage yet, so it gets a limit from now.  A stage that hangs is then
+     * reported one limit after this read, not after the submit. */
+    const int64_t now = xtc_clock_mono(), limit = (int64_t)e->sh->step_timeout_s * 1000000000LL;
+    e->fence_since = e->dev[d].since && now < e->dev[d].since + limit ? e->dev[d].since : now;
     cs->fence = (DvFence)DV_FENCE_NONE;
     cs->in_flight = 0;
     CRIT_END();
@@ -1153,6 +1161,8 @@ static void device_lost(Engine *e) {
 
 static void on_fence_done(Engine *e, int rc);
 static int64_t oldest_device_work(const Engine *e);
+static int64_t hang_deadline(const Engine *e);
+static void report_hang(Engine *e, int64_t deadline, int64_t now);
 
 static void on_device_done(Engine *e, int d) {
     int kind = e->dev[d].kind, g = e->dev[d].group;
@@ -1221,12 +1231,16 @@ static void on_device_done(Engine *e, int d) {
     publish(e);
 }
 
-/* The waiter saw the stage's fence signal (or time out: rc AGAIN, which the
- * hang watchdog then reports): the group's next device job collects it. */
+/* The waiter saw the stage's fence signal, or gave up on it after a whole
+ * --step-timeout, which is reported here as a hang: the group's next device
+ * job collects the stage. */
 static void on_fence_done(Engine *e, int rc) {
     if (rc != XTC_OK)
         DLOG_ERROR("[engine] waiting for the GPU fence failed ({}); collecting anyway", rc);
     int64_t now = xtc_clock_mono();
+    /* The waiter gave the stage a whole --step-timeout: no end, a hang. */
+    const int64_t due = hang_deadline(e);
+    if (xtc_err_is_timeout(rc) && due && now >= due) report_hang(e, due, now);
     if (g_ft.on > 0 && g_ft.t_waiter_woke && g_ft.t_engine_got_done) {
         g_ft.sum[0] += g_ft.t_waiter_woke - g_ft.t_engine_got_done;
         g_ft.sum[1] += now - g_ft.t_waiter_woke;
@@ -1507,14 +1521,44 @@ static int64_t hang_deadline(const Engine *e) {
     return first + (int64_t)e->sh->step_timeout_s * 1000000000LL;
 }
 
-static void check_hang(Engine *e) {
-    int64_t d = hang_deadline(e), now = xtc_clock_mono();
-    if (!d || now < d) return;
+static void report_hang(Engine *e, int64_t deadline, int64_t now) {
     e->hang_reported = 1;
     atomic_store(&e->sh->hung, 1);
-    int64_t ran = now - oldest_device_work(e);
+    const int64_t ran = now - deadline + (int64_t)e->sh->step_timeout_s * 1000000000LL;
     if (e->sh->on_hang) e->sh->on_hang(e->sh, ran);
     else engine_default_on_hang(e->sh, ran);
+}
+
+/* Work past its deadline may have ended with the news of it unread, when
+ * this engine was away (sync_started, a long mailbox).  So before a report
+ * the engine looks twice: it parks for HANG_LOOK_NS, then reads the mail
+ * queued at that moment.  The first look makes room in a full mailbox, and
+ * a sender it had refused gets in before the second.  Mail that comes later
+ * is not waited for, so traffic cannot hide a hang. */
+#define HANG_LOOKS   2
+#define HANG_LOOK_NS (5LL * 1000 * 1000)
+
+/* Called once per pass of the main loop; took: its receive got a message. */
+static void check_hang(Engine *e, int took) {
+    const int64_t d = hang_deadline(e), now = xtc_clock_mono();
+    if (!d || now < d) { e->hang_due = 0; return; }
+    if (e->hang_due != d) {
+        e->hang_due = d;
+        e->hang_looks = 0;
+        e->hang_mail = 0;
+    } else if (e->hang_mail) {
+        e->hang_mail = took ? e->hang_mail - 1 : 0;
+    }
+    if (e->hang_mail) return;
+    if (e->hang_looks < HANG_LOOKS) {
+        e->hang_looks++;
+        (void)xtc_proc_sleep(HANG_LOOK_NS);
+        xtc_mailbox_stats_t mb = XTC_MAILBOX_STATS_INIT;
+        (void)xtc_proc_mailbox_stats(xtc_self(), &mb);
+        e->hang_mail = mb.depth + mb.saved;
+        return;   /* the deadline is asked for again: progress may have moved it */
+    }
+    report_hang(e, d, now);
 }
 
 /* ── Restart (P3) ─────────────────────────────────────────────────────── */
@@ -1553,6 +1597,7 @@ static void begin_recovery(Engine *e) {
     DLOG_WARN("[engine] restarted (incarnation {}): {} running request{} failed, {} queued kept",
               e->incarnation, running, running == 1 ? "" : "s", queued);
     e->recovering = 1;             /* nothing new goes to a device until all are idle */
+    e->hang_due = 0;               /* its count was of the dead engine's mail */
     /* A device whose job finished while the predecessor died: its DONE
      * went to the dead engine. A core job may have left a GPU stage in
      * flight: adopt it here (the device thread is done with the job, so
@@ -1906,7 +1951,7 @@ void engine_main(void *arg) {
             drain_loaded(e);
         }
         if (e->recovering && dev_idle(sh)) finish_recovery(e);
-        check_hang(e);
+        check_hang(e, rc == XTC_OK);
         if (d && xtc_clock_mono() >= d) expire_queue(e);
     }
     if (!xtc_pid_is_none(e->waiter)) {

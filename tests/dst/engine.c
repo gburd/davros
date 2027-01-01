@@ -60,7 +60,10 @@
  *      piece of an exclusive job takes 300 ms of virtual time and reports
  *      progress (engine_job_progress, as generate_ex does after a forward
  *      pass), so a 30-piece job runs 9 s while each step stays under the
- *      limit. Planted bug 13 (the watchdog times the whole job) breaks it.
+ *      limit. What the watchdog makes of work that ended while the engine
+ *      was away, of work that hangs, and of a long job that reports its
+ *      progress (planted bug 13 times the whole job), has runs of its own
+ *      (WATCH_CASES): here a job's DONE is out as soon as it has run.
  *   I11 a paged run with --admission reserve preempted no job (the paged
  *      runs, below).
  *
@@ -196,6 +199,8 @@ static int run_par_probe(int n, char *why, size_t cap) {
 extern atomic_int fake_core_violations, fake_core_early_fences;   /* tests/dst/fake_core.c */
 extern long long fake_core_fences;
 extern int fake_core_fence_on, fake_core_wait_fn, fake_core_loads;
+extern int64_t fake_core_fence_ns;
+extern void (*fake_core_on_pass)(void);
 extern long long fake_core_wait_slices, fake_core_fetches, fake_core_read_waits;
 void fake_core_bind(BatchCore *bc, DeviceWorker *const *dev);   /* tests/dst/fake_core.c */
 
@@ -205,6 +210,29 @@ static int g_dev_submitted;
 static atomic_int g_dev_completed;
 
 static uint64_t g_seed;   /* the run's, for a failure from inside it */
+
+/* A run of one request under step_timeout_s 1 (WATCH_CASES), about its
+ * first device job, or the first that leaves a GPU stage in flight when
+ * stage_ns is set. */
+typedef struct {
+    const char *what;
+    uint8_t     kind;        /* the request's: ENGINE_JOB_* */
+    int         away;        /* the engine parks CASE_AWAY_NS: AWAY_* */
+    int         full;        /* and its mailbox is full by then */
+    int         lost;        /* the job's DONE goes to done_keeper_main, as a hung job's: LOST_* */
+    int         flood;       /* the engine's mailbox is full on every pass, 1 ms a message */
+    int64_t     stage_ns;    /* > 0: how long the GPU stage stays in flight */
+    int64_t     kill_ns;     /* > 0: the engine is killed this long after the submit */
+    int64_t     hang_ns;     /* the watchdog must report it this long after the submit, or 0 */
+} WatchCase;
+enum { LOST_NO, LOST, LOST_BUT_WORKING };     /* the last: the job still reports progress */
+enum { AWAY_NO, AWAY_SUBMIT, AWAY_FENCE };   /* in the submit: the DONE waits; once the
+                                              * waiter has the fence: its report waits */
+#define CASE_AWAY_NS (3000LL * 1000 * 1000)
+static const WatchCase *g_case;  /* this run's, or NULL */
+static int64_t g_case_submit;    /* its job's submit, or -1 */
+static long long g_case_fences;  /* fake_core_fences before the run */
+static void case_submitted(void);
 
 /* How long, in real time, a submit waits for its device thread: libxtc's
  * own limit for an external completion (XTC_SIM_EXT_WAIT_MS). */
@@ -233,6 +261,7 @@ static void device_submitted(const char *name, void *user) {
             abort();
         }
     }
+    if (g_case && g_case_submit < 0) case_submitted();
 }
 
 /* davros.device.completed, on a device thread. */
@@ -353,11 +382,75 @@ static int g_watchdog;
 static atomic_int g_hangs;
 static int g_watchdog_runs;
 static long long g_hang_ran_ns;
+static int64_t g_hang_at;
 
 static void count_hang(EngineShared *sh, int64_t ran_ns) {
     (void)sh;
     atomic_fetch_add(&g_hangs, 1);
     g_hang_ran_ns = (long long)ran_ns;
+    g_hang_at = xtc_clock_mono();
+}
+
+/* Fills the engine's mailbox with messages it ignores. */
+static void fill_mailbox(void) {
+    const uint8_t junk = ENGINE_SYNCED;
+    while (xtc_send(xtc_atomic_pid_load(&E[0].pid), &junk, 1) == XTC_OK) { }
+}
+
+/* Traffic that no reading outruns, until the report: on each pass of the
+ * engine its mailbox is full again, and a message takes 1 ms to handle. */
+static void flood_pass(void) {
+    if (g_case_submit < 0 || atomic_load(&g_hangs)) return;
+    fill_mailbox();
+    (void)xtc_proc_sleep(1 * MS);
+}
+
+/* Keeps a lost DONE until long after the report is due, then passes it on
+ * so that the run ends. */
+static xtc_pid_t g_done_keeper;
+static void done_keeper_main(void *arg) {
+    (void)arg;
+    void *m = NULL;
+    size_t sz = 0;
+    if (xtc_recv(&m, &sz, -1) != XTC_OK) return;
+    for (int i = 0; i < 10; i++) {
+        (void)xtc_proc_sleep(CASE_AWAY_NS / 10);
+        if (g_case->lost == LOST_BUT_WORKING) engine_job_progress(&g_req[0].job);
+    }
+    (void)xtc_send_wait(xtc_atomic_pid_load(&E[0].pid), m, sz, 5000 * MS);
+    xtc_free(m);
+}
+
+static void case_killer_main(void *arg) {
+    (void)arg;
+    (void)xtc_proc_sleep(g_case->kill_ns);
+    if (xtc_exit_pid(xtc_atomic_pid_load(&E[0].pid), 99) == XTC_OK)
+        atomic_fetch_add(&g_kills_hit, 1);
+}
+
+static void case_away(void) {
+    if (g_case->full) fill_mailbox();
+    (void)xtc_proc_sleep(CASE_AWAY_NS);
+}
+
+/* On the engine fiber, in the submit, after the job ran. */
+static void case_submitted(void) {
+    const int fenced = fake_core_fences > g_case_fences;
+    if (g_case->stage_ns > 0 && !fenced) return;
+    g_case_submit = xtc_clock_mono();
+    if (g_case->lost)   /* a batched request's first job runs on the last part's device */
+        device_worker_set_owner(E[0].device[g_case->kind == ENGINE_JOB_BATCHED ? g_n_dev - 1 : 0],
+                                g_done_keeper);
+    if (g_case->kill_ns > 0)
+        (void)xtc_proc_spawn(xtc_app_loop(g_app), case_killer_main, NULL, NULL, NULL);
+    if (g_case->away == AWAY_SUBMIT) case_away();
+}
+
+/* davros.engine.fence_sent, on the engine fiber: the first time only. */
+static void case_fence_sent(const char *name, void *user) {
+    (void)name; (void)user;
+    (void)xtc_inject_detach("davros.engine.fence_sent");
+    case_away();
 }
 
 /* About a quarter of the seeds, from a hash of the seed (not an APP draw,
@@ -980,6 +1073,12 @@ static int load_run(uint64_t seed) {
  *   0xf1ce27fb0ed664ae, 3x2 (its own shape): the engine restarted with no
  *     GPU stage in flight never monitored the fence waiter again, and the
  *     waiter's later death left a stage nobody collected.
+ *   Under DST_LINK=1 only, 2x2 (their own shape), the watchdog reported
+ *   work that had ended while the engine waited 2 s for an ENGINE_SYNCED
+ *   its mailbox had refused:
+ *   0x74e4409bff816069: a CPU part's DONE was unread;
+ *   0x3061ccd4f74c9d6: the DONE of a job that left a GPU stage in flight;
+ *   0xa566c8d21cbdf4e5: the fence waiter's report.
  * And two that catch planted bug 10 (kick_device rotating its first group
  * per call starves a group of two), whose catch at 0x8441b84bf696f904
  * (DST_SHAPE=2x2) went with the fixes for the two above: index 3281 and
@@ -987,6 +1086,9 @@ static int load_run(uint64_t seed) {
 static const struct { uint64_t seed; const char *shape; } REPLAYS[] = {
     { 0x674de43e241bda38ULL, "2x2" },
     { 0xf1ce27fb0ed664aeULL, "3x2" },
+    { 0x74e4409bff816069ULL, "2x2" },
+    { 0x3061ccd4f74c9d6ULL, "2x2" },
+    { 0xa566c8d21cbdf4e5ULL, "2x2" },
     { 0xc4ff12686a7abe2aULL, "3x2" },
     { 0xf8fcef72913ebd57ULL, "4x2" },
 };
@@ -1011,6 +1113,23 @@ static void pipe_shape(uint64_t seed, int *parts, int *groups) {
     if ((h & 1) == 0) return;
     *parts = 3 + (int)((h >> 3) & 1);
     *groups = 2 + (int)((h >> 5) % (uint64_t)(*parts - 1));
+}
+
+/* The case's one request and its device work, over what the seed drew. */
+static void case_setup(uint64_t seed) {
+    Req *r = &g_req[0];
+    g_n_req = 1;
+    g_kills = 0;
+    r->job.kind = g_case->kind;
+    r->script = SCRIPT_WAIT;
+    r->pieces = r->job.gp.max_tokens = 1;
+    r->cancel_at = 0;
+    fake_core_loads = 0;
+    fake_core_fence_on = g_case->stage_ns > 0;
+    fake_core_wait_fn = fake_core_fence_on && (seed & 1);   /* a module's wait, or a pipe */
+    if (g_case->flood) fake_core_on_pass = flood_pass;
+    if (g_case->away == AWAY_FENCE)
+        (void)xtc_inject_attach("davros.engine.fence_sent", case_fence_sent, NULL);
 }
 
 static RunResult run_one(uint64_t seed) {
@@ -1041,19 +1160,19 @@ static RunResult run_one(uint64_t seed) {
         xtc_sim_deactivate();
         return res;
     }
-    xtc_sim_buggify_enable(500);
+    if (!g_case) xtc_sim_buggify_enable(500);   /* a case times the watchdog: nothing refused */
     for (int k = 0; k < N_SITES; k++) (void)xtc_inject_attach(SITES[k], site_yield, NULL);
     (void)xtc_inject_attach("davros.device.submitted", device_submitted, NULL);
     (void)xtc_inject_attach("davros.device.completed", device_completed, NULL);
     memset(E, 0, sizeof(E));
-    g_n_eng = engine_count(seed);
+    g_n_eng = g_case ? 1 : engine_count(seed);
     E[0].capacity = 1 + (int)draw(3);                 /* units */
     E[0].max_waiting = (int)draw(6);                  /* 0 = 429 when busy */
     E[0].queue_timeout_s = 1 + (int)draw(3);
     E[0].run_exclusive = run_exclusive;
-    g_watchdog = g_n_eng == 1 && watchdog_run(seed);
+    g_watchdog = !g_case && g_n_eng == 1 && watchdog_run(seed);
     atomic_store(&g_hangs, 0);
-    if (g_watchdog) {
+    if (g_watchdog || g_case) {
         E[0].step_timeout_s = 1;
         E[0].on_hang = count_hang;
     }
@@ -1096,6 +1215,7 @@ static RunResult run_one(uint64_t seed) {
     fake_core_fence_on = (int)draw(2);
     fake_core_wait_fn = fake_core_fence_on && draw(2);
     fake_core_loads = load_run(seed);
+    if (g_case) case_setup(seed);
     g_load_runs += fake_core_loads;
     /* The fake batch core (tests/dst/fake_core.c): g_n_dev parts, part p
      * on device p, g_n_grp groups. The engine's capacity is its slots.
@@ -1128,7 +1248,8 @@ static RunResult run_one(uint64_t seed) {
     int devs_ok = 1;
     for (int k = 0; k < g_n_eng; k++) {
         kids[k].name = kids[k].reg_name = ENG_NAME[k]; kids[k].fn = engine_main; kids[k].arg = &E[k];
-        kids[k].policy = XTC_RESTART_TRANSIENT; kids[k].mailbox_cap = 65536; kids[k].loop = 0;
+        kids[k].policy = XTC_RESTART_TRANSIENT; kids[k].mailbox_cap = g_case ? 64 : 65536;
+        kids[k].loop = 0;
         for (int d = 0; d < g_n_dev; d++) devs_ok &= E[k].device[d] != NULL;
         devs_ok &= E[k].core != NULL;
     }
@@ -1173,6 +1294,8 @@ static RunResult run_one(uint64_t seed) {
         (void)xtc_proc_spawn(i % 2 ? l1 : l2, request_main, &g_req[i], &po, NULL);
     }
     (void)xtc_proc_spawn(xtc_app_loop(g_app), chaos_main, NULL, NULL, NULL);
+    if (g_case && g_case->lost)
+        (void)xtc_proc_spawn(xtc_app_loop(g_app), done_keeper_main, NULL, NULL, &g_done_keeper);
     if (g_link) (void)xtc_proc_spawn(l1, snap_reader_main, NULL, NULL, NULL);
     (void)xtc_proc_spawn(xtc_app_loop(g_app), coordinator_main, NULL, NULL, NULL);
     int rc = xtc_sim_exec_run(xtc_app_exec(g_app), seed, 20000000);
@@ -1200,6 +1323,8 @@ static RunResult run_one(uint64_t seed) {
     for (int k = 0; k < N_SITES; k++) (void)xtc_inject_detach(SITES[k]);
     (void)xtc_inject_detach("davros.device.submitted");
     (void)xtc_inject_detach("davros.device.completed");
+    (void)xtc_inject_detach("davros.engine.fence_sent");
+    fake_core_on_pass = NULL;
     xtc_sim_deactivate();
     int dev_idle0 = 1, dev_idle1 = 1;   /* cpu0, and every GPU device */
     for (int k = 0; k < g_n_eng; k++) {
@@ -1258,7 +1383,9 @@ static RunResult run_one(uint64_t seed) {
             goto out;
         }
     }
-    if (atomic_load(&fake_core_early_fences)) {
+    /* A stage that hangs in a case: the server exits at the report, where
+     * this run goes on and collects the stage. */
+    if (atomic_load(&fake_core_early_fences) && !(g_case && g_case->hang_ns)) {
         snprintf(res.why, sizeof(res.why), "I9: %d GPU stages collected or reset before their fence",
                  atomic_load(&fake_core_early_fences));
         goto out;
@@ -1338,6 +1465,75 @@ out:
     return res;
 }
 
+/* A planted bug is for the sweep to catch, but for 13. */
+#if !defined(DAVROS_DST_INJECT_BUG) || DAVROS_DST_INJECT_BUG == 13
+#define WATCH_CASES_RUN 1
+#define EXCL ENGINE_JOB_EXCLUSIVE
+#define CORE ENGINE_JOB_BATCHED
+#define SEC  (1000 * MS)
+static const WatchCase WATCH_CASES[] = {
+    /* what, kind, away, full, lost, flood, stage_ns, kill_ns, hang_ns */
+    { "ended: an exclusive job, DONE unread", EXCL, AWAY_SUBMIT, 0, 0, 0, 0, 0, 0 },
+    { "ended: a CPU step, DONE unread", CORE, AWAY_SUBMIT, 0, 0, 0, 0, 0, 0 },
+    { "ended: a GPU stage, DONE unread", CORE, AWAY_SUBMIT, 0, 0, 0, MS, 0, 0 },
+    { "ended: a GPU stage, the waiter's report unread", CORE, AWAY_FENCE, 0, 0, 0, MS, 0, 0 },
+    { "ended: an exclusive job, DONE refused", EXCL, AWAY_SUBMIT, 1, 0, 0, 0, 0, 0 },
+    { "ended: a CPU step, DONE refused", CORE, AWAY_SUBMIT, 1, 0, 0, 0, 0, 0 },
+    { "ended: a GPU stage, DONE refused", CORE, AWAY_SUBMIT, 1, 0, 0, MS, 0, 0 },
+    { "ended: a GPU stage, the waiter's report refused", CORE, AWAY_FENCE, 1, 0, 0, MS, 0, 0 },
+    { "working: an exclusive job of 3 s", EXCL, AWAY_NO, 0, LOST_BUT_WORKING, 0, 0, 0, 0 },
+    { "hung: an exclusive job", EXCL, AWAY_NO, 0, LOST, 0, 0, 0, SEC },
+    { "hung: a CPU step", CORE, AWAY_NO, 0, LOST, 0, 0, 0, SEC },
+    { "hung: a GPU stage", CORE, AWAY_NO, 0, 0, 0, 10 * SEC, 0, SEC },
+    { "hung: an exclusive job, under traffic", EXCL, AWAY_NO, 0, LOST, 1, 0, 0, SEC },
+    { "hung: a CPU step, under traffic", CORE, AWAY_NO, 0, LOST, 1, 0, 0, SEC },
+    { "hung: a GPU stage, under traffic", CORE, AWAY_NO, 0, 0, 1, 10 * SEC, 0, SEC },
+    /* A limit from when the engine read the DONE (adopt_submitted_step). */
+    { "hung: a GPU stage, DONE read late", CORE, AWAY_SUBMIT, 0, 0, 0, 10 * SEC, 0,
+      CASE_AWAY_NS + SEC },
+    { "hung: a GPU stage, the engine killed in the first look", CORE, AWAY_NO, 0, 0, 0, 10 * SEC,
+      1003 * MS, SEC },
+};
+
+/* Every case over WATCH_SEEDS seeds and three shapes. */
+#define WATCH_SEEDS 4
+static int watch_cases(uint64_t base) {
+    static const char *const SHAPE[] = { "2x2", "3x2", "4x3" };
+    const int n = (int)(sizeof(WATCH_CASES) / sizeof(WATCH_CASES[0]));
+    for (int k = 0; k < n * 3 * WATCH_SEEDS; k++) {
+        const WatchCase *w = g_case = &WATCH_CASES[k % n];
+        const uint64_t seed = base + (uint64_t)(k / n / 3);
+        g_case_submit = -1;
+        g_case_fences = fake_core_fences;
+        fake_core_fence_ns = w->stage_ns;
+        g_shape_force = SHAPE[k / n % 3];
+        RunResult a = run_one(seed);
+        g_case = NULL;
+        fake_core_fence_ns = 0;
+        const int hangs = atomic_load(&g_hangs);
+        const int64_t at = hangs ? g_hang_at - g_case_submit : 0;
+        /* Two looks of 5 ms, and under traffic 64 messages read after each.
+         * The time reported runs from the submit, or from the late read. */
+        const int64_t slack = (w->flood ? 200 : 50) * MS;
+        if (a.ok && g_case_submit >= 0 && hangs == (w->hang_ns > 0) && at >= w->hang_ns &&
+            at <= w->hang_ns + slack &&
+            (!hangs || (g_hang_ran_ns >= SEC && g_hang_ran_ns <= SEC + slack))) {
+            g_shape_force = NULL;
+            continue;
+        }
+        printf("FAIL watchdog case \"%s\" (seed 0x%llx, %s): %d hangs reported, the last %.3f s "
+               "after the submit (said %.3f s); want %s%.3f s (%s)\n", w->what,
+               (unsigned long long)seed, g_shape_force, hangs, (double)at / 1e9,
+               hangs ? (double)g_hang_ran_ns / 1e9 : 0.0, w->hang_ns ? "one at " : "none, ",
+               (double)w->hang_ns / 1e9,
+               !a.ok ? a.why : g_case_submit < 0 ? "no such job ran" : "the run is ok");
+        return -1;
+    }
+    printf("  watchdog cases: %d runs of %d cases\n", n * 3 * WATCH_SEEDS, n);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     int n = argc > 1 ? atoi(argv[1]) : 200;
     uint64_t base = argc > 2 ? strtoull(argv[2], NULL, 0) : 0xDA7505ULL;
@@ -1349,8 +1545,9 @@ int main(int argc, char **argv) {
         RunResult a = run_one(REPLAYS[k].seed);
         g_shape_force = NULL;
         if (!a.ok) {
-            printf("FAIL seed 0x%llx: %s\n  replay: DST_SHAPE=%s dst_engine 1 0x%llx\n",
-                   (unsigned long long)REPLAYS[k].seed, a.why, REPLAYS[k].shape,
+            printf("FAIL seed 0x%llx: %s\n  replay: %sDST_SHAPE=%s dst_engine 1 0x%llx\n",
+                   (unsigned long long)REPLAYS[k].seed, a.why, g_link ? "DST_LINK=1 " : "",
+                   REPLAYS[k].shape,
                    (unsigned long long)REPLAYS[k].seed);
             return 1;
         }
@@ -1422,5 +1619,8 @@ int main(int argc, char **argv) {
            g_load_runs, fake_core_fetches, fake_core_read_waits);
     for (int k = 0; k < N_SITES; k++)
         printf("  buggify %-24s reached %d times, taken %d\n", SITES[k], g_site_reached[k], g_site_taken[k]);
+#if defined(WATCH_CASES_RUN)
+    if (argc <= 2 && !g_link && watch_cases(base) != 0) return 1;
+#endif
     return 0;
 }

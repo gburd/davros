@@ -88,6 +88,8 @@ atomic_int fake_core_violations, fake_core_early_fences;
 long long fake_core_fences;   /* GPU stages left in flight */
 int fake_core_fence_on;       /* this run's GPU stages fence */
 int fake_core_wait_fn;        /* ... through a module's wait, not an fd */
+int64_t fake_core_fence_ns;   /* how long each stays in flight; 0: a seeded 1-3 ms */
+void (*fake_core_on_pass)(void);   /* called on the engine's passes (batch_core_kv_held) */
 int fake_core_loads;          /* this run's jobs of odd length leave for a checkpoint read */
 long long fake_core_fetches;  /* jobs that left for one */
 /* Reads charged at once (batch_core_fetch_reserve), at most FAKE_READ_CAP,
@@ -207,6 +209,10 @@ static int fake_wait(void *arg, int64_t timeout_ns) {
     return xtc_clock_mono() >= due ? 0 : 1;
 }
 
+static int64_t fence_delay(void) {
+    return fake_core_fence_ns ? fake_core_fence_ns : (int64_t)(1 + xtc_sim_rand(3)) * MS;
+}
+
 /* Leaves group g's last-part stage in flight: *f is its fence (a pipe's
  * read end, or fake_wait), done a seeded while from now. Returns 0, or -1
  * when this run does not fence or no pipe could be made (the stage then
@@ -216,7 +222,7 @@ static int begin_fence(BatchCore *bc, int g, DvFence *f) {
     int p[2];
     if (!fake_core_fence_on) return -1;
     if (fake_core_wait_fn) {
-        gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
+        gr->fence_due = xtc_clock_mono() + fence_delay();
         gr->fence_rd = gr->fence_wr = -1;
         f->fn = fake_wait;
         f->arg = &gr->fence_due;
@@ -231,7 +237,7 @@ static int begin_fence(BatchCore *bc, int g, DvFence *f) {
         close(p[1]);
         return -1;
     }
-    gr->fence_due = xtc_clock_mono() + (int64_t)(1 + xtc_sim_rand(3)) * MS;
+    gr->fence_due = xtc_clock_mono() + fence_delay();
     if (xtc_sim_fd_ready_at(p[0], gr->fence_due, XTC_IO_READABLE) != XTC_OK) {
         close(p[0]);
         close(p[1]);
@@ -634,7 +640,11 @@ unsigned batch_core_steps(const BatchCore *bc, int g, double *last_secs) {
 
 long long batch_core_started(const BatchCore *bc, int g) { return bc ? bc->grp[g].started : 0; }
 long long batch_core_kv_committed(const BatchCore *bc) { return bc ? bc->pool - bc->pool_free : 0; }
-long long batch_core_kv_held(const BatchCore *bc) { return bc ? atomic_load(&bc->kv_held) : 0; }
+/* The engine asks on every pass of its loop while a device job is out. */
+long long batch_core_kv_held(const BatchCore *bc) {
+    if (fake_core_on_pass) fake_core_on_pass();
+    return bc ? atomic_load(&bc->kv_held) : 0;
+}
 long long batch_core_preemptions(const BatchCore *bc) { return bc ? bc->preemptions : 0; }
 long long batch_core_kv_waits(const BatchCore *bc) { (void)bc; return 0; }
 long long batch_core_kv_peak(const BatchCore *bc) { (void)bc; return 0; }
