@@ -29,6 +29,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          submodules: true    # third_party/libxtc
       - name: Lint (shellcheck)
         run: shellcheck install.sh tools/test_install.sh
       - name: Build (release)
@@ -193,6 +195,8 @@ jobs:
   vulkan-llvmpipe:
     name: Vulkan backend on llvmpipe (shaders vs the CPU forward)
     runs-on: ubuntu-24.04
+    env:
+      LSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/lsan.supp
     steps:
       - name: Checkout
         uses: actions/checkout@v7
