@@ -11,20 +11,20 @@ container of its distro from the recipes in [`packaging/`](../packaging/README.m
 ```bash
 # 1. Pick the version (SemVer, see below) and move the notes in CHANGELOG.md:
 #    "## [Unreleased]"  ->  keep an empty "## [Unreleased]" on top, then
-#    "## [1.0.0] - 2026-12-30" with the entries that were under Unreleased,
+#    "## [0.3.0] - YYYY-MM-DD" with the entries that were under Unreleased,
 #    and update the link references at the bottom:
-#      [Unreleased]: https://codeberg.org/gregburd/davros/compare/v1.0.0...HEAD
-#      [1.0.0]: https://codeberg.org/gregburd/davros/compare/v0.2.0...v1.0.0
+#      [Unreleased]: https://codeberg.org/gregburd/davros/compare/v0.3.0...HEAD
+#      [0.3.0]: https://codeberg.org/gregburd/davros/compare/v0.2.0...v0.3.0
 python3 tools/changelog.py check            # format lint (also runs in CI)
-python3 tools/changelog.py notes v1.0.0     # preview the release notes
-git commit -m "Release v1.0.0" CHANGELOG.md
+python3 tools/changelog.py notes v0.3.0     # preview the release notes
+git commit -m "Release v0.3.0" CHANGELOG.md
 # 2. Build and check every artefact on a Linux host with podman (or CONTAINER=docker):
-git tag -a v1.0.0 -m "davros v1.0.0"
-sh tools/release/build-all.sh v1.0.0 /scratch/davros-v1.0.0
-sh tools/release/check-all.sh /scratch/davros-v1.0.0 models/smollm2.gguf \
+git tag -a v0.3.0 -m "davros v0.3.0"
+sh tools/release/build-all.sh v0.3.0 /scratch/davros-v0.3.0
+sh tools/release/check-all.sh /scratch/davros-v0.3.0 models/smollm2.gguf \
     models/smollm2-q8_0.gguf models/smollm2-q4_k_m.gguf models/gpt-oss-20b-MXFP4.gguf
 # 3. Push the tag: the workflow rebuilds, rechecks and publishes the GitHub release.
-git push origin v1.0.0
+git push origin v0.3.0
 # 4. Attach the files from step 2 (minus the *.log files) to the Codeberg release by hand.
 ```
 
