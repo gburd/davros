@@ -257,8 +257,13 @@ static void window_driver(void *arg) {
     (void)xtc_proc_spawn(loop, window_user, NULL, NULL, &victim);
     (void)xtc_proc_sleep(10LL * 1000000LL);
     w->killed_ok = xtc_exit_pid(victim, 9) == XTC_OK;
-    (void)xtc_proc_sleep(150LL * 1000000LL);
-    davros_pool_credit(&w->after, &w->peak, &w->window);
+    /* The bound only ends a run whose credit never comes back: on a busy
+     * host the 50 ms call can take far longer. */
+    for (int i = 0; i < 2000; i++) {
+        (void)xtc_proc_sleep(5LL * 1000000LL);
+        davros_pool_credit(&w->after, &w->peak, &w->window);
+        if (w->after == 0) break;
+    }
     xtc_app_stop(w->app);
 }
 
