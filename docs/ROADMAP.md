@@ -2172,8 +2172,8 @@ and Windows gates passed.  The next section has the later runs.
 
 The release gates then ran on trees of the v0.3.0 branch, on hosts that wave had left out: an
 AMD server, a laptop with an Intel Arc GPU and an NPU, two NVIDIA GPUs in one machine, and a CPU
-with AVX and no AVX2.  The rows of that work, and three older ones that the user documentation or
-the release notes name (3-177, 5-250, 5-310):
+with AVX and no AVX2.  The rows of that work, and six older ones that the code, this file, the user
+documentation, or the release notes name (3-118, 3-168, 3-177, 5-250, 5-296, 5-310):
 
 | Row | Stage | What | State |
 |---|---|---|---|
@@ -2184,9 +2184,12 @@ the release notes name (3-177, 5-250, 5-310):
 | 3-183 | 3.18 | An idea, not measured: while a CUDA part is idle it computes a finished reply again as prompt rows, so the next turn finds them cached and need not wait for them | After the release |
 | 3-181 | 3.x | A server stopped right after its start could hang: the stop was refused until the app ran, and then waited without end.  With 48 processes at once starting and stopping servers on a Xeon 8124M, 453 of 1,708 hung.  The tests and `davros batch` stop a server this way (`davros batch` was never seen to hang); under `--isolate-engine` the same window made a stop take 30 s; `davros --server` is not affected | Done: a start is reported by the running app; 0 of 1,688 hung |
 | 2-70 | 2.x | `--isolate-engine`: a stop in the first moments can go to an engine that has no pid yet, and then takes 30 s.  Shown with two planted delays only, never in 2,500 early stops without them | After the release |
+| 3-187 | 2.14, 3.18 | With `--kv-disk-dir` on a GPU part, whether a disk load pays is judged for one slot, and the request can then get another, empty one, so the whole prompt is computed again: 0.16 s against 0.06 s for 1,412 rows of SmolLM2-1.7B on an A10G.  No checkpoint is lost and no reply is wrong | After the release |
 | 3-177 | 2.14 | `--isolate-engine`: an engine process restarted with less free memory can size a shorter context than the first one, while `/v1/models` and the server's own limits keep the first figure.  A prompt past the new context gets a clean 400 | After the release |
+| 3-168 | 3.2 | Off Linux a `--parallel` server committed two whole contexts of KV at start-up, which pushed a model that fit out of memory | Done 2026-12-29: a zeroed buffer is committed as it is written (FreeBSD, a 7.7 GB model: ready in 1.3 to 1.6 s where it took 59 to 66) |
+| 3-118 | 3.5 | A grammar could spend up to 1.3 s on one token | Done 2026-12-12: a call stops after 2 million stack operations, where it stopped after 20 million; row 1-140 bounds what that count does not see |
 | 3-182 | 3.x | When its port is taken, the server says "Socket or network I/O failed" and not that the port is in use | After the release |
-| 5-365 | 5.x | CUDA decode of K-quant weights (steps of 1 to 16 rows) rounds activations to 8 bits with one scale per 256 values, where llama.cpp has one per 32.  One token at a time on an A10G, the KL from the same file in F16 is 0.0067 on Qwen3-Coder-30B-A3B Q4_K_M (llama.cpp CUDA 0.0037) and 0.0035 on Qwen3-4B Q4_K_M (0.0008) | @PENDING |
+| 5-365 | 5.x | CUDA decode of K-quant weights (steps of 1 to 16 rows) rounded activations to 8 bits with one scale per 256 values, where llama.cpp has one per 32.  One token at a time on an A10G, the KL from the same file in F16 was 0.0067 on Qwen3-Coder-30B-A3B Q4_K_M (llama.cpp CUDA 0.0037) and 0.0035 on Qwen3-4B Q4_K_M (0.0008) | @PENDING |
 | 5-363 | 5.x | Is davros's CPU off on Qwen3-Coder-30B-A3B Q4_K_M, whose greedy reply parted from llama.cpp's at a wide gap? | Done, no: on an EPYC 7R32 its KL from the same file in F16 is 0.0052 against 0.0049 for llama.cpp's CPU, and 0.0317 against 0.0314 on Qwen4-35B-A3B, both differences inside their intervals.  Not run: a CPU with AVX-512 |
 | 5-364 | 5.x | Activations rounded to 8 bits can make one token certain where the F16 reference is undecided.  At one position of one text, in 12 variants of the prompt on an AVX2 host (Qwen3-4B Q4_K_M): davros's CPU 6 times, llama.cpp's CPU 5, the reference never.  That is no rate for users | After the release: a rate over many prompts, and whether finer scales help |
 | 5-361 | 3.18, 5.2 | A MoE split's replies (`--cpu-moe`, `--n-cpu-moe`) depend on how the prompt is cut: a prompt step of 256 rows or more runs the experts on the GPU, a shorter one on the CPU.  Qwen3-30B-A3B on an A10G: a turn repeated after itself differs in 8 of 12 conversations.  One side for every prompt step is exact, but a step of 2 rows on the GPU takes 1.0 s | After the release |
@@ -2211,11 +2214,13 @@ the release notes name (3-177, 5-250, 5-310):
 | 1-152 | 1.x | End-to-end scripts drew server ports from the range Linux uses for outgoing connections, so a start could fail on a port in use | Done: no script draws a port above 32003 |
 | 1-154 | 1.x | FreeBSD's range starts at 10000 by its source, so those ports are still exposed there, and eight scripts do not take `E2E_PORT` | After the release |
 | 1-153 | 1.x | The portable build's checks passed with the run-time VNNI check removed, which would crash every CPU without VNNI | Done: the check calls the kernels' entries without VNNI too, and gates 1 and 4 run it |
+| 1-162 | 1.x | The release workflow published the whole changelog section as the release's notes: over 330,000 characters for v0.3.0, where GitHub refuses a body over 125,000 | Done: the notes are a page of their own, `docs/release-notes/<version>.md`, and the workflow checks their length before it builds |
 | 1-149 | 1.x | `make` does not rebuild a test when only a header it includes changed.  The gates build clean trees | After the release |
 | 1-157 | 1.x | `test_server_procs` has a data race of its own, so it is not among the tests run under ThreadSanitizer | After the release |
 | 1-158 | 1.x | Three parts of row 3-181's fix can be taken out with no test failing | After the release |
 | 1-159 | 1.x | Small faults of the gate scripts: a wrong file name in a header, a login during timed parts, a missing script passed over in silence | Done; no verdict of a saved run changed |
 | 1-160 | 1.x | A rerun of gate 4's Intel GPU parts alone deletes the build they need, so a rerun costs the whole gate | After the release, unless gate 4 needs a rerun before it |
+| 5-296 | 5.2, 3.18 | On Vulkan the kernels of a prompt step follow its row count, so a prompt whose beginning was cached, or that is cut into other steps, gets other bits; CUDA and the CPU do not differ there.  On an A10G, 3 of the 9 replies of 18 that parted from the CPU's stop parting with `--prompt-cache off` | Open: one kernel for each weight shape, as on CUDA.  A trial on SmolLM2-1.7B Q4_K_M made the first token 2 to 10% later with one request and 8 to 46% where prompts mix with decoding, and decoding there 10 to 32% slower; the owner decides |
 | 5-250 | 5.4 | With `--device vulkan`, the GPU's cache of hot experts (`--moe-cache-mib`) runs kernels of its own, so a reply can depend on which experts were cached; on CUDA it has the host's bits (row 5-245) | Open |
 | 5-310 | 5.4 | Recurrent models (Qwen3.5, LFM2, Mamba, Nemotron-H) run whole on one device: the CPU part of a layer split refuses them | Open |
 
